@@ -1,0 +1,6 @@
+data/
+.env
+secrets/
+*.log
+.git/
+offline/debs/partial/

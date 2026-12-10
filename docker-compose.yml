@@ -1,0 +1,61 @@
+name: multica-runtime
+
+services:
+  runtime:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: multica-runtime:latest
+    container_name: multica-runtime
+    hostname: ${MULTICA_DEVICE_NAME:-multica-docker}
+
+    # Use the default bridge, not a compose-managed network: Docker's embedded
+    # DNS (127.0.0.11) on user-defined networks returns the host's fake-ip
+    # answers here, which the bridge cannot route. On the default bridge the
+    # container talks to the resolver below directly.
+    network_mode: bridge
+    dns:
+      - 223.5.5.5
+
+    # GPU access. Docker Desktop / Linux with nvidia-container-toolkit.
+    gpus: all
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+
+      MULTICA_SERVER_URL: ${MULTICA_SERVER_URL:-https://multica.ai}
+      MULTICA_PROFILE: ${MULTICA_PROFILE:-main}
+      # Personal access token: https://multica.ai/settings?tab=tokens
+      MULTICA_TOKEN: ${MULTICA_TOKEN:-}
+      # Optional workspace slug; auto-detected when there is exactly one.
+      MULTICA_WORKSPACE: ${MULTICA_WORKSPACE:-}
+      MULTICA_WORKSPACES_ROOT: ${MULTICA_WORKSPACES_ROOT:-/workspace/.multica-runs}
+      MULTICA_DAEMON_DEVICE_NAME: ${MULTICA_DEVICE_NAME:-multica-docker}
+      # Bundle baked into the image; the daemon installs it into the mounted
+      # ~/.dsh/profiles/multica on first start. Set to "" to disable.
+      MULTICA_DSH_PROFILE_BUNDLE: ${MULTICA_DSH_PROFILE_BUNDLE-/opt/dsh-bundle/dsh-runtime.tgz}
+      # DSH's built-in deepseek provider reads this; without it the DSH
+      # runtime has no model catalog. Set it in .env to enable dsh agents.
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-}
+
+    volumes:
+      # Host workspace -> /workspace
+      - ${WORKSPACE_DIR:-${HOME}/workspace}:/workspace
+      # Multica profile state (token, daemon id, run metadata) lives in ./data
+      - ./data/multica:/home/ubuntu/.multica
+      # CLI credentials/config reused from the host (read-write, per request)
+      - ${HOME}/.claude:/home/ubuntu/.claude
+      - ${HOME}/.codex:/home/ubuntu/.codex
+      - ${HOME}/.dsh:/home/ubuntu/.dsh
+      # Uncomment if agents should commit with your identity / use your SSH keys:
+      # - ${HOME}/.gitconfig:/home/ubuntu/.gitconfig:ro
+      # - ${HOME}/.ssh:/home/ubuntu/.ssh:ro
+
+    working_dir: /workspace
+    stdin_open: true
+    tty: true
+    # A clean exit (e.g. not logged in yet) stops the container on purpose;
+    # crashes restart a few times before giving up.
+    restart: "on-failure:5"
