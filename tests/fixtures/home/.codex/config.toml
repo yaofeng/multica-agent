@@ -1,0 +1,27 @@
+model = "user/current"
+model_provider = "user"
+model_context_window = 4096
+approval_policy = "never"
+
+[model_providers.user]
+name = "user"
+base_url = "https://user.example/v1"
+wire_api = "responses"
+env_key = "USER_KEY"
+
+[model_providers.magpie]
+name = "magpie"
+base_url = "https://old.example/v1"
+wire_api = "responses"
+experimental_bearer_token = "old-token"
+requires_openai_auth = false
+
+[mcp_servers.user]
+command = "user-mcp"
+
+[mcp_servers.magpie-web-search]
+url = "https://old.example/mcp/magpie/web-search"
+http_headers = { Authorization = "Bearer old-token" }
+
+[tools]
+web_search = false

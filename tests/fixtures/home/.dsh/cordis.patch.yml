@@ -1,0 +1,16 @@
+# user global comment: keep me
+- insert:
+    - id: mcp-user
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-mcp
+        transport: streamable-http
+        url: https://user.example/mcp
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+        headers:
+          Authorization: Bearer old-token

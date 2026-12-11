@@ -1,0 +1,30 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "group/deepseek-v4.1-flash",
+      "object": "model",
+      "owned_by": "magpie",
+      "context_window": 1048576,
+      "max_output_tokens": 393216,
+      "input_modalities": ["text", "image"],
+      "supports_tools": true
+    },
+    {
+      "id": "group/glm-5.3-flash",
+      "object": "model",
+      "owned_by": "magpie",
+      "display_name": "GLM 5.3 Flash",
+      "context_length": 1000000,
+      "max_tokens": 131072,
+      "modalities": { "input": ["text", "image"] }
+    },
+    {
+      "id": "nanogpt/z-ai/glm-5.3-uncensored",
+      "object": "model",
+      "owned_by": "nanogpt",
+      "architecture": { "input_modalities": ["text"] },
+      "top_provider": { "context_length": 1048576, "max_completion_tokens": 131072 }
+    }
+  ]
+}

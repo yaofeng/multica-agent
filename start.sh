@@ -10,6 +10,12 @@ if [ ! -x offline/bin/multica ] || [ ! -x offline/bin/gh ] || [ ! -d offline/npm
     exit 1
 fi
 
+# render-config.py needs PyYAML; older offline sets predate that dependency.
+if ! ls offline/debs/python3-yaml_*.deb >/dev/null 2>&1; then
+    echo "Offline assets are outdated (python3-yaml missing) — run ./scripts/prepare.sh first." >&2
+    exit 1
+fi
+
 if [ ! -f .env ]; then
     cp .env.example .env
     echo "Created .env from .env.example — put MULTICA_TOKEN in it (or leave it empty and paste the token when prompted)."

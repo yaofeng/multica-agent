@@ -66,8 +66,9 @@ RUN chmod 0755 /usr/local/bin/multica && multica version
 #    UID/GID 1000 matches the usual first user on the host, so bind mounts
 #    under /workspace stay writable without chown.
 # ---------------------------------------------------------------------------
+COPY scripts/render-config.py /usr/local/bin/render-config
 COPY scripts/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh \
+RUN chmod 0755 /usr/local/bin/render-config /usr/local/bin/docker-entrypoint.sh \
  && mkdir -p /workspace /home/ubuntu/.multica \
  && chown -R ubuntu:ubuntu /workspace /home/ubuntu
 

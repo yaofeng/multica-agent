@@ -117,6 +117,17 @@ print_versions() {
 }
 
 cmd="${1:-daemon}"
+
+# Render Magpie's model list and MCP tools into dsh, Codex and Claude Code.
+# Idempotent and non-fatal: without MAGPIE_BASE_URL it does nothing, and a
+# failed render must never keep the container from starting.
+if [ -n "${MAGPIE_BASE_URL:-}" ]; then
+    log "Rendering Magpie model and MCP configuration"
+    if ! /usr/local/bin/render-config; then
+        warn "Magpie configuration rendering failed; continuing with the existing configuration."
+    fi
+fi
+
 case "$cmd" in
     daemon)
         ensure_login never
