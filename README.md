@@ -303,6 +303,13 @@ python3 tests/test_render_config.py -v
 测试使用临时 `HOME` 和固定夹具，不会读写宿主真实的 `~/.claude`、`~/.codex`、
 `~/.dsh`。
 
+镜像级隔离验证（在**宿主机**上执行，容器不挂载任何宿主路径；已有镜像用
+`--no-build`，镜像内 Codex 版本变化后用 `--refresh-models` 重生成夹具目录）：
+
+```bash
+tests/verify-image.sh
+```
+
 > 新增了 `python3-yaml` 依赖：升级后请重新执行 `./scripts/prepare.sh`
 > （`packages.txt` 变化会自动触发 `.deb` 重新下载），再 `docker compose build`。
 
