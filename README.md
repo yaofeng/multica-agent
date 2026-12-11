@@ -12,7 +12,7 @@ Multica runtime。首次启动时完成 Multica 登录。
 
 ```
 .
-├── Dockerfile              # 离线构建：本地 .deb + node + npm CLIs + multica 二进制
+├── Dockerfile              # 离线构建：本地 .deb + node + npm CLIs + gh + multica 二进制
 ├── docker-compose.yml      # GPU、/workspace 挂载、宿主 CLI 配置挂载
 ├── .env.example            # 复制为 .env 后填 token
 ├── start.sh                # 构建 -> 首次登录 -> 启动 -> 跟随日志
@@ -51,6 +51,7 @@ Multica runtime。首次启动时完成 Multica 登录。
 | Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9 |
 | claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制 |
 | Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64` |
+| GitHub CLI | `offline/bin/gh` | GitHub Release `linux-amd64`，默认 2.107.0（`GH_VERSION` 可改） |
 | DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
 
 ### 2. 配置 token
@@ -146,14 +147,29 @@ docker compose exec runtime nvidia-smi
 | `codex` | `@openai/codex`（含 linux-x64 原生二进制） |
 | `dsh` | `@deepseek-ai/dsh` |
 | `pnpm` | 供 DSH 安装 Multica runtime profile 使用 |
+| `gh` | GitHub CLI（prepare 时下载的 release 二进制） |
 | 常用工具 | git/git-lfs、curl、jq、ripgrep、python3、build-essential、tmux、bubblewrap 等 |
 
 检查：
 
 ```bash
 docker compose exec runtime bash -lc \
-  'multica version; claude --version; codex --version; dsh --version'
+  'multica version; gh --version; claude --version; codex --version; dsh --version'
 ```
+
+## GitHub CLI（gh）
+
+镜像自带 `gh`，但容器不会自动登录，push 需要凭据。两种方式：
+
+- 在 `.env` 里设置 `GH_TOKEN`（compose 会传入容器，`gh` 和 `git` 直接可用）；
+- 或进容器登录一次：
+
+  ```bash
+  docker compose exec runtime gh auth login
+  ```
+
+  按提示在浏览器完成设备码授权。凭据保存在容器内的 `~/.config/gh`，
+  容器重建后需要重新登录。
 
 ## DSH 的 Multica profile
 

@@ -15,6 +15,7 @@ OFFLINE="$ROOT/offline"
 
 NODE_VERSION="${NODE_VERSION:-v24.24.0}"
 MULTICA_VERSION="${MULTICA_VERSION:-}"      # empty = resolve the latest release
+GH_VERSION="${GH_VERSION:-2.107.0}"         # GitHub CLI release to bundle
 NPM_PACKAGES=(
   "@anthropic-ai/claude-code"
   "@openai/codex"
@@ -104,6 +105,31 @@ if [ ! -x "$MULTICA_BIN" ] || [ "$FORCE" = 1 ]; then
     ok "Multica CLI $( "$MULTICA_BIN" version | head -n 1 | awk '{print $2}' )"
 else
     ok "Multica CLI already present ($( "$MULTICA_BIN" version | head -n 1 | awk '{print $2}' ))"
+fi
+
+# ---------------------------------------------------------------------------
+# 4a. GitHub CLI (gh). Downloaded from the official release on the host; the
+#     Dockerfile only copies the binary in, so the build stays offline.
+# ---------------------------------------------------------------------------
+GH_BIN="$OFFLINE/bin/gh"
+if [ ! -x "$GH_BIN" ] || [ "$FORCE" = 1 ]; then
+    info "Downloading GitHub CLI ${GH_VERSION}"
+    mkdir -p "$OFFLINE/gh"
+    GH_TARBALL="$OFFLINE/gh/gh_${GH_VERSION}_linux_amd64.tar.gz"
+    curl -fL --retry 3 -o "$GH_TARBALL" \
+        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz"
+    expected="$(curl -fsSL --retry 2 "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_checksums.txt" \
+        | awk -v f="gh_${GH_VERSION}_linux_amd64.tar.gz" '$2==f {print $1}')"
+    [ -n "$expected" ] || die "Could not obtain the gh checksum"
+    actual="$(sha256sum "$GH_TARBALL" | awk '{print $1}')"
+    [ "$expected" = "$actual" ] || die "gh tarball checksum mismatch"
+    tar -xzf "$GH_TARBALL" -C "$OFFLINE/gh" --strip-components=2 \
+        "gh_${GH_VERSION}_linux_amd64/bin/gh"
+    install -m 0755 "$OFFLINE/gh/gh" "$GH_BIN"
+    rm -f "$OFFLINE/gh/gh" "$GH_TARBALL"
+    ok "GitHub CLI $( "$GH_BIN" version | head -n 1 | awk '{print $3}' )"
+else
+    ok "GitHub CLI already present ($( "$GH_BIN" version | head -n 1 | awk '{print $3}' ))"
 fi
 
 # ---------------------------------------------------------------------------

@@ -32,6 +32,9 @@ services:
       MULTICA_WORKSPACE: ${MULTICA_WORKSPACE:-}
       MULTICA_WORKSPACES_ROOT: ${MULTICA_WORKSPACES_ROOT:-/workspace/.multica-runs}
       MULTICA_DAEMON_DEVICE_NAME: ${MULTICA_DEVICE_NAME:-multica-docker}
+      # GitHub CLI token; when set, gh (and git via gh's credential helper)
+      # inside the container is already authenticated.
+      GH_TOKEN: ${GH_TOKEN:-}
       # Bundle baked into the image; the daemon installs it into the mounted
       # ~/.dsh/profiles/multica on first start. Set to "" to disable.
       MULTICA_DSH_PROFILE_BUNDLE: ${MULTICA_DSH_PROFILE_BUNDLE-/opt/dsh-bundle/dsh-runtime.tgz}

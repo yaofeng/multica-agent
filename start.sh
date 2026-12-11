@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-if [ ! -x offline/bin/multica ] || [ ! -d offline/npm-global ] || [ ! -d offline/debs ]; then
+if [ ! -x offline/bin/multica ] || [ ! -x offline/bin/gh ] || [ ! -d offline/npm-global ] || [ ! -d offline/debs ]; then
     echo "Offline assets missing — run ./scripts/prepare.sh first." >&2
     exit 1
 fi

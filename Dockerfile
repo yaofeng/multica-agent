@@ -51,8 +51,11 @@ RUN tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
 COPY offline/npm-global/ /usr/local/
 
 # ---------------------------------------------------------------------------
-# 4. DSH runtime bundle (built on the host) + Multica CLI.
+# 4. GitHub CLI + DSH runtime bundle (built on the host) + Multica CLI.
 # ---------------------------------------------------------------------------
+COPY offline/bin/gh /usr/local/bin/gh
+RUN chmod 0755 /usr/local/bin/gh && gh --version
+
 COPY offline/dsh-bundle/ /opt/dsh-bundle/
 
 COPY offline/bin/multica /usr/local/bin/multica
