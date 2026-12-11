@@ -860,9 +860,26 @@ def toml_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+TABLE_HEADER_RE = re.compile(r"^\s*\[\[?([^\]]+)\]\]?\s*(?:#.*)?$")
+TOML_KEY_RE = re.compile(
+    r"^(\s*)((?:[A-Za-z0-9_-]+|\"[^\"]+\"|'[^']+')"
+    r"(?:\s*\.\s*(?:[A-Za-z0-9_-]+|\"[^\"]+\"|'[^']+'))*)\s*="
+)
+
+
+def _toml_key_name(raw: str) -> str:
+    parts = []
+    for part in re.split(r"\s*\.\s*", raw.strip()):
+        part = part.strip()
+        if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'":
+            part = part[1:-1]
+        parts.append(part)
+    return ".".join(parts)
+
+
 def find_table(lines, name):
     for index, line in enumerate(lines):
-        match = re.match(r"^\s*\[\[?([^\]]+)\]\]?\s*(?:#.*)?$", line)
+        match = TABLE_HEADER_RE.match(line)
         if not match:
             continue
         normalized = ".".join(
@@ -871,24 +888,82 @@ def find_table(lines, name):
         if normalized != name:
             continue
         end = index + 1
-        while end < len(lines) and not re.match(r"^\s*\[", lines[end]):
+        while end < len(lines) and not TABLE_HEADER_RE.match(lines[end]):
             end += 1
         return index, end
     return None
 
 
-def replace_table(lines, name, table_lines):
+def upsert_table(lines, name, managed, remove=()):
+    """Merge managed keys into one TOML table without disturbing anything else.
+
+    Comments, blank lines and keys the user added inside the table keep their
+    place; only keys owned by this renderer are rewritten or removed. The
+    previous implementation replaced the whole block, which also deleted the
+    comments a user keeps between two tables.
+    """
     span = find_table(lines, name)
     if span is None:
         if lines and lines[-1].strip():
             lines.append("")
-        lines.extend(table_lines)
+        lines.append(f"[{name}]")
+        lines.extend(f"{key} = {value}" for key, value in managed.items())
         return
     start, end = span
-    lines[start:end] = table_lines
-    after = start + len(table_lines)
-    if after < len(lines) and lines[after].strip():
-        lines.insert(after, "")
+
+    # Split the body into assignment groups and verbatim (comment/blank) lines.
+    groups = []
+    cursor = start + 1
+    while cursor < end:
+        line = lines[cursor]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            groups.append(("raw", None, None, [line]))
+            cursor += 1
+            continue
+        match = TOML_KEY_RE.match(line)
+        if not match:
+            groups.append(("raw", None, None, [line]))
+            cursor += 1
+            continue
+        key = _toml_key_name(match.group(2))
+        indent = match.group(1)
+        group = [line]
+        cursor += 1
+        while cursor < end:
+            following = lines[cursor]
+            if TOML_KEY_RE.match(following) or TABLE_HEADER_RE.match(following):
+                break
+            if not following.strip() or following.lstrip().startswith("#"):
+                break
+            group.append(following)
+            cursor += 1
+        groups.append(("key", key, indent, group))
+
+    remove = set(remove)
+    body = []
+    seen = set()
+    last_key_end = 0
+    for kind, key, indent, group in groups:
+        if kind != "key":
+            body.extend(group)
+            continue
+        if key in remove:
+            continue
+        if key in managed:
+            body.append(f"{indent}{key} = {managed[key]}")
+            seen.add(key)
+        else:
+            body.extend(group)
+        last_key_end = len(body)
+
+    missing = [key for key in managed if key not in seen]
+    if missing:
+        body[last_key_end:last_key_end] = [
+            f"{key} = {managed[key]}" for key in missing
+        ]
+
+    lines[start:end] = [lines[start]] + body
 
 
 def set_top_level(lines, key, value):
@@ -1041,22 +1116,26 @@ def render_codex():
     if catalog_usable:
         set_top_level(lines, "model_catalog_json", toml_string(str(catalog_path)))
 
-    provider_table = [
-        "[model_providers.magpie]",
-        'name = "magpie"',
-        f"base_url = {toml_string(BASE + '/v1')}",
-        'wire_api = "responses"',
-    ]
+    provider_managed = {
+        "name": toml_string("magpie"),
+        "base_url": toml_string(BASE + "/v1"),
+        "wire_api": toml_string("responses"),
+    }
     if API_KEY:
-        provider_table.append(f"env_key = {toml_string(API_KEY_ENV)}")
-    provider_table.append("requires_openai_auth = false")
-    replace_table(lines, "model_providers.magpie", provider_table)
+        provider_managed["env_key"] = toml_string(API_KEY_ENV)
+    provider_managed["requires_openai_auth"] = "false"
+    provider_remove = {"experimental_bearer_token"} if API_KEY else {"env_key"}
+    upsert_table(lines, "model_providers.magpie", provider_managed, provider_remove)
 
     for server, suffix in MCP_SERVERS:
-        table = [f"[mcp_servers.{server}]", f"url = {toml_string(BASE + suffix)}"]
+        managed = {"url": toml_string(BASE + suffix)}
+        remove = set()
         if API_KEY:
-            table.append(f"bearer_token_env_var = {toml_string(API_KEY_ENV)}")
-        replace_table(lines, f"mcp_servers.{server}", table)
+            managed["bearer_token_env_var"] = toml_string(API_KEY_ENV)
+            remove.add("http_headers")
+        else:
+            remove.add("bearer_token_env_var")
+        upsert_table(lines, f"mcp_servers.{server}", managed, remove)
 
     rendered = "\n".join(lines).rstrip("\n") + "\n"
     try:

@@ -10,18 +10,23 @@ wire_api = "responses"
 env_key = "USER_KEY"
 
 [model_providers.magpie]
+# user comment inside magpie provider: keep me
 name = "magpie"
+request_max_retries = 3
 base_url = "https://old.example/v1"
 wire_api = "responses"
 experimental_bearer_token = "old-token"
 requires_openai_auth = false
+# user comment after magpie provider: keep me
 
 [mcp_servers.user]
 command = "user-mcp"
 
 [mcp_servers.magpie-web-search]
 url = "https://old.example/mcp/magpie/web-search"
+startup_timeout_sec = 42
 http_headers = { Authorization = "Bearer old-token" }
+# user comment after magpie web-search: keep me
 
 [tools]
 web_search = false

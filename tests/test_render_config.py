@@ -292,6 +292,7 @@ class RenderConfigTest(unittest.TestCase):
             cfg["mcp_servers"]["magpie-web-search"]["bearer_token_env_var"],
             "MAGPIE_API_KEY",
         )
+        self.assertNotIn("http_headers", cfg["mcp_servers"]["magpie-web-search"])
         self.assertEqual(
             cfg["mcp_servers"]["magpie-image-gen"]["url"],
             self.base + "/mcp/magpie/image",
@@ -461,6 +462,35 @@ class RenderConfigTest(unittest.TestCase):
             "llm-pi-ai"
         ]["config"]["providers"]["magpie"]
         self.assertEqual(magpie["models"][0]["id"], DEFAULT)
+
+    def test_codex_table_comments_and_user_keys_are_preserved(self):
+        """Regression: replacing a Magpie table must not delete comments.
+
+        The old implementation swapped the whole block, so the comment a user
+        keeps between [model_providers.magpie] and the next table vanished.
+        """
+        proc = self.render(self.base)
+        self.assert_ok(proc)
+        text = self.path(".codex", "config.toml").read_text()
+
+        self.assertIn("# user comment inside magpie provider: keep me", text)
+        self.assertIn("# user comment after magpie provider: keep me", text)
+        self.assertIn("# user comment after magpie web-search: keep me", text)
+        # The comment must stay between the two provider tables, not move.
+        self.assertLess(
+            text.index("# user comment after magpie provider: keep me"),
+            text.index("[mcp_servers.user]"),
+        )
+        cfg = tomllib.loads(text)
+        self.assertEqual(cfg["model_providers"]["magpie"]["request_max_retries"], 3)
+        self.assertEqual(
+            cfg["mcp_servers"]["magpie-web-search"]["startup_timeout_sec"], 42
+        )
+        # Auth keys that used to hold a literal token are replaced by env refs.
+        self.assertNotIn(
+            "experimental_bearer_token", cfg["model_providers"]["magpie"]
+        )
+        self.assertNotIn("http_headers", cfg["mcp_servers"]["magpie-web-search"])
 
     def test_base_url_with_v1_and_trailing_slash_is_normalized(self):
         proc = self.render(self.base + "/v1/")
