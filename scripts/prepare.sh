@@ -139,7 +139,7 @@ fi
 # A throwaway ubuntu:24.04 container resolves the dependency closure against
 # the exact base image (not against the host's installed packages) and writes
 # the .debs to offline/debs. Host network + host CA certs are used so the
-# mirror works despite the host's fake-IP DNS resolver.
+# container can reach the mirror with the host's trust store.
 # ---------------------------------------------------------------------------
 DEB_COUNT="$(find "$OFFLINE/debs" -maxdepth 1 -name '*.deb' | wc -l)"
 if [ "$DEB_COUNT" -lt 100 ] || [ "$FORCE" = 1 ]; then

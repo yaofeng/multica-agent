@@ -10,12 +10,12 @@ services:
     hostname: ${MULTICA_DEVICE_NAME:-multica-docker}
 
     # Use the default bridge, not a compose-managed network: Docker's embedded
-    # DNS (127.0.0.11) on user-defined networks returns the host's fake-ip
-    # answers here, which the bridge cannot route. On the default bridge the
-    # container talks to the resolver below directly.
+    # DNS (127.0.0.11) on user-defined networks forwards the host resolver's
+    # answers, which may not be routable from the bridge. On the default bridge
+    # the container queries the resolver below directly.
     network_mode: bridge
     dns:
-      - 223.5.5.5
+      - ${DNS_RESOLVER:-223.5.5.5}
 
     # GPU access. Docker Desktop / Linux with nvidia-container-toolkit.
     gpus: all

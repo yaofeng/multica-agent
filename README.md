@@ -12,7 +12,7 @@ Multica runtime。首次启动时完成 Multica 登录。
 
 ```
 .
-├── Dockerfile              # 离线构建：本机 deb + node + npm CLIs + multica 二进制
+├── Dockerfile              # 离线构建：本地 .deb + node + npm CLIs + multica 二进制
 ├── docker-compose.yml      # GPU、/workspace 挂载、宿主 CLI 配置挂载
 ├── .env.example            # 复制为 .env 后填 token
 ├── start.sh                # 构建 -> 首次登录 -> 启动 -> 跟随日志
@@ -26,13 +26,13 @@ Multica runtime。首次启动时完成 Multica 登录。
 
 ## 前置条件
 
-- Linux（本机为 Ubuntu 24.04, x86_64）
+- x86_64 Linux 主机
 - Docker + Docker Compose v2/v5
 - NVIDIA 驱动 + `nvidia-container-toolkit`（`docker run --gpus all ... nvidia-smi` 能跑通）
-- 宿主 `~/workspace`（本机为 `/data/yaofeng/workspace`）
+- 宿主机上的工作区目录（默认 `$HOME/workspace`，可用 `WORKSPACE_DIR` 指定）
 - 宿主机上已有 `~/.claude`、`~/.codex`、`~/.dsh`（镜像运行时会挂载进去）
 - 首次执行 `prepare.sh` 需要外网，以及宿主机的 `git`、`node`/`npm`
-  （本机 node v26；`prepare.sh` 用 npm 下载 CLI、用 pnpm 构建 DSH bundle）
+  （`prepare.sh` 用 npm 下载 CLI、用 pnpm 构建 DSH bundle）
 - 之后构建可完全断网
 
 ## 快速开始
@@ -51,7 +51,7 @@ Multica runtime。首次启动时完成 Multica 登录。
 | Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9 |
 | claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制 |
 | Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64` |
-| DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在本机 `pnpm build && pnpm pack` |
+| DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
 
 ### 2. 配置 token
 
@@ -106,7 +106,8 @@ docker compose logs -f
    `docker compose run --rm runtime login` 再 `up -d`。
 
 Multica 文档建议容器里用非 root 用户运行，镜像使用基础镜像自带的
-`ubuntu` 用户（UID/GID 1000，和宿主用户一致，`/workspace` 可写）。
+`ubuntu` 用户（UID/GID 1000，多数 Linux 发行版上首个用户即为此值，
+`/workspace` 通常可直接写入）。
 
 ## GPU
 
@@ -124,7 +125,7 @@ docker compose exec runtime nvidia-smi
 
 | 宿主 | 容器 | 说明 |
 | --- | --- | --- |
-| `~/workspace`（`/data/yaofeng/workspace`） | `/workspace` | 工作区，agent 的 run 目录在 `/workspace/.multica-runs` |
+| `${WORKSPACE_DIR:-$HOME/workspace}` | `/workspace` | 工作区，agent 的 run 目录在 `/workspace/.multica-runs` |
 | `./data/multica` | `/home/ubuntu/.multica` | Multica profile：token、daemon id、run 元数据；**丢失需重新登录** |
 | `~/.claude` | `/home/ubuntu/.claude` | Claude Code 配置与凭据（读写） |
 | `~/.codex` | `/home/ubuntu/.codex` | Codex 配置与凭据（读写） |
@@ -204,22 +205,6 @@ docker compose run --rm runtime login     # 重新登录
 docker compose run --rm runtime shell     # 不启动 daemon，直接进 shell
 docker compose down                       # 停止（保留 ./data 与挂载）
 ```
-
-## 排错
-
-- **容器里连不上 multica.ai / registry**：宿主用了 tailscale/fake-ip DNS
-  （`198.18.x.x`），Docker bridge 网络路由不到。compose 已固定
-  `dns: 223.5.5.5`（只留一个，多个 resolver 会回退到 fake-ip）；如果环境
-  不同，改成可用的 DNS 或使用 `network_mode: host`。
-- **登录失败**：确认 token 未过期、`MULTICA_SERVER_URL` 与 token 所属实例一致。
-  可用 `docker compose exec runtime multica workspace list` 检查（`auth status`
-  只打印状态、退出码始终是 0）。
-- **daemon 没有 runtime**：`docker compose exec runtime multica daemon status`
-  查看每个工具被跳过的原因；确认 `claude`/`codex`/`dsh` 在容器里能直接运行。
-- **Claude 的 hooks 报宿主路径不存在**：`~/.claude/settings.json` 是直接从宿主
-  挂进来的，里面的 hook/plugin 路径都是宿主路径。如需干净环境，改为挂载
-  `./data/claude` 并在容器内重新配置。
-- **改了 prepare 的包列表**：`./scripts/prepare.sh --force && docker compose build`。
 
 ## 更新
 
