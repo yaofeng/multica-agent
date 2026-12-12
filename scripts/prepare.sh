@@ -165,7 +165,11 @@ fi
 # container can reach the mirror with the host's trust store.
 # ---------------------------------------------------------------------------
 DEB_COUNT="$(find "$OFFLINE/debs" -maxdepth 1 -name '*.deb' | wc -l)"
-if [ "$DEB_COUNT" -lt 100 ] || [ "$FORCE" = 1 ]; then
+# Re-download when packages.txt changed: a stale set would silently omit a new
+# package (e.g. python3-yaml) from the image.
+PKG_STAMP="$OFFLINE/debs/.packages.sha256"
+PKG_HASH="$(sha256sum "$ROOT/scripts/packages.txt" | awk '{print $1}')"
+if [ "$DEB_COUNT" -lt 100 ] || [ "$FORCE" = 1 ] || [ "$(cat "$PKG_STAMP" 2>/dev/null || true)" != "$PKG_HASH" ]; then
     info "Downloading .deb packages via ${APT_MIRROR}"
     rm -f "$OFFLINE"/debs/*.deb
     docker run --rm --network host \
@@ -186,6 +190,7 @@ if [ "$DEB_COUNT" -lt 100 ] || [ "$FORCE" = 1 ]; then
         '
     DEB_COUNT="$(find "$OFFLINE/debs" -maxdepth 1 -name '*.deb' | wc -l)"
     [ "$DEB_COUNT" -ge 100 ] || die "Only ${DEB_COUNT} .deb files downloaded"
+    printf '%s\n' "$PKG_HASH" > "$PKG_STAMP"
     ok "${DEB_COUNT} .deb packages ($(du -sh "$OFFLINE/debs" | cut -f1))"
 else
     ok "${DEB_COUNT} .deb packages already present"

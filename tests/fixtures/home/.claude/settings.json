@@ -1,0 +1,11 @@
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://old.example",
+    "ANTHROPIC_AUTH_TOKEN": "old-token",
+    "KEEP_ME": "yes"
+  },
+  "permissions": {
+    "allow": ["Bash(ls:*)"]
+  },
+  "theme": "dark"
+}

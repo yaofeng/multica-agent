@@ -1,0 +1,29 @@
+# user profile comment: keep me
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      zhongshu:
+        apiKeyEnv: ZHONGSHU_KEY
+        baseURL: https://zhongshu.example/v1
+        api: openai-completions
+        models:
+          - id: zs-model
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/magpie-only-model
+            contextWindow: 4096
+          - id: group/deepseek-v4.1-flash
+            contextWindow: 1
+            maxTokens: 1
+        retryPolicy:
+          mode: normal
+          maxRetries: 5
+# user comment between entries: keep me
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-flash

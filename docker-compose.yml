@@ -43,6 +43,13 @@ services:
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-}
 
+      # Magpie gateway. When MAGPIE_BASE_URL is set, the entrypoint renders the
+      # model list and the magpie-web-search / magpie-image-gen MCP tools into
+      # dsh, Codex and Claude Code on every start (idempotently).
+      MAGPIE_BASE_URL: ${MAGPIE_BASE_URL:-}
+      MAGPIE_API_KEY: ${MAGPIE_API_KEY:-}
+      MAGPIE_DEFAULT_MODEL: ${MAGPIE_DEFAULT_MODEL:-}
+
     volumes:
       # Host workspace -> /workspace
       - ${WORKSPACE_DIR:-${HOME}/workspace}:/workspace

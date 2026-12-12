@@ -19,7 +19,9 @@ Multica runtime。首次启动时完成 Multica 登录。
 ├── scripts/
 │   ├── prepare.sh          # 在宿主机下载全部离线素材
 │   ├── packages.txt        # 需要安装的 Ubuntu 包
+│   ├── render-config.py    # 启动时把 Magpie 模型/MCP 渲染进三个工具
 │   └── entrypoint.sh       # 登录 / workspace 选择 / 前台 daemon
+├── tests/                  # render-config 的固定夹具与测试（不进入镜像）
 ├── offline/                # prepare.sh 下载的素材（已在 .gitignore 中）
 └── data/multica/           # 容器内 ~/.multica 的持久化目录
 ```
@@ -205,6 +207,10 @@ DSH 的模型来自内置的 `deepseek-official` provider，需要 `DEEPSEEK_API
 模型列表（否则 DSH runtime 没有可选模型）。自定义网关可加
 `DEEPSEEK_BASE_URL`。
 
+配置了 `MAGPIE_*`（见下一节）时不需要这段：启动脚本会把 `magpie` provider
+和默认模型写进 profile，并在没有用户自建 `agent-default-model` 时把默认模型
+指向 Magpie。
+
 ```bash
 docker compose run --rm runtime dsh --profile multica --list-models
 ```
@@ -218,6 +224,102 @@ MULTICA_DSH_PROFILE_BUNDLE=/path/to/bundle.tgz   # 或留空 "" 禁用
 
 Claude Code 与 Codex 不依赖这个 profile，即使 DSH 暂未装好，它们也会正常
 注册为 runtime。
+
+## Magpie 模型与 MCP 集成
+
+设置 `MAGPIE_BASE_URL` 后，每次容器启动都会由 `scripts/render-config.py`
+（镜像内为 `/usr/local/bin/render-config`）把 Magpie 的模型目录和两个 MCP
+工具渲染进三个工具。渲染发生在 daemon 启动之前，幂等且非致命：没有设置
+`MAGPIE_BASE_URL` 时完全跳过；模型列表拉取失败只打印警告，不会阻止启动。
+
+### 配置
+
+```bash
+# .env
+MAGPIE_BASE_URL=https://magpie.example.com      # 网关根地址；带 /v1 也可以
+MAGPIE_API_KEY=sk-magpie-...
+MAGPIE_DEFAULT_MODEL=group/deepseek-v4.1-flash
+```
+
+`MAGPIE_DEFAULT_MODEL` 是三个工具默认选中的模型：脚本会把它写进 DSH 的
+`agent-default-model`、Codex 的 `model`/`model_provider`，以及 Claude Code 的
+`ANTHROPIC_*` 别名。
+
+### 写入位置与语义
+
+| 工具 | 模型 | MCP |
+| --- | --- | --- |
+| DSH | `~/.dsh/profiles/<profile>/cordis.patch.yml` 里 `llm-pi-ai` 的 `magpie` provider；以及 `agent-default-model` | `~/.dsh/cordis.patch.yml` 的 `insert` 条目 |
+| Codex | `~/.codex/config.toml` 的 `[model_providers.magpie]` + `model_catalog_json` 指向的 `models.json` | `[mcp_servers.magpie-web-search]`、`[mcp_servers.magpie-image-gen]` |
+| Claude Code | `~/.claude/settings.json` 的 `env.ANTHROPIC_*` | `~/.claude.json` 的 `mcpServers` |
+
+- **只增改 Magpie 自己的条目**：同名 provider / MCP 条目会被更新；用户自己的
+  provider、模型、MCP server、其他 settings 字段以及文件里的注释都保留。
+- 模型列表来自 `$MAGPIE_BASE_URL/v1/models`，按 id 合并：同名模型更新
+  context window、max tokens、输入模态；新模型追加；**不删除**已有模型，
+  所以用户手工加在 `magpie` provider 下的模型也会保留。
+- 连续启动结果一致；内容没有变化时不重写文件（mtime 也不变）。
+- `MAGPIE_DEFAULT_MODEL` 不在模型列表里时仍会加入（只告警），保证默认模型可用。
+- 拉取模型列表失败时只告警；provider / MCP / Claude 别名仍按 env 渲染，
+  `MAGPIE_DEFAULT_MODEL` 仍可用。
+- 所有写文件都是临时文件 + 原子替换；任一工具渲染失败只会打印警告，容器继续启动。
+
+### Claude Code 与另外两个工具的差异
+
+Claude Code 没有独立的模型清单文件，只认 `ANTHROPIC_*` 环境变量（本项目写在
+`~/.claude/settings.json` 的 `env` 里）。因此这里的“模型列表”不是一份可选清单，
+而是把 `ANTHROPIC_MODEL`、`ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`
+全部指向 `MAGPIE_DEFAULT_MODEL`；换默认模型时改 `.env` 即可。Codex 和 DSH 则各自
+维护一份真正的模型目录，可以逐项选择。
+
+Claude 的 token 以字面量写进 `settings.json`（Claude Code 的 `env` 不支持引用
+其他环境变量）；Codex 使用 `env_key` / `bearer_token_env_var`，DSH 使用
+`apiKeyEnv` 与 `!!js process.env.MAGPIE_API_KEY`，后两者不会把 key 落到配置文件里。
+
+Claude Code 的 user-scope MCP 配置在 `~/.claude.json`，这个文件目前**没有**从宿主
+挂载（compose 只挂载了 `~/.claude` 目录），所以它是容器内的文件：同一容器重启会
+保留，容器重建后需要重新添加用户自己的 MCP 条目；Magpie 的两个条目每次启动都会
+重新渲染。
+
+### MCP 端点
+
+两个 MCP 工具使用 Magpie 的 streamable HTTP 端点：
+
+- `magpie-web-search` → `${MAGPIE_BASE_URL}/mcp/magpie/web-search`
+- `magpie-image-gen` → `${MAGPIE_BASE_URL}/mcp/magpie/image`
+
+### 首次启动与 DSH profile
+
+首次启动时 `~/.dsh/profiles/multica` 还不存在，脚本会先写入
+`cordis.patch.yml`；随后 daemon 自动执行 `dsh plugin --profile multica add ...`
+时，DSH 只初始化 `package.json` 等文件，不会覆盖已有的 patch。已在临时
+`DSH_HOME` 中验证：安装后用 `dsh --profile multica --dump-config` 能看到渲染
+后的 provider、模型和两个 MCP 工具。其他已存在、且基于 `@deepseek-ai/dsh-base`
+的 profile（例如 `dsh-tui`）也会同步更新。
+
+### 技能
+
+技能**不**经过 Magpie，也不在渲染范围内：继续用 Multica 的 workspace skill
+library（`multica skill ...` / 按 agent 绑定）管理，容器启动不会改动技能。
+
+### 测试
+
+```bash
+python3 tests/test_render_config.py -v
+```
+
+测试使用临时 `HOME` 和固定夹具，不会读写宿主真实的 `~/.claude`、`~/.codex`、
+`~/.dsh`。
+
+镜像级隔离验证（在**宿主机**上执行，容器不挂载任何宿主路径；已有镜像用
+`--no-build`，镜像内 Codex 版本变化后用 `--refresh-models` 重生成夹具目录）：
+
+```bash
+tests/verify-image.sh
+```
+
+> 新增了 `python3-yaml` 依赖：升级后请重新执行 `./scripts/prepare.sh`
+> （`packages.txt` 变化会自动触发 `.deb` 重新下载），再 `docker compose build`。
 
 ## 常用命令
 

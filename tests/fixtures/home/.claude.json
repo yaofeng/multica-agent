@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "user-mcp": {
+      "type": "stdio",
+      "command": "user-mcp"
+    },
+    "magpie-image-gen": {
+      "type": "http",
+      "url": "https://old.example/mcp/magpie/image",
+      "headers": {
+        "Authorization": "Bearer old-token"
+      }
+    }
+  },
+  "projects": {
+    "/workspace": {
+      "allowedTools": []
+    }
+  },
+  "numStartups": 7
+}

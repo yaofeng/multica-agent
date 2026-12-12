@@ -24,6 +24,7 @@ build-essential
 python3
 python3-venv
 python3-pip
+python3-yaml
 sqlite3
 libssl-dev
 pkg-config
