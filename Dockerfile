@@ -28,13 +28,16 @@ ENV DEBIAN_FRONTEND=noninteractive \
     npm_config_node_linker=hoisted
 
 # ---------------------------------------------------------------------------
-# 1. OS packages. All .deb files were downloaded on the host by prepare.sh;
-#    --network=none guarantees the build cannot fetch anything.
+# 1. OS packages. All .deb files were downloaded on the host by prepare.sh
+#    (including GitHub CLI's official package); --network=none guarantees the
+#    build cannot fetch anything.
 # ---------------------------------------------------------------------------
 COPY offline/debs/ /tmp/debs/
+COPY offline/gh/ /tmp/gh/
 RUN --network=none \
-    apt-get install -y --no-install-recommends /tmp/debs/*.deb \
- && rm -rf /tmp/debs /var/lib/apt/lists/* /var/cache/apt/archives/*
+    apt-get install -y --no-install-recommends /tmp/debs/*.deb /tmp/gh/*.deb \
+ && rm -rf /tmp/debs /tmp/gh /var/lib/apt/lists/* /var/cache/apt/archives/* \
+ && gh --version
 
 # ---------------------------------------------------------------------------
 # 2. Node.js (dsh requires >= 24.9). Tarball was downloaded on the host.
@@ -51,11 +54,8 @@ RUN tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
 COPY offline/npm-global/ /usr/local/
 
 # ---------------------------------------------------------------------------
-# 4. GitHub CLI + DSH runtime bundle (built on the host) + Multica CLI.
+# 4. DSH runtime bundle (built on the host) + Multica CLI.
 # ---------------------------------------------------------------------------
-COPY offline/bin/gh /usr/local/bin/gh
-RUN chmod 0755 /usr/local/bin/gh && gh --version
-
 COPY offline/dsh-bundle/ /opt/dsh-bundle/
 
 COPY offline/bin/multica /usr/local/bin/multica

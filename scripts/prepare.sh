@@ -108,28 +108,25 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 4a. GitHub CLI (gh). Downloaded from the official release on the host; the
-#     Dockerfile only copies the binary in, so the build stays offline.
+# 4a. GitHub CLI (gh). The official Debian package is downloaded and verified
+#     on the host; the Dockerfile installs it locally with apt, so the build
+#     stays offline.
 # ---------------------------------------------------------------------------
-GH_BIN="$OFFLINE/bin/gh"
-if [ ! -x "$GH_BIN" ] || [ "$FORCE" = 1 ]; then
-    info "Downloading GitHub CLI ${GH_VERSION}"
+GH_DEB="$OFFLINE/gh/gh_${GH_VERSION}_linux_amd64.deb"
+if [ ! -f "$GH_DEB" ] || [ "$FORCE" = 1 ]; then
+    info "Downloading GitHub CLI ${GH_VERSION} (.deb)"
     mkdir -p "$OFFLINE/gh"
-    GH_TARBALL="$OFFLINE/gh/gh_${GH_VERSION}_linux_amd64.tar.gz"
-    curl -fL --retry 3 -o "$GH_TARBALL" \
-        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz"
+    rm -f "$OFFLINE"/gh/gh_*.deb "$OFFLINE"/gh/gh_*.tar.gz "$OFFLINE/bin/gh"
+    curl -fL --retry 3 -o "$GH_DEB" \
+        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.deb"
     expected="$(curl -fsSL --retry 2 "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_checksums.txt" \
-        | awk -v f="gh_${GH_VERSION}_linux_amd64.tar.gz" '$2==f {print $1}')"
+        | awk -v f="gh_${GH_VERSION}_linux_amd64.deb" '$2==f {print $1}')"
     [ -n "$expected" ] || die "Could not obtain the gh checksum"
-    actual="$(sha256sum "$GH_TARBALL" | awk '{print $1}')"
-    [ "$expected" = "$actual" ] || die "gh tarball checksum mismatch"
-    tar -xzf "$GH_TARBALL" -C "$OFFLINE/gh" --strip-components=2 \
-        "gh_${GH_VERSION}_linux_amd64/bin/gh"
-    install -m 0755 "$OFFLINE/gh/gh" "$GH_BIN"
-    rm -f "$OFFLINE/gh/gh" "$GH_TARBALL"
-    ok "GitHub CLI $( "$GH_BIN" version | head -n 1 | awk '{print $3}' )"
+    actual="$(sha256sum "$GH_DEB" | awk '{print $1}')"
+    [ "$expected" = "$actual" ] || die "gh .deb checksum mismatch"
+    ok "GitHub CLI .deb verified"
 else
-    ok "GitHub CLI already present ($( "$GH_BIN" version | head -n 1 | awk '{print $3}' ))"
+    ok "GitHub CLI .deb already present"
 fi
 
 # ---------------------------------------------------------------------------

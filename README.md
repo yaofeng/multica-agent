@@ -12,7 +12,7 @@ Multica runtime。首次启动时完成 Multica 登录。
 
 ```
 .
-├── Dockerfile              # 离线构建：本地 .deb + node + npm CLIs + gh + multica 二进制
+├── Dockerfile              # 离线构建：本地 .deb（含 gh）+ node + npm CLIs + multica 二进制
 ├── docker-compose.yml      # GPU、/workspace 挂载、宿主 CLI 配置挂载
 ├── .env.example            # 复制为 .env 后填 token
 ├── start.sh                # 构建 -> 首次登录 -> 启动 -> 跟随日志
@@ -51,7 +51,7 @@ Multica runtime。首次启动时完成 Multica 登录。
 | Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9 |
 | claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制 |
 | Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64` |
-| GitHub CLI | `offline/bin/gh` | GitHub Release `linux-amd64`，默认 2.107.0（`GH_VERSION` 可改） |
+| GitHub CLI | `offline/gh/gh_*.deb` | 官方 release Debian 包，构建时由 apt 本地安装；默认 2.107.0（`GH_VERSION` 可改） |
 | DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
 
 ### 2. 配置 token
@@ -147,7 +147,7 @@ docker compose exec runtime nvidia-smi
 | `codex` | `@openai/codex`（含 linux-x64 原生二进制） |
 | `dsh` | `@deepseek-ai/dsh` |
 | `pnpm` | 供 DSH 安装 Multica runtime profile 使用 |
-| `gh` | GitHub CLI（prepare 时下载的 release 二进制） |
+| `gh` | GitHub CLI（prepare 时下载的官方 .deb，构建时本地安装） |
 | 常用工具 | git/git-lfs、curl、jq、ripgrep、python3、build-essential、tmux、bubblewrap 等 |
 
 检查：
