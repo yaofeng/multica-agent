@@ -161,7 +161,15 @@ docker compose exec runtime bash -lc \
 
 镜像自带 `gh`，但容器不会自动登录，push 需要凭据。两种方式：
 
-- 在 `.env` 里设置 `GH_TOKEN`（compose 会传入容器，`gh` 和 `git` 直接可用）；
+- 在 `.env` 里设置 `GH_TOKEN`（或在宿主机 shell 里 `export GH_TOKEN=...`
+  后再启动 compose）：compose 会把它传进容器，`gh` 直接使用该 token；
+  容器启动时 `scripts/entrypoint.sh` 还会执行 `gh auth setup-git`，让 HTTPS 的
+  `git clone/push` 也复用同一个 token，无需交互登录。
+
+  ```bash
+  docker compose exec runtime gh auth status
+  ```
+
 - 或进容器登录一次：
 
   ```bash
@@ -169,7 +177,7 @@ docker compose exec runtime bash -lc \
   ```
 
   按提示在浏览器完成设备码授权。凭据保存在容器内的 `~/.config/gh`，
-  容器重建后需要重新登录。
+  容器重建后需要重新登录（在 `.env` 里设置 `GH_TOKEN` 则不受影响）。
 
 ## DSH 的 Multica profile
 

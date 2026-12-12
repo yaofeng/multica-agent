@@ -23,6 +23,16 @@ log()  { printf '\033[1;36m[multica-runtime]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[multica-runtime]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[multica-runtime]\033[0m %s\n' "$*" >&2; exit 1; }
 
+# gh reads GH_TOKEN from the environment on its own. Pointing git's credential
+# helper at gh as well makes HTTPS git operations (clone/push) reuse the same
+# token, so no interactive `gh auth login` is needed. Local-only operation.
+setup_git_auth() {
+    [ -n "${GH_TOKEN:-}" ] || return 0
+    command -v gh >/dev/null 2>&1 || return 0
+    gh auth setup-git >/dev/null 2>&1 \
+        || warn "Could not configure git to use gh's credential helper."
+}
+
 # `multica auth status` always exits 0 (it only prints the state), so check the
 # token the login flow persisted in the profile config instead.
 is_logged_in() {
@@ -111,7 +121,7 @@ select_workspace() {
 
 print_versions() {
     local v
-    for v in multica claude codex dsh pnpm; do
+    for v in multica claude codex dsh pnpm gh; do
         printf '  %-8s %s\n' "$v" "$("$v" --version 2>&1 | head -n 1 || true)"
     done
 }
@@ -119,6 +129,7 @@ print_versions() {
 cmd="${1:-daemon}"
 case "$cmd" in
     daemon)
+        setup_git_auth
         ensure_login never
         select_workspace
         mkdir -p "$WORKSPACES_ROOT"
@@ -128,11 +139,13 @@ case "$cmd" in
             --workspaces-root "$WORKSPACES_ROOT" --device-name "$DEVICE_NAME"
         ;;
     login)
+        setup_git_auth
         ensure_login prompt required || exit 1
         select_workspace
         log "Login complete."
         ;;
     shell)
+        setup_git_auth
         ensure_login prompt
         select_workspace
         exec bash -l
@@ -142,6 +155,7 @@ case "$cmd" in
         if [ "$#" -gt 1 ]; then
             exec "$@"
         fi
+        setup_git_auth
         ensure_login prompt
         select_workspace
         exec bash -l
