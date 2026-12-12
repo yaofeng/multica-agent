@@ -164,13 +164,26 @@ docker compose exec runtime bash -lc \
 镜像自带 `gh`，但容器不会自动登录，push 需要凭据。两种方式：
 
 - 在 `.env` 里设置 `GH_TOKEN`（或在宿主机 shell 里 `export GH_TOKEN=...`
-  后再启动 compose）：compose 会把它传进容器，`gh` 直接使用该 token；
-  容器启动时 `scripts/entrypoint.sh` 还会执行 `gh auth setup-git`，让 HTTPS 的
-  `git clone/push` 也复用同一个 token，无需交互登录。
+  后再启动 compose）：compose 会把它传进容器，容器启动时
+  `scripts/entrypoint.sh` 会执行 `gh auth login --with-token`，把 token 写入
+  容器内的 `~/.config/gh/hosts.yml`（权限 600，含账号名）。这样**不依赖进程
+  环境变量**：Multica daemon 启动的 agent 任务只带自己的精简环境（没有
+  `GH_TOKEN`），也能直接用 `gh`；同时执行的 `gh auth setup-git` 让 HTTPS 的
+  `git clone/push` 复用同一个 token，无需交互登录。
+
+  `~/.config/gh` 在容器内（不在挂载里）。设置了 `GH_TOKEN` 时，每次容器启动
+  都会重新写入 `hosts.yml`，重建容器后依然可用；启动期 token 失效或网络不可用
+  时只打印警告，不会阻塞 daemon。
+
+  验证（宿主机执行）：
 
   ```bash
   docker compose exec runtime gh auth status
+  docker compose exec runtime git ls-remote https://github.com/yaofeng/multica-agent.git HEAD
   ```
+
+  也可以进入任一 claude / codex / dsh agent 任务执行 `gh auth status`，
+  应显示已登录及账号名。
 
 - 或进容器登录一次：
 
@@ -306,6 +319,12 @@ library（`multica skill ...` / 按 agent 绑定）管理，容器启动不会�
 
 ```bash
 python3 tests/test_render_config.py -v
+
+# entrypoint 的 GH_TOKEN -> ~/.config/gh/hosts.yml：隔离 HOME + stub gh，无需网络
+tests/test-entrypoint-gh-auth.sh
+
+# 用真实 gh / GH_TOKEN 再验证 `gh auth status` 与 `git ls-remote`（需要网络）
+tests/test-entrypoint-gh-auth.sh --live
 ```
 
 测试使用临时 `HOME` 和固定夹具，不会读写宿主真实的 `~/.claude`、`~/.codex`、
