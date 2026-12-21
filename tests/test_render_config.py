@@ -52,6 +52,12 @@ CLAUDE_ALIASES = (
     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "ANTHROPIC_DEFAULT_FABLE_MODEL",
 )
+MCP_ENDPOINTS = (
+    ("magpie-web-search", "/mcp/magpie/web-search"),
+    ("magpie-image-gen", "/mcp/magpie/image"),
+    ("magpie-vision", "/mcp/magpie/vision"),
+    ("magpie-hub", "/mcp/magpie/hub"),
+)
 
 
 class JsExpr(str):
@@ -265,11 +271,11 @@ class RenderConfigTest(unittest.TestCase):
         # --- DSH global patch: MCP ------------------------------------
         servers = self.insert_items(".dsh", "cordis.patch.yml")
         self.assertIn("user-mcp", servers)
-        web = servers["magpie-web-search"]
-        self.assertEqual(web["config"]["url"], self.base + "/mcp/magpie/web-search")
-        self.assertIsInstance(web["config"]["headers"]["Authorization"], JsExpr)
-        image = servers["magpie-image-gen"]
-        self.assertEqual(image["config"]["url"], self.base + "/mcp/magpie/image")
+        for server, suffix in MCP_ENDPOINTS:
+            with self.subTest(tool="dsh", server=server):
+                item = servers[server]
+                self.assertEqual(item["config"]["url"], self.base + suffix)
+                self.assertIsInstance(item["config"]["headers"]["Authorization"], JsExpr)
         self.assertIn(
             "# user global comment: keep me",
             self.path(".dsh", "cordis.patch.yml").read_text(),
@@ -284,19 +290,12 @@ class RenderConfigTest(unittest.TestCase):
         self.assertEqual(codex_magpie["env_key"], "MAGPIE_API_KEY")
         self.assertNotIn("experimental_bearer_token", codex_magpie)
         self.assertEqual(cfg["mcp_servers"]["user"]["command"], "user-mcp")
-        self.assertEqual(
-            cfg["mcp_servers"]["magpie-web-search"]["url"],
-            self.base + "/mcp/magpie/web-search",
-        )
-        self.assertEqual(
-            cfg["mcp_servers"]["magpie-web-search"]["bearer_token_env_var"],
-            "MAGPIE_API_KEY",
-        )
-        self.assertNotIn("http_headers", cfg["mcp_servers"]["magpie-web-search"])
-        self.assertEqual(
-            cfg["mcp_servers"]["magpie-image-gen"]["url"],
-            self.base + "/mcp/magpie/image",
-        )
+        for server, suffix in MCP_ENDPOINTS:
+            with self.subTest(tool="codex", server=server):
+                table = cfg["mcp_servers"][server]
+                self.assertEqual(table["url"], self.base + suffix)
+                self.assertEqual(table["bearer_token_env_var"], "MAGPIE_API_KEY")
+                self.assertNotIn("http_headers", table)
         self.assertEqual(cfg["model"], DEFAULT)
         self.assertEqual(cfg["model_provider"], "magpie")
         self.assertEqual(cfg["model_context_window"], 1048576)
@@ -335,18 +334,11 @@ class RenderConfigTest(unittest.TestCase):
         self.assertEqual(claude["numStartups"], 7)
         self.assertEqual(claude["projects"]["/workspace"]["allowedTools"], [])
         self.assertEqual(claude["mcpServers"]["user-mcp"]["command"], "user-mcp")
-        self.assertEqual(
-            claude["mcpServers"]["magpie-web-search"]["url"],
-            self.base + "/mcp/magpie/web-search",
-        )
-        self.assertEqual(
-            claude["mcpServers"]["magpie-web-search"]["headers"]["Authorization"],
-            f"Bearer {KEY}",
-        )
-        self.assertEqual(
-            claude["mcpServers"]["magpie-image-gen"]["url"],
-            self.base + "/mcp/magpie/image",
-        )
+        for server, suffix in MCP_ENDPOINTS:
+            with self.subTest(tool="claude", server=server):
+                entry = claude["mcpServers"][server]
+                self.assertEqual(entry["url"], self.base + suffix)
+                self.assertEqual(entry["headers"]["Authorization"], f"Bearer {KEY}")
 
     def test_second_run_is_byte_identical(self):
         self.assert_ok(self.render(self.base))
@@ -378,10 +370,9 @@ class RenderConfigTest(unittest.TestCase):
         for alias in CLAUDE_ALIASES:
             self.assertEqual(settings["env"][alias], DEFAULT, alias)
         servers = self.insert_items(".dsh", "cordis.patch.yml")
-        self.assertEqual(
-            servers["magpie-image-gen"]["config"]["url"],
-            bad_base + "/mcp/magpie/image",
-        )
+        for server, suffix in MCP_ENDPOINTS:
+            with self.subTest(server=server):
+                self.assertEqual(servers[server]["config"]["url"], bad_base + suffix)
 
     def test_creates_magpie_dsh_profile_and_default_model(self):
         shutil.rmtree(self.home / ".dsh")
@@ -399,8 +390,9 @@ class RenderConfigTest(unittest.TestCase):
             {"provider": "magpie", "model": DEFAULT},
         )
         servers = self.insert_items(".dsh", "cordis.patch.yml")
-        self.assertIn("magpie-web-search", servers)
-        self.assertIn("magpie-image-gen", servers)
+        for server, suffix in MCP_ENDPOINTS:
+            with self.subTest(server=server):
+                self.assertEqual(servers[server]["config"]["url"], self.base + suffix)
 
     def test_profile_scoped_mcp_is_updated_not_duplicated(self):
         # The user keeps web-search in the profile patch and nothing in global.
@@ -437,7 +429,8 @@ class RenderConfigTest(unittest.TestCase):
         )
         global_servers = self.insert_items(".dsh", "cordis.patch.yml")
         self.assertNotIn("magpie-web-search", global_servers)
-        self.assertIn("magpie-image-gen", global_servers)
+        for server in ("magpie-image-gen", "magpie-vision", "magpie-hub"):
+            self.assertIn(server, global_servers)
 
     def test_codex_catalog_is_generated_when_missing(self):
         if not self.codex_template:
@@ -476,6 +469,7 @@ class RenderConfigTest(unittest.TestCase):
         self.assertIn("# user comment inside magpie provider: keep me", text)
         self.assertIn("# user comment after magpie provider: keep me", text)
         self.assertIn("# user comment after magpie web-search: keep me", text)
+        self.assertIn("# user comment after magpie hub: keep me", text)
         # The comment must stay between the two provider tables, not move.
         self.assertLess(
             text.index("# user comment after magpie provider: keep me"),
@@ -486,21 +480,22 @@ class RenderConfigTest(unittest.TestCase):
         self.assertEqual(
             cfg["mcp_servers"]["magpie-web-search"]["startup_timeout_sec"], 42
         )
+        self.assertEqual(cfg["mcp_servers"]["magpie-hub"]["startup_timeout_sec"], 17)
         # Auth keys that used to hold a literal token are replaced by env refs.
         self.assertNotIn(
             "experimental_bearer_token", cfg["model_providers"]["magpie"]
         )
-        self.assertNotIn("http_headers", cfg["mcp_servers"]["magpie-web-search"])
+        for server in ("magpie-web-search", "magpie-hub"):
+            self.assertNotIn("http_headers", cfg["mcp_servers"][server])
 
     def test_base_url_with_v1_and_trailing_slash_is_normalized(self):
         proc = self.render(self.base + "/v1/")
         self.assert_ok(proc)
         cfg = tomllib.loads(self.path(".codex", "config.toml").read_text())
         self.assertEqual(cfg["model_providers"]["magpie"]["base_url"], self.base + "/v1")
-        self.assertEqual(
-            cfg["mcp_servers"]["magpie-web-search"]["url"],
-            self.base + "/mcp/magpie/web-search",
-        )
+        for server, suffix in MCP_ENDPOINTS:
+            with self.subTest(server=server):
+                self.assertEqual(cfg["mcp_servers"][server]["url"], self.base + suffix)
 
     def test_without_api_key_omits_auth_but_renders_entries(self):
         env = dict(self.env)
@@ -509,14 +504,14 @@ class RenderConfigTest(unittest.TestCase):
         self.assert_ok(proc)
 
         servers = self.insert_items(".dsh", "cordis.patch.yml")
-        self.assertNotIn("headers", servers["magpie-web-search"]["config"])
         cfg = tomllib.loads(self.path(".codex", "config.toml").read_text())
         self.assertNotIn("env_key", cfg["model_providers"]["magpie"])
-        self.assertNotIn(
-            "bearer_token_env_var", cfg["mcp_servers"]["magpie-web-search"]
-        )
         claude = self.load_json(".claude.json")
-        self.assertNotIn("headers", claude["mcpServers"]["magpie-web-search"])
+        for server, _suffix in MCP_ENDPOINTS:
+            with self.subTest(server=server):
+                self.assertNotIn("headers", servers[server]["config"])
+                self.assertNotIn("bearer_token_env_var", cfg["mcp_servers"][server])
+                self.assertNotIn("headers", claude["mcpServers"][server])
 
     def test_without_default_model_leaves_model_selection_alone(self):
         env = dict(self.env)

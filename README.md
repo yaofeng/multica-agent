@@ -241,7 +241,7 @@ Claude Code 与 Codex 不依赖这个 profile，即使 DSH 暂未装好，它们
 ## Magpie 模型与 MCP 集成
 
 设置 `MAGPIE_BASE_URL` 后，每次容器启动都会由 `scripts/render-config.py`
-（镜像内为 `/usr/local/bin/render-config`）把 Magpie 的模型目录和两个 MCP
+（镜像内为 `/usr/local/bin/render-config`）把 Magpie 的模型目录和四个 MCP
 工具渲染进三个工具。渲染发生在 daemon 启动之前，幂等且非致命：没有设置
 `MAGPIE_BASE_URL` 时完全跳过；模型列表拉取失败只打印警告，不会阻止启动。
 
@@ -263,7 +263,7 @@ MAGPIE_DEFAULT_MODEL=group/deepseek-v4.1-flash
 | 工具 | 模型 | MCP |
 | --- | --- | --- |
 | DSH | `~/.dsh/profiles/<profile>/cordis.patch.yml` 里 `llm-pi-ai` 的 `magpie` provider；以及 `agent-default-model` | `~/.dsh/cordis.patch.yml` 的 `insert` 条目 |
-| Codex | `~/.codex/config.toml` 的 `[model_providers.magpie]` + `model_catalog_json` 指向的 `models.json` | `[mcp_servers.magpie-web-search]`、`[mcp_servers.magpie-image-gen]` |
+| Codex | `~/.codex/config.toml` 的 `[model_providers.magpie]` + `model_catalog_json` 指向的 `models.json` | `[mcp_servers.magpie-web-search]`、`[mcp_servers.magpie-image-gen]`、`[mcp_servers.magpie-vision]`、`[mcp_servers.magpie-hub]` |
 | Claude Code | `~/.claude/settings.json` 的 `env.ANTHROPIC_*` | `~/.claude.json` 的 `mcpServers` |
 
 - **只增改 Magpie 自己的条目**：同名 provider / MCP 条目会被更新；用户自己的
@@ -291,15 +291,17 @@ Claude 的 token 以字面量写进 `settings.json`（Claude Code 的 `env` 不�
 
 Claude Code 的 user-scope MCP 配置在 `~/.claude.json`，这个文件目前**没有**从宿主
 挂载（compose 只挂载了 `~/.claude` 目录），所以它是容器内的文件：同一容器重启会
-保留，容器重建后需要重新添加用户自己的 MCP 条目；Magpie 的两个条目每次启动都会
+保留，容器重建后需要重新添加用户自己的 MCP 条目；Magpie 的四个条目每次启动都会
 重新渲染。
 
 ### MCP 端点
 
-两个 MCP 工具使用 Magpie 的 streamable HTTP 端点：
+四个 MCP 工具使用 Magpie 的 streamable HTTP 端点：
 
 - `magpie-web-search` → `${MAGPIE_BASE_URL}/mcp/magpie/web-search`
 - `magpie-image-gen` → `${MAGPIE_BASE_URL}/mcp/magpie/image`
+- `magpie-vision` → `${MAGPIE_BASE_URL}/mcp/magpie/vision`
+- `magpie-hub` → `${MAGPIE_BASE_URL}/mcp/magpie/hub`
 
 ### 首次启动与 DSH profile
 
@@ -307,7 +309,7 @@ Claude Code 的 user-scope MCP 配置在 `~/.claude.json`，这个文件目前**
 `cordis.patch.yml`；随后 daemon 自动执行 `dsh plugin --profile multica add ...`
 时，DSH 只初始化 `package.json` 等文件，不会覆盖已有的 patch。已在临时
 `DSH_HOME` 中验证：安装后用 `dsh --profile multica --dump-config` 能看到渲染
-后的 provider、模型和两个 MCP 工具。其他已存在、且基于 `@deepseek-ai/dsh-base`
+后的 provider、模型和四个 MCP 工具。其他已存在、且基于 `@deepseek-ai/dsh-base`
 的 profile（例如 `dsh-tui`）也会同步更新。
 
 ### 技能

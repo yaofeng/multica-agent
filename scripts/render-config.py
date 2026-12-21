@@ -34,9 +34,18 @@ PROVIDER = "magpie"
 API_KEY_ENV = "MAGPIE_API_KEY"
 WEB_SEARCH = "magpie-web-search"
 IMAGE_GEN = "magpie-image-gen"
+VISION = "magpie-vision"
+HUB = "magpie-hub"
 WEB_SEARCH_PATH = "/mcp/magpie/web-search"
 IMAGE_GEN_PATH = "/mcp/magpie/image"
-MCP_SERVERS = ((WEB_SEARCH, WEB_SEARCH_PATH), (IMAGE_GEN, IMAGE_GEN_PATH))
+VISION_PATH = "/mcp/magpie/vision"
+HUB_PATH = "/mcp/magpie/hub"
+MCP_SERVERS = (
+    (WEB_SEARCH, WEB_SEARCH_PATH),
+    (IMAGE_GEN, IMAGE_GEN_PATH),
+    (VISION, VISION_PATH),
+    (HUB, HUB_PATH),
+)
 CLAUDE_ALIASES = (
     "ANTHROPIC_MODEL",
     "ANTHROPIC_DEFAULT_OPUS_MODEL",

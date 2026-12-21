@@ -41,6 +41,8 @@ CLAUDE_ALIASES = (
 MCP_PATHS = (
     ("magpie-web-search", "/mcp/magpie/web-search"),
     ("magpie-image-gen", "/mcp/magpie/image"),
+    ("magpie-vision", "/mcp/magpie/vision"),
+    ("magpie-hub", "/mcp/magpie/hub"),
 )
 
 FAILURES = []
@@ -291,6 +293,11 @@ def main():
         web.get("startup_timeout_sec") == 42,
         "Codex user key inside MCP table preserved",
     )
+    hub = config.get("mcp_servers", {}).get("magpie-hub", {})
+    check(
+        hub.get("startup_timeout_sec") == 17,
+        "Codex user key inside hub MCP table preserved",
+    )
     check(config.get("model") == default_model, "Codex default model rendered")
     check(config.get("model_provider") == "magpie", "Codex provider is magpie")
     catalog_path = pathlib.Path(config.get("model_catalog_json", "")).resolve()
@@ -302,6 +309,7 @@ def main():
         "# user comment inside magpie provider: keep me",
         "# user comment after magpie provider: keep me",
         "# user comment after magpie web-search: keep me",
+        "# user comment after magpie hub: keep me",
     ):
         check(comment in config_text, f"Codex comment kept: {comment}")
     check(api_key not in config_text, "Codex config has no literal API key")
