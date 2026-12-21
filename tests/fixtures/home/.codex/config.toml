@@ -28,5 +28,11 @@ startup_timeout_sec = 42
 http_headers = { Authorization = "Bearer old-token" }
 # user comment after magpie web-search: keep me
 
+[mcp_servers.magpie-hub]
+url = "https://old.example/mcp/magpie/hub"
+startup_timeout_sec = 17
+http_headers = { Authorization = "Bearer old-token" }
+# user comment after magpie hub: keep me
+
 [tools]
 web_search = false

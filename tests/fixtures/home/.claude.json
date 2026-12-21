@@ -4,6 +4,13 @@
       "type": "stdio",
       "command": "user-mcp"
     },
+    "magpie-vision": {
+      "type": "http",
+      "url": "https://old.example/mcp/magpie/vision",
+      "headers": {
+        "Authorization": "Bearer old-token"
+      }
+    },
     "magpie-image-gen": {
       "type": "http",
       "url": "https://old.example/mcp/magpie/image",

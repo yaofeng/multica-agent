@@ -14,3 +14,11 @@
         url: https://old.example/mcp/magpie/web-search
         headers:
           Authorization: Bearer sk-old-plaintext-token
+    - id: mcp-magpie-vision
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-vision
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/vision
+        headers:
+          Authorization: Bearer sk-old-plaintext-token
