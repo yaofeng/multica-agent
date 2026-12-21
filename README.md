@@ -12,6 +12,8 @@ Multica runtime。首次启动时完成 Multica 登录。
 
 ```
 .
+├── .github/workflows/
+│   └── docker-publish.yml  # 打 vX.Y.Z tag 后自动构建并推送 Docker Hub
 ├── Dockerfile              # 离线构建：本地 .deb（含 gh）+ node + npm CLIs + multica 二进制
 ├── docker-compose.yml      # GPU、/workspace 挂载、宿主 CLI 配置挂载
 ├── .env.example            # 复制为 .env 后填 token
@@ -359,3 +361,48 @@ MULTICA_VERSION=0.14.3 ./scripts/prepare.sh --force
 docker compose build
 docker compose up -d
 ```
+
+## 发布镜像（GitHub Actions）
+
+`.github/workflows/docker-publish.yml` 在推送 `vX.Y.Z` 形式的版本 tag（例如
+`v0.15.0`，三个部分都是数字）时自动运行：在 GitHub Actions runner 上执行
+`./scripts/prepare.sh` 准备离线素材（这一步需要网络），再用离线 Dockerfile
+构建镜像并推送到 Docker Hub。
+
+### 一次性配置
+
+在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中设置：
+
+| 类型 | 名称 | 值 |
+| --- | --- | --- |
+| Secret | `DOCKERHUB_USERNAME` | Docker Hub 用户名 |
+| Secret | `DOCKERHUB_TOKEN` | Docker Hub Access Token（权限选 Read & Write） |
+| Variable（可选） | `DOCKERHUB_REPO` | Docker Hub 仓库名，默认 `multica-runtime` |
+
+未配置前两个 Secret 时 workflow 会直接失败并提示缺少哪一项。镜像默认推到
+`<DOCKERHUB_USERNAME>/<DOCKERHUB_REPO>`，平台为 `linux/amd64`。Docker Hub 上
+无需提前建仓库，首次推送会自动创建。
+
+### 打 tag 发布
+
+```bash
+git tag v0.15.0
+git push origin v0.15.0
+```
+
+其他形式的 tag（如 `v0.15`、`v0.15.0-rc1`）和分支推送不会触发。构建成功后
+Docker Hub 上会有三个 tag：
+
+- `<image>:<version>`（如 `0.15.0`）
+- `<image>:v<version>`（与 GitHub tag 一致）
+- `<image>:latest`
+
+使用发布好的镜像时：
+
+```bash
+docker pull <DOCKERHUB_USERNAME>/multica-runtime:<version>
+```
+
+镜像里的离线素材在发布时由 `prepare.sh` 确定（Multica CLI 默认取当时最新版）；
+如需固定版本，可在 workflow 的 `Prepare offline build assets` 步骤里设置
+`MULTICA_VERSION` 等环境变量。

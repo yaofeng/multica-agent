@@ -1,0 +1,122 @@
+# Build the Multica runtime image and publish it to Docker Hub.
+#
+# Triggered by version tags in the form vX.Y.Z (for example v0.15.0).
+# scripts/prepare.sh still does all downloading on the runner (network is
+# needed there); the Dockerfile build itself remains offline.
+#
+# Required repository secrets:
+#   DOCKERHUB_USERNAME  Docker Hub account name
+#   DOCKERHUB_TOKEN     Docker Hub access token with Read & Write permission
+# Optional repository variable:
+#   DOCKERHUB_REPO      Docker Hub repository name (default: multica-runtime)
+
+name: Publish Docker image
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate version tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '${tag}' is not a version tag in vX.Y.Z format"
+            exit 1
+          fi
+          version="${tag#v}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Publishing version ${version} (tag ${tag})"
+
+      # scripts/prepare.sh uses npm flags from npm 11 (shipped with Node 24),
+      # so do not rely on the runner's default Node.js.
+      - name: Set up Node.js for scripts/prepare.sh
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Check Docker Hub credentials
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ -z "${DOCKERHUB_USERNAME:-}" ]; then
+            echo "::error::Repository secret DOCKERHUB_USERNAME is not set"
+            missing=1
+          fi
+          if [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "::error::Repository secret DOCKERHUB_TOKEN is not set"
+            missing=1
+          fi
+          [ "$missing" = 0 ] || exit 1
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Prepare offline build assets
+        run: ./scripts/prepare.sh
+
+      - name: Build image
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO || 'multica-runtime' }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          image="${DOCKERHUB_USERNAME}/${DOCKERHUB_REPO}"
+          docker build \
+            --label "org.opencontainers.image.title=multica-runtime" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --tag "${image}:${VERSION}" \
+            --tag "${image}:${TAG}" \
+            --tag "${image}:latest" \
+            .
+
+      - name: Push image to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO || 'multica-runtime' }}
+        run: |
+          set -euo pipefail
+          image="${DOCKERHUB_USERNAME}/${DOCKERHUB_REPO}"
+          docker push --all-tags "$image"
+
+      - name: Write job summary
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO || 'multica-runtime' }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Published Docker image"
+            echo
+            echo "- Repository: \`${DOCKERHUB_USERNAME}/${DOCKERHUB_REPO}\`"
+            echo "- Tags: \`${VERSION}\`, \`v${VERSION}\`, \`latest\`"
+            echo "- Pull: \`docker pull ${DOCKERHUB_USERNAME}/${DOCKERHUB_REPO}:${VERSION}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
