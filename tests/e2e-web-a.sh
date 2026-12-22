@@ -1296,8 +1296,13 @@ cleanup() {
 
 prepare_self_test_docker_stub() {
     local bin="$TMP/self-test-bin"
-    mkdir -p "$bin"
-    cat >"$bin/docker" <<'DOCKER_STUB'
+    local stub="$bin/docker"
+    local resolved=""
+    if ! mkdir -p "$bin"; then
+        printf 'FAIL: self-test could not create docker stub directory: %s\n' "$bin" >&2
+        return 1
+    fi
+    if ! cat >"$stub" <<'DOCKER_STUB'
 #!/bin/sh
 if [ -n "${DOCKER_STUB_LOG:-}" ]; then
     printf '%s\n' "$*" >> "$DOCKER_STUB_LOG"
@@ -1332,9 +1337,22 @@ case "${1:-}" in
         ;;
 esac
 DOCKER_STUB
-    chmod 0755 "$bin/docker"
+    then
+        printf 'FAIL: self-test could not write docker stub: %s\n' "$stub" >&2
+        return 1
+    fi
+    if ! chmod 0755 "$stub"; then
+        printf 'FAIL: self-test could not make docker stub executable: %s\n' "$stub" >&2
+        return 1
+    fi
     PATH="$bin:$PATH"
     export PATH
+    resolved="$(command -v docker 2>/dev/null || true)"
+    if [ "$resolved" != "$stub" ]; then
+        printf 'FAIL: self-test docker stub is not first on PATH (expected %s, got %s)\n' "$stub" "${resolved:-<none>}" >&2
+        return 1
+    fi
+    return 0
 }
 
 run_helper_negative_controls() {
@@ -1488,7 +1506,10 @@ run_helper_negative_controls() {
 }
 
 if [ "$SELF_TEST" = "1" ]; then
-    prepare_self_test_docker_stub
+    if ! prepare_self_test_docker_stub; then
+        rm -rf "$TMP" 2>/dev/null || true
+        exit 1
+    fi
     run_helper_negative_controls
     printf '\nSUMMARY: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
     self_test_status=0
