@@ -326,10 +326,8 @@ func replaceMagpieBlock(lines []string, entry yamlEntrySpan, provider *Map) ([]s
 	if !ok {
 		return lines, false, fmt.Errorf("cannot locate direct config key")
 	}
-	if configNode.Kind == yaml.ScalarNode && yamlScalarIsNull(configNode) {
-		childIndent := configSpan.indent + 2
-		block := dumpYAMLBlock(orderedMap("providers", orderedMap(Provider, provider)), childIndent)
-		return insertLinesAt(lines, configSpan.keyLine+1, block), true, nil
+	if (configNode.Kind == yaml.ScalarNode && yamlScalarIsNull(configNode)) || yamlEmptyFlowMapping(configNode) {
+		return yamlReplaceKeyLineWithBlock(lines, configSpan.keyLine, configSpan.indent, orderedMap("config", orderedMap("providers", orderedMap(Provider, provider)))), true, nil
 	}
 	configNode, err = yamlBlockMapping(configNode, "direct config")
 	if err != nil {
@@ -349,10 +347,8 @@ func replaceMagpieBlock(lines []string, entry yamlEntrySpan, provider *Map) ([]s
 	if !ok {
 		return lines, false, fmt.Errorf("cannot locate direct providers key")
 	}
-	if providersNode.Kind == yaml.ScalarNode && yamlScalarIsNull(providersNode) {
-		childIndent := providersSpan.indent + 2
-		block := dumpYAMLBlock(orderedMap(Provider, provider), childIndent)
-		return insertLinesAt(lines, providersSpan.keyLine+1, block), true, nil
+	if (providersNode.Kind == yaml.ScalarNode && yamlScalarIsNull(providersNode)) || yamlEmptyFlowMapping(providersNode) {
+		return yamlReplaceKeyLineWithBlock(lines, providersSpan.keyLine, providersSpan.indent, orderedMap("providers", orderedMap(Provider, provider))), true, nil
 	}
 	providersNode, err = yamlBlockMapping(providersNode, "direct providers")
 	if err != nil {
@@ -372,26 +368,20 @@ func replaceMagpieBlock(lines []string, entry yamlEntrySpan, provider *Map) ([]s
 	if !ok {
 		return lines, false, fmt.Errorf("cannot locate direct %s provider key", Provider)
 	}
+	if (magpieNode.Kind == yaml.ScalarNode && yamlScalarIsNull(magpieNode)) || yamlEmptyFlowMapping(magpieNode) {
+		return yamlReplaceKeyLineWithBlock(lines, magpieSpan.keyLine, magpieSpan.indent, orderedMap(Provider, provider)), true, nil
+	}
 	if magpieNode.Kind == yaml.MappingNode && magpieNode.Style&yaml.FlowStyle != 0 {
 		if magpieNode.Line-1 != magpieSpan.keyLine {
 			return lines, false, fmt.Errorf("direct %s provider uses a multi-line inline mapping (unsupported layout)", Provider)
 		}
-		block := dumpYAMLBlock(orderedMap(Provider, provider), magpieSpan.indent)
-		if len(block) > 0 {
-			if info, ok := parseYAMLLine(lines[magpieSpan.keyLine]); ok && info.comment != "" {
-				block[0] = strings.TrimRight(block[0], " ") + " " + info.comment
-			}
-		}
-		return replaceLineRange(lines, magpieSpan.keyLine, magpieSpan.keyLine+1, block), true, nil
+		return yamlReplaceKeyLineWithBlock(lines, magpieSpan.keyLine, magpieSpan.indent, orderedMap(Provider, provider)), true, nil
 	}
-	if magpieNode.Kind != yaml.MappingNode && !(magpieNode.Kind == yaml.ScalarNode && yamlScalarIsNull(magpieNode)) {
+	if magpieNode.Kind != yaml.MappingNode {
 		return lines, false, fmt.Errorf("direct %s provider is not a mapping (unsupported layout)", Provider)
 	}
 	magpieEnd := blockEnd(lines, magpieSpan.keyLine, providersSpan.endLine, magpieSpan.indent)
-	fieldIndent := magpieSpan.indent + 2
-	if magpieNode.Kind == yaml.MappingNode {
-		fieldIndent = yamlMappingChildIndent(magpieNode, magpieSpan.indent)
-	}
+	fieldIndent := yamlMappingChildIndent(magpieNode, magpieSpan.indent)
 	body := append([]string(nil), lines[magpieSpan.keyLine+1:magpieEnd]...)
 	var trailing []string
 	for len(body) > 0 && strings.TrimSpace(body[len(body)-1]) == "" {
@@ -526,6 +516,17 @@ func existingBaseMatches(provider *Map, baseURL string) bool {
 	return ok && sameServiceBase(value, baseURL)
 }
 
+func (r *Renderer) markDSHFileRefused(path string) {
+	if r.dshRefusedFiles == nil {
+		r.dshRefusedFiles = make(map[string]bool)
+	}
+	r.dshRefusedFiles[filepath.Clean(path)] = true
+}
+
+func (r *Renderer) isDSHFileRefused(path string) bool {
+	return r.dshRefusedFiles[filepath.Clean(path)]
+}
+
 func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) bool {
 	exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
 	if pathErr != nil {
@@ -586,6 +587,7 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) b
 			updated, ok, updateErr := replaceMagpieBlock(lines, span, provider)
 			if updateErr != nil {
 				r.warnf("cannot update the %s provider in %s: %v; leaving file unchanged", Provider, path, updateErr)
+				r.markDSHFileRefused(path)
 				return false
 			}
 			if ok {
@@ -614,11 +616,13 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) b
 		currentData, err := ensurePatchList(currentText)
 		if err != nil {
 			r.warnf("refusing to write invalid YAML to %s: %v", path, err)
+			r.markDSHFileRefused(path)
 			return false
 		}
 		currentRoot, err := parseYAMLNode(currentText)
 		if err != nil {
 			r.warnf("cannot parse %s: %v", path, err)
+			r.markDSHFileRefused(path)
 			return false
 		}
 		spans := yamlTopLevelEntries(lines, currentRoot)
@@ -638,6 +642,7 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) b
 				updated, ok, updateErr := r.updateAgentDefault(lines, span, r.cfg.DefaultModel)
 				if updateErr != nil {
 					r.warnf("cannot update agent-default-model in %s: %v; leaving file unchanged", path, updateErr)
+					r.markDSHFileRefused(path)
 					return false
 				}
 				if ok {
@@ -666,19 +671,23 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) b
 	newText := joinLines(lines)
 	if _, err := ensurePatchList(newText); err != nil {
 		r.warnf("refusing to write invalid YAML to %s: %v", path, err)
+		r.markDSHFileRefused(path)
 		return false
 	}
 	if err := verifyDSHProfileCandidate(text, newText); err != nil {
 		r.warnf("refusing to write %s: %v", path, err)
+		r.markDSHFileRefused(path)
 		return false
 	}
 	if _, err := checkSafePath(r.cfg.DshHome, path, controlledPathFile); err != nil {
 		r.warnf("refusing to write %s: %v", path, err)
+		r.markDSHFileRefused(path)
 		return false
 	}
 	written, err := r.writeIfChanged(path, newText, 0o644)
 	if err != nil {
 		r.warnf("cannot write %s: %v", path, err)
+		r.markDSHFileRefused(path)
 		return false
 	}
 	return written
@@ -721,6 +730,66 @@ func normalizeDSHProfileEntries(text string) ([]any, error) {
 	return out, nil
 }
 
+func isEmptyDSHParentValue(value any) bool {
+	if value == nil {
+		return true
+	}
+	if mapping, ok := value.(*Map); ok {
+		return mapping.Len() == 0
+	}
+	return false
+}
+
+// normalizeCreatedDSHParentLayers removes empty config/providers layers only
+// when those layers were absent or empty in the original entry and were
+// created solely to hold the managed magpie provider this pass.
+func normalizeCreatedDSHParentLayers(originalRaw, candidateRaw any) {
+	originalEntry, ok := originalRaw.(*Map)
+	if !ok {
+		return
+	}
+	candidateEntry, ok := candidateRaw.(*Map)
+	if !ok {
+		return
+	}
+	id, _ := originalEntry.GetString("id")
+	if id != "llm-pi-ai" {
+		return
+	}
+	originalConfig, originalHasConfig := originalEntry.Get("config")
+	candidateConfig, candidateHasConfig := candidateEntry.Get("config")
+	if !candidateHasConfig {
+		return
+	}
+	candidateConfigMap, candidateConfigIsMap := candidateConfig.(*Map)
+	if !candidateConfigIsMap {
+		return
+	}
+	if candidateProviders, candidateHasProviders := candidateConfigMap.Get("providers"); candidateHasProviders {
+		if candidateProvidersMap, ok := candidateProviders.(*Map); ok && candidateProvidersMap.Len() == 0 {
+			if !originalHasConfig {
+				candidateConfigMap.Delete("providers")
+			} else if originalConfigMap, originalIsMap := originalConfig.(*Map); originalIsMap {
+				originalProviders, originalHasProviders := originalConfigMap.Get("providers")
+				if !originalHasProviders {
+					candidateConfigMap.Delete("providers")
+				} else if isEmptyDSHParentValue(originalProviders) {
+					candidateConfigMap.Set("providers", deepCopyValue(originalProviders))
+				}
+			} else if isEmptyDSHParentValue(originalConfig) {
+				candidateConfigMap.Delete("providers")
+			}
+		}
+	}
+	if candidateConfigMap.Len() == 0 {
+		if !originalHasConfig {
+			candidateEntry.Delete("config")
+		} else if isEmptyDSHParentValue(originalConfig) {
+			candidateEntry.Set("config", deepCopyValue(originalConfig))
+		}
+	}
+}
+
 func verifyDSHProfileCandidate(originalText, newText string) error {
 	original, err := normalizeDSHProfileEntries(originalText)
 	if err != nil {
@@ -734,6 +803,7 @@ func verifyDSHProfileCandidate(originalText, newText string) error {
 		return fmt.Errorf("rendered DSH profile dropped top-level entries")
 	}
 	for index := range original {
+		normalizeCreatedDSHParentLayers(original[index], candidate[index])
 		if !yamlValuesEqual(original[index], candidate[index]) {
 			return fmt.Errorf("rendered DSH profile changed non-managed entry %d", index+1)
 		}
@@ -1341,7 +1411,21 @@ func (r *Renderer) renderDSHMCP() (bool, error) {
 	found := make(map[string]bool)
 	prepared := make([]preparedMCPFile, 0, len(patchFiles))
 	anyFailed := false
+	globalRefused := false
 	for _, patch := range patchFiles {
+		if r.isDSHFileRefused(patch) {
+			if text, readErr := readFileString(patch); readErr == nil {
+				for _, server := range MCPServers {
+					if dshMCPItemPresent(text, server.Name) {
+						found[server.Name] = true
+					}
+				}
+			}
+			if filepath.Clean(patch) == filepath.Clean(globalPatch) {
+				globalRefused = true
+			}
+			continue
+		}
 		patchFound, file := r.prepareMCPInFile(patch)
 		for name := range patchFound {
 			found[name] = true
@@ -1360,7 +1444,7 @@ func (r *Renderer) renderDSHMCP() (bool, error) {
 			missing = append(missing, server.Name)
 		}
 	}
-	if len(missing) > 0 {
+	if len(missing) > 0 && !globalRefused && len(prepared) > 0 && filepath.Clean(prepared[0].path) == filepath.Clean(globalPatch) {
 		baseText := prepared[0].text
 		if !prepared[0].exists {
 			baseText = defaultDSHGlobalHeader()

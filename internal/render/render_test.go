@@ -4058,3 +4058,368 @@ func TestTomlInlineHeaderRemovalMultipleCaseVariants(t *testing.T) {
 		t.Fatalf("managed values survived:\n%s", rendered)
 	}
 }
+
+type dshModelsProfileSpec struct {
+	syntax     string
+	entryStyle string
+	duplicate  bool
+}
+
+func buildDSHModelsProfileText(spec dshModelsProfileSpec) (text string, scalarBlockLines []string) {
+	scalarBlockLines = []string{}
+	var blockEntries []string
+	var flowEntries []string
+	addMapping := func(id string, contextWindow, maxTokens int, label string) {
+		blockEntries = append(blockEntries,
+			fmt.Sprintf("          - id: %s", id),
+			fmt.Sprintf("            contextWindow: %d", contextWindow),
+			fmt.Sprintf("            maxTokens: %d", maxTokens),
+			fmt.Sprintf("            customLabel: %s", label),
+		)
+		flowEntries = append(flowEntries, fmt.Sprintf("{id: %s, contextWindow: %d, maxTokens: %d, customLabel: %s}", id, contextWindow, maxTokens, label))
+	}
+	addScalar := func(token, value string) {
+		blockEntries = append(blockEntries, "          - "+token)
+		flowEntries = append(flowEntries, token)
+		scalarBlockLines = append(scalarBlockLines, "          - "+token)
+	}
+	switch spec.entryStyle {
+	case "mapping":
+		addMapping("user/magpie-only-model", 4096, 0, "user-keep")
+		if spec.duplicate {
+			addMapping(testDefault, 1, 1, "first")
+			addMapping(testDefault, 2, 2, "second")
+		} else {
+			addMapping(testDefault, 1, 1, "first")
+		}
+	case "scalar":
+		if spec.duplicate {
+			addScalar("user/scalar-alpha", "user/scalar-alpha")
+			addScalar("user/scalar-alpha", "user/scalar-alpha")
+		} else {
+			addScalar("user/scalar-alpha", "user/scalar-alpha")
+			addScalar("'user/quoted-alpha'", "user/quoted-alpha")
+		}
+	case "mixed":
+		addMapping("user/magpie-only-model", 4096, 0, "user-keep")
+		addScalar("'user/quoted-alpha'", "user/quoted-alpha")
+		if spec.duplicate {
+			addMapping(testDefault, 1, 1, "first")
+			addMapping(testDefault, 2, 2, "second")
+		} else {
+			addMapping(testDefault, 1, 1, "first")
+		}
+		addScalar("user/plain-beta", "user/plain-beta")
+	default:
+		panic("unknown entryStyle " + spec.entryStyle)
+	}
+	var modelsLine string
+	switch spec.syntax {
+	case "flow":
+		modelsLine = "        models: [" + strings.Join(flowEntries, ", ") + "]"
+	case "block":
+		modelsLine = "        models:\n" + strings.Join(blockEntries, "\n")
+	default:
+		panic("unknown syntax " + spec.syntax)
+	}
+	text = `# user profile comment: keep me
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      other:
+        apiKeyEnv: OTHER_KEY
+        baseURL: https://other.example
+        api: openai-completions
+        models:
+          - id: other-model
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+` + modelsLine + `
+        retryPolicy:
+          mode: normal
+          maxRetries: 5
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`
+	return text, scalarBlockLines
+}
+
+func dshModelEntries(t *testing.T, profilePath string) (mapEntries map[string]*Map, scalars []string) {
+	t.Helper()
+	entries := yamlEntries(t, profilePath)
+	llm := entries["llm-pi-ai"]
+	if llm == nil {
+		t.Fatalf("missing llm-pi-ai entry:\n%s", readFile(t, profilePath))
+	}
+	modelsValue := valueAt(t, llm, "config.providers.magpie.models")
+	if modelsValue == nil {
+		t.Fatalf("missing magpie models:\n%s", readFile(t, profilePath))
+	}
+	list, ok := modelsValue.([]any)
+	if !ok {
+		t.Fatalf("magpie models is not a list: %#v", modelsValue)
+	}
+	mapEntries = make(map[string]*Map)
+	for _, raw := range list {
+		switch typed := raw.(type) {
+		case *Map:
+			id, _ := typed.GetString("id")
+			if id != "" {
+				if _, exists := mapEntries[id]; exists {
+					t.Fatalf("duplicate model id %q in rendered models: %#v", id, list)
+				}
+				mapEntries[id] = typed
+			}
+		case string:
+			scalars = append(scalars, typed)
+		}
+	}
+	return mapEntries, scalars
+}
+
+func renderConfigStderr(t *testing.T, base string) (string, int) {
+	t.Helper()
+	_, stderr, code := renderConfig(t, base)
+	return stderr, code
+}
+
+func countLinesContaining(text, needle string) int {
+	count := 0
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(strings.ToLower(line), needle) {
+			count++
+		}
+	}
+	return count
+}
+
+func TestDSHModelsLayoutMatrix(t *testing.T) {
+	for _, syntax := range []string{"flow", "block"} {
+		for _, style := range []string{"mapping", "scalar", "mixed"} {
+			for _, duplicate := range []bool{false, true} {
+				spec := dshModelsProfileSpec{syntax: syntax, entryStyle: style, duplicate: duplicate}
+				name := fmt.Sprintf("%s/%s/duplicate=%t", syntax, style, duplicate)
+				t.Run(name, func(t *testing.T) {
+					home := setupTest(t)
+					profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+					profileText, scalarLines := buildDSHModelsProfileText(spec)
+					if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					stderr, code := renderConfigStderr(t, testServer.URL)
+					if code != 0 {
+						t.Fatalf("exit code %d: %s", code, stderr)
+					}
+					if duplicate {
+						if got := readFile(t, profilePath); got != profileText {
+							t.Fatalf("duplicate model profile was rewritten:\n%s", got)
+						}
+						if count := countLinesContaining(stderr, "duplicate"); count != 1 {
+							t.Fatalf("expected exactly one duplicate warning line, got %d: %s", count, stderr)
+						}
+						if _, ok := warningLineContaining(stderr, "duplicate"); !ok {
+							t.Fatalf("expected duplicate warning line: %s", stderr)
+						}
+						cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+						requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered after DSH duplicate refusal")
+						settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+						requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered after DSH duplicate refusal")
+						return
+					}
+					if strings.Contains(strings.ToLower(stderr), "warning") {
+						t.Fatalf("unexpected warning for valid DSH model layout: %s", stderr)
+					}
+					rendered := readFile(t, profilePath)
+					for _, scalarLine := range scalarLines {
+						if strings.Count(rendered, scalarLine) != 1 {
+							t.Errorf("scalar entry %q was not preserved verbatim exactly once:\n%s", scalarLine, rendered)
+						}
+					}
+					entries := yamlEntries(t, profilePath)
+					llm := entries["llm-pi-ai"]
+					requireString(t, llm, "config.providers.magpie.baseURL", testServer.URL, "DSH baseURL")
+					requireString(t, llm, "config.providers.magpie.apiKeyEnv", APIKeyEnv, "DSH apiKeyEnv")
+					mapEntries, scalars := dshModelEntries(t, profilePath)
+					if mapEntries[testDefault] == nil {
+						t.Fatalf("default model mapping missing: %v\n%s", scalars, rendered)
+					}
+					requireNumber(t, mapEntries[testDefault], "contextWindow", 1048576, "default model contextWindow")
+					if style != "scalar" && mapEntries["user/magpie-only-model"] == nil {
+						t.Fatalf("existing mapping model dropped: %#v\n%s", mapEntries, rendered)
+					}
+					if style == "scalar" || style == "mixed" {
+						wantScalars := 2
+						if style == "scalar" {
+							wantScalars = 2
+						}
+						if style == "mixed" {
+							wantScalars = 2
+						}
+						if len(scalars) != wantScalars {
+							t.Errorf("scalar entries count = %d, want %d: %#v\n%s", len(scalars), wantScalars, scalars, rendered)
+						}
+					}
+					other := valueAt(t, llm, "config.providers.other")
+					if other == nil {
+						t.Fatalf("other provider dropped:\n%s", rendered)
+					}
+					requireString(t, other, "baseURL", "https://other.example", "other provider baseURL")
+				})
+			}
+		}
+	}
+}
+
+func TestDSHParentLayersMatrix(t *testing.T) {
+	states := []struct {
+		name         string
+		body         string
+		expectCustom bool
+		expectOther  bool
+	}{
+		{name: "config-missing", body: ""},
+		{name: "config-empty-line", body: "  config:\n"},
+		{name: "config-null", body: "  config: null\n"},
+		{name: "config-empty-flow", body: "  config: {}\n"},
+		{name: "providers-missing", body: "  config:\n    custom: keep-me\n", expectCustom: true},
+		{name: "providers-empty-line", body: "  config:\n    custom: keep-me\n    providers:\n", expectCustom: true},
+		{name: "providers-null", body: "  config:\n    custom: keep-me\n    providers: null\n", expectCustom: true},
+		{name: "providers-empty-flow", body: "  config:\n    custom: keep-me\n    providers: {}\n", expectCustom: true},
+		{name: "magpie-missing", body: "  config:\n    custom: keep-me\n    providers:\n      other:\n        apiKeyEnv: OTHER_KEY\n        baseURL: https://other.example\n", expectCustom: true, expectOther: true},
+		{name: "magpie-empty-line", body: "  config:\n    custom: keep-me\n    providers:\n      other:\n        apiKeyEnv: OTHER_KEY\n        baseURL: https://other.example\n      magpie:\n", expectCustom: true, expectOther: true},
+		{name: "magpie-null", body: "  config:\n    custom: keep-me\n    providers:\n      other:\n        apiKeyEnv: OTHER_KEY\n        baseURL: https://other.example\n      magpie: null\n", expectCustom: true, expectOther: true},
+		{name: "magpie-empty-flow", body: "  config:\n    custom: keep-me\n    providers:\n      other:\n        apiKeyEnv: OTHER_KEY\n        baseURL: https://other.example\n      magpie: {}\n", expectCustom: true, expectOther: true},
+	}
+	for _, state := range states {
+		t.Run(state.name, func(t *testing.T) {
+			home := setupTest(t)
+			profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+			text := `# user profile comment: keep me
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+` + state.body + `- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`
+			if err := os.WriteFile(profilePath, []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(strings.ToLower(stderr), "warning") {
+				t.Fatalf("unexpected warning for %s: %s", state.name, stderr)
+			}
+			rendered := readFile(t, profilePath)
+			entries := yamlEntries(t, profilePath)
+			llm := entries["llm-pi-ai"]
+			if llm == nil {
+				t.Fatalf("llm-pi-ai entry missing:\n%s", rendered)
+			}
+			requireString(t, llm, "config.providers.magpie.baseURL", testServer.URL, "filled magpie baseURL")
+			requireString(t, llm, "config.providers.magpie.apiKeyEnv", APIKeyEnv, "filled magpie apiKeyEnv")
+			requireString(t, llm, "config.providers.magpie.api", "openai-completions", "filled magpie api")
+			modelsValue := valueAt(t, llm, "config.providers.magpie.models")
+			models, _ := modelsValue.([]any)
+			if len(models) == 0 {
+				t.Fatalf("filled magpie models missing:\n%s", rendered)
+			}
+			if state.expectCustom {
+				requireString(t, llm, "config.custom", "keep-me", "existing config custom field")
+			}
+			if state.expectOther {
+				other := valueAt(t, llm, "config.providers.other")
+				if other == nil {
+					t.Fatalf("other provider missing:\n%s", rendered)
+				}
+				requireString(t, other, "baseURL", "https://other.example", "other provider baseURL")
+			}
+			defaultEntry := entries["agent-default-model"]
+			if defaultEntry == nil {
+				t.Fatalf("agent-default-model missing:\n%s", rendered)
+			}
+			requireString(t, defaultEntry, "config.model", testDefault, "default model updated with parent fill")
+		})
+	}
+}
+
+func TestDSHDuplicateModelsWithMCPUpdateRefusesWholeProfile(t *testing.T) {
+	for _, syntax := range []string{"flow", "block"} {
+		t.Run(syntax, func(t *testing.T) {
+			home := setupTest(t)
+			globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+			globalText := "# user global comment: keep me\n" +
+				"- insert:\n" +
+				"    - id: mcp-user\n" +
+				"      name: '@deepseek-ai/dsh-mcp-client'\n" +
+				"      config:\n" +
+				"        serverName: user-mcp\n" +
+				"        transport: streamable-http\n" +
+				"        url: https://user.example/mcp\n"
+			if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+			var modelsLine string
+			if syntax == "flow" {
+				modelsLine = "        models: [{id: group/deepseek-v4.1-flash, label: first}, {id: group/deepseek-v4.1-flash, label: second}]"
+			} else {
+				modelsLine = "        models:\n          - id: group/deepseek-v4.1-flash\n            label: first\n          - id: group/deepseek-v4.1-flash\n            label: second"
+			}
+			profileText := `# user profile comment: keep me
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+` + modelsLine + `
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+
+- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`
+			if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if got := readFile(t, profilePath); got != profileText {
+				t.Fatalf("profile with duplicate models was modified by provider or MCP stage:\n%s", got)
+			}
+			if count := countLinesContaining(stderr, "duplicate"); count != 1 {
+				t.Fatalf("expected duplicate warning line once, got %d: %s", count, stderr)
+			}
+			globalServers := yamlInsertItems(t, globalPath)
+			if _, exists := globalServers["magpie-web-search"]; exists {
+				t.Fatalf("profile-scoped MCP server was duplicated into global patch:\n%s", readFile(t, globalPath))
+			}
+			if globalServers["magpie-hub"] == nil {
+				t.Fatalf("global MCP supplement stopped after refused profile:\n%s", readFile(t, globalPath))
+			}
+			cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+			requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered after refused profile")
+			settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+			requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered after refused profile")
+		})
+	}
+}

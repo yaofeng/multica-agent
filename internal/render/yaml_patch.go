@@ -216,6 +216,159 @@ func equalStringSlices(left, right []string) bool {
 	return true
 }
 
+func duplicateModelID(models []any) (string, bool) {
+	seen := make(map[string]bool)
+	for _, raw := range models {
+		var id string
+		switch typed := raw.(type) {
+		case *Map:
+			if typed != nil {
+				id, _ = typed.GetString("id")
+			}
+		case string:
+			id = typed
+		}
+		if id == "" {
+			continue
+		}
+		if seen[id] {
+			return id, true
+		}
+		seen[id] = true
+	}
+	return "", false
+}
+
+func splitFlowSequenceItems(value string) []string {
+	value = strings.TrimSpace(value)
+	if !strings.HasPrefix(value, "[") || !strings.HasSuffix(value, "]") {
+		return nil
+	}
+	inner := value[1 : len(value)-1]
+	var items []string
+	start := 0
+	depth := 0
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for index := 0; index < len(inner); index++ {
+		ch := inner[index]
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				if index+1 < len(inner) && inner[index+1] == '\'' {
+					index++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '[', '{':
+			depth++
+		case ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				items = append(items, strings.TrimSpace(inner[start:index]))
+				start = index + 1
+			}
+		}
+	}
+	last := strings.TrimSpace(inner[start:])
+	if last != "" {
+		items = append(items, last)
+	}
+	return items
+}
+
+func decodeYAMLScalarToken(token string) (string, bool) {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" || strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "'") && strings.HasSuffix(trimmed, "'") && len(trimmed) >= 2 {
+		return strings.ReplaceAll(trimmed[1:len(trimmed)-1], "''", "'"), true
+	}
+	var node yaml.Node
+	if err := yaml.Unmarshal([]byte("value: "+trimmed), &node); err == nil && len(node.Content) == 1 && len(node.Content[0].Content) >= 2 {
+		scalar := node.Content[0].Content[1]
+		if scalar.Kind == yaml.ScalarNode {
+			return scalar.Value, true
+		}
+	}
+	return "", false
+}
+
+func flowScalarTokens(value string) map[string][]string {
+	items := splitFlowSequenceItems(value)
+	if items == nil {
+		return nil
+	}
+	out := make(map[string][]string)
+	for _, item := range items {
+		decoded, ok := decodeYAMLScalarToken(item)
+		if !ok {
+			continue
+		}
+		out[decoded] = append(out[decoded], item)
+	}
+	return out
+}
+
+func dumpYAMLModelsWithRawScalars(models []any, indent int, rawTokens map[string][]string) []string {
+	queues := make(map[string][]string, len(rawTokens))
+	for key, tokens := range rawTokens {
+		queues[key] = append([]string(nil), tokens...)
+	}
+	out := make([]string, 0, len(models))
+	for _, raw := range models {
+		if scalar, ok := raw.(string); ok && len(queues[scalar]) > 0 {
+			token := queues[scalar][0]
+			queues[scalar] = queues[scalar][1:]
+			out = append(out, strings.Repeat(" ", indent)+"- "+token)
+			continue
+		}
+		out = append(out, dumpYAMLItems([]any{raw}, indent)...)
+	}
+	return out
+}
+
+func yamlEmptyFlowMapping(node *yaml.Node) bool {
+	return node != nil && node.Kind == yaml.MappingNode && node.Style&yaml.FlowStyle != 0 && len(node.Content) == 0
+}
+
+func yamlReplaceKeyLineWithBlock(lines []string, keyLine, indent int, mapping *Map) []string {
+	block := dumpYAMLBlock(mapping, indent)
+	if len(block) == 0 {
+		return lines
+	}
+	if info, ok := parseYAMLLine(lines[keyLine]); ok && info.comment != "" {
+		block[0] = strings.TrimRight(block[0], " ") + " " + info.comment
+	}
+	return replaceLineRange(lines, keyLine, keyLine+1, block)
+}
+
 func formatYAMLString(value string) string {
 	if yamlPlainSafe(value) {
 		return value
@@ -433,6 +586,9 @@ func patchProviderBody(body []string, fieldIndent int, provider *Map) ([]string,
 
 	modelsValue, hasModels := provider.Get("models")
 	desiredModels, _ := modelsValue.([]any)
+	if duplicateID, duplicate := duplicateModelID(desiredModels); duplicate {
+		return nil, fmt.Errorf("duplicate model id %q in models block", duplicateID)
+	}
 	index, info, hasModelsLine := findYAMLKeyLine(body, 0, len(body), fieldIndent, "models", false, false, 0)
 	if !hasModels || len(desiredModels) == 0 {
 		if hasModelsLine {
@@ -448,7 +604,11 @@ func patchProviderBody(body []string, fieldIndent int, provider *Map) ([]string,
 		block := append([]string{strings.Repeat(" ", fieldIndent) + "models:"}, dumpYAMLItems(desiredModels, fieldIndent+2)...)
 		body = insertLinesAt(body, insertAt, block)
 	} else if info.value != "" {
-		block := append([]string{strings.Repeat(" ", fieldIndent) + "models:" + info.comment}, dumpYAMLItems(desiredModels, fieldIndent+2)...)
+		header := strings.Repeat(" ", fieldIndent) + "models:"
+		if info.comment != "" {
+			header += " " + info.comment
+		}
+		block := append([]string{header}, dumpYAMLModelsWithRawScalars(desiredModels, fieldIndent+2, flowScalarTokens(info.value))...)
 		body = replaceStringLines(body, index, index+1, block)
 	} else {
 		entryEnd := yamlEntryEnd(body, index, len(body), fieldIndent)
@@ -502,10 +662,12 @@ func patchYAMLModelsBlock(children []string, defaultItemIndent int, desired []an
 	}
 
 	type modelSpan struct {
-		start  int
-		end    int
-		id     string
-		parsed *Map
+		start       int
+		end         int
+		id          string
+		parsed      *Map
+		scalar      bool
+		scalarValue string
 	}
 	spans := make([]modelSpan, 0, len(starts))
 	seenIDs := make(map[string]bool)
@@ -514,7 +676,12 @@ func patchYAMLModelsBlock(children []string, defaultItemIndent int, desired []an
 		if index+1 < len(starts) {
 			end = starts[index+1]
 		}
-		_ = nodes[index]
+		node := nodes[index]
+		if node != nil && node.Kind == yaml.ScalarNode {
+			value, _ := yamlNodeScalarString(node)
+			spans = append(spans, modelSpan{start: start, end: end, scalar: true, scalarValue: value})
+			continue
+		}
 		parsed := parseItemBlock(children, start, end, itemIndent)
 		if parsed == nil {
 			return nil, fmt.Errorf("model sub-block at line %d cannot be parsed independently (external anchor or unsupported layout)", start+1)
@@ -540,24 +707,40 @@ func patchYAMLModelsBlock(children []string, defaultItemIndent int, desired []an
 		}
 	}
 	used := make([]bool, len(spans))
+	scalarSpans := make(map[string][]int)
+	for index, span := range spans {
+		if span.scalar {
+			scalarSpans[span.scalarValue] = append(scalarSpans[span.scalarValue], index)
+		}
+	}
 	out := append([]string(nil), prefix...)
 	for _, raw := range desired {
-		model, ok := raw.(*Map)
-		if !ok {
+		if model, ok := raw.(*Map); ok {
+			id, hasID := model.GetString("id")
+			if !hasID || id == "" {
+				continue
+			}
+			if spanIndex, exists := spanByID[id]; exists {
+				span := spans[spanIndex]
+				patched := patchYAMLModelItem(children[span.start:span.end], itemIndent, span.parsed, model)
+				out = append(out, patched...)
+				used[spanIndex] = true
+				continue
+			}
+			out = append(out, dumpYAMLItems([]any{model}, itemIndent)...)
 			continue
 		}
-		id, hasID := model.GetString("id")
-		if !hasID || id == "" {
-			continue
+		if scalar, ok := raw.(string); ok {
+			if indexes := scalarSpans[scalar]; len(indexes) > 0 {
+				spanIndex := indexes[0]
+				scalarSpans[scalar] = indexes[1:]
+				span := spans[spanIndex]
+				out = append(out, children[span.start:span.end]...)
+				used[spanIndex] = true
+				continue
+			}
+			out = append(out, dumpYAMLItems([]any{scalar}, itemIndent)...)
 		}
-		if spanIndex, exists := spanByID[id]; exists {
-			span := spans[spanIndex]
-			patched := patchYAMLModelItem(children[span.start:span.end], itemIndent, span.parsed, model)
-			out = append(out, patched...)
-			used[spanIndex] = true
-			continue
-		}
-		out = append(out, dumpYAMLItems([]any{model}, itemIndent)...)
 	}
 	for index, span := range spans {
 		if !used[index] {

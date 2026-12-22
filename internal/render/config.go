@@ -143,8 +143,9 @@ func (c Config) homePath(parts ...string) string {
 }
 
 type Renderer struct {
-	cfg     Config
-	fetched []Model
+	cfg             Config
+	fetched         []Model
+	dshRefusedFiles map[string]bool
 }
 
 func NewRenderer(cfg Config) *Renderer {
