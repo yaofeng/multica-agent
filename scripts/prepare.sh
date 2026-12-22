@@ -133,12 +133,38 @@ sha256_file() {
 
 # Refuse a symlinked cache root or symlinked cache parent before any cleanup or
 # replacement. Every temporary path lives under the exclusive staging root
-# inside offline/, which is checked here as well.
+# inside offline/, which is checked here as well. Top-level platform links such
+# as /var or /tmp on macOS are allowed; any user-controlled parent component is
+# not.
 assert_cache_path_safe() {
-    local target="$1" cur
+    local target="$1" cur rest component trimmed
     if [ -L "$ROOT" ]; then
         die "Refusing to use cache because repository root ${ROOT} is a symbolic link; use a real directory"
     fi
+    rest="${ROOT#/}"
+    cur=""
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            */*)
+                component="${rest%%/*}"
+                rest="${rest#*/}"
+                ;;
+            *)
+                component="$rest"
+                rest=""
+                ;;
+        esac
+        [ -n "$component" ] || continue
+        cur="${cur}/${component}"
+        if [ -L "$cur" ]; then
+            trimmed="${cur#/}"
+            case "$trimmed" in
+                */*)
+                    die "Refusing to use cache because repository parent directory ${cur} is a symbolic link; use a real directory path"
+                    ;;
+            esac
+        fi
+    done
     case "$target" in
         "$OFFLINE"|"$OFFLINE"/*) ;;
         *) die "Refusing to modify path outside ${OFFLINE}: ${target}" ;;
@@ -185,12 +211,63 @@ cleanup_stage_root() {
     exit "$status"
 }
 
-# Move a verified directory into its final cache path, keeping the previous
-# directory in the staging area until the whole run succeeds. On failure the
-# previous directory is restored.
+# Shared directory rollback helpers used by swap_cache_dir and the vendor
+# replacement. They clear a failed target, move the backup back only after
+# verifying the target is gone, and verify the restore before the caller may
+# delete the backup.
+clear_cache_dir_for_restore() {
+    local target="$1" label="$2" backup="${3:-}"
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        if ! rm -rf -- "$target"; then
+            if [ -n "$backup" ]; then
+                warn "could not clear failed ${label} directory ${target} before restore; backup location: ${backup}"
+            else
+                warn "could not remove failed ${label} directory ${target}"
+            fi
+            return 1
+        fi
+    fi
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        if [ -n "$backup" ]; then
+            warn "failed ${label} directory ${target} still exists after cleanup; refusing to move backup ${backup} inside it"
+        else
+            warn "failed ${label} directory ${target} still exists after cleanup"
+        fi
+        return 1
+    fi
+    return 0
+}
+
+restore_cache_dir_backup() {
+    local backup="$1" target="$2" label="$3"
+    if [ ! -e "$backup" ] && [ ! -L "$backup" ]; then
+        warn "previous ${label} backup is missing at ${backup}; cannot restore ${target}"
+        return 1
+    fi
+    if ! clear_cache_dir_for_restore "$target" "$label" "$backup"; then
+        return 1
+    fi
+    if ! mv "$backup" "$target"; then
+        warn "could not restore the previous ${label}; backup location: ${backup}"
+        return 1
+    fi
+    if [ ! -e "$target" ] || [ -e "$backup" ] || [ -L "$backup" ]; then
+        warn "restore verification failed for ${label}; backup location: ${backup}"
+        return 1
+    fi
+    return 0
+}
+
+# Move a verified directory into its final cache path. The backup of the
+# previous directory lives directly under offline/ (not in the auto-cleaned
+# staging root) and is kept until this single swap succeeds or is verified
+# restored. It is deleted after this swap succeeds, so a failure in a later
+# stage does not roll back an earlier successful swap.
 swap_cache_dir() {
     local new_dir="$1" final_dir="$2" label="$3"
     local backup_dir="$OFFLINE/.swap-previous-$(basename "$final_dir").$$"
+    local had_old=0 install_failed=0
+    assert_cache_path_safe "$new_dir"
     assert_cache_path_safe "$final_dir"
     assert_cache_path_safe "$backup_dir"
     if [ -L "$final_dir" ]; then
@@ -203,18 +280,35 @@ swap_cache_dir() {
         if ! mv "$final_dir" "$backup_dir"; then
             die "Could not move the existing ${label} aside; keeping it unchanged"
         fi
+        if [ ! -e "$backup_dir" ] || [ -e "$final_dir" ] || [ -L "$final_dir" ]; then
+            die "Could not move the existing ${label} aside; keeping it unchanged"
+        fi
+        had_old=1
     fi
     if ! mv "$new_dir" "$final_dir"; then
-        if [ -e "$backup_dir" ]; then
-            if ! mv "$backup_dir" "$final_dir"; then
+        install_failed=1
+    elif [ ! -e "$final_dir" ] || [ -L "$final_dir" ] || [ -e "$new_dir" ]; then
+        # Detect a no-op/silent move that claimed success without installing.
+        install_failed=1
+    fi
+    if [ "$install_failed" = 1 ]; then
+        if [ "$had_old" = 1 ]; then
+            if ! restore_cache_dir_backup "$backup_dir" "$final_dir" "$label"; then
                 die "Could not install the new ${label} and could not restore the previous one; backup location: ${backup_dir}"
             fi
             die "Could not install the new ${label}; restored the previous one"
         fi
+        if ! clear_cache_dir_for_restore "$final_dir" "$label" ""; then
+            die "Could not install the new ${label} and could not clean up the failed directory"
+        fi
         die "Could not install the new ${label}"
     fi
-    if [ -e "$backup_dir" ]; then
-        rm -rf "$backup_dir" || warn "Could not remove the previous ${label} backup at ${backup_dir}"
+    if [ "$had_old" = 1 ]; then
+        if ! rm -rf -- "$backup_dir"; then
+            warn "Could not remove the previous ${label} backup at ${backup_dir}"
+        elif [ -e "$backup_dir" ] || [ -L "$backup_dir" ]; then
+            warn "Could not verify removal of the previous ${label} backup at ${backup_dir}"
+        fi
     fi
 }
 
@@ -455,38 +549,14 @@ if [ "$FORCE" = 1 ] || [ ! -f "$VENDOR_DIR/modules.txt" ] \
     fi
     restore_vendor_backup() {
         if [ -z "$VENDOR_BACKUP" ]; then
-            if [ -e "$VENDOR_DIR" ] || [ -L "$VENDOR_DIR" ]; then
-                if ! rm -rf "$VENDOR_DIR"; then
-                    printf '\033[1;31m ✗\033[0m could not remove the failed Go vendor directory %s\n' "$VENDOR_DIR" >&2
-                    return 1
-                fi
-            fi
-            if [ -e "$VENDOR_DIR" ] || [ -L "$VENDOR_DIR" ]; then
-                printf '\033[1;31m ✗\033[0m failed Go vendor directory %s still exists after cleanup\n' "$VENDOR_DIR" >&2
-                return 1
-            fi
+            clear_cache_dir_for_restore "$VENDOR_DIR" "Go vendor" ""
+            return $?
+        fi
+        if restore_cache_dir_backup "$VENDOR_BACKUP" "$VENDOR_DIR" "Go vendor cache"; then
+            VENDOR_BACKUP=""
             return 0
         fi
-        if [ -e "$VENDOR_DIR" ] || [ -L "$VENDOR_DIR" ]; then
-            if ! rm -rf "$VENDOR_DIR"; then
-                printf '\033[1;31m ✗\033[0m could not clear failed Go vendor directory %s before restore; backup location: %s\n' "$VENDOR_DIR" "$VENDOR_BACKUP" >&2
-                return 1
-            fi
-        fi
-        if [ -e "$VENDOR_DIR" ] || [ -L "$VENDOR_DIR" ]; then
-            printf '\033[1;31m ✗\033[0m failed Go vendor directory %s still exists after cleanup; refusing to move backup %s inside it\n' "$VENDOR_DIR" "$VENDOR_BACKUP" >&2
-            return 1
-        fi
-        if ! mv "$VENDOR_BACKUP" "$VENDOR_DIR"; then
-            printf '\033[1;31m ✗\033[0m could not restore the previous Go vendor cache; backup location: %s\n' "$VENDOR_BACKUP" >&2
-            return 1
-        fi
-        if [ ! -e "$VENDOR_DIR" ] || [ -e "$VENDOR_BACKUP" ] || [ -L "$VENDOR_BACKUP" ]; then
-            printf '\033[1;31m ✗\033[0m restore verification failed for Go vendor cache; backup location: %s\n' "$VENDOR_BACKUP" >&2
-            return 1
-        fi
-        VENDOR_BACKUP=""
-        return 0
+        return 1
     }
     fail_vendor_install() {
         local message="$1"
@@ -534,7 +604,11 @@ NPM_STAGE="$STAGE_ROOT/npm-global"
 npm_prefix_ready() {
     local prefix="$1" bin
     [ ! -L "$prefix" ] || return 1
-    [ -f "$prefix/$NPM_STAMP_NAME" ] || return 1
+    # The stamp must be a regular file owned by this prefix; never follow a
+    # symlink before reading it. Required bins may legitimately be npm's own
+    # relative symlinks into lib/node_modules, so only executable target
+    # resolution is checked for them.
+    [ -f "$prefix/$NPM_STAMP_NAME" ] && [ ! -L "$prefix/$NPM_STAMP_NAME" ] || return 1
     [ "$(cat "$prefix/$NPM_STAMP_NAME" 2>/dev/null || true)" = "$NPM_HASH" ] || return 1
     for bin in "${NPM_REQUIRED_BINS[@]}"; do
         [ -x "$prefix/bin/$bin" ] || return 1
@@ -658,13 +732,60 @@ save_gh_digest_atomic() {
     return 0
 }
 
+# gh backups live directly under offline/, outside the auto-cleaned staging
+# root, so a backup that still needs manual recovery survives EXIT cleanup.
+# Each backup is removed only after its move-back (or verified rollback) succeeds.
+clear_gh_file_for_restore() {
+    local target="$1" label="$2" backup="${3:-}"
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        if ! rm -f -- "$target"; then
+            if [ -n "$backup" ]; then
+                warn "could not clear failed ${label} ${target}; backup location: ${backup}"
+            else
+                warn "could not clear failed ${label} ${target}"
+            fi
+            return 1
+        fi
+    fi
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        if [ -n "$backup" ]; then
+            warn "failed ${label} ${target} still exists after cleanup; backup location: ${backup}"
+        else
+            warn "failed ${label} ${target} still exists after cleanup"
+        fi
+        return 1
+    fi
+    return 0
+}
+
+restore_gh_file_backup() {
+    local backup="$1" target="$2" label="$3"
+    if [ ! -f "$backup" ] || [ -L "$backup" ]; then
+        warn "previous ${label} backup is missing at ${backup}; cannot restore ${target}"
+        return 1
+    fi
+    if ! clear_gh_file_for_restore "$target" "$label" "$backup"; then
+        return 1
+    fi
+    if ! mv "$backup" "$target"; then
+        warn "could not restore the previous ${label}; backup location: ${backup}"
+        return 1
+    fi
+    if [ ! -f "$target" ] || [ -L "$target" ] || [ -e "$backup" ] || [ -L "$backup" ]; then
+        warn "restore verification failed for ${label}; backup location: ${backup}"
+        return 1
+    fi
+    return 0
+}
+
 # Installs a verified staged .deb and updates the saved digest together,
-# restoring the previous .deb and digest if any step fails.
+# restoring the previous .deb and digest if any step fails. Backups remain
+# outside STAGE_ROOT until the rollback (or the successful install) is verified.
 install_gh_candidate() {
     local digest="$1" existing_digest="" digest_tmp=""
-    local active_deb=0 old_deb=0 old_digest=0
-    local backup_deb="$STAGE_ROOT/previous-gh.deb"
-    local backup_digest="$STAGE_ROOT/previous-gh-digest"
+    local active_deb=0 old_deb=0 old_digest=0 install_failed=0 digest_failed=0
+    local backup_deb="$OFFLINE/.gh-previous-deb.$$"
+    local backup_digest="$OFFLINE/.gh-previous-digest.$$"
     existing_digest="$(gh_digest_file_value "$GH_DIGEST_FILE" 2>/dev/null || true)"
     if [ "$existing_digest" != "$digest" ]; then
         active_deb=1
@@ -672,52 +793,139 @@ install_gh_candidate() {
         digest_tmp="$(mktemp "$STAGE_ROOT/gh-digest.XXXXXX")" \
             || die "Could not create a staging file for the gh checksum digest"
         if ! printf '%s  %s\n' "$digest" "$GH_DEB_NAME" > "$digest_tmp"; then
-            rm -f "$digest_tmp"
+            rm -f "$digest_tmp" || true
             die "Could not write the temporary gh checksum digest; keeping the existing gh cache"
         fi
     fi
+    assert_cache_path_safe "$backup_deb"
+    assert_cache_path_safe "$backup_digest"
+    if [ -e "$backup_deb" ] || [ -L "$backup_deb" ] || [ -e "$backup_digest" ] || [ -L "$backup_digest" ]; then
+        [ -n "$digest_tmp" ] && rm -f "$digest_tmp" || true
+        die "Refusing to reuse existing gh backup path under ${OFFLINE}; remove the stale backup and retry"
+    fi
     if [ -e "$GH_DEB" ]; then
         if ! mv "$GH_DEB" "$backup_deb"; then
-            [ -n "$digest_tmp" ] && rm -f "$digest_tmp"
+            [ -n "$digest_tmp" ] && rm -f "$digest_tmp" || true
+            die "Could not move the existing gh .deb aside; keeping the existing gh cache"
+        fi
+        if [ ! -f "$backup_deb" ] || [ -e "$GH_DEB" ] || [ -L "$GH_DEB" ]; then
+            [ -n "$digest_tmp" ] && rm -f "$digest_tmp" || true
             die "Could not move the existing gh .deb aside; keeping the existing gh cache"
         fi
         old_deb=1
     fi
     if [ "$active_deb" = 1 ] && [ -e "$GH_DIGEST_FILE" ]; then
-        if ! cp -p "$GH_DIGEST_FILE" "$backup_digest"; then
+        if ! cp -p "$GH_DIGEST_FILE" "$backup_digest" \
+                || [ ! -f "$backup_digest" ] || [ -L "$backup_digest" ]; then
+            rm -f "$backup_digest" || true
             if [ "$old_deb" = 1 ]; then
-                mv "$backup_deb" "$GH_DEB" || true
+                if ! restore_gh_file_backup "$backup_deb" "$GH_DEB" "gh .deb"; then
+                    [ -n "$digest_tmp" ] && rm -f "$digest_tmp" || true
+                    die "Could not back up the existing gh checksum digest and could not restore the previous gh .deb; backup location: ${backup_deb}"
+                fi
             fi
-            rm -f "$digest_tmp"
+            [ -n "$digest_tmp" ] && rm -f "$digest_tmp" || true
             die "Could not back up the existing gh checksum digest; keeping the existing gh cache"
         fi
         old_digest=1
     fi
     if ! mv -f "$GH_TMP" "$GH_DEB"; then
+        install_failed=1
+    elif [ ! -f "$GH_DEB" ] || [ -L "$GH_DEB" ] || [ -e "$GH_TMP" ]; then
+        # Detect a silent/no-op install that returned success.
+        install_failed=1
+    fi
+    if [ "$install_failed" = 1 ]; then
         if [ "$old_deb" = 1 ]; then
-            if ! mv "$backup_deb" "$GH_DEB"; then
-                rm -f "$digest_tmp"
-                die "Could not install the verified gh .deb and could not restore the previous one; backup location: ${backup_deb}"
+            if ! restore_gh_file_backup "$backup_deb" "$GH_DEB" "gh .deb"; then
+                [ -n "$digest_tmp" ] && rm -f "$digest_tmp" || true
+                if [ "$old_digest" = 1 ]; then
+                    die "Could not install the verified gh .deb at ${GH_DEB} and could not restore the previous gh .deb; backup locations: ${backup_deb} ${backup_digest}"
+                fi
+                die "Could not install the verified gh .deb at ${GH_DEB} and could not restore the previous gh .deb; backup location: ${backup_deb}"
+            fi
+        else
+            if [ -e "$GH_DEB" ] || [ -L "$GH_DEB" ]; then
+                if ! clear_gh_file_for_restore "$GH_DEB" "gh .deb" ""; then
+                    [ -n "$digest_tmp" ] && rm -f "$digest_tmp" || true
+                    die "Could not install the verified gh .deb at ${GH_DEB} and could not clear the failed file"
+                fi
             fi
         fi
-        rm -f "$digest_tmp"
+        if [ "$old_digest" = 1 ]; then
+            if [ "$(gh_digest_file_value "$GH_DIGEST_FILE" 2>/dev/null || true)" = "$existing_digest" ]; then
+                rm -f "$backup_digest" || true
+            elif ! restore_gh_file_backup "$backup_digest" "$GH_DIGEST_FILE" "digest"; then
+                [ -n "$digest_tmp" ] && rm -f "$digest_tmp" || true
+                die "Could not install the verified gh .deb at ${GH_DEB}; restored the previous gh .deb but could not restore the previous digest; backup location: ${backup_digest}"
+            fi
+        fi
+        [ -n "$digest_tmp" ] && rm -f "$digest_tmp" || true
         die "Could not install the verified gh .deb at ${GH_DEB}; restored the previous gh cache"
     fi
     if [ "$active_deb" = 1 ]; then
+        digest_failed=0
         if ! mv -f "$digest_tmp" "$GH_DIGEST_FILE"; then
-            rm -f "$GH_DEB" 2>/dev/null || true
+            digest_failed=1
+        elif [ -e "$digest_tmp" ] || [ -L "$digest_tmp" ] \
+                || [ "$(gh_digest_file_value "$GH_DIGEST_FILE" 2>/dev/null || true)" != "$digest" ]; then
+            digest_failed=1
+        fi
+        if [ "$digest_failed" = 1 ]; then
+            local deb_restore_failed=0 digest_restore_failed=0
             if [ "$old_deb" = 1 ]; then
-                if ! mv "$backup_deb" "$GH_DEB"; then
-                    die "Could not atomically save the gh checksum digest and could not restore the previous gh .deb; backup location: ${backup_deb}"
+                if ! restore_gh_file_backup "$backup_deb" "$GH_DEB" "gh .deb"; then
+                    deb_restore_failed=1
+                fi
+            else
+                if [ -e "$GH_DEB" ] || [ -L "$GH_DEB" ]; then
+                    if ! clear_gh_file_for_restore "$GH_DEB" "gh .deb" "$backup_digest"; then
+                        deb_restore_failed=1
+                    fi
                 fi
             fi
             if [ "$old_digest" = 1 ]; then
-                if ! mv -f "$backup_digest" "$GH_DIGEST_FILE"; then
-                    die "Could not atomically save the gh checksum digest and could not restore the previous digest; backup location: ${backup_digest}"
+                if ! restore_gh_file_backup "$backup_digest" "$GH_DIGEST_FILE" "digest"; then
+                    digest_restore_failed=1
+                fi
+            else
+                if [ -e "$GH_DIGEST_FILE" ] || [ -L "$GH_DIGEST_FILE" ]; then
+                    if ! clear_gh_file_for_restore "$GH_DIGEST_FILE" "gh digest" ""; then
+                        digest_restore_failed=1
+                    fi
                 fi
             fi
-            rm -f "$digest_tmp"
-            die "Could not atomically save the gh checksum digest at ${GH_DIGEST_FILE}; restored the previous gh cache"
+            [ -n "$digest_tmp" ] && rm -f "$digest_tmp" || true
+            if [ "$deb_restore_failed" = 0 ] && [ "$digest_restore_failed" = 0 ]; then
+                die "Could not atomically save the gh checksum digest at ${GH_DIGEST_FILE}; restored the previous gh cache"
+            fi
+            if [ "$deb_restore_failed" = 1 ] && [ "$digest_restore_failed" = 1 ]; then
+                local backup_locations=""
+                if [ "$old_deb" = 1 ]; then
+                    backup_locations="${backup_deb}"
+                fi
+                if [ "$old_digest" = 1 ]; then
+                    backup_locations="${backup_locations:+${backup_locations} }${backup_digest}"
+                fi
+                die "Could not atomically save the gh checksum digest and could not restore the previous gh cache; backup locations: ${backup_locations}"
+            fi
+            if [ "$deb_restore_failed" = 1 ]; then
+                die "Could not atomically save the gh checksum digest and could not restore the previous gh .deb; backup location: ${backup_deb}"
+            fi
+            if [ "$old_digest" = 1 ]; then
+                die "Could not atomically save the gh checksum digest and could not restore the previous digest; backup location: ${backup_digest}"
+            fi
+            die "Could not atomically save the gh checksum digest and could not clear the failed gh digest file"
+        fi
+    fi
+    if [ "$old_deb" = 1 ]; then
+        if ! rm -f -- "$backup_deb"; then
+            warn "Could not remove the previous gh .deb backup at ${backup_deb}"
+        fi
+    fi
+    if [ "$old_digest" = 1 ]; then
+        if ! rm -f -- "$backup_digest"; then
+            warn "Could not remove the previous gh checksum digest backup at ${backup_digest}"
         fi
     fi
     return 0
@@ -755,7 +963,7 @@ if [ -n "$GH_TRUSTED_DIGEST" ]; then
         if ! save_gh_digest_atomic "$GH_EXPECTED"; then
             die "Could not atomically save the gh checksum digest at ${GH_DIGEST_FILE}; keeping the cached gh .deb"
         fi
-        ok "GitHub CLI .deb already present and verified ($(GH_TRUSTED_SOURCE))"
+        ok "GitHub CLI .deb already present and verified (${GH_TRUSTED_SOURCE})"
         GH_CACHE_DONE=1
     fi
 else
@@ -862,8 +1070,8 @@ assert_cache_path_safe "$PKG_STAMP"
 deb_cache_ready() {
     local dir="$1" count empties
     [ ! -L "$dir" ] || return 1
-    [ ! -e "$dir/partial" ] || return 1
-    [ -f "$dir/.packages.sha256" ] || return 1
+    [ ! -e "$dir/partial" ] && [ ! -L "$dir/partial" ] || return 1
+    [ -f "$dir/.packages.sha256" ] && [ ! -L "$dir/.packages.sha256" ] || return 1
     [ "$(cat "$dir/.packages.sha256" 2>/dev/null || true)" = "$PKG_HASH" ] || return 1
     count="$(find "$dir" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')"
     [ "$count" -ge 100 ] || return 1
@@ -871,10 +1079,36 @@ deb_cache_ready() {
     [ "$empties" -eq 0 ] || return 1
     return 0
 }
+clean_apt_stage() {
+    local stage="$1"
+    if [ -e "$stage" ] || [ -L "$stage" ]; then
+        if ! rm -rf -- "$stage"; then
+            warn "Could not clear apt staging directory ${stage}; refusing to reuse dirty staging directory"
+            return 1
+        fi
+    fi
+    if [ -e "$stage" ] || [ -L "$stage" ]; then
+        warn "Apt staging directory ${stage} still exists after cleanup; refusing to reuse dirty staging directory"
+        return 1
+    fi
+    return 0
+}
 run_apt_download() {
-    rm -rf "$APT_STAGE"
-    mkdir -p "$APT_STAGE" || return 1
-    docker run --rm --network host \
+    # Every attempt starts from a completely fresh directory. If the previous
+    # attempt or a failed cleanup left root-owned partial data behind, refuse
+    # to run docker against it instead of silently reusing the dirty stage.
+    if ! clean_apt_stage "$APT_STAGE"; then
+        return 1
+    fi
+    if ! mkdir -p "$APT_STAGE"; then
+        warn "Could not create apt staging directory ${APT_STAGE}"
+        return 1
+    fi
+    if [ ! -d "$APT_STAGE" ] || [ -L "$APT_STAGE" ]; then
+        warn "Apt staging directory ${APT_STAGE} is not a real directory"
+        return 1
+    fi
+    if ! docker run --rm --network host \
         -v /etc/ssl/certs:/etc/ssl/certs:ro \
         -v "$APT_STAGE:/debs" \
         -v "$ROOT/scripts/packages.txt:/packages.txt:ro" \
@@ -882,12 +1116,16 @@ run_apt_download() {
         -e APT_RETRIES="$APT_RETRIES" -e APT_TIMEOUT="$APT_TIMEOUT" \
         ubuntu:24.04 bash -c '
             set -euo pipefail
-            printf "Acquire::Retries \"%s\";\nAcquire::http::Timeout \"%s\";\nAcquire::https::Timeout \"%s\";\n" \
+            cleanup_apt_partial() {
+                rm -rf /debs/partial || true
+            }
+            trap cleanup_apt_partial EXIT
+            printf "Acquire::Retries \"%s\";\nAcquire::http::Timeout \"%s\";\nAcquire::https::Timeout \"%s\";\nAPT::Update::Error-Mode \"any\";\n" \
                 "$APT_RETRIES" "$APT_TIMEOUT" "$APT_TIMEOUT" \
                 > /etc/apt/apt.conf.d/99multica-retries
             sed -i "s@${APT_MIRROR_FROM}@${APT_MIRROR}@g; s@http://security.ubuntu.com/ubuntu@${APT_MIRROR}@g" \
                 /etc/apt/sources.list.d/ubuntu.sources
-            if ! apt-get update -qq; then
+            if ! apt-get update -qq -o APT::Update::Error-Mode=any; then
                 echo "prepare: apt-get update failed for ${APT_MIRROR}" >&2
                 exit 1
             fi
@@ -897,8 +1135,13 @@ run_apt_download() {
                 exit 1
             fi
             # apt leaves a root/_apt-owned 0700 "partial" dir the host build
-            # context cannot read; it is not needed after the download.
+            # context cannot read; clear it on every exit path (the EXIT trap
+            # also covers update/download failures) and verify it is gone.
             rm -rf /debs/partial
+            if [ -e /debs/partial ] || [ -L /debs/partial ]; then
+                echo "prepare: could not clear /debs/partial" >&2
+                exit 1
+            fi
             count=0
             for deb in /debs/*.deb; do
                 [ -f "$deb" ] || continue
@@ -909,12 +1152,26 @@ run_apt_download() {
                 echo "prepare: only $count .deb files downloaded" >&2
                 exit 1
             fi
-        '
+        '; then
+        # Best-effort host cleanup for the next retry; it will still verify a
+        # clean stage before invoking docker again.
+        clean_apt_stage "$APT_STAGE" || true
+        return 1
+    fi
+    if [ -e "$APT_STAGE/partial" ] || [ -L "$APT_STAGE/partial" ]; then
+        warn "Apt staging directory still contains partial after container exit; refusing package set"
+        clean_apt_stage "$APT_STAGE" || true
+        return 1
+    fi
+    return 0
 }
 if [ "$FORCE" = 1 ] || ! deb_cache_ready "$OFFLINE/debs"; then
     info "Downloading .deb packages via ${APT_MIRROR}"
     if ! retry "download .deb packages via $APT_MIRROR" run_apt_download; then
         die "Could not download .deb packages via ${APT_MIRROR} after retries; keeping the existing package directory and stamp; check network/proxy (HTTPS_PROXY/HTTP_PROXY)"
+    fi
+    if [ -e "$APT_STAGE/partial" ] || [ -L "$APT_STAGE/partial" ]; then
+        die "Apt staging directory ${APT_STAGE} still contains partial; keeping the existing package directory and stamp"
     fi
     DEB_COUNT="$(find "$APT_STAGE" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')"
     [ "$DEB_COUNT" -ge 100 ] || die "Only ${DEB_COUNT} .deb files downloaded; keeping the existing package directory and stamp"

@@ -35,6 +35,14 @@ fi
 grep -q 'NODE_SHA256' "$PREPARE" || fail "prepare.sh does not verify Node against the locked digest"
 grep -q 'GH_SHA256' "$PREPARE" || fail "prepare.sh does not use the locked gh digest"
 grep -q 'Acquire::Retries' "$PREPARE" || fail "prepare.sh does not configure apt retries"
+grep -q 'APT::Update::Error-Mode=any' "$PREPARE" || fail "prepare.sh does not fail apt-get update on any index error"
+grep -q 'GH_TRUSTED_SOURCE' "$PREPARE" || fail "prepare.sh does not track the gh digest source"
+if grep -q '\$(GH_TRUSTED_SOURCE)' "$PREPARE"; then
+    fail "prepare.sh substitutes GH_TRUSTED_SOURCE as a command"
+fi
+if grep -q 'STAGE_ROOT/previous-gh' "$PREPARE"; then
+    fail "prepare.sh keeps gh rollback backups inside the auto-cleaned staging directory"
+fi
 grep -q -- '--fetch-retries' "$PREPARE" || fail "prepare.sh does not configure npm retries"
 grep -q -- '--connect-timeout' "$PREPARE" || fail "prepare.sh does not set curl connect timeout"
 grep -q -- '--speed-time' "$PREPARE" || fail "prepare.sh does not set curl low-speed abort"

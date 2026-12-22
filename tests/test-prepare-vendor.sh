@@ -36,7 +36,8 @@ FAKEBIN="$WORK/fakebin"
 mkdir -p "$FAKEBIN"
 REAL_MV="$(command -v mv)"
 REAL_RM="$(command -v rm)"
-export REAL_MV REAL_RM
+REAL_CP="$(command -v cp)"
+export REAL_MV REAL_RM REAL_CP
 
 cat > "$FAKEBIN/docker" <<'DOCKER'
 #!/usr/bin/env bash
@@ -77,6 +78,10 @@ case "${1:-}" in
             esac
         fi
         if [ -n "$debs_host" ]; then
+            if [ -n "${FAKE_DOCKER_LOG:-}" ]; then
+                entries="$(find "$debs_host" -mindepth 1 -maxdepth 1 -print 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')"
+                printf 'apt-stage-before [%s]\n' "$entries" >> "$FAKE_DOCKER_LOG"
+            fi
             if [ -n "${FAKE_APT_STATE_DIR:-}" ]; then
                 count=0
                 if [ -f "$FAKE_APT_STATE_DIR/count" ]; then
@@ -87,6 +92,11 @@ case "${1:-}" in
                     if [ -n "${FAKE_APT_FAIL_PARTIAL:-}" ]; then
                         mkdir -p "$debs_host"
                         printf 'partial-deb\n' > "$debs_host/partial-001.deb"
+                    fi
+                    if [ "${FAKE_APT_FAIL_PARTIAL_DIR:-0}" = 1 ]; then
+                        mkdir -p "$debs_host/partial"
+                        printf 'partial-download\n' > "$debs_host/partial/partial.deb"
+                        printf 'lock\n' > "$debs_host/partial/lock"
                     fi
                     echo "fake docker: simulated apt download/index failure" >&2
                     exit 100
@@ -103,6 +113,10 @@ case "${1:-}" in
                 fi
                 i=$((i + 1))
             done
+            if [ "${FAKE_APT_LEAVE_PARTIAL:-0}" = 1 ]; then
+                mkdir -p "$debs_host/partial"
+                printf 'root-owned-leftover\n' > "$debs_host/partial/leftover.deb"
+            fi
             exit 0
         fi
         exit 0
@@ -114,33 +128,162 @@ DOCKER
 cat > "$FAKEBIN/mv" <<'MV'
 #!/usr/bin/env bash
 set -euo pipefail
-last=""
-prev=""
+src=""
+dest=""
+positionals=0
 for arg in "$@"; do
-    last="$arg"
+    case "$arg" in
+        --|-*) ;;
+        *)
+            if [ "$positionals" -eq 0 ]; then
+                src="$arg"
+                positionals=1
+            else
+                dest="$arg"
+                positionals=2
+            fi
+            ;;
+    esac
 done
+last="$dest"
 if [ "${FAKE_MV_FAIL_STAMP:-0}" = 1 ] && [ "${last##*/}" = ".vendor.sha256" ]; then
     echo "fake mv: refusing stamp replacement" >&2
     exit 1
 fi
 # A restore move is from the backup directory back to offline/vendor.
-for arg in "$@"; do
-    case "$arg" in
-        */.vendor-previous.*|*/.vendor-backup.*)
-            prev="$arg"
-            ;;
-    esac
-done
-if [ -n "$prev" ] && [ "${last##*/}" = "vendor" ]; then
-    if [ "${FAKE_MV_FAIL_RESTORE:-0}" = 1 ]; then
-        echo "fake mv: refusing vendor backup restore" >&2
-        exit 1
-    fi
-    if [ "${FAKE_MV_NOOP_RESTORE:-0}" = 1 ]; then
-        echo "fake mv: pretending vendor backup restore succeeded" >&2
-        exit 0
-    fi
-fi
+case "$src" in
+    */.vendor-previous.*|*/.vendor-backup.*)
+        if [ "${last##*/}" = "vendor" ]; then
+            if [ "${FAKE_MV_FAIL_RESTORE:-0}" = 1 ]; then
+                echo "fake mv: refusing vendor backup restore" >&2
+                exit 1
+            fi
+            if [ "${FAKE_MV_NOOP_RESTORE:-0}" = 1 ]; then
+                echo "fake mv: pretending vendor backup restore succeeded" >&2
+                exit 0
+            fi
+        fi
+        ;;
+esac
+case "$src" in
+    */.swap-previous-*)
+        if [ "${FAKE_MV_FAIL_SWAP_RESTORE:-0}" = 1 ]; then
+            echo "fake mv: refusing swap backup restore" >&2
+            exit 1
+        fi
+        if [ "${FAKE_MV_NOOP_SWAP_RESTORE:-0}" = 1 ]; then
+            echo "fake mv: pretending swap backup restore succeeded" >&2
+            exit 0
+        fi
+        ;;
+    */.prepare-stage.*/npm-global|*/.prepare-stage.*/debs)
+        swap_target=""
+        case "$dest" in
+            */offline/npm-global) swap_target="npm-global" ;;
+            */offline/debs) swap_target="debs" ;;
+        esac
+        if [ -n "$swap_target" ]; then
+            if [ "${FAKE_MV_FAIL_SWAP_INSTALL:-0}" = 1 ]; then
+                target="${FAKE_MV_FAIL_SWAP_TARGET:-any}"
+                if [ "$target" = "any" ] || [ "$target" = "$swap_target" ]; then
+                    if [ "${FAKE_MV_LEFTOVER_SWAP_INSTALL:-0}" = 1 ]; then
+                        mkdir -p "$dest"
+                        printf 'partial-swap\n' > "$dest/partial-swap"
+                    fi
+                    echo "fake mv: refusing swap install into $dest" >&2
+                    exit 1
+                fi
+            fi
+            if [ "${FAKE_MV_NOOP_SWAP_INSTALL:-0}" = 1 ]; then
+                echo "fake mv: pretending swap install succeeded" >&2
+                exit 0
+            fi
+        fi
+        ;;
+esac
+case "$src" in
+    */offline/npm-global|*/offline/debs)
+        case "$dest" in
+            */.swap-previous-*)
+                if [ "${FAKE_MV_FAIL_SWAP_BACKUP:-0}" = 1 ]; then
+                    echo "fake mv: refusing swap backup move" >&2
+                    exit 1
+                fi
+                if [ "${FAKE_MV_NOOP_SWAP_BACKUP:-0}" = 1 ]; then
+                    echo "fake mv: pretending swap backup move succeeded" >&2
+                    exit 0
+                fi
+                ;;
+        esac
+        ;;
+esac
+case "$src" in
+    */offline/gh/gh_*.deb)
+        case "$dest" in
+            */.gh-previous-deb.*)
+                if [ "${FAKE_MV_FAIL_GH_BACKUP:-0}" = 1 ]; then
+                    echo "fake mv: refusing gh deb backup" >&2
+                    exit 1
+                fi
+                if [ "${FAKE_MV_NOOP_GH_BACKUP:-0}" = 1 ]; then
+                    echo "fake mv: pretending gh deb backup succeeded" >&2
+                    exit 0
+                fi
+                ;;
+        esac
+        ;;
+    */.prepare-stage.*/gh-download.*)
+        case "$dest" in
+            */offline/gh/gh_*.deb)
+                if [ "${FAKE_MV_FAIL_GH_INSTALL:-0}" = 1 ]; then
+                    if [ "${FAKE_MV_LEFTOVER_GH_INSTALL:-0}" = 1 ]; then
+                        printf 'partial-new-gh\n' > "$dest"
+                    fi
+                    echo "fake mv: refusing gh .deb install" >&2
+                    exit 1
+                fi
+                if [ "${FAKE_MV_NOOP_GH_INSTALL:-0}" = 1 ]; then
+                    echo "fake mv: pretending gh .deb install succeeded" >&2
+                    exit 0
+                fi
+                ;;
+        esac
+        ;;
+    */.prepare-stage.*/gh-digest.*)
+        case "$dest" in
+            */offline/gh/.gh-*.sha256)
+                if [ "${FAKE_MV_FAIL_GH_DIGEST:-0}" = 1 ]; then
+                    echo "fake mv: refusing gh digest install" >&2
+                    exit 1
+                fi
+                if [ "${FAKE_MV_NOOP_GH_DIGEST:-0}" = 1 ]; then
+                    echo "fake mv: pretending gh digest install succeeded" >&2
+                    exit 0
+                fi
+                ;;
+        esac
+        ;;
+    */.gh-previous-deb.*)
+        if [ "${FAKE_MV_FAIL_GH_RESTORE:-0}" = 1 ]; then
+            echo "fake mv: refusing gh deb backup restore" >&2
+            exit 1
+        fi
+        if [ "${FAKE_MV_NOOP_GH_RESTORE:-0}" = 1 ]; then
+            echo "fake mv: pretending gh deb backup restore succeeded" >&2
+            exit 0
+        fi
+        ;;
+    */.gh-previous-digest.*)
+        if [ "${FAKE_MV_FAIL_GH_DIGEST_RESTORE:-0}" = 1 ]; then
+            echo "fake mv: refusing gh digest backup restore" >&2
+            exit 1
+        fi
+        if [ "${FAKE_MV_NOOP_GH_DIGEST_RESTORE:-0}" = 1 ]; then
+            echo "fake mv: pretending gh digest backup restore succeeded" >&2
+            exit 0
+        fi
+        ;;
+esac
 exec "$REAL_MV" "$@"
 MV
 
@@ -160,8 +303,71 @@ if [ "${last##*/}" = "vendor" ] && [[ "$last" == *"/offline/vendor" ]]; then
         exit 0
     fi
 fi
+case "$last" in
+    */offline/npm-global|*/offline/debs)
+        if [ "${FAKE_RM_FAIL_SWAP:-0}" = 1 ]; then
+            echo "fake rm: refusing to remove swap target $last" >&2
+            exit 1
+        fi
+        if [ "${FAKE_RM_NOOP_SWAP:-0}" = 1 ]; then
+            exit 0
+        fi
+        ;;
+    */.prepare-stage.*/debs)
+        if [ "${FAKE_RM_FAIL_APT_STAGE:-0}" = 1 ]; then
+            echo "fake rm: refusing to remove apt stage $last" >&2
+            exit 1
+        fi
+        if [ "${FAKE_RM_NOOP_APT_STAGE:-0}" = 1 ]; then
+            exit 0
+        fi
+        ;;
+    */offline/gh/gh_*.deb)
+        if [ "${FAKE_RM_FAIL_GH_DEB:-0}" = 1 ]; then
+            echo "fake rm: refusing to remove gh deb $last" >&2
+            exit 1
+        fi
+        if [ "${FAKE_RM_NOOP_GH_DEB:-0}" = 1 ]; then
+            exit 0
+        fi
+        ;;
+esac
 exec "$REAL_RM" "$@"
 RM
+
+cat > "$FAKEBIN/cp" <<'CP'
+#!/usr/bin/env bash
+set -euo pipefail
+src=""
+dest=""
+positionals=0
+for arg in "$@"; do
+    case "$arg" in
+        --|-*) ;;
+        *)
+            if [ "$positionals" -eq 0 ]; then
+                src="$arg"
+                positionals=1
+            else
+                dest="$arg"
+                positionals=2
+            fi
+            ;;
+    esac
+done
+case "$dest" in
+    */.gh-previous-digest.*)
+        if [ "${FAKE_CP_FAIL_GH_DIGEST:-0}" = 1 ]; then
+            echo "fake cp: refusing gh digest backup" >&2
+            exit 1
+        fi
+        if [ "${FAKE_CP_NOOP_GH_DIGEST:-0}" = 1 ]; then
+            exit 0
+        fi
+        ;;
+esac
+exec "$REAL_CP" "$@"
+CP
 
 cat > "$FAKEBIN/git" <<'GIT'
 #!/usr/bin/env bash
@@ -233,13 +439,49 @@ if [ -z "$prefix" ]; then
     exit 64
 fi
 mkdir -p "$prefix/bin"
-for bin in claude codex dsh pnpm; do
-    if [ "${FAKE_NPM_MISSING_BIN:-}" = "$bin" ]; then
-        continue
+write_fake_npm_bin() {
+    local target="$1" bin="$2"
+    if [ "$bin" = "pnpm" ]; then
+        cat > "$target" <<'PNPM'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+    pack)
+        dest=""
+        prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "--pack-destination" ]; then
+                dest="$arg"
+            fi
+            prev="$arg"
+        done
+        mkdir -p "$dest"
+        printf 'new-bundle-tgz\n' > "$dest/multica-ai-dsh-runtime-1.0.0.tgz"
+        ;;
+esac
+PNPM
+    else
+        printf '#!/bin/sh\nexit 0\n' > "$target"
     fi
-    printf '#!/bin/sh\nexit 0\n' > "$prefix/bin/$bin"
-    chmod +x "$prefix/bin/$bin"
-done
+    chmod +x "$target"
+}
+if [ "${FAKE_NPM_SYMLINK_BINS:-0}" = 1 ]; then
+    mkdir -p "$prefix/lib/node_modules/fake/bin"
+    for bin in claude codex dsh pnpm; do
+        if [ "${FAKE_NPM_MISSING_BIN:-}" = "$bin" ]; then
+            continue
+        fi
+        write_fake_npm_bin "$prefix/lib/node_modules/fake/bin/$bin" "$bin"
+        ln -s "../lib/node_modules/fake/bin/$bin" "$prefix/bin/$bin"
+    done
+else
+    for bin in claude codex dsh pnpm; do
+        if [ "${FAKE_NPM_MISSING_BIN:-}" = "$bin" ]; then
+            continue
+        fi
+        write_fake_npm_bin "$prefix/bin/$bin" "$bin"
+    done
+fi
 mkdir -p "$prefix/lib/node_modules"
 printf 'fake npm prefix\n' > "$prefix/lib/node_modules/.fake-npm-install"
 exit 0
@@ -360,7 +602,7 @@ case "$url" in
         ;;
 esac
 CURL
-chmod +x "$FAKEBIN/docker" "$FAKEBIN/mv" "$FAKEBIN/rm" "$FAKEBIN/git" "$FAKEBIN/npm" "$FAKEBIN/curl"
+chmod +x "$FAKEBIN/docker" "$FAKEBIN/mv" "$FAKEBIN/rm" "$FAKEBIN/cp" "$FAKEBIN/git" "$FAKEBIN/npm" "$FAKEBIN/curl"
 
 make_repo() {
     local root="$1"
@@ -446,6 +688,16 @@ seed_old_vendor() {
     printf 'old-stamp\n' > "$root/offline/.vendor.sha256"
 }
 
+assert_log_has_no_shell_errors() {
+    local logfile="$1"
+    if grep -Eq 'command not found|syntax error|unbound variable|Bad substitution|integer expression expected|line [0-9]+: .*: not found' "$logfile"; then
+        echo "FAIL shell-error: prepare success log contains shell errors:" >&2
+        grep -En 'command not found|syntax error|unbound variable|Bad substitution|integer expression expected|line [0-9]+: .*: not found' "$logfile" >&2
+        return 1
+    fi
+    return 0
+}
+
 run_prepare() {
     local root="$1" logfile="$2"
     shift 2
@@ -453,6 +705,9 @@ run_prepare() {
     if ! (cd "$root" && env PATH="$FAKEBIN:$PATH" "$@" \
         bash scripts/prepare.sh >"$logfile" 2>&1); then
         status=1
+    fi
+    if [ "$status" -eq 0 ] && ! assert_log_has_no_shell_errors "$logfile"; then
+        return 1
     fi
     return "$status"
 }
@@ -465,6 +720,9 @@ run_prepare_force() {
         bash scripts/prepare.sh --force >"$logfile" 2>&1); then
         status=1
     fi
+    if [ "$status" -eq 0 ] && ! assert_log_has_no_shell_errors "$logfile"; then
+        return 1
+    fi
     return "$status"
 }
 
@@ -474,7 +732,8 @@ assert_no_asset_leftovers() {
     leftovers="$(find "$root/offline" -maxdepth 2 \( \
         -name '.prepare-stage.*' -o -name '.node-download.*' -o \
         -name '.gh-download.*' -o -name 'go-download.*' -o \
-        -name 'gh-digest.*' -o -name 'checksum.*' -o -name '.swap-previous.*' \) -print)"
+        -name 'gh-digest.*' -o -name 'checksum.*' -o -name '.swap-previous.*' -o \
+        -name '.gh-previous-deb.*' -o -name '.gh-previous-digest.*' \) -print)"
     if [ -n "$leftovers" ]; then
         echo "unexpected staging/download leftovers:" >&2
         echo "$leftovers" >&2
@@ -972,6 +1231,294 @@ grep -q 'GH_SHA256 must be a 64-character' "$log" || { cat "$log" >&2; echo "FAI
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS gh-custom-backfill: missing custom digest validated via official list then offline"
 
+# 6i-2. gh rollback backups and move-back verification. A forced custom-version
+#       download overwrites an existing .deb and digest while keeping backups
+#       outside the auto-cleaned staging directory.
+gh_force_version="2.999.0"
+GH_FORCE_NEW_SHA="$(printf 'new-gh-deb\n' | sha256sum | awk '{print $1}')"
+GH_FORCE_OLD_SHA="$(printf 'old-gh-deb\n' | sha256sum | awk '{print $1}')"
+make_gh_force_repo() {
+    local root="$1"
+    make_repo "$root"
+    mkdir -p "$root/.tmp"
+    printf 'old-gh-deb\n' > "$root/offline/gh/gh_${gh_force_version}_linux_${GH_ARCH}.deb"
+    printf '%s  %s\n' "$GH_FORCE_OLD_SHA" "gh_${gh_force_version}_linux_${GH_ARCH}.deb" \
+        > "$root/offline/gh/.gh-${gh_force_version}-linux-${GH_ARCH}.sha256"
+    gh_force_deb="$root/offline/gh/gh_${gh_force_version}_linux_${GH_ARCH}.deb"
+    gh_force_digest="$root/offline/gh/.gh-${gh_force_version}-linux-${GH_ARCH}.sha256"
+}
+run_force_gh_prepare() {
+    local root="$1" logfile="$2"
+    shift 2
+    run_prepare_force "$root" "$logfile" TMPDIR="$root/.tmp" \
+        GH_VERSION="$gh_force_version" GH_SHA256="$GH_FORCE_NEW_SHA" \
+        FAKE_MULTICA_LATEST=9.9.9 FAKE_MULTICA_TARBALL="$WORK/multica-test.tar.gz" \
+        FAKE_DOCKER_MODE=success \
+        FAKE_NODE_DOWNLOAD_BODY=node \
+        FAKE_GO_DOWNLOAD_BODY=fake-go-tarball \
+        FAKE_GH_DOWNLOAD_BODY=new-gh-deb \
+        "$@"
+}
+
+repo="$WORK/gh-force-success"
+make_gh_force_repo "$repo"
+log="$WORK/gh-force-success.log"
+run_force_gh_prepare "$repo" "$log" || {
+    cat "$log" >&2
+    echo "FAIL gh-force-success: forced prepare failed" >&2
+    exit 1
+}
+gh_force_deb="$repo/offline/gh/gh_${gh_force_version}_linux_${GH_ARCH}.deb"
+gh_force_digest="$repo/offline/gh/.gh-${gh_force_version}-linux-${GH_ARCH}.sha256"
+[ "$(cat "$gh_force_deb")" = "new-gh-deb" ] || { cat "$log" >&2; echo "FAIL gh-force-success: new gh .deb not installed" >&2; exit 1; }
+grep -q "$GH_FORCE_NEW_SHA" "$gh_force_digest" || { cat "$log" >&2; echo "FAIL gh-force-success: new gh digest not installed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/gh-backup-deb-fail"
+make_gh_force_repo "$repo"
+log="$WORK/gh-backup-deb-fail.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_FAIL_GH_BACKUP=1; then
+    cat "$log" >&2
+    echo "FAIL gh-backup-deb-fail: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not move the existing gh \.deb aside' "$log" || { cat "$log" >&2; echo "FAIL gh-backup-deb-fail: explicit backup error missing" >&2; exit 1; }
+[ "$(cat "$gh_force_deb")" = "old-gh-deb" ] || { cat "$log" >&2; echo "FAIL gh-backup-deb-fail: old gh .deb changed" >&2; exit 1; }
+grep -q "$GH_FORCE_OLD_SHA" "$gh_force_digest" || { cat "$log" >&2; echo "FAIL gh-backup-deb-fail: old digest changed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/gh-digest-backup-fail"
+make_gh_force_repo "$repo"
+log="$WORK/gh-digest-backup-fail.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_CP_FAIL_GH_DIGEST=1; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-backup-fail: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not back up the existing gh checksum digest; keeping the existing gh cache' "$log" || { cat "$log" >&2; echo "FAIL gh-digest-backup-fail: explicit digest backup error missing" >&2; exit 1; }
+[ "$(cat "$gh_force_deb")" = "old-gh-deb" ] || { cat "$log" >&2; echo "FAIL gh-digest-backup-fail: old gh .deb not restored" >&2; exit 1; }
+grep -q "$GH_FORCE_OLD_SHA" "$gh_force_digest" || { cat "$log" >&2; echo "FAIL gh-digest-backup-fail: old digest changed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/gh-digest-backup-restore-fail"
+make_gh_force_repo "$repo"
+log="$WORK/gh-digest-backup-restore-fail.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_CP_FAIL_GH_DIGEST=1 FAKE_MV_FAIL_GH_RESTORE=1; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-backup-restore-fail: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'could not restore the previous gh \.deb' "$log" || { cat "$log" >&2; echo "FAIL gh-digest-backup-restore-fail: restore error not reported" >&2; exit 1; }
+backup_path="$(sed -n 's/.*backup location: *\(.*gh-previous-deb[^ ]*\).*/\1/p' "$log" | head -n 1)"
+if [ -z "$backup_path" ] || [ "$(cat "$backup_path")" != "old-gh-deb" ]; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-backup-restore-fail: old gh .deb backup not reported or lost" >&2
+    exit 1
+fi
+[ ! -e "$gh_force_deb" ] || { cat "$log" >&2; echo "FAIL gh-digest-backup-restore-fail: failed final deb still present" >&2; exit 1; }
+[ -z "$(find "$repo/offline" -maxdepth 1 -name '.prepare-stage.*' -print)" ] || { echo "FAIL gh-digest-backup-restore-fail: staging directory left behind" >&2; exit 1; }
+
+repo="$WORK/gh-digest-backup-restore-noop"
+make_gh_force_repo "$repo"
+log="$WORK/gh-digest-backup-restore-noop.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_CP_FAIL_GH_DIGEST=1 FAKE_MV_NOOP_GH_RESTORE=1; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-backup-restore-noop: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'restore verification failed for gh \.deb' "$log" || { cat "$log" >&2; echo "FAIL gh-digest-backup-restore-noop: restore verification message missing" >&2; exit 1; }
+backup_path="$(sed -n 's/.*backup location: *\(.*gh-previous-deb[^ ]*\).*/\1/p' "$log" | head -n 1)"
+if [ -z "$backup_path" ] || [ "$(cat "$backup_path")" != "old-gh-deb" ]; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-backup-restore-noop: backup lost after no-op restore" >&2
+    exit 1
+fi
+
+repo="$WORK/gh-install-fail"
+make_gh_force_repo "$repo"
+log="$WORK/gh-install-fail.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_FAIL_GH_INSTALL=1 FAKE_MV_LEFTOVER_GH_INSTALL=1; then
+    cat "$log" >&2
+    echo "FAIL gh-install-fail: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not install the verified gh \.deb at .*; restored the previous gh cache' "$log" || { cat "$log" >&2; echo "FAIL gh-install-fail: restore message missing" >&2; exit 1; }
+[ "$(cat "$gh_force_deb")" = "old-gh-deb" ] || { cat "$log" >&2; echo "FAIL gh-install-fail: old gh .deb not restored after removing leftover" >&2; exit 1; }
+grep -q "$GH_FORCE_OLD_SHA" "$gh_force_digest" || { cat "$log" >&2; echo "FAIL gh-install-fail: old digest changed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/gh-install-cleanup-fail"
+make_gh_force_repo "$repo"
+log="$WORK/gh-install-cleanup-fail.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_FAIL_GH_INSTALL=1 FAKE_MV_LEFTOVER_GH_INSTALL=1 FAKE_RM_FAIL_GH_DEB=1; then
+    cat "$log" >&2
+    echo "FAIL gh-install-cleanup-fail: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'could not clear failed gh \.deb' "$log" || { cat "$log" >&2; echo "FAIL gh-install-cleanup-fail: cleanup error missing" >&2; exit 1; }
+backup_path="$(sed -n 's/.*backup location: *\(.*gh-previous-deb[^ ]*\).*/\1/p' "$log" | head -n 1)"
+if [ -z "$backup_path" ] || [ "$(cat "$backup_path")" != "old-gh-deb" ]; then
+    cat "$log" >&2
+    echo "FAIL gh-install-cleanup-fail: backup not reported or lost after cleanup failure" >&2
+    exit 1
+fi
+
+repo="$WORK/gh-install-restore-fail"
+make_gh_force_repo "$repo"
+log="$WORK/gh-install-restore-fail.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_FAIL_GH_INSTALL=1 FAKE_MV_LEFTOVER_GH_INSTALL=1 FAKE_MV_FAIL_GH_RESTORE=1; then
+    cat "$log" >&2
+    echo "FAIL gh-install-restore-fail: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'could not restore the previous gh \.deb' "$log" || { cat "$log" >&2; echo "FAIL gh-install-restore-fail: restore error missing" >&2; exit 1; }
+backup_path="$(sed -n 's/.*backup location: *\(.*gh-previous-deb[^ ]*\).*/\1/p' "$log" | head -n 1)"
+if [ -z "$backup_path" ] || [ "$(cat "$backup_path")" != "old-gh-deb" ]; then
+    cat "$log" >&2
+    echo "FAIL gh-install-restore-fail: backup not reported or lost" >&2
+    exit 1
+fi
+[ -z "$(find "$repo/offline" -maxdepth 1 -name '.prepare-stage.*' -print)" ] || { echo "FAIL gh-install-restore-fail: staging directory left behind" >&2; exit 1; }
+
+repo="$WORK/gh-digest-install-fail"
+make_gh_force_repo "$repo"
+log="$WORK/gh-digest-install-fail.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_FAIL_GH_DIGEST=1; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-install-fail: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not atomically save the gh checksum digest at .*; restored the previous gh cache' "$log" || { cat "$log" >&2; echo "FAIL gh-digest-install-fail: digest restore message missing" >&2; exit 1; }
+[ "$(cat "$gh_force_deb")" = "old-gh-deb" ] || { cat "$log" >&2; echo "FAIL gh-digest-install-fail: old gh .deb not restored" >&2; exit 1; }
+grep -q "$GH_FORCE_OLD_SHA" "$gh_force_digest" || { cat "$log" >&2; echo "FAIL gh-digest-install-fail: old digest not restored" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/gh-digest-install-noop"
+make_gh_force_repo "$repo"
+log="$WORK/gh-digest-install-noop.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_NOOP_GH_DIGEST=1; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-install-noop: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not atomically save the gh checksum digest' "$log" || { cat "$log" >&2; echo "FAIL gh-digest-install-noop: silent no-op digest install not detected" >&2; exit 1; }
+[ "$(cat "$gh_force_deb")" = "old-gh-deb" ] || { cat "$log" >&2; echo "FAIL gh-digest-install-noop: old gh .deb not restored" >&2; exit 1; }
+grep -q "$GH_FORCE_OLD_SHA" "$gh_force_digest" || { cat "$log" >&2; echo "FAIL gh-digest-install-noop: old digest not restored" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/gh-digest-restore-fail"
+make_gh_force_repo "$repo"
+log="$WORK/gh-digest-restore-fail.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_FAIL_GH_DIGEST=1 FAKE_MV_FAIL_GH_DIGEST_RESTORE=1; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-restore-fail: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'could not restore the previous digest' "$log" || { cat "$log" >&2; echo "FAIL gh-digest-restore-fail: digest restore error missing" >&2; exit 1; }
+backup_path="$(sed -n 's/.*backup location: *\(.*gh-previous-digest[^ ]*\).*/\1/p' "$log" | head -n 1)"
+if [ -z "$backup_path" ] || ! grep -q "$GH_FORCE_OLD_SHA" "$backup_path"; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-restore-fail: digest backup not reported or lost" >&2
+    exit 1
+fi
+[ "$(cat "$gh_force_deb")" = "old-gh-deb" ] || { cat "$log" >&2; echo "FAIL gh-digest-restore-fail: old gh .deb not restored" >&2; exit 1; }
+[ -z "$(find "$repo/offline" -maxdepth 1 -name '.prepare-stage.*' -print)" ] || { echo "FAIL gh-digest-restore-fail: staging directory left behind" >&2; exit 1; }
+
+repo="$WORK/gh-digest-deb-restore-fail"
+make_gh_force_repo "$repo"
+log="$WORK/gh-digest-deb-restore-fail.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_FAIL_GH_DIGEST=1 FAKE_MV_FAIL_GH_RESTORE=1; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-deb-restore-fail: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'could not restore the previous gh \.deb' "$log" || { cat "$log" >&2; echo "FAIL gh-digest-deb-restore-fail: deb restore error missing" >&2; exit 1; }
+backup_path="$(sed -n 's/.*backup location: *\(.*gh-previous-deb[^ ]*\).*/\1/p' "$log" | head -n 1)"
+if [ -z "$backup_path" ] || [ "$(cat "$backup_path")" != "old-gh-deb" ]; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-deb-restore-fail: deb backup not reported or lost" >&2
+    exit 1
+fi
+grep -q "$GH_FORCE_OLD_SHA" "$gh_force_digest" || { cat "$log" >&2; echo "FAIL gh-digest-deb-restore-fail: old digest not restored" >&2; exit 1; }
+repo="$WORK/gh-backup-deb-noop"
+make_gh_force_repo "$repo"
+log="$WORK/gh-backup-deb-noop.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_NOOP_GH_BACKUP=1; then
+    cat "$log" >&2
+    echo "FAIL gh-backup-deb-noop: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not move the existing gh \.deb aside; keeping the existing gh cache' "$log" || { cat "$log" >&2; echo "FAIL gh-backup-deb-noop: silent backup no-op not detected" >&2; exit 1; }
+[ "$(cat "$gh_force_deb")" = "old-gh-deb" ] || { cat "$log" >&2; echo "FAIL gh-backup-deb-noop: old gh .deb changed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/gh-digest-backup-noop"
+make_gh_force_repo "$repo"
+log="$WORK/gh-digest-backup-noop.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_CP_NOOP_GH_DIGEST=1; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-backup-noop: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not back up the existing gh checksum digest; keeping the existing gh cache' "$log" || { cat "$log" >&2; echo "FAIL gh-digest-backup-noop: silent digest backup no-op not detected" >&2; exit 1; }
+[ "$(cat "$gh_force_deb")" = "old-gh-deb" ] || { cat "$log" >&2; echo "FAIL gh-digest-backup-noop: old gh .deb not restored" >&2; exit 1; }
+grep -q "$GH_FORCE_OLD_SHA" "$gh_force_digest" || { cat "$log" >&2; echo "FAIL gh-digest-backup-noop: old digest changed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/gh-install-noop"
+make_gh_force_repo "$repo"
+log="$WORK/gh-install-noop.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_NOOP_GH_INSTALL=1; then
+    cat "$log" >&2
+    echo "FAIL gh-install-noop: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not install the verified gh \.deb at .*; restored the previous gh cache' "$log" || { cat "$log" >&2; echo "FAIL gh-install-noop: silent install no-op not detected" >&2; exit 1; }
+[ "$(cat "$gh_force_deb")" = "old-gh-deb" ] || { cat "$log" >&2; echo "FAIL gh-install-noop: old gh .deb not restored" >&2; exit 1; }
+grep -q "$GH_FORCE_OLD_SHA" "$gh_force_digest" || { cat "$log" >&2; echo "FAIL gh-install-noop: old digest changed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/gh-digest-install-no-old"
+make_gh_force_repo "$repo"
+rm -f "$gh_force_digest"
+log="$WORK/gh-digest-install-no-old.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_FAIL_GH_DIGEST=1; then
+    cat "$log" >&2
+    echo "FAIL gh-digest-install-no-old: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not atomically save the gh checksum digest at .*; restored the previous gh cache' "$log" || { cat "$log" >&2; echo "FAIL gh-digest-install-no-old: restore message missing" >&2; exit 1; }
+[ "$(cat "$gh_force_deb")" = "old-gh-deb" ] || { cat "$log" >&2; echo "FAIL gh-digest-install-no-old: old gh .deb not restored" >&2; exit 1; }
+[ ! -e "$gh_force_digest" ] || { cat "$log" >&2; echo "FAIL gh-digest-install-no-old: partial digest left behind" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/gh-install-fresh-fail"
+make_gh_force_repo "$repo"
+rm -f "$gh_force_deb" "$gh_force_digest"
+log="$WORK/gh-install-fresh-fail.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_FAIL_GH_INSTALL=1 FAKE_MV_LEFTOVER_GH_INSTALL=1; then
+    cat "$log" >&2
+    echo "FAIL gh-install-fresh-fail: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not install the verified gh \.deb at' "$log" || { cat "$log" >&2; echo "FAIL gh-install-fresh-fail: install error missing" >&2; exit 1; }
+[ ! -e "$gh_force_deb" ] || { cat "$log" >&2; echo "FAIL gh-install-fresh-fail: partial new gh .deb left at final path" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/gh-install-fresh-cleanup-fail"
+make_gh_force_repo "$repo"
+rm -f "$gh_force_deb" "$gh_force_digest"
+log="$WORK/gh-install-fresh-cleanup-fail.log"
+if run_force_gh_prepare "$repo" "$log" FAKE_MV_FAIL_GH_INSTALL=1 FAKE_MV_LEFTOVER_GH_INSTALL=1 FAKE_RM_FAIL_GH_DEB=1; then
+    cat "$log" >&2
+    echo "FAIL gh-install-fresh-cleanup-fail: forced prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'could not clear the failed file' "$log" || { cat "$log" >&2; echo "FAIL gh-install-fresh-cleanup-fail: fresh cleanup error missing" >&2; exit 1; }
+[ -f "$gh_force_deb" ] || { cat "$log" >&2; echo "FAIL gh-install-fresh-cleanup-fail: expected simulated leftover at final path" >&2; exit 1; }
+[ -z "$(find "$repo/offline" -maxdepth 1 -name '.prepare-stage.*' -print)" ] || { echo "FAIL gh-install-fresh-cleanup-fail: staging directory left behind" >&2; exit 1; }
+echo "PASS gh-rollback: backup failures, install failures and restore verification preserve recoverable backups"
+
 # 6j. Offline cache hit: all validated caches succeed with network disabled,
 #     and a locked default gh cache missing its digest backfills it locally.
 repo="$WORK/offline-cache"
@@ -1069,6 +1616,219 @@ grep -q 'Could not install npm CLIs' "$log" || { cat "$log" >&2; echo "FAIL npm-
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS npm-fail: persistent failure and missing CLI preserve old prefix and stamp"
 
+repo="$WORK/npm-symlink-bins"
+make_repo "$repo"
+printf 'old-stamp\n' > "$repo/offline/npm-global/.multica-npm.sha256"
+log="$WORK/npm-symlink-bins.log"
+run_prepare "$repo" "$log" FAKE_NPM_SYMLINK_BINS=1 || {
+    cat "$log" >&2
+    echo "FAIL npm-symlink-bins: prepare failed" >&2
+    exit 1
+}
+for bin in claude codex dsh pnpm; do
+    [ -L "$repo/offline/npm-global/bin/$bin" ] || { cat "$log" >&2; echo "FAIL npm-symlink-bins: bin/$bin link was replaced by a regular file" >&2; exit 1; }
+    [ "$(readlink "$repo/offline/npm-global/bin/$bin")" = "../lib/node_modules/fake/bin/$bin" ] || { cat "$log" >&2; echo "FAIL npm-symlink-bins: bin/$bin link target changed" >&2; exit 1; }
+    [ -x "$repo/offline/npm-global/bin/$bin" ] || { cat "$log" >&2; echo "FAIL npm-symlink-bins: bin/$bin is not executable through its link" >&2; exit 1; }
+done
+log2="$WORK/npm-symlink-bins-cache.log"
+run_prepare "$repo" "$log2" \
+    FAKE_NPM_LOG="$WORK/npm-symlink-bins-second.npm.log" FAKE_CURL_FAIL_ALL=1 || {
+    cat "$log2" >&2
+    echo "FAIL npm-symlink-bins: cache hit with symlinked bins failed" >&2
+    exit 1
+}
+[ ! -e "$WORK/npm-symlink-bins-second.npm.log" ] || { cat "$log2" >&2; echo "FAIL npm-symlink-bins: cache hit reinstalled npm because bins are symlinks" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS npm-symlink-bins: legitimate npm bin symlinks preserved and accepted on cache hit"
+
+repo="$WORK/npm-stamp-symlink"
+make_repo "$repo"
+printf 'old-marker\n' > "$repo/offline/npm-global/old-marker"
+printf '%s\n' "$(npm_stamp_hash)" > "$repo/offline/npm-global/real-stamp"
+rm -f "$repo/offline/npm-global/.multica-npm.sha256"
+ln -s "real-stamp" "$repo/offline/npm-global/.multica-npm.sha256"
+log="$WORK/npm-stamp-symlink.log"
+run_prepare "$repo" "$log" FAKE_NPM_LOG="$WORK/npm-stamp-symlink.npm.log" || {
+    cat "$log" >&2
+    echo "FAIL npm-stamp-symlink: prepare failed" >&2
+    exit 1
+}
+[ -e "$WORK/npm-stamp-symlink.npm.log" ] || { cat "$log" >&2; echo "FAIL npm-stamp-symlink: symlinked stamp was accepted as a valid cache hit" >&2; exit 1; }
+[ -f "$repo/offline/npm-global/.multica-npm.sha256" ] && [ ! -L "$repo/offline/npm-global/.multica-npm.sha256" ] || { cat "$log" >&2; echo "FAIL npm-stamp-symlink: installed stamp is not a regular file" >&2; exit 1; }
+[ "$(cat "$repo/offline/npm-global/.multica-npm.sha256")" = "$(npm_stamp_hash)" ] || { echo "FAIL npm-stamp-symlink: installed stamp mismatch" >&2; exit 1; }
+[ ! -e "$repo/offline/npm-global/old-marker" ] || { cat "$log" >&2; echo "FAIL npm-stamp-symlink: old prefix was not replaced" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS npm-stamp-symlink: symlinked stamp rejected before reading"
+
+repo="$WORK/swap-install-fail"
+make_repo "$repo"
+printf 'old-stamp\n' > "$repo/offline/npm-global/.multica-npm.sha256"
+printf 'old-marker\n' > "$repo/offline/npm-global/old-marker"
+log="$WORK/swap-install-fail.log"
+if run_prepare "$repo" "$log" FAKE_MV_FAIL_SWAP_INSTALL=1 FAKE_MV_FAIL_SWAP_TARGET=npm-global; then
+    cat "$log" >&2
+    echo "FAIL swap-install-fail: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not install the new npm CLI prefix; restored the previous one' "$log" || { cat "$log" >&2; echo "FAIL swap-install-fail: restore message missing" >&2; exit 1; }
+[ -f "$repo/offline/npm-global/old-marker" ] || { cat "$log" >&2; echo "FAIL swap-install-fail: old npm prefix not restored" >&2; exit 1; }
+[ "$(cat "$repo/offline/npm-global/.multica-npm.sha256")" = "old-stamp" ] || { cat "$log" >&2; echo "FAIL swap-install-fail: old npm stamp not restored" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/swap-install-noop"
+make_repo "$repo"
+printf 'old-stamp\n' > "$repo/offline/npm-global/.multica-npm.sha256"
+printf 'old-marker\n' > "$repo/offline/npm-global/old-marker"
+log="$WORK/swap-install-noop.log"
+if run_prepare "$repo" "$log" FAKE_MV_NOOP_SWAP_INSTALL=1; then
+    cat "$log" >&2
+    echo "FAIL swap-install-noop: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not install the new npm CLI prefix; restored the previous one' "$log" || { cat "$log" >&2; echo "FAIL swap-install-noop: silent no-op install not detected and restored" >&2; exit 1; }
+[ -f "$repo/offline/npm-global/old-marker" ] || { cat "$log" >&2; echo "FAIL swap-install-noop: old npm prefix not restored" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/swap-restore-fail"
+make_repo "$repo"
+printf 'old-stamp\n' > "$repo/offline/npm-global/.multica-npm.sha256"
+printf 'old-marker\n' > "$repo/offline/npm-global/old-marker"
+log="$WORK/swap-restore-fail.log"
+if run_prepare "$repo" "$log" FAKE_MV_FAIL_SWAP_INSTALL=1 FAKE_MV_FAIL_SWAP_TARGET=npm-global \
+    FAKE_MV_FAIL_SWAP_RESTORE=1; then
+    cat "$log" >&2
+    echo "FAIL swap-restore-fail: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+backup_path="$(sed -n 's/.*backup[^:]*: *\(.*swap-previous[^ ]*\).*/\1/p' "$log" | head -n 1)"
+if [ -z "$backup_path" ] || [ ! -f "$backup_path/old-marker" ] || [ "$(cat "$backup_path/.multica-npm.sha256")" != "old-stamp" ]; then
+    cat "$log" >&2
+    echo "FAIL swap-restore-fail: backup location not reported or backup content lost" >&2
+    exit 1
+fi
+[ -z "$(find "$repo/offline" -maxdepth 1 -name '.prepare-stage.*' -print)" ] || { cat "$log" >&2; echo "FAIL swap-restore-fail: staging directory left behind" >&2; exit 1; }
+
+repo="$WORK/swap-restore-noop"
+make_repo "$repo"
+printf 'old-stamp\n' > "$repo/offline/npm-global/.multica-npm.sha256"
+printf 'old-marker\n' > "$repo/offline/npm-global/old-marker"
+log="$WORK/swap-restore-noop.log"
+if run_prepare "$repo" "$log" FAKE_MV_FAIL_SWAP_INSTALL=1 FAKE_MV_FAIL_SWAP_TARGET=npm-global \
+    FAKE_MV_NOOP_SWAP_RESTORE=1; then
+    cat "$log" >&2
+    echo "FAIL swap-restore-noop: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'restore verification failed' "$log" || { cat "$log" >&2; echo "FAIL swap-restore-noop: restore verification message missing" >&2; exit 1; }
+backup_path="$(sed -n 's/.*backup[^:]*: *\(.*swap-previous[^ ]*\).*/\1/p' "$log" | head -n 1)"
+if [ -z "$backup_path" ] || [ ! -f "$backup_path/old-marker" ]; then
+    cat "$log" >&2
+    echo "FAIL swap-restore-noop: backup location not reported or backup lost" >&2
+    exit 1
+fi
+
+for cleanup_mode in fail noop; do
+    repo="$WORK/swap-cleanup-$cleanup_mode"
+    make_repo "$repo"
+    printf 'old-stamp\n' > "$repo/offline/npm-global/.multica-npm.sha256"
+    printf 'old-marker\n' > "$repo/offline/npm-global/old-marker"
+    log="$WORK/swap-cleanup-$cleanup_mode.log"
+    if [ "$cleanup_mode" = fail ]; then
+        if run_prepare "$repo" "$log" FAKE_MV_FAIL_SWAP_INSTALL=1 FAKE_MV_FAIL_SWAP_TARGET=npm-global \
+            FAKE_MV_LEFTOVER_SWAP_INSTALL=1 FAKE_RM_FAIL_SWAP=1; then
+            cat "$log" >&2
+            echo "FAIL swap-cleanup-$cleanup_mode: prepare unexpectedly succeeded" >&2
+            exit 1
+        fi
+    else
+        if run_prepare "$repo" "$log" FAKE_MV_FAIL_SWAP_INSTALL=1 FAKE_MV_FAIL_SWAP_TARGET=npm-global \
+            FAKE_MV_LEFTOVER_SWAP_INSTALL=1 FAKE_RM_NOOP_SWAP=1; then
+            cat "$log" >&2
+            echo "FAIL swap-cleanup-$cleanup_mode: prepare unexpectedly succeeded" >&2
+            exit 1
+        fi
+    fi
+    backup_path="$(sed -n 's/.*backup[^:]*: *\(.*swap-previous[^ ]*\).*/\1/p' "$log" | head -n 1)"
+    if [ -z "$backup_path" ] || [ ! -f "$backup_path/old-marker" ]; then
+        cat "$log" >&2
+        echo "FAIL swap-cleanup-$cleanup_mode: backup location not reported or backup lost" >&2
+        exit 1
+    fi
+    if [ "$cleanup_mode" = fail ]; then
+        grep -q 'could not clear failed npm CLI prefix directory' "$log" || { cat "$log" >&2; echo "FAIL swap-cleanup-fail: cleanup error message missing" >&2; exit 1; }
+    else
+        grep -q 'still exists after cleanup' "$log" || { cat "$log" >&2; echo "FAIL swap-cleanup-noop: leftover detection message missing" >&2; exit 1; }
+    fi
+done
+echo "PASS swap-failures: install, restore, cleanup failures preserve backups and verify restores"
+
+for backup_mode in fail noop; do
+    repo="$WORK/swap-backup-$backup_mode"
+    make_repo "$repo"
+    printf 'old-stamp\n' > "$repo/offline/npm-global/.multica-npm.sha256"
+    printf 'old-marker\n' > "$repo/offline/npm-global/old-marker"
+    log="$WORK/swap-backup-$backup_mode.log"
+    if [ "$backup_mode" = fail ]; then
+        if run_prepare "$repo" "$log" FAKE_MV_FAIL_SWAP_BACKUP=1; then
+            cat "$log" >&2
+            echo "FAIL swap-backup-$backup_mode: prepare unexpectedly succeeded" >&2
+            exit 1
+        fi
+    else
+        if run_prepare "$repo" "$log" FAKE_MV_NOOP_SWAP_BACKUP=1; then
+            cat "$log" >&2
+            echo "FAIL swap-backup-$backup_mode: prepare unexpectedly succeeded" >&2
+            exit 1
+        fi
+    fi
+    grep -q 'Could not move the existing npm CLI prefix aside; keeping it unchanged' "$log" || { cat "$log" >&2; echo "FAIL swap-backup-$backup_mode: backup move error missing" >&2; exit 1; }
+    [ -f "$repo/offline/npm-global/old-marker" ] || { cat "$log" >&2; echo "FAIL swap-backup-$backup_mode: old prefix changed" >&2; exit 1; }
+    [ "$(cat "$repo/offline/npm-global/.multica-npm.sha256")" = "old-stamp" ] || { echo "FAIL swap-backup-$backup_mode: old stamp changed" >&2; exit 1; }
+    assert_no_asset_leftovers "$repo" || exit 1
+done
+
+repo="$WORK/swap-fresh-fail"
+make_repo "$repo"
+rm -rf "$repo/offline/npm-global"
+log="$WORK/swap-fresh-fail.log"
+if run_prepare "$repo" "$log" FAKE_MV_FAIL_SWAP_INSTALL=1 FAKE_MV_FAIL_SWAP_TARGET=npm-global; then
+    cat "$log" >&2
+    echo "FAIL swap-fresh-fail: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not install the new npm CLI prefix$' "$log" || { cat "$log" >&2; echo "FAIL swap-fresh-fail: explicit install error missing" >&2; exit 1; }
+[ ! -e "$repo/offline/npm-global" ] || { cat "$log" >&2; echo "FAIL swap-fresh-fail: failed prefix left at final path" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+
+repo="$WORK/swap-fresh-cleanup-fail"
+make_repo "$repo"
+rm -rf "$repo/offline/npm-global"
+log="$WORK/swap-fresh-cleanup-fail.log"
+if run_prepare "$repo" "$log" FAKE_MV_FAIL_SWAP_INSTALL=1 FAKE_MV_FAIL_SWAP_TARGET=npm-global \
+    FAKE_MV_LEFTOVER_SWAP_INSTALL=1 FAKE_RM_FAIL_SWAP=1; then
+    cat "$log" >&2
+    echo "FAIL swap-fresh-cleanup-fail: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'could not clean up the failed directory' "$log" || { cat "$log" >&2; echo "FAIL swap-fresh-cleanup-fail: cleanup failure message missing" >&2; exit 1; }
+[ -f "$repo/offline/npm-global/partial-swap" ] || { cat "$log" >&2; echo "FAIL swap-fresh-cleanup-fail: expected simulated leftover target" >&2; exit 1; }
+[ -z "$(find "$repo/offline" -maxdepth 1 -name '.prepare-stage.*' -print)" ] || { echo "FAIL swap-fresh-cleanup-fail: staging directory left behind" >&2; exit 1; }
+
+repo="$WORK/apt-swap-fail"
+make_repo "$repo"
+printf 'old-stamp\n' > "$repo/offline/debs/.packages.sha256"
+log="$WORK/apt-swap-fail.log"
+if run_prepare "$repo" "$log" FAKE_MV_FAIL_SWAP_INSTALL=1 FAKE_MV_FAIL_SWAP_TARGET=debs; then
+    cat "$log" >&2
+    echo "FAIL apt-swap-fail: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'Could not install the new apt package cache; restored the previous one' "$log" || { cat "$log" >&2; echo "FAIL apt-swap-fail: apt restore message missing" >&2; exit 1; }
+[ "$(find "$repo/offline/debs" -maxdepth 1 -name 'pkg-*.deb' | wc -l | tr -d ' ')" = "100" ] || { cat "$log" >&2; echo "FAIL apt-swap-fail: old apt package set not restored" >&2; exit 1; }
+[ "$(cat "$repo/offline/debs/.packages.sha256")" = "old-stamp" ] || { cat "$log" >&2; echo "FAIL apt-swap-fail: old apt stamp not restored" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS apt-swap-fail: shared swap failure restores old apt cache"
+
 # 6l. apt staging: Acquire::Retries configured, transient container failure
 #     recovers, complete set with stamp replaces old cache; persistent failure
 #     or incomplete/empty set preserves old debs and stamp.
@@ -1081,15 +1841,26 @@ log="$WORK/apt-retry.log"
 run_prepare "$repo" "$log" \
     FAKE_DOCKER_LOG="$WORK/apt-retry.docker.log" \
     FAKE_APT_STATE_DIR="$WORK/apt-retry-state" \
-    FAKE_APT_FAIL_TIMES=1 FAKE_APT_FAIL_PARTIAL=1 || {
+    FAKE_APT_FAIL_TIMES=1 FAKE_APT_FAIL_PARTIAL=1 FAKE_APT_FAIL_PARTIAL_DIR=1 || {
     cat "$log" >&2
     echo "FAIL apt-retry: prepare failed after transient apt failure" >&2
     exit 1
 }
 grep -q 'download .deb packages.*retrying' "$log" || { cat "$log" >&2; echo "FAIL apt-retry: apt retry warning missing" >&2; exit 1; }
 grep -q 'Acquire::Retries' "$WORK/apt-retry.docker.log" || { cat "$WORK/apt-retry.docker.log" >&2; echo "FAIL apt-retry: Acquire::Retries config missing" >&2; exit 1; }
+grep -q 'APT::Update::Error-Mode' "$WORK/apt-retry.docker.log" || { cat "$WORK/apt-retry.docker.log" >&2; echo "FAIL apt-retry: apt update error mode missing" >&2; exit 1; }
 grep -q 'apt-get update' "$WORK/apt-retry.docker.log" || { cat "$WORK/apt-retry.docker.log" >&2; echo "FAIL apt-retry: apt-get update step missing" >&2; exit 1; }
 grep -q 'Dir::Cache::archives=/debs' "$WORK/apt-retry.docker.log" || { cat "$WORK/apt-retry.docker.log" >&2; echo "FAIL apt-retry: apt archives dir missing" >&2; exit 1; }
+if grep -Eq '^apt-stage-before \[[^]]' "$WORK/apt-retry.docker.log"; then
+    cat "$WORK/apt-retry.docker.log" >&2
+    echo "FAIL apt-retry: retry reused a non-empty apt staging directory" >&2
+    exit 1
+fi
+[ "$(grep -c '^apt-stage-before \[\]' "$WORK/apt-retry.docker.log")" = "2" ] || {
+    cat "$WORK/apt-retry.docker.log" >&2
+    echo "FAIL apt-retry: expected two clean apt staging attempts" >&2
+    exit 1
+}
 [ ! -e "$repo/offline/debs/old-marker.deb" ] || { cat "$log" >&2; echo "FAIL apt-retry: old package dir marker survived replacement" >&2; exit 1; }
 [ ! -e "$repo/offline/debs/partial-001.deb" ] || { cat "$log" >&2; echo "FAIL apt-retry: partial failed-attempt deb survived" >&2; exit 1; }
 [ "$(find "$repo/offline/debs" -maxdepth 1 -name 'new-*.deb' | wc -l | tr -d ' ')" = "100" ] || { cat "$log" >&2; echo "FAIL apt-retry: new package set not installed" >&2; exit 1; }
@@ -1145,6 +1916,62 @@ grep -q 'empty file' "$log" || { cat "$log" >&2; echo "FAIL apt-empty: empty pac
 [ -f "$repo/offline/debs/old-marker.deb" ] || { cat "$log" >&2; echo "FAIL apt-empty: old package dir changed" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS apt-fail: persistent and incomplete downloads preserve old debs and stamp"
+
+for cleanup_mode in fail noop; do
+    repo="$WORK/apt-partial-cleanup-$cleanup_mode"
+    make_repo "$repo"
+    printf 'old-stamp\n' > "$repo/offline/debs/.packages.sha256"
+    printf 'old-marker\n' > "$repo/offline/debs/old-marker.deb"
+    mkdir -p "$WORK/apt-partial-cleanup-$cleanup_mode-state"
+    log="$WORK/apt-partial-cleanup-$cleanup_mode.log"
+    if [ "$cleanup_mode" = fail ]; then
+        if run_prepare "$repo" "$log" \
+            FAKE_DOCKER_LOG="$WORK/apt-partial-cleanup-$cleanup_mode.docker.log" \
+            FAKE_APT_STATE_DIR="$WORK/apt-partial-cleanup-$cleanup_mode-state" \
+            FAKE_APT_FAIL_TIMES=1 FAKE_APT_FAIL_PARTIAL_DIR=1 \
+            FAKE_RM_FAIL_APT_STAGE=1; then
+            cat "$log" >&2
+            echo "FAIL apt-partial-cleanup-$cleanup_mode: prepare unexpectedly succeeded" >&2
+            exit 1
+        fi
+    else
+        if run_prepare "$repo" "$log" \
+            FAKE_DOCKER_LOG="$WORK/apt-partial-cleanup-$cleanup_mode.docker.log" \
+            FAKE_APT_STATE_DIR="$WORK/apt-partial-cleanup-$cleanup_mode-state" \
+            FAKE_APT_FAIL_TIMES=1 FAKE_APT_FAIL_PARTIAL_DIR=1 \
+            FAKE_RM_NOOP_APT_STAGE=1; then
+            cat "$log" >&2
+            echo "FAIL apt-partial-cleanup-$cleanup_mode: prepare unexpectedly succeeded" >&2
+            exit 1
+        fi
+    fi
+    grep -q 'refusing to reuse dirty staging directory' "$log" || { cat "$log" >&2; echo "FAIL apt-partial-cleanup-$cleanup_mode: dirty staging refusal missing" >&2; exit 1; }
+    [ "$(grep -c '^apt-stage-before' "$WORK/apt-partial-cleanup-$cleanup_mode.docker.log")" = "1" ] || {
+        cat "$WORK/apt-partial-cleanup-$cleanup_mode.docker.log" >&2
+        echo "FAIL apt-partial-cleanup-$cleanup_mode: dirty staging directory was reused" >&2
+        exit 1
+    }
+    [ -f "$repo/offline/debs/old-marker.deb" ] || { cat "$log" >&2; echo "FAIL apt-partial-cleanup-$cleanup_mode: old package dir changed" >&2; exit 1; }
+    [ "$(cat "$repo/offline/debs/.packages.sha256")" = "old-stamp" ] || { echo "FAIL apt-partial-cleanup-$cleanup_mode: old stamp changed" >&2; exit 1; }
+    assert_no_asset_leftovers "$repo" || exit 1
+done
+echo "PASS apt-partial-cleanup: failed staging cleanup is detected and never reused"
+
+repo="$WORK/apt-leftover-partial"
+make_repo "$repo"
+printf 'old-stamp\n' > "$repo/offline/debs/.packages.sha256"
+printf 'old-marker\n' > "$repo/offline/debs/old-marker.deb"
+log="$WORK/apt-leftover-partial.log"
+if run_prepare "$repo" "$log" FAKE_APT_LEAVE_PARTIAL=1; then
+    cat "$log" >&2
+    echo "FAIL apt-leftover-partial: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'partial' "$log" || { cat "$log" >&2; echo "FAIL apt-leftover-partial: partial cleanup failure not reported" >&2; exit 1; }
+[ -f "$repo/offline/debs/old-marker.deb" ] || { cat "$log" >&2; echo "FAIL apt-leftover-partial: old package dir changed" >&2; exit 1; }
+[ "$(cat "$repo/offline/debs/.packages.sha256")" = "old-stamp" ] || { echo "FAIL apt-leftover-partial: old stamp changed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS apt-leftover-partial: partial left after container exit is refused"
 
 # 7. Second-failure restore path: cleanup errors and unverified restores must not
 #    embed the backup inside a leftover vendor directory or claim success.
@@ -1283,6 +2110,22 @@ grep -q 'symbolic link' "$log" || { cat "$log" >&2; echo "FAIL symlink-subdir: s
 [ "$(cat "$real_debs/.packages.sha256")" = "$sub_stamp" ] || { echo "FAIL symlink-subdir: symlinked apt stamp changed" >&2; exit 1; }
 [ -z "$(find "$repo/offline" -maxdepth 1 -name '.prepare-stage.*' -print)" ] || { cat "$log" >&2; echo "FAIL symlink-subdir: staging directory created despite symlinked cache parent" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
+repo="$WORK/repo-under-symlink-parent/child"
+ln -s "$WORK/repo-under-symlink-parent-real" "$WORK/repo-under-symlink-parent"
+make_repo "$WORK/repo-under-symlink-parent-real/child"
+mkdir -p "$repo/.tmp"
+parent_node_sha="$(SHA256 "$WORK/repo-under-symlink-parent-real/child/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")"
+parent_stamp="$(cat "$WORK/repo-under-symlink-parent-real/child/offline/debs/.packages.sha256")"
+log="$WORK/symlink-parent.log"
+if run_prepare "$repo" "$log" FAKE_CURL_FAIL_ALL=1; then
+    cat "$log" >&2
+    echo "FAIL symlink-parent: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'symbolic link' "$log" || { cat "$log" >&2; echo "FAIL symlink-parent: parent symlink refusal message missing" >&2; exit 1; }
+[ "$(SHA256 "$WORK/repo-under-symlink-parent-real/child/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")" = "$parent_node_sha" ] || { cat "$log" >&2; echo "FAIL symlink-parent: Node cache changed through symlinked parent" >&2; exit 1; }
+[ "$(cat "$WORK/repo-under-symlink-parent-real/child/offline/debs/.packages.sha256")" = "$parent_stamp" ] || { echo "FAIL symlink-parent: apt stamp changed through symlinked parent" >&2; exit 1; }
+[ -z "$(find "$WORK/repo-under-symlink-parent-real/child/offline" -maxdepth 1 -name '.prepare-stage.*' -print)" ] || { echo "FAIL symlink-parent: staging created through symlinked parent" >&2; exit 1; }
 echo "PASS symlink-safety: symlinked cache root and parent directories refused before cleanup"
 
 
