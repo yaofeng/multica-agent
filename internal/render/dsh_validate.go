@@ -49,6 +49,15 @@ func yamlScalarTextNonEmpty(value string) bool {
 	return value != "" && strings.TrimSpace(value) == value
 }
 
+func validYAMLBooleanScalarValue(value string) bool {
+	switch value {
+	case "true", "True", "TRUE", "false", "False", "FALSE":
+		return true
+	default:
+		return false
+	}
+}
+
 func yamlScalarStringValue(node *yaml.Node) (string, bool) {
 	if node == nil || node.Kind != yaml.ScalarNode || node.ShortTag() != "!!str" {
 		return "", false
@@ -1670,7 +1679,7 @@ func validateDSHMCPItemTypes(lines []string, item *yaml.Node, basePath string, f
 	}
 	if valueNode, has := yamlMappingLookup(configNode, "failOnStartupError"); has {
 		line := maxLine(dshProviderFieldLine(configNode, "failOnStartupError", valueNode), fallbackLine)
-		if valueNode == nil || valueNode.Kind != yaml.ScalarNode || valueNode.ShortTag() != "!!bool" {
+		if valueNode == nil || valueNode.Kind != yaml.ScalarNode || valueNode.ShortTag() != "!!bool" || !validYAMLBooleanScalarValue(valueNode.Value) {
 			return &dshLayoutError{
 				line:        line,
 				path:        basePath + ".config.failOnStartupError",

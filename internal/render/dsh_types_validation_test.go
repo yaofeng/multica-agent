@@ -1841,3 +1841,40 @@ func TestDSHEmptyListTrailingCommentsPreserved(t *testing.T) {
 		})
 	}
 }
+
+func TestDSHMCPFailOnStartupErrorExplicitBoolValueValidated(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		for _, raw := range []string{"!!bool invalid", "!!bool yes", "!!bool 1"} {
+			t.Run("invalid/"+raw+"/"+style, func(t *testing.T) {
+				profileText := dshMCPProfileWithFields(style, [][2]string{
+					{"url", "https://old.example/mcp/magpie/web-search"},
+					{"transport", "streamable-http"},
+					{"failOnStartupError", raw},
+				})
+				runDSHRefusalCase(t, profileText, "failOnStartupError:", []string{
+					"insert[id=mcp-magpie-web-search].config.failOnStartupError", "boolean", "true or false", "rerun",
+				})
+			})
+		}
+		for _, raw := range []string{"true", "TRUE", "false", "FALSE"} {
+			t.Run("valid/"+raw+"/"+style, func(t *testing.T) {
+				profileText := dshMCPProfileWithFields(style, [][2]string{
+					{"url", "https://old.example/mcp/magpie/web-search"},
+					{"transport", "streamable-http"},
+					{"failOnStartupError", raw},
+				})
+				_, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+				stderr, code := renderConfigStderr(t, testServer.URL)
+				if code != 0 {
+					t.Fatalf("exit code %d: %s", code, stderr)
+				}
+				if strings.Contains(stderr, "refusing") {
+					t.Fatalf("valid boolean %q was refused: %s", raw, stderr)
+				}
+				if item := yamlInsertItems(t, profilePath)["magpie-web-search"]; item == nil {
+					t.Fatalf("managed MCP item missing after valid boolean %q:\n%s", raw, readFile(t, profilePath))
+				}
+			})
+		}
+	}
+}
