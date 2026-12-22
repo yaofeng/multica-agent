@@ -2439,3 +2439,151 @@ func TestTomlPatcherVerifiesManagedValuesTookEffect(t *testing.T) {
 		t.Fatal("verifyNonManaged accepted a candidate whose managed value was not applied")
 	}
 }
+
+func TestCodexCatalogPathRejectionsStopAllCodexWrites(t *testing.T) {
+	t.Run("relative escape", func(t *testing.T) {
+		home := setupTest(t)
+		outside := filepath.Join(home, "outside.json")
+		original := `{"models":[{"slug":"outside-range"}]}`
+		if err := os.WriteFile(outside, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		configPath := filepath.Join(home, ".codex", "config.toml")
+		configText := `model_catalog_json = "../outside.json"` + "\n" + readFile(t, configPath)
+		if err := os.WriteFile(configPath, []byte(configText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "warning") {
+			t.Fatalf("expected catalog path warning, got %q", stderr)
+		}
+		if got := readFile(t, configPath); got != configText {
+			t.Fatalf("config.toml changed despite rejected catalog path:\n%s", got)
+		}
+		if got := readFile(t, outside); got != original {
+			t.Fatalf("outside catalog changed: %s", got)
+		}
+		if !dshModelIDs(t, home)["group/glm-5.3-flash"] {
+			t.Fatal("DSH was not rendered after Codex catalog path rejection")
+		}
+		settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+		requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered after Codex catalog path rejection")
+	})
+
+	t.Run("symlink catalog file", func(t *testing.T) {
+		home := setupTest(t)
+		catalogPath := filepath.Join(home, ".codex", "models.json")
+		outside := filepath.Join(home, "outside-link-target.json")
+		original := `{"models":[{"slug":"symlink-outside-range"}]}`
+		if err := os.WriteFile(outside, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(catalogPath)
+		if err := os.Symlink(outside, catalogPath); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		configPath := filepath.Join(home, ".codex", "config.toml")
+		configText := readFile(t, configPath)
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "symlink") && !strings.Contains(strings.ToLower(stderr), "link") {
+			t.Fatalf("expected symlink warning, got %q", stderr)
+		}
+		if got := readFile(t, configPath); got != configText {
+			t.Fatalf("config.toml changed despite symlinked catalog:\n%s", got)
+		}
+		if got := readFile(t, outside); got != original {
+			t.Fatalf("symlinked catalog target changed: %s", got)
+		}
+		if info, err := os.Lstat(catalogPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("catalog symlink was replaced: %v, %v", info, err)
+		}
+		if !dshModelIDs(t, home)["group/glm-5.3-flash"] {
+			t.Fatal("DSH was not rendered after Codex catalog symlink rejection")
+		}
+	})
+
+	t.Run("symlink catalog directory", func(t *testing.T) {
+		home := setupTest(t)
+		outsideDir := filepath.Join(t.TempDir(), "outside-dir")
+		if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideCatalog := filepath.Join(outsideDir, "models.json")
+		original := `{"models":[{"slug":"outside-dir-range"}]}`
+		if err := os.WriteFile(outsideCatalog, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(home, ".codex", "catalog-link")
+		if err := os.Symlink(outsideDir, linkDir); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		configPath := filepath.Join(home, ".codex", "config.toml")
+		configText := `model_catalog_json = "catalog-link/models.json"` + "\n" + readFile(t, configPath)
+		if err := os.WriteFile(configPath, []byte(configText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "symlink") && !strings.Contains(strings.ToLower(stderr), "link") {
+			t.Fatalf("expected symlink directory warning, got %q", stderr)
+		}
+		if got := readFile(t, configPath); got != configText {
+			t.Fatalf("config.toml changed despite symlinked catalog directory:\n%s", got)
+		}
+		if got := readFile(t, outsideCatalog); got != original {
+			t.Fatalf("catalog in symlinked directory changed: %s", got)
+		}
+		if info, err := os.Lstat(linkDir); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("catalog directory symlink was replaced: %v, %v", info, err)
+		}
+		if !dshModelIDs(t, home)["group/glm-5.3-flash"] {
+			t.Fatal("DSH was not rendered after Codex catalog directory rejection")
+		}
+	})
+}
+
+func TestCodexCatalogNonObjectEntryStopsAllCodexWrites(t *testing.T) {
+	for _, testCase := range []struct {
+		name    string
+		content string
+	}{
+		{name: "null entry", content: "{\"models\":[null]}\n"},
+		{name: "string entry", content: "{\"models\":[{\"slug\":\"user/current\"}, \"bad\"]}\n"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			home := setupTest(t)
+			catalogPath := filepath.Join(home, ".codex", "models.json")
+			if err := os.WriteFile(catalogPath, []byte(testCase.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			configPath := filepath.Join(home, ".codex", "config.toml")
+			originalConfig := readFile(t, configPath)
+			_, stderr, code := renderConfig(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if !strings.Contains(stderr, "cannot update the Codex model catalog") {
+				t.Fatalf("expected catalog warning, got %q", stderr)
+			}
+			if got := readFile(t, configPath); got != originalConfig {
+				t.Fatalf("config.toml changed despite corrupt catalog entries:\n%s", got)
+			}
+			if got := readFile(t, catalogPath); got != testCase.content {
+				t.Fatalf("catalog with corrupt entries was overwritten: %q", got)
+			}
+			if !dshModelIDs(t, home)["group/glm-5.3-flash"] {
+				t.Fatal("DSH was not rendered after Codex catalog corruption")
+			}
+			settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+			requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered after Codex catalog corruption")
+		})
+	}
+}

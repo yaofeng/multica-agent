@@ -136,6 +136,11 @@ func mergeCodexCatalog(catalog *Map, fetched []Model, defaultModel string) error
 	if !ok || !ok2 {
 		return errors.New("catalog has no models array")
 	}
+	for _, raw := range entries {
+		if _, ok := raw.(*Map); !ok {
+			return errors.New("catalog models entries must be JSON objects")
+		}
+	}
 	bySlug := make(map[string]*Map)
 	for _, raw := range entries {
 		entry, ok := raw.(*Map)
@@ -314,7 +319,7 @@ func (r *Renderer) planCodexCatalog(config map[string]any) codexCatalogPlan {
 	catalogPath, err := r.resolveCodexCatalogPath(configured)
 	if err != nil {
 		r.warnf("cannot update the Codex model catalog: %v", err)
-		return codexCatalogPlan{}
+		return codexCatalogPlan{stopCodex: true}
 	}
 
 	info, statErr := os.Lstat(catalogPath)
