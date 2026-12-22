@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -517,26 +518,197 @@ func (r *Renderer) hasDSHRefusal() bool {
 	return len(r.dshRefusedFiles) > 0
 }
 
-func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (bool, fileTransactionEntry) {
+type dshWriteLocation struct {
+	line int
+	path string
+}
+
+type dshWritePlan struct {
+	entry    fileTransactionEntry
+	location dshWriteLocation
+}
+
+func pickDSHWriteLocation(current, candidate dshWriteLocation) dshWriteLocation {
+	if current.line <= 0 {
+		return candidate
+	}
+	if candidate.line <= 0 {
+		return current
+	}
+	if candidate.line < current.line {
+		return candidate
+	}
+	return current
+}
+
+func dshFindEntryLine(lines []string, id string, fallback int) int {
+	for index, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "- id:") {
+			continue
+		}
+		if parseScalar(strings.TrimPrefix(trimmed, "- id:")) == id {
+			return index + 1
+		}
+	}
+	return fallback
+}
+
+func dshProviderWriteLocation(lines []string, span yamlEntrySpan, plan *dshProviderPlan) dshWriteLocation {
+	line := span.start + 1
+	if plan != nil && plan.hasMagpie {
+		line = plan.magpieSpan.keyLine + 1
+	}
+	for index := span.start; index < span.end && index < len(lines); index++ {
+		if strings.HasPrefix(strings.TrimSpace(lines[index]), "baseURL:") {
+			line = index + 1
+			break
+		}
+	}
+	return dshWriteLocation{
+		line: line,
+		path: fmt.Sprintf("[%d].config.providers.magpie.baseURL", span.index),
+	}
+}
+
+func dshDefaultWriteLocation(lines []string, span yamlEntrySpan) dshWriteLocation {
+	line := span.start + 1
+	for index := span.start; index < span.end && index < len(lines); index++ {
+		if strings.HasPrefix(strings.TrimSpace(lines[index]), "model:") {
+			line = index + 1
+			break
+		}
+	}
+	return dshWriteLocation{
+		line: line,
+		path: fmt.Sprintf("[%d].config.model", span.index),
+	}
+}
+
+func dshMCPItemWriteLocation(lines []string, span yamlMCPItemSpan, exactEnd int, serverName string) dshWriteLocation {
+	line := span.start + 1
+	for index := span.start; index < exactEnd && index < len(lines); index++ {
+		if strings.HasPrefix(strings.TrimSpace(lines[index]), "url:") {
+			line = index + 1
+			break
+		}
+	}
+	return dshWriteLocation{
+		line: line,
+		path: "insert[id=mcp-" + serverName + "].config.url",
+	}
+}
+
+func dshMissingWriteLocation(text string, server string) dshWriteLocation {
+	line := 1
+	lines := strings.Split(text, "\n")
+	needle := "id: mcp-" + server
+	for index, raw := range lines {
+		if strings.Contains(raw, needle) {
+			line = index + 1
+			break
+		}
+	}
+	return dshWriteLocation{line: line, path: "insert[id=mcp-" + server + "]"}
+}
+
+const dshWriteRefusalRemediation = "make the DSH file and its parent directory writable (remount read-write if it is a read-only mount) and rerun"
+
+func checkDSHWritePreflight(path string) error {
+	info, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing to write non-regular DSH target %s", path)
+		}
+		file, openErr := os.OpenFile(path, os.O_WRONLY, 0)
+		if openErr != nil {
+			return openErr
+		}
+		if closeErr := file.Close(); closeErr != nil {
+			return closeErr
+		}
+	case os.IsNotExist(err):
+	default:
+		return err
+	}
+	dir := filepath.Dir(path)
+	for {
+		info, statErr := os.Lstat(dir)
+		if statErr == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("%s is not a directory", dir)
+			}
+			if err := syscall.Access(dir, 2); err != nil {
+				return fmt.Errorf("directory %s is not writable: %w", dir, err)
+			}
+			return nil
+		}
+		if !os.IsNotExist(statErr) {
+			return statErr
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return statErr
+		}
+		dir = parent
+	}
+}
+
+func (r *Renderer) warnDSHWriteRefusal(path string, location dshWriteLocation, cause error) {
+	line := location.line
+	if line <= 0 {
+		line = 1
+	}
+	keyPath := location.path
+	if keyPath == "" {
+		keyPath = "insert[id=mcp-" + MCPServers[0].Name + "]"
+	}
+	reason := strings.TrimSpace(cause.Error())
+	if prefix := "cannot write " + path + ": "; strings.HasPrefix(reason, prefix) {
+		reason = strings.TrimPrefix(reason, prefix)
+	}
+	if reason == "" {
+		reason = "write failed"
+	}
+	r.warnf("refusing %s:%d: key %s: %s; %s; leaving DSH profile unchanged",
+		path, line, keyPath, reason, dshWriteRefusalRemediation)
+	r.markDSHFileRefused(path)
+}
+
+func dshWriteFailureTarget(plans []dshWritePlan, cause error) (string, dshWriteLocation) {
+	message := cause.Error()
+	for _, plan := range plans {
+		if strings.Contains(message, plan.entry.path) {
+			return plan.entry.path, plan.location
+		}
+	}
+	if len(plans) > 0 {
+		return plans[0].entry.path, plans[0].location
+	}
+	return "", dshWriteLocation{line: 1, path: "insert[id=mcp-" + MCPServers[0].Name + "]"}
+}
+
+func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (bool, fileTransactionEntry, dshWriteLocation) {
 	exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
 	if pathErr != nil {
 		r.warnf("skipping DSH profile patch %s: %v", path, pathErr)
-		return false, fileTransactionEntry{}
+		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
 	text := ""
 	if exists {
 		raw, err := readFileString(path)
 		if err != nil {
 			r.warnf("cannot read %s: %v", path, err)
-			return false, fileTransactionEntry{}
+			return false, fileTransactionEntry{}, dshWriteLocation{}
 		}
 		text = raw
 	} else if !create {
-		return false, fileTransactionEntry{}
+		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
-	refuse := func(failure *dshLayoutError) (bool, fileTransactionEntry) {
+	refuse := func(failure *dshLayoutError) (bool, fileTransactionEntry, dshWriteLocation) {
 		r.warnDSHLayoutRefusal(path, failure)
-		return false, fileTransactionEntry{}
+		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
 	if failure := dshMultipleDocumentFailure(text); failure != nil {
 		return refuse(failure)
@@ -555,13 +727,13 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 		}
 		r.warnf("refusing %s: cannot parse YAML: %v; fix the YAML syntax and rerun; leaving DSH profile unchanged", path, parseErr)
 		r.markDSHFileRefused(path)
-		return false, fileTransactionEntry{}
+		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
 	root, nodeErr := parseYAMLNode(text)
 	if nodeErr != nil {
 		r.warnf("refusing %s: cannot parse YAML: %v; fix the YAML syntax and rerun; leaving DSH profile unchanged", path, nodeErr)
 		r.markDSHFileRefused(path)
-		return false, fileTransactionEntry{}
+		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
 	doc := newDSHLineDoc(text)
 	lines := doc.Lines()
@@ -683,6 +855,11 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 		}
 	}
 
+	var defaultLoc dshWriteLocation
+	if defaultExists {
+		defaultLoc = dshDefaultWriteLocation(lines, defaultSpans[0])
+	}
+	var providerLoc dshWriteLocation
 	providerUpdated := false
 	providerCreated := false
 	var expectedProvider *Map
@@ -696,6 +873,7 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 				}
 			}
 			if !providerConflicted && !dshProviderSemanticEqual(existingProvider, providerDesired) {
+				providerLoc = dshProviderWriteLocation(lines, providerSpan, providerPlan)
 				if updateErr := applyDSHProviderUpdate(doc, providerPlan, providerSpan, providerDesired); updateErr != nil {
 					return refuse(&dshLayoutError{
 						line:        providerSpan.start + 1,
@@ -716,6 +894,10 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 				),
 			}, 0)
 			doc.AppendSeparatedBlock(newLines)
+			providerLoc = dshWriteLocation{
+				line: dshFindEntryLine(doc.Lines(), "llm-pi-ai", 1),
+				path: fmt.Sprintf("[%d].config.providers.magpie.baseURL", len(originalData)),
+			}
 			providerUpdated = true
 			providerCreated = true
 			expectedProvider = deepCopyValue(providerDesired).(*Map)
@@ -731,13 +913,13 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 			if err != nil {
 				r.warnf("refusing to write invalid YAML to %s: %v; leaving DSH profile unchanged", path, err)
 				r.markDSHFileRefused(path)
-				return false, fileTransactionEntry{}
+				return false, fileTransactionEntry{}, dshWriteLocation{}
 			}
 			currentRoot, err := parseYAMLNode(currentText)
 			if err != nil {
 				r.warnf("cannot parse %s: %v", path, err)
 				r.markDSHFileRefused(path)
-				return false, fileTransactionEntry{}
+				return false, fileTransactionEntry{}, dshWriteLocation{}
 			}
 			currentSpans := yamlTopLevelEntries(doc.Lines(), currentRoot)
 			var span yamlEntrySpan
@@ -773,32 +955,47 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 				),
 			}, 0)
 			doc.AppendSeparatedBlock(newLines)
+			defaultTopIndex := len(originalData)
+			if providerCreated {
+				defaultTopIndex++
+			}
+			defaultLoc = dshWriteLocation{
+				line: dshFindEntryLine(doc.Lines(), "agent-default-model", 1),
+				path: fmt.Sprintf("[%d].config.model", defaultTopIndex),
+			}
 			defaultUpdated = true
 			defaultCreated = true
 		}
 	}
 
 	if !providerUpdated && !defaultUpdated {
-		return false, fileTransactionEntry{}
+		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
 	newText := doc.Text()
 	if _, err := ensurePatchList(newText); err != nil {
 		r.warnf("refusing to write invalid YAML to %s: %v; leaving DSH profile unchanged", path, err)
 		r.markDSHFileRefused(path)
-		return false, fileTransactionEntry{}
+		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
 	expectedData := buildExpectedDSHProfile(originalData, providerIndex, providerUpdated, providerCreated, expectedProvider, defaultIndex, defaultUpdated, defaultCreated, r.cfg.DefaultModel)
 	if err := verifyDSHProfileCandidate(text, newText, expectedData); err != nil {
 		r.warnf("refusing to write %s: %v; leaving DSH profile unchanged", path, err)
 		r.markDSHFileRefused(path)
-		return false, fileTransactionEntry{}
+		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
 	if _, err := checkSafePath(r.cfg.DshHome, path, controlledPathFile); err != nil {
 		r.warnf("refusing to write %s: %v", path, err)
 		r.markDSHFileRefused(path)
-		return false, fileTransactionEntry{}
+		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
-	return true, fileTransactionEntry{path: path, text: newText, newMode: 0o644}
+	location := dshWriteLocation{}
+	if providerUpdated {
+		location = pickDSHWriteLocation(location, providerLoc)
+	}
+	if defaultUpdated {
+		location = pickDSHWriteLocation(location, defaultLoc)
+	}
+	return true, fileTransactionEntry{path: path, text: newText, newMode: 0o644}, location
 }
 
 func applyDSHProviderUpdate(doc *dshLineDoc, plan *dshProviderPlan, entry yamlEntrySpan, provider *Map) error {
@@ -1035,6 +1232,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 	sort.Strings(names)
 
 	providerPlans := make(map[string]fileTransactionEntry)
+	providerLocations := make(map[string]dshWriteLocation)
 	for _, name := range names {
 		directory := directories[name]
 		if !r.profileIsEligible(name, directory) {
@@ -1047,8 +1245,9 @@ func (r *Renderer) renderDSH() (bool, error) {
 			continue
 		}
 		create := name == "multica" || exists
-		if planned, entry := r.updateProfilePatch(path, create, true); planned {
+		if planned, entry, location := r.updateProfilePatch(path, create, true); planned {
 			providerPlans[filepath.Clean(path)] = entry
+			providerLocations[filepath.Clean(path)] = location
 		}
 		if r.hasDSHRefusal() {
 			return false, nil
@@ -1060,8 +1259,9 @@ func (r *Renderer) renderDSH() (bool, error) {
 	if globalErr != nil {
 		r.warnf("skipping DSH profile patch %s: %v", globalPatch, globalErr)
 	} else if globalExists {
-		if planned, entry := r.updateProfilePatch(globalPatch, false, false); planned {
+		if planned, entry, location := r.updateProfilePatch(globalPatch, false, false); planned {
 			providerPlans[filepath.Clean(globalPatch)] = entry
+			providerLocations[filepath.Clean(globalPatch)] = location
 		}
 		if r.hasDSHRefusal() {
 			return false, nil
@@ -1156,6 +1356,11 @@ func (r *Renderer) renderDSH() (bool, error) {
 			}
 		}
 		patchFound, file := r.prepareMCPInText(cleanPath, text, exists)
+		if file.changed {
+			if location, ok := providerLocations[cleanPath]; ok {
+				file.location = pickDSHWriteLocation(file.location, location)
+			}
+		}
 		for name := range patchFound {
 			found[name] = true
 		}
@@ -1189,14 +1394,17 @@ func (r *Renderer) renderDSH() (bool, error) {
 		prepared[0].text = newText
 		prepared[0].changed = true
 		prepared[0].exists = true
+		prepared[0].location = pickDSHWriteLocation(prepared[0].location, dshMissingWriteLocation(newText, missing[0]))
 	}
 	if r.hasDSHRefusal() {
 		return false, nil
 	}
 
 	final := make(map[string]fileTransactionEntry)
+	locations := make(map[string]dshWriteLocation)
 	for cleanPath, entry := range providerPlans {
 		final[cleanPath] = fileTransactionEntry{path: entry.path, text: entry.text, newMode: 0o644}
+		locations[cleanPath] = providerLocations[cleanPath]
 	}
 	for _, file := range prepared {
 		if !file.changed {
@@ -1204,6 +1412,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 		}
 		cleanPath := filepath.Clean(file.path)
 		final[cleanPath] = fileTransactionEntry{path: file.path, text: file.text, newMode: 0o644}
+		locations[cleanPath] = pickDSHWriteLocation(locations[cleanPath], file.location)
 	}
 	if len(final) == 0 {
 		return false, nil
@@ -1214,23 +1423,49 @@ func (r *Renderer) renderDSH() (bool, error) {
 	}
 	sort.Strings(paths)
 	writes := make([]fileTransactionEntry, 0, len(paths))
+	writePlans := make([]dshWritePlan, 0, len(paths))
 	for _, path := range paths {
-		writes = append(writes, final[path])
+		entry := final[path]
+		writes = append(writes, entry)
+		writePlans = append(writePlans, dshWritePlan{entry: entry, location: locations[path]})
 	}
-	for _, entry := range writes {
-		if _, err := checkSafePath(r.cfg.DshHome, entry.path, controlledPathFile); err != nil {
-			r.warnf("refusing to write %s: %v", entry.path, err)
-			for _, write := range writes {
-				r.markDSHFileRefused(write.path)
+	var preflightPath string
+	var preflightLocation dshWriteLocation
+	var preflightErr error
+	for _, plan := range writePlans {
+		if _, err := checkSafePath(r.cfg.DshHome, plan.entry.path, controlledPathFile); err != nil {
+			if preflightErr == nil {
+				preflightPath = plan.entry.path
+				preflightLocation = plan.location
+				preflightErr = err
 			}
-			return false, nil
+			continue
+		}
+		if err := checkDSHWritePreflight(plan.entry.path); err != nil {
+			if preflightErr == nil {
+				preflightPath = plan.entry.path
+				preflightLocation = plan.location
+				preflightErr = err
+			}
 		}
 	}
-	written, err := r.writeFileGroup(writes)
+	if preflightErr != nil {
+		r.warnDSHWriteRefusal(preflightPath, preflightLocation, preflightErr)
+		for _, plan := range writePlans {
+			r.markDSHFileRefused(plan.entry.path)
+		}
+		return false, nil
+	}
+	writeGroup := r.writeFileGroup
+	if r.dshWriteGroup != nil {
+		writeGroup = r.dshWriteGroup
+	}
+	written, err := writeGroup(writes)
 	if err != nil {
-		r.warnf("%v", err)
-		for _, entry := range writes {
-			r.markDSHFileRefused(entry.path)
+		failedPath, failedLocation := dshWriteFailureTarget(writePlans, err)
+		r.warnDSHWriteRefusal(failedPath, failedLocation, err)
+		for _, plan := range writePlans {
+			r.markDSHFileRefused(plan.entry.path)
 		}
 		return false, nil
 	}
@@ -1354,11 +1589,12 @@ func parseItemBlock(lines []string, start, end, itemIndent int) *Map {
 }
 
 type preparedMCPFile struct {
-	path    string
-	text    string
-	changed bool
-	failed  bool
-	exists  bool
+	path     string
+	text     string
+	changed  bool
+	failed   bool
+	exists   bool
+	location dshWriteLocation
 }
 
 func mapMCPMatchesServer(item *Map, server string) bool {
@@ -1785,6 +2021,7 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 		patched, itemChanged, supported := patchMCPItemBlock(currentLines[span.start:plan.exactEnd], span.indent, existing, merged)
 		if supported {
 			if itemChanged {
+				file.location = pickDSHWriteLocation(file.location, dshMCPItemWriteLocation(currentLines, span, plan.exactEnd, serverName))
 				doc.Replace(span.start, plan.exactEnd, patched)
 				changed = true
 				expected[serverName] = deepCopyValue(merged).(*Map)
@@ -1807,6 +2044,7 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 		for _, comment := range yamlCommentTokens(strings.Join(itemLines, "\n")) {
 			rendered = append(rendered, strings.Repeat(" ", span.indent)+comment)
 		}
+		file.location = pickDSHWriteLocation(file.location, dshMCPItemWriteLocation(currentLines, span, plan.exactEnd, serverName))
 		doc.Replace(span.start, plan.exactEnd, rendered)
 		changed = true
 		expected[serverName] = deepCopyValue(merged).(*Map)

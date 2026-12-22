@@ -146,6 +146,7 @@ type Renderer struct {
 	cfg             Config
 	fetched         []Model
 	dshRefusedFiles map[string]bool
+	dshWriteGroup   func([]fileTransactionEntry) (bool, error)
 }
 
 func NewRenderer(cfg Config) *Renderer {
