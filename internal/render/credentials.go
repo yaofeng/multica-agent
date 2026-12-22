@@ -32,24 +32,6 @@ func nonEmptyCredentialValue(value any) bool {
 	}
 }
 
-func isCredentialEnvName(key string) bool {
-	lower := strings.ToLower(strings.TrimSpace(key))
-	if lower == "" || lower == "keep_me" {
-		return false
-	}
-	if lower == "anthropic_auth_token" || lower == "anthropic_api_key" ||
-		lower == "authorization" || lower == "proxy-authorization" ||
-		lower == "cookie" || lower == "x-api-key" || lower == "api-key" ||
-		lower == "x-auth-token" {
-		return true
-	}
-	return strings.Contains(lower, "secret") ||
-		strings.HasSuffix(lower, "_token") ||
-		strings.HasSuffix(lower, "_api_key") ||
-		strings.HasSuffix(lower, "-token") ||
-		strings.HasSuffix(lower, "-api-key")
-}
-
 // credentialHeaderKeysMap returns the header keys in a YAML/JSON Map that
 // carry a credential or an environment-variable reference. When skipAuthorization
 // is true, a managed Authorization header that the caller is about to replace
@@ -199,22 +181,20 @@ func claudeSettingsRetainedCredentialKeys(environment *Map, withKey bool) []stri
 	if environment == nil {
 		return nil
 	}
+	// Only the credentials Claude Code actually sends to the Anthropic base
+	// URL matter here. Unrelated env entries such as GITHUB_TOKEN stay in the
+	// file and must not block an address change or new key injection.
 	keys := make([]string, 0)
-	for _, key := range environment.Keys() {
-		if key == "ANTHROPIC_BASE_URL" {
-			continue
-		}
+	for _, key := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"} {
 		if withKey && key == "ANTHROPIC_AUTH_TOKEN" {
 			// The managed AUTH_TOKEN is replaced by the new key.
 			continue
 		}
-		value, _ := environment.Get(key)
-		if !nonEmptyCredentialValue(value) {
+		value, ok := environment.Get(key)
+		if !ok || !nonEmptyCredentialValue(value) {
 			continue
 		}
-		if isCredentialEnvName(key) {
-			keys = append(keys, key)
-		}
+		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	return keys

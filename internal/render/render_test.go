@@ -3747,6 +3747,57 @@ func TestCredentialProtectionAcrossToolsAndAddressChanges(t *testing.T) {
 		}
 	})
 
+	t.Run("Claude Code settings unrelated env is ignored", func(t *testing.T) {
+		for _, withKey := range []bool{false, true} {
+			for _, addressChanged := range []bool{false, true} {
+				name := fmt.Sprintf("key=%v/addressChanged=%v", withKey, addressChanged)
+				t.Run(name, func(t *testing.T) {
+					home := setupTest(t)
+					if !withKey {
+						t.Setenv("MAGPIE_API_KEY", "")
+					}
+					settingsPath := filepath.Join(home, ".claude", "settings.json")
+					settings := loadJSONFile(t, settingsPath)
+					envValue, _ := settings.Get("env")
+					envMap, _ := envValue.(*Map)
+					base := "https://old.example"
+					if !addressChanged {
+						base = testServer.URL
+					}
+					envMap.Set("ANTHROPIC_BASE_URL", base)
+					envMap.Delete("ANTHROPIC_AUTH_TOKEN")
+					envMap.Delete("ANTHROPIC_API_KEY")
+					envMap.Set("GITHUB_TOKEN", "ghp-unrelated")
+					envMap.Set("OPENAI_API_KEY", "sk-unrelated")
+					envMap.Set("CUSTOM_SECRET", "unrelated-secret")
+					if err := os.WriteFile(settingsPath, []byte(dumpJSON(settings)), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					_, stderr, code := renderConfig(t, testServer.URL)
+					if code != 0 {
+						t.Fatalf("exit code %d: %s", code, stderr)
+					}
+					if line, ok := warningLineContaining(stderr, "Claude Code"); ok {
+						t.Fatalf("unrelated env triggered Claude settings conflict warning: %q", line)
+					}
+					got := loadJSONFile(t, settingsPath)
+					requireString(t, got, "env.ANTHROPIC_BASE_URL", testServer.URL, "unrelated env does not block base URL update")
+					if withKey {
+						requireString(t, got, "env.ANTHROPIC_AUTH_TOKEN", testKey, "unrelated env does not block new key injection")
+					} else {
+						requireMissing(t, got, "env.ANTHROPIC_AUTH_TOKEN", "no-key no AUTH_TOKEN")
+					}
+					requireString(t, got, "env.GITHUB_TOKEN", "ghp-unrelated", "unrelated GITHUB_TOKEN preserved")
+					requireString(t, got, "env.OPENAI_API_KEY", "sk-unrelated", "unrelated OPENAI_API_KEY preserved")
+					requireString(t, got, "env.CUSTOM_SECRET", "unrelated-secret", "unrelated CUSTOM_SECRET preserved")
+					for _, alias := range ClaudeAliases {
+						requireString(t, got, "env."+alias, testDefault, "Claude alias updated despite unrelated env")
+					}
+				})
+			}
+		}
+	})
+
 	t.Run("Claude MCP", func(t *testing.T) {
 		credentials := []string{"static-header", "env-header", "managed-auth", "none"}
 		for _, credential := range credentials {
