@@ -63,6 +63,13 @@ for arg in "$@"; do
 done
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+failure_detail() {
+    local logfile="$1" line="$2" size="missing"
+    if [ -f "$logfile" ]; then
+        size="$(wc -c < "$logfile" 2>/dev/null | tr -d ' ')"
+    fi
+    printf 'assertion at web-browser-start.sh:%s; diagnostic log withheld (%s, %s bytes)' "$line" "$logfile" "$size"
+}
 
 [ -n "$IMAGE" ] || fail "IMAGE must be explicitly set to an already-built image tag"
 command -v docker >/dev/null 2>&1 || fail "docker CLI not found"
@@ -306,10 +313,10 @@ trap cleanup_on_failure EXIT
 
 compose_cmd --profile web-init run --rm --no-deps web-init \
     >"$RUN_DIR/init.log" 2>&1 \
-    || { sed -e 's/\(admin-password\|web_master\|password\)[^ ]*/<redacted>/g' "$RUN_DIR/init.log" >&2 || true; fail "web-init failed"; }
+    || fail "web-init failed ($(failure_detail "$RUN_DIR/init.log" "$LINENO"))"
 
 compose_cmd up -d --no-build >"$RUN_DIR/up.log" 2>&1 \
-    || { sed -e 's/\(admin-password\|web_master\|password\)[^ ]*/<redacted>/g' "$RUN_DIR/up.log" >&2 || true; fail "docker compose up failed"; }
+    || fail "docker compose up failed ($(failure_detail "$RUN_DIR/up.log" "$LINENO"))"
 
 URL="https://127.0.0.1:${WEB_PORT}/"
 PUBLISH_URL="https://${WEB_BIND_ADDR}:${WEB_PORT}/"
@@ -329,8 +336,7 @@ for _ in $(seq 1 120); do
 done
 if [ "$status" != "200" ]; then
     compose_cmd logs --no-color runtime >"$RUN_DIR/startup-failure.log" 2>&1 || true
-    sed -e 's/\(admin-password\|web_master\|password\)[^ ]*/<redacted>/g' "$RUN_DIR/startup-failure.log" >&2 || true
-    fail "web admin did not become ready at $URL via $WEB_BIND_ADDR:${WEB_PORT} (last HTTP status: $status)"
+    fail "web admin did not become ready at $URL via $WEB_BIND_ADDR:${WEB_PORT} (last HTTP status: $status; $(failure_detail "$RUN_DIR/startup-failure.log" "$LINENO"))"
 fi
 
 PASSWORD_FILE="$WEB_HOST_DIR/admin-password.txt"
