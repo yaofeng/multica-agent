@@ -136,7 +136,16 @@ if [ "$SELF_TEST" != "1" ]; then
     fi
 fi
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/multica-e2e-web-a.XXXXXX")"
+if ! TMP="$(mktemp -d "${TMPDIR:-/tmp}/multica-e2e-web-a.XXXXXX")"; then
+    TMP=""
+    echo "FAIL: could not create temporary directory under ${TMPDIR:-/tmp}" >&2
+    exit 1
+fi
+if [ -z "$TMP" ] || [ ! -d "$TMP" ]; then
+    TMP=""
+    echo "FAIL: could not create temporary directory under ${TMPDIR:-/tmp}" >&2
+    exit 1
+fi
 chmod 0755 "$TMP"
 : > "$TMP/empty.env"
 cat > "$TMP/check-nonweb-compose.py" <<'PYCHECK'
@@ -1514,7 +1523,46 @@ run_helper_negative_controls() {
     rm -rf "$cleanup_tmp" 2>/dev/null || true
 }
 
+run_tmpdir_failure_control() {
+    SCOPE="self-test"
+    local missing_tmpdir="$TMP/nonexistent-tmpdir"
+    local out="$TMP/tmpdir-failure.log"
+    local rc=0
+    TMPDIR="$missing_tmpdir" "$ROOT/tests/e2e-web-a.sh" --self-test >"$out" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        pass "temporary root creation failure exits nonzero"
+    else
+        fail "temporary root creation failure exits nonzero"
+    fi
+    if grep -Fq "FAIL: could not create temporary directory" "$out"; then
+        pass "temporary root creation failure prints the FAIL diagnostic"
+    else
+        fail "temporary root creation failure prints the FAIL diagnostic"
+    fi
+    if [ ! -e /self-test-bin/docker ] && ! grep -Fq "PASS: [self-test]" "$out"; then
+        pass "temporary root creation failure does not install the self-test docker stub"
+    else
+        fail "temporary root creation failure does not install the self-test docker stub"
+    fi
+    if [ ! -e /empty.env ]; then
+        pass "temporary root creation failure does not write /empty.env"
+    else
+        fail "temporary root creation failure does not write /empty.env"
+    fi
+    if [ ! -e /check-nonweb-compose.py ]; then
+        pass "temporary root creation failure does not write /check-nonweb-compose.py"
+    else
+        fail "temporary root creation failure does not write /check-nonweb-compose.py"
+    fi
+    if [ ! -e /self-test-bin ]; then
+        pass "temporary root creation failure does not create /self-test-bin"
+    else
+        fail "temporary root creation failure does not create /self-test-bin"
+    fi
+}
+
 if [ "$SELF_TEST" = "1" ]; then
+    run_tmpdir_failure_control
     if ! prepare_self_test_docker_stub; then
         rm -rf "$TMP" 2>/dev/null || true
         exit 1
