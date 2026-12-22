@@ -77,6 +77,10 @@ dir_mode() {
     stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null || echo unknown
 }
 
+dir_owner() {
+    stat -c '%u:%g' "$1" 2>/dev/null || stat -f '%u:%g' "$1" 2>/dev/null || echo unknown
+}
+
 # Create a Web host directory with mode 0700 without letting Docker create it
 # as root. If the directory already exists and is not owned by this user (for
 # example it was created by image uid 1000), do not chmod it: chmod would fail
@@ -102,10 +106,30 @@ ensure_web_host_dir() {
         chmod 700 "$dir" || { echo "ERROR: could not set mode 0700 on $dir." >&2; exit 1; }
     else
         mode="$(dir_mode "$dir")"
-        if [ "$mode" != "700" ]; then
-            echo "WARNING: $dir is owned by another user and has mode $mode; leaving it unchanged (expected 0700)." >&2
-        fi
+        owner="$(dir_owner "$dir")"
+        echo "WARNING: $dir is owned by $owner (uid:gid) and has mode $mode; leaving it unchanged." >&2
+        echo "         Container uid 1000 needs this directory owned by 1000:1000 with mode 0700." >&2
+        echo "         Have the host administrator prepare it (chown 1000:1000 and chmod 700); start.sh never chmods another user's directory." >&2
     fi
+}
+
+# True only when a Web host directory is readable, real and empty. The
+# optional multica_pat injection file in secrets/web is not a Web
+# initialization artifact and does not prevent first initialization.
+web_dir_pristine() {
+    local dir="$1" entries entry
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] || return 1
+    if ! entries="$(ls -A "$dir" 2>/dev/null)"; then
+        return 1
+    fi
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        if [ "$dir" = "$PWD/secrets/web" ] && [ "$entry" = "multica_pat" ]; then
+            continue
+        fi
+        return 1
+    done <<<"$entries"
+    return 0
 }
 
 WEB_FIRST_INIT=0
@@ -119,13 +143,21 @@ if [ "$WEB_ENABLED" = 1 ]; then
     ensure_web_host_dir "$PWD/secrets/web"
     ensure_web_host_dir "$PWD/secrets/web-tls"
     ensure_web_host_dir "$PWD/data/web"
-    if [ -r "$PWD/data/web" ] && [ -x "$PWD/data/web" ] \
-        && [ -r "$PWD/secrets/web" ] && [ -x "$PWD/secrets/web" ]; then
+    if [ -r "$PWD/data/web-host" ] && [ -x "$PWD/data/web-host" ] \
+        && [ -r "$PWD/secrets/web" ] && [ -x "$PWD/secrets/web" ] \
+        && [ -r "$PWD/secrets/web-tls" ] && [ -x "$PWD/secrets/web-tls" ] \
+        && [ -r "$PWD/data/web" ] && [ -x "$PWD/data/web" ]; then
         WEB_DIRS_INSPECTABLE=1
-        # Auto-initialize only on a genuinely first start: both the state
-        # snapshot and master key are absent. An existing snapshot without its
-        # key must be recovered explicitly from backup, never re-keyed here.
-        if [ ! -e "$PWD/data/web/state.json" ] && [ ! -e "$PWD/secrets/web/web_master" ]; then
+        # Auto-initialize only on a genuinely first start: all four managed Web
+        # directories must be empty (secrets/web may contain the optional
+        # multica_pat file). A known deployment missing the snapshot, master
+        # key, password or digest is never reissued automatically; restore from
+        # backup or run web-init explicitly (--rotate-admin-password for a
+        # lost/mismatched credential pair).
+        if web_dir_pristine "$PWD/data/web-host" \
+            && web_dir_pristine "$PWD/secrets/web" \
+            && web_dir_pristine "$PWD/secrets/web-tls" \
+            && web_dir_pristine "$PWD/data/web"; then
             WEB_FIRST_INIT=1
         fi
     fi
@@ -156,8 +188,10 @@ if [ "$WEB_ENABLED" = 1 ]; then
         done
         if [ -n "$missing" ]; then
             echo "WARNING: Web initialization is incomplete; missing:$missing" >&2
-            echo "start.sh does not overwrite existing files or re-key an existing state snapshot." >&2
-            echo "Restore missing files from backup, then run this explicit recovery command if needed:" >&2
+            echo "start.sh never reissues the original admin password, overwrites the digest or re-keys an existing state snapshot." >&2
+            echo "Restore missing files from backup. For a lost/mismatched admin password or digest, run explicit rotation:" >&2
+            echo "  docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init web-init --rotate-admin-password" >&2
+            echo "For other missing files, run explicit web-init after restoring backups or when appropriate:" >&2
             echo "  docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init" >&2
         fi
     else
@@ -167,7 +201,7 @@ if [ "$WEB_ENABLED" = 1 ]; then
     compose up -d
     echo "Admin console: https://127.0.0.1:${WEB_PORT}/"
     echo "Admin password: data/web-host/admin-password.txt"
-    echo "Read password without sudo: docker run --rm --entrypoint /bin/cat -v \"$PWD/data/web-host:/host-web:ro\" multica-runtime:latest /host-web/admin-password.txt"
+    echo "Read password without sudo: docker run --rm --user 1000:1000 --entrypoint /bin/cat -v \"$PWD/data/web-host:/host-web:ro\" multica-runtime:latest /host-web/admin-password.txt"
     echo "Certificate: secrets/web-tls/admin.crt"
     compose logs -f
     exit 0

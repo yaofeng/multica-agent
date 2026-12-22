@@ -264,11 +264,48 @@ func existingRegularFile(path string) (bool, error) {
 	return true, nil
 }
 
-// InitializeSecrets implements web-init. It works on empty directories and
-// fills only missing files; existing files are validated and never replaced.
-// In particular the master key is generated only when both the state snapshot
-// and the key are absent: a snapshot without its key must be restored from
-// backup, never silently re-keyed.
+// directoryHasEntries reports whether dir exists and contains any entry other
+// than the optional ignoreName. A missing directory is empty. Directories
+// themselves must be real, never symlinks.
+func directoryHasEntries(dir, ignoreName string) (bool, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("refusing symlink directory %s", dir)
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("not a directory %s", dir)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if ignoreName != "" && entry.Name() == ignoreName {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// InitializeSecrets implements web-init. It only fills missing files and
+// validates existing ones without replacing them. Credential recovery is
+// one-way: a valid original password can recreate a missing digest, but a
+// digest alone never recreates the original password and a mismatch/corrupt
+// file is never overwritten here. Both files are auto-generated together only
+// on a genuinely first initialization (all managed directories empty, ignoring
+// the optional multica_pat injection file); an existing deployment missing
+// both must be restored from backup or recovered with RotateAdminPassword.
+// The original password is persisted before its digest so an interruption can
+// be completed by the password-only path. The master key is generated only
+// when both the state snapshot and the key are absent: a snapshot without its
+// key must be restored from backup, never silently re-keyed.
 func InitializeSecrets(cfg Config, layout InitLayout) error {
 	cfg = cfg.withDefaults()
 	if err := layout.validate(); err != nil {
@@ -314,7 +351,7 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 		}
 		password = strings.TrimSpace(string(raw))
 		if password == "" {
-			return errors.New("existing admin password file is empty; restore it from backup or remove it together with the digest explicitly")
+			return errors.New("existing admin password file is empty; restore it from backup or run web-init with --rotate-admin-password to explicitly rotate")
 		}
 	}
 	var digest PasswordDigest
@@ -325,14 +362,14 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 		}
 		digest, err = ParsePasswordDigest(string(raw))
 		if err != nil {
-			return fmt.Errorf("existing admin password digest is invalid; restore it from backup instead of overwriting it: %w", err)
+			return fmt.Errorf("existing admin password digest is invalid; restore it from backup or run web-init with --rotate-admin-password to explicitly rotate: %w", err)
 		}
 	}
 	if digestExists && !passwordExists {
-		return errors.New("admin password digest exists but admin-password.txt is missing; restore the original password or remove both files explicitly")
+		return errors.New("admin password digest exists but admin-password.txt is missing; restore the original admin password from backup (the existing service can keep verifying it) or run web-init with --rotate-admin-password to explicitly rotate")
 	}
 	if passwordExists && digestExists && !digest.Verify(password) {
-		return errors.New("existing admin password and digest do not match; restore them from backup instead of overwriting either file")
+		return errors.New("existing admin password and digest do not match; restore them from backup or run web-init with --rotate-admin-password to explicitly rotate")
 	}
 
 	if certExists != keyExists {
@@ -359,6 +396,33 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 		}
 	} else if snapshotExists {
 		return fmt.Errorf("state snapshot %s exists but master key %s is missing; restore the master key from backup instead of generating a new one", statePath, masterPath)
+	}
+
+	if !passwordExists && !digestExists {
+		knownDeployment := certExists || keyExists || masterExists || snapshotExists
+		if !knownDeployment {
+			for _, spec := range []struct {
+				dir        string
+				ignoreName string
+			}{
+				{layout.HostDir, ""},
+				{layout.SecretsDir, "multica_pat"},
+				{layout.TLSDir, ""},
+				{layout.StateDir, ""},
+			} {
+				hasEntries, dirErr := directoryHasEntries(spec.dir, spec.ignoreName)
+				if dirErr != nil {
+					return fmt.Errorf("checking directory %s: %w", spec.dir, dirErr)
+				}
+				if hasEntries {
+					knownDeployment = true
+					break
+				}
+			}
+		}
+		if knownDeployment {
+			return errors.New("admin password and digest are both missing on an initialized deployment; restore both files from backup or run web-init with --rotate-admin-password to explicitly rotate")
+		}
 	}
 
 	for _, dir := range []string{layout.HostDir, layout.SecretsDir, layout.TLSDir, layout.StateDir} {
@@ -397,12 +461,15 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 		if genErr != nil {
 			return fmt.Errorf("password: %w", genErr)
 		}
+		// Persist the original password first. If the process is interrupted
+		// before the digest is written, a later explicit web-init sees a
+		// password-only state and completes the digest from it.
+		if err := writePrivateFileCreate(passwordPath, []byte(generated+"\n")); err != nil {
+			return fmt.Errorf("password file: %w", err)
+		}
 		digestText, genErr := GeneratePasswordDigest(generated, digestIterations)
 		if genErr != nil {
 			return fmt.Errorf("password digest: %w", genErr)
-		}
-		if err := writePrivateFileCreate(passwordPath, []byte(generated+"\n")); err != nil {
-			return fmt.Errorf("password file: %w", err)
 		}
 		if err := writePrivateFileCreate(digestPath, []byte(digestText+"\n")); err != nil {
 			return fmt.Errorf("digest file: %w", err)
@@ -441,6 +508,62 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 		}
 	}
 	for _, path := range []string{passwordPath, digestPath, certPath, keyPath, masterPath} {
+		if err := ensurePrivateFileMode(path); err != nil {
+			return fmt.Errorf("private file mode: %w", err)
+		}
+	}
+	return nil
+}
+
+// RotateAdminPassword is the explicit recovery path for a missing, mismatched
+// or corrupt admin credential pair. It atomically replaces only the host
+// original password and the mounted digest with a fresh matching pair,
+// persisting the password before the digest. Certificates, the master key,
+// state, and the optional multica_pat injection point are never modified.
+// Existing sessions are in-memory only, so the operator must restart the
+// admin service afterwards for them to be invalidated.
+func RotateAdminPassword(cfg Config, layout InitLayout) error {
+	cfg = cfg.withDefaults()
+	if err := layout.validate(); err != nil {
+		return err
+	}
+	passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+	digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
+	for _, path := range []string{passwordPath, digestPath} {
+		info, err := os.Lstat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("checking %s: %w", path, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink %s", path)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing non-regular file %s", path)
+		}
+	}
+	for _, dir := range []string{layout.HostDir, layout.SecretsDir, layout.TLSDir, layout.StateDir} {
+		if err := ensurePrivateDir(dir); err != nil {
+			return fmt.Errorf("directory %s: %w", dir, err)
+		}
+	}
+	generated, err := GeneratePassword()
+	if err != nil {
+		return fmt.Errorf("password: %w", err)
+	}
+	if err := writePrivateFileAtomic(passwordPath, []byte(generated+"\n")); err != nil {
+		return fmt.Errorf("password file: %w", err)
+	}
+	digestText, err := GeneratePasswordDigest(generated, digestIterations)
+	if err != nil {
+		return fmt.Errorf("password digest: %w", err)
+	}
+	if err := writePrivateFileAtomic(digestPath, []byte(digestText+"\n")); err != nil {
+		return fmt.Errorf("digest file: %w", err)
+	}
+	for _, path := range []string{passwordPath, digestPath} {
 		if err := ensurePrivateFileMode(path); err != nil {
 			return fmt.Errorf("private file mode: %w", err)
 		}

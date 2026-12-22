@@ -562,7 +562,12 @@ func RunServe(cfg Config) int {
 
 // RunInit is the `runtime-manager web-init` entry point. It fills missing
 // host-side password/digest/master key files and the TLS certificate/key pair
-// without ever printing secret values or overwriting existing files.
+// without ever printing secret values or overwriting existing files. With
+// --rotate-admin-password it explicitly replaces only the admin password and
+// digest with a fresh pair. serve reads the digest only at startup, so until
+// the admin service is restarted the old password remains valid, the new
+// password is not active yet and existing sessions stay valid; restarting
+// activates the new pair and invalidates those sessions.
 func RunInit(cfg Config, args []string) int {
 	cfg = cfg.withDefaults()
 	hostDir := "/host-web"
@@ -581,6 +586,7 @@ func RunInit(cfg Config, args []string) int {
 	if value := os.Getenv("MULTICA_WEB_HOST_STATE_DIR"); value != "" {
 		stateDir = value
 	}
+	rotate := false
 	for index := 0; index < len(args); index++ {
 		switch args[index] {
 		case "--host-dir", "--secrets-dir", "--tls-dir", "--state-dir":
@@ -600,8 +606,10 @@ func RunInit(cfg Config, args []string) int {
 			case "--state-dir":
 				stateDir = value
 			}
+		case "--rotate-admin-password":
+			rotate = true
 		case "-h", "--help":
-			fmt.Fprintln(cfg.Stdout, "usage: runtime-manager web-init [--host-dir DIR] [--secrets-dir DIR] [--tls-dir DIR] [--state-dir DIR]")
+			fmt.Fprintln(cfg.Stdout, "usage: runtime-manager web-init [--host-dir DIR] [--secrets-dir DIR] [--tls-dir DIR] [--state-dir DIR] [--rotate-admin-password]")
 			return 0
 		default:
 			fmt.Fprintf(cfg.Stderr, "web-init: unknown argument %q\n", args[index])
@@ -609,9 +617,21 @@ func RunInit(cfg Config, args []string) int {
 		}
 	}
 	layout := InitLayout{HostDir: hostDir, SecretsDir: secretsDir, TLSDir: tlsDir, StateDir: stateDir}
-	if err := InitializeSecrets(cfg, layout); err != nil {
-		fmt.Fprintf(cfg.Stderr, "web-init: %v\n", err)
-		return 1
+	if rotate {
+		if err := RotateAdminPassword(cfg, layout); err != nil {
+			fmt.Fprintf(cfg.Stderr, "web-init: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(cfg.Stdout, "web-init: admin password and digest rotated\n")
+		fmt.Fprintf(cfg.Stdout, "web-init: the running admin service still verifies the old password and existing sessions remain valid, while the new password is not active yet, until the service restarts\n")
+		fmt.Fprintf(cfg.Stdout, "web-init: restart the admin service to activate the new password and invalidate existing sessions, for example:\n")
+		fmt.Fprintf(cfg.Stdout, "web-init:   docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-recreate runtime\n")
+		fmt.Fprintf(cfg.Stdout, "web-init: if rotation was interrupted between the password and digest writes, the pair may not match; run web-init --rotate-admin-password again\n")
+	} else {
+		if err := InitializeSecrets(cfg, layout); err != nil {
+			fmt.Fprintf(cfg.Stderr, "web-init: %v\n", err)
+			return 1
+		}
 	}
 	fmt.Fprintf(cfg.Stdout, "web-init: host password file %s\n", filepath.Join(hostDir, "admin-password.txt"))
 	fmt.Fprintf(cfg.Stdout, "web-init: admin digest file %s\n", filepath.Join(secretsDir, "web_admin_digest"))

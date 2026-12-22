@@ -424,13 +424,21 @@ func TestInitializeSecretsFillsOnlyMissingParts(t *testing.T) {
 		}
 		beforeState := snapshotFileState(t, statePath)
 		beforeMaster := snapshotFileState(t, masterPath)
-		if err := InitializeSecrets(cfg, layout); err != nil {
-			t.Fatalf("InitializeSecrets: %v", err)
+		err = InitializeSecrets(cfg, layout)
+		if err == nil || !strings.Contains(err.Error(), "initialized deployment") ||
+			!strings.Contains(err.Error(), "restore") || !strings.Contains(err.Error(), "--rotate-admin-password") {
+			t.Fatalf("InitializeSecrets error = %v, want initialized-deployment restore/rotate guidance", err)
 		}
 		assertFileUnchanged(t, statePath, beforeState)
 		assertFileUnchanged(t, masterPath, beforeMaster)
-		if _, err := os.Stat(filepath.Join(layout.HostDir, "admin-password.txt")); err != nil {
-			t.Fatalf("missing password not generated: %v", err)
+		for _, path := range []string{
+			filepath.Join(layout.HostDir, "admin-password.txt"),
+			filepath.Join(layout.SecretsDir, "web_admin_digest"),
+			filepath.Join(layout.TLSDir, "admin.crt"),
+		} {
+			if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+				t.Fatalf("failed initialized-deployment init created %s (err=%v)", path, statErr)
+			}
 		}
 	})
 }
@@ -690,4 +698,498 @@ func mustRead(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+func TestInitializeSecretsDigestOnlyAndMismatchPreserveFilesAndGuideRecovery(t *testing.T) {
+	newCfg := func(t *testing.T) Config {
+		t.Helper()
+		env := newTestEnv(t)
+		cfg := env.cfg
+		cfg.Now = func() time.Time { return env.clock.Now() }
+		return cfg
+	}
+
+	t.Run("digest only preserves digest and asks to restore or rotate", func(t *testing.T) {
+		cfg := newCfg(t)
+		layout := testInitLayout(t.TempDir())
+		if err := os.MkdirAll(layout.SecretsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
+		digestText, err := GeneratePasswordDigest("synthetic-remembered-password", 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writePrivateFileAtomic(digestPath, []byte(digestText+"\n")); err != nil {
+			t.Fatal(err)
+		}
+		beforeDigest := snapshotFileState(t, digestPath)
+		err = InitializeSecrets(cfg, layout)
+		if err == nil {
+			t.Fatal("InitializeSecrets succeeded with a digest but no original password")
+		}
+		for _, needle := range []string{"restore the original admin password from backup", "--rotate-admin-password"} {
+			if !strings.Contains(err.Error(), needle) {
+				t.Fatalf("digest-only error = %v, want %q", err, needle)
+			}
+		}
+		assertFileUnchanged(t, digestPath, beforeDigest)
+		digest, parseErr := ParsePasswordDigest(string(mustRead(t, digestPath)))
+		if parseErr != nil || !digest.Verify("synthetic-remembered-password") {
+			t.Fatalf("preserved digest no longer verifies the remembered password: %v", parseErr)
+		}
+		for _, path := range []string{
+			filepath.Join(layout.HostDir, "admin-password.txt"),
+			filepath.Join(layout.SecretsDir, "web_master"),
+			filepath.Join(layout.TLSDir, "admin.crt"),
+		} {
+			if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+				t.Fatalf("digest-only refusal created %s (err=%v)", path, statErr)
+			}
+		}
+	})
+
+	t.Run("password and digest mismatch preserves both and asks to restore or rotate", func(t *testing.T) {
+		cfg := newCfg(t)
+		layout := testInitLayout(t.TempDir())
+		for _, dir := range []string{layout.HostDir, layout.SecretsDir} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+		digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
+		if err := writePrivateFileAtomic(passwordPath, []byte("synthetic-original-password\n")); err != nil {
+			t.Fatal(err)
+		}
+		digestText, err := GeneratePasswordDigest("synthetic-other-password", 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writePrivateFileAtomic(digestPath, []byte(digestText+"\n")); err != nil {
+			t.Fatal(err)
+		}
+		beforePassword := snapshotFileState(t, passwordPath)
+		beforeDigest := snapshotFileState(t, digestPath)
+		err = InitializeSecrets(cfg, layout)
+		if err == nil {
+			t.Fatal("InitializeSecrets succeeded on mismatched password and digest")
+		}
+		for _, needle := range []string{"do not match", "restore", "--rotate-admin-password"} {
+			if !strings.Contains(err.Error(), needle) {
+				t.Fatalf("mismatch error = %v, want %q", err, needle)
+			}
+		}
+		assertFileUnchanged(t, passwordPath, beforePassword)
+		assertFileUnchanged(t, digestPath, beforeDigest)
+		for _, path := range []string{
+			filepath.Join(layout.SecretsDir, "web_master"),
+			filepath.Join(layout.TLSDir, "admin.crt"),
+		} {
+			if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+				t.Fatalf("mismatch refusal created %s (err=%v)", path, statErr)
+			}
+		}
+	})
+
+	t.Run("corrupt digest preserves password and asks to restore or rotate", func(t *testing.T) {
+		cfg := newCfg(t)
+		layout := testInitLayout(t.TempDir())
+		for _, dir := range []string{layout.HostDir, layout.SecretsDir} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+		digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
+		if err := writePrivateFileAtomic(passwordPath, []byte("synthetic-password\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePrivateFileAtomic(digestPath, []byte("broken\n")); err != nil {
+			t.Fatal(err)
+		}
+		beforePassword := snapshotFileState(t, passwordPath)
+		beforeDigest := snapshotFileState(t, digestPath)
+		err := InitializeSecrets(cfg, layout)
+		if err == nil {
+			t.Fatal("InitializeSecrets succeeded on corrupt digest")
+		}
+		for _, needle := range []string{"invalid", "restore", "--rotate-admin-password"} {
+			if !strings.Contains(err.Error(), needle) {
+				t.Fatalf("corrupt digest error = %v, want %q", err, needle)
+			}
+		}
+		assertFileUnchanged(t, passwordPath, beforePassword)
+		assertFileUnchanged(t, digestPath, beforeDigest)
+	})
+}
+
+func TestInitializeSecretsRequiresTrueFirstInitForBothMissing(t *testing.T) {
+	newCfg := func(t *testing.T) Config {
+		t.Helper()
+		env := newTestEnv(t)
+		cfg := env.cfg
+		cfg.Now = func() time.Time { return env.clock.Now() }
+		return cfg
+	}
+	wantGuidance := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("InitializeSecrets succeeded on a known deployment missing password and digest")
+		}
+		for _, needle := range []string{"initialized deployment", "restore", "--rotate-admin-password"} {
+			if !strings.Contains(err.Error(), needle) {
+				t.Fatalf("error = %v, want %q", err, needle)
+			}
+		}
+	}
+	assertMissing := func(t *testing.T, paths ...string) {
+		t.Helper()
+		for _, path := range paths {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("refused init created %s (err=%v)", path, err)
+			}
+		}
+	}
+	credentialPaths := func(layout InitLayout) []string {
+		return []string{
+			filepath.Join(layout.HostDir, "admin-password.txt"),
+			filepath.Join(layout.SecretsDir, "web_admin_digest"),
+		}
+	}
+
+	t.Run("certificate pair only is a known deployment", func(t *testing.T) {
+		cfg := newCfg(t)
+		layout := testInitLayout(t.TempDir())
+		if err := os.MkdirAll(layout.TLSDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		certPEM, keyPEM, err := GenerateAdminCertificate(cfg.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		certPath := filepath.Join(layout.TLSDir, "admin.crt")
+		keyPath := filepath.Join(layout.TLSDir, "admin.key")
+		if err := writePrivateFileAtomic(certPath, certPEM); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePrivateFileAtomic(keyPath, keyPEM); err != nil {
+			t.Fatal(err)
+		}
+		beforeCert := snapshotFileState(t, certPath)
+		beforeKey := snapshotFileState(t, keyPath)
+		wantGuidance(t, InitializeSecrets(cfg, layout))
+		assertFileUnchanged(t, certPath, beforeCert)
+		assertFileUnchanged(t, keyPath, beforeKey)
+		assertMissing(t, append(credentialPaths(layout),
+			filepath.Join(layout.SecretsDir, "web_master"))...)
+	})
+
+	t.Run("master key only is a known deployment", func(t *testing.T) {
+		cfg := newCfg(t)
+		layout := testInitLayout(t.TempDir())
+		if err := os.MkdirAll(layout.SecretsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		masterPath := filepath.Join(layout.SecretsDir, "web_master")
+		key, err := GenerateMasterKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writePrivateFileAtomic(masterPath, []byte(encodeMasterKey(key))); err != nil {
+			t.Fatal(err)
+		}
+		beforeMaster := snapshotFileState(t, masterPath)
+		wantGuidance(t, InitializeSecrets(cfg, layout))
+		assertFileUnchanged(t, masterPath, beforeMaster)
+		assertMissing(t, append(credentialPaths(layout),
+			filepath.Join(layout.TLSDir, "admin.crt"),
+			filepath.Join(layout.TLSDir, "admin.key"))...)
+	})
+
+	t.Run("state lock only proves an initialized deployment even without snapshot and master", func(t *testing.T) {
+		cfg := newCfg(t)
+		layout := testInitLayout(t.TempDir())
+		if err := os.MkdirAll(layout.StateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(layout.StateDir, "state.json.lock")
+		if err := writePrivateFileAtomic(lockPath, []byte("synthetic-lock\n")); err != nil {
+			t.Fatal(err)
+		}
+		beforeLock := snapshotFileState(t, lockPath)
+		wantGuidance(t, InitializeSecrets(cfg, layout))
+		assertFileUnchanged(t, lockPath, beforeLock)
+		assertMissing(t, append(credentialPaths(layout),
+			filepath.Join(layout.SecretsDir, "web_master"),
+			filepath.Join(layout.TLSDir, "admin.crt"),
+			filepath.Join(layout.TLSDir, "admin.key"))...)
+	})
+
+	t.Run("optional multica_pat alone still counts as true first initialization", func(t *testing.T) {
+		cfg := newCfg(t)
+		layout := testInitLayout(t.TempDir())
+		if err := os.MkdirAll(layout.SecretsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		patPath := filepath.Join(layout.SecretsDir, "multica_pat")
+		if err := writePrivateFileAtomic(patPath, []byte("synthetic-pat-value\n")); err != nil {
+			t.Fatal(err)
+		}
+		beforePAT := snapshotFileState(t, patPath)
+		if err := InitializeSecrets(cfg, layout); err != nil {
+			t.Fatalf("InitializeSecrets with only optional multica_pat present: %v", err)
+		}
+		assertFileUnchanged(t, patPath, beforePAT)
+		passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+		password := strings.TrimSpace(string(mustRead(t, passwordPath)))
+		digest, err := ParsePasswordDigest(string(mustRead(t, filepath.Join(layout.SecretsDir, "web_admin_digest"))))
+		if err != nil || !digest.Verify(password) {
+			t.Fatalf("generated pair invalid: %v", err)
+		}
+		beforePassword := snapshotFileState(t, passwordPath)
+		beforeDigest := snapshotFileState(t, filepath.Join(layout.SecretsDir, "web_admin_digest"))
+		if err := InitializeSecrets(cfg, layout); err != nil {
+			t.Fatalf("second InitializeSecrets: %v", err)
+		}
+		assertFileUnchanged(t, passwordPath, beforePassword)
+		assertFileUnchanged(t, filepath.Join(layout.SecretsDir, "web_admin_digest"), beforeDigest)
+		assertFileUnchanged(t, patPath, beforePAT)
+	})
+}
+
+func TestRotateAdminPasswordRecoversCredentialStatesAndPreservesOtherArtifacts(t *testing.T) {
+	type fixture struct {
+		cfg          Config
+		layout       InitLayout
+		oldPassword  string
+		oldDigest    string
+		passwordPath string
+		digestPath   string
+		statePath    string
+		lockPath     string
+		patPath      string
+	}
+	newFixture := func(t *testing.T) fixture {
+		t.Helper()
+		env := newTestEnv(t)
+		cfg := env.cfg
+		cfg.Now = func() time.Time { return env.clock.Now() }
+		layout := testInitLayout(t.TempDir())
+		if err := InitializeSecrets(cfg, layout); err != nil {
+			t.Fatalf("initial InitializeSecrets: %v", err)
+		}
+		passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+		digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
+		statePath := filepath.Join(layout.StateDir, "state.json")
+		lockPath := filepath.Join(layout.StateDir, "state.json.lock")
+		patPath := filepath.Join(layout.SecretsDir, "multica_pat")
+		if err := writePrivateFileAtomic(statePath, []byte("{\"synthetic\":\"state\"}\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePrivateFileAtomic(lockPath, []byte("synthetic-lock\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePrivateFileAtomic(patPath, []byte("synthetic-pat-value\n")); err != nil {
+			t.Fatal(err)
+		}
+		return fixture{
+			cfg:          cfg,
+			layout:       layout,
+			oldPassword:  strings.TrimSpace(string(mustRead(t, passwordPath))),
+			oldDigest:    strings.TrimSpace(string(mustRead(t, digestPath))),
+			passwordPath: passwordPath,
+			digestPath:   digestPath,
+			statePath:    statePath,
+			lockPath:     lockPath,
+			patPath:      patPath,
+		}
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, f fixture)
+	}{
+		{
+			name: "valid pair",
+			mutate: func(t *testing.T, f fixture) {
+			},
+		},
+		{
+			name: "digest only",
+			mutate: func(t *testing.T, f fixture) {
+				if err := os.Remove(f.passwordPath); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "password and digest mismatch",
+			mutate: func(t *testing.T, f fixture) {
+				other, err := GeneratePasswordDigest("synthetic-other-password", 1000)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := writePrivateFileAtomic(f.digestPath, []byte(other+"\n")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "corrupt digest",
+			mutate: func(t *testing.T, f fixture) {
+				if err := writePrivateFileAtomic(f.digestPath, []byte("broken\n")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "both credential files missing on initialized deployment",
+			mutate: func(t *testing.T, f fixture) {
+				if err := os.Remove(f.passwordPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(f.digestPath); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			tc.mutate(t, f)
+			preserved := []string{
+				filepath.Join(f.layout.TLSDir, "admin.crt"),
+				filepath.Join(f.layout.TLSDir, "admin.key"),
+				filepath.Join(f.layout.SecretsDir, "web_master"),
+				f.statePath,
+				f.lockPath,
+				f.patPath,
+			}
+			before := map[string]fileSnapshot{}
+			for _, path := range preserved {
+				before[path] = snapshotFileState(t, path)
+			}
+			if err := RotateAdminPassword(f.cfg, f.layout); err != nil {
+				t.Fatalf("RotateAdminPassword: %v", err)
+			}
+			for _, path := range preserved {
+				assertFileUnchanged(t, path, before[path])
+			}
+			for _, dir := range []string{f.layout.HostDir, f.layout.SecretsDir, f.layout.TLSDir, f.layout.StateDir} {
+				assertPerm(t, dir, 0o700)
+			}
+			assertPerm(t, f.passwordPath, 0o600)
+			assertPerm(t, f.digestPath, 0o600)
+			newPassword := strings.TrimSpace(string(mustRead(t, f.passwordPath)))
+			if newPassword == "" || newPassword == f.oldPassword {
+				t.Fatalf("rotated password is empty or unchanged")
+			}
+			newDigestText := strings.TrimSpace(string(mustRead(t, f.digestPath)))
+			if newDigestText == f.oldDigest || strings.Contains(newDigestText, newPassword) {
+				t.Fatalf("rotated digest is unchanged or contains the new password")
+			}
+			newDigest, err := ParsePasswordDigest(newDigestText)
+			if err != nil {
+				t.Fatalf("rotated digest invalid: %v", err)
+			}
+			if !newDigest.Verify(newPassword) {
+				t.Fatal("rotated digest does not verify the new password")
+			}
+			if newDigest.Verify(f.oldPassword) || newDigest.Verify("synthetic-other-password") {
+				t.Fatal("rotated digest still verifies an old password")
+			}
+		})
+	}
+}
+
+func TestRotateAdminPasswordRefusesSymlinkWithoutWriting(t *testing.T) {
+	env := newTestEnv(t)
+	cfg := env.cfg
+	cfg.Now = func() time.Time { return env.clock.Now() }
+	layout := testInitLayout(t.TempDir())
+	if err := InitializeSecrets(cfg, layout); err != nil {
+		t.Fatal(err)
+	}
+	passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+	digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
+	if err := os.Remove(passwordPath); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside-password")
+	if err := os.WriteFile(outside, []byte("synthetic-outside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, passwordPath); err != nil {
+		t.Fatal(err)
+	}
+	beforeDigest := snapshotFileState(t, digestPath)
+	err := RotateAdminPassword(cfg, layout)
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("RotateAdminPassword error = %v, want symlink refusal", err)
+	}
+	if raw := string(mustRead(t, outside)); raw != "synthetic-outside\n" {
+		t.Fatalf("symlink target modified: %q", raw)
+	}
+	assertFileUnchanged(t, digestPath, beforeDigest)
+}
+
+func TestRunInitRotationCLIOutputsOnlyPathsAndRestartGuidance(t *testing.T) {
+	env := newTestEnv(t)
+	cfg := env.cfg
+	cfg.Now = func() time.Time { return env.clock.Now() }
+	root := t.TempDir()
+	layout := testInitLayout(root)
+	args := []string{
+		"--host-dir", layout.HostDir,
+		"--secrets-dir", layout.SecretsDir,
+		"--tls-dir", layout.TLSDir,
+		"--state-dir", layout.StateDir,
+	}
+	if code := RunInit(cfg, args); code != 0 {
+		t.Fatalf("first web-init exit code = %d stderr=%s", code, env.stderr.String())
+	}
+	passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+	oldPassword := strings.TrimSpace(string(mustRead(t, passwordPath)))
+	env.stdout.Reset()
+	env.stderr.Reset()
+	if code := RunInit(cfg, append(append([]string{}, args...), "--rotate-admin-password")); code != 0 {
+		t.Fatalf("rotate web-init exit code = %d stderr=%s", code, env.stderr.String())
+	}
+	output := env.stdout.String()
+	for _, needle := range []string{
+		"rotated",
+		"still verifies the old password",
+		"existing sessions remain valid",
+		"new password is not active yet",
+		"until the service restarts",
+		"restart the admin service",
+		"docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-recreate runtime",
+		"interrupted between the password and digest writes",
+		"run web-init --rotate-admin-password again",
+		filepath.Join(layout.HostDir, "admin-password.txt"),
+	} {
+		if !strings.Contains(output, needle) {
+			t.Fatalf("rotate output missing %q: %s", needle, output)
+		}
+	}
+	newPassword := strings.TrimSpace(string(mustRead(t, passwordPath)))
+	if newPassword == oldPassword || newPassword == "" {
+		t.Fatal("rotate CLI did not replace the password")
+	}
+	if strings.Contains(output, newPassword) || strings.Contains(output, oldPassword) {
+		t.Fatal("rotate CLI output contains a password")
+	}
+	digest, err := ParsePasswordDigest(string(mustRead(t, filepath.Join(layout.SecretsDir, "web_admin_digest"))))
+	if err != nil || !digest.Verify(newPassword) {
+		t.Fatalf("rotate CLI digest invalid: %v", err)
+	}
+	env.stdout.Reset()
+	if code := RunInit(cfg, []string{"--help"}); code != 0 || !strings.Contains(env.stdout.String(), "--rotate-admin-password") {
+		t.Fatalf("web-init --help missing rotation flag: code=%d output=%s", code, env.stdout.String())
+	}
+	if code := RunInit(cfg, []string{"--rotate-admin-password", "--unknown"}); code != 2 {
+		t.Fatalf("web-init unknown argument exit code = %d, want 2", code)
+	}
 }
