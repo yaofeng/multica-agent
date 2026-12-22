@@ -4181,6 +4181,211 @@ func TestTomlInlineHeaderRemovalRefusesUncertainSeparator(t *testing.T) {
 	}
 }
 
+func TestTomlInlineHeaderRemovalLeavesEmptyInlineTable(t *testing.T) {
+	type layout struct {
+		name     string
+		body     string
+		comments []string
+		trailing string
+	}
+	layouts := []layout{
+		{
+			name: "single",
+			body: `http_headers = { %s = "old" }`,
+		},
+		{
+			name:     "single-trailing-comment",
+			body:     `http_headers = { %s = "old" } # trailing line comment`,
+			comments: []string{"# trailing line comment"},
+			trailing: "# trailing line comment",
+		},
+		{
+			name: "multi-own-brace",
+			body: `http_headers = {
+  # comment before value
+  %s = "old"
+  # comment after value
+}`,
+			comments: []string{"# comment before value", "# comment after value"},
+		},
+		{
+			name: "multi-value-comment",
+			body: `http_headers = {
+  %s = "old" # value line comment
+}`,
+			comments: []string{"# value line comment"},
+		},
+		{
+			name: "multi-brace-after-value",
+			body: `http_headers = {
+  %s = "old" }`,
+		},
+		{
+			name: "multi-trailing-comment",
+			body: `http_headers = {
+  # inside comment
+  %s = "old"
+} # trailing after brace`,
+			comments: []string{"# inside comment", "# trailing after brace"},
+			trailing: "# trailing after brace",
+		},
+	}
+	casings := []struct {
+		token    string
+		spelling string
+	}{
+		{"Authorization", "Authorization"},
+		{"authorization", "authorization"},
+		{"AUTHORIZATION", "AUTHORIZATION"},
+		{`"Authorization"`, "Authorization"},
+	}
+	ran := 0
+	for _, casing := range casings {
+		for _, layout := range layouts {
+			ran++
+			name := casing.token + "/" + layout.name
+			t.Run(name, func(t *testing.T) {
+				text := "[mcp_servers.magpie-web-search]\n" + fmt.Sprintf(layout.body, casing.token) + "\n"
+				original, err := parseTOMLDocument(text)
+				if err != nil {
+					t.Fatalf("generated TOML is invalid: %v\n%s", err, text)
+				}
+				document, err := parseTOMLForEdit(text)
+				if err != nil {
+					t.Fatal(err)
+				}
+				patcher := newTOMLPatcher(document, original)
+				patcher.sanitizeCodexMCPHeaders([]string{"mcp_servers", "magpie-web-search"}, original, "magpie-web-search")
+				if patcher.inlineError != nil {
+					t.Fatalf("unexpected refusal for zero-remaining inline table: %v", patcher.inlineError)
+				}
+				rendered, changed, err := patcher.apply()
+				if err != nil {
+					t.Fatalf("apply: %v", err)
+				}
+				if !changed {
+					t.Fatalf("expected inline Authorization removal to change the document:\n%s", rendered)
+				}
+				renderedConfig, err := parseTOMLDocument(rendered)
+				if err != nil {
+					t.Fatalf("rendered TOML is invalid under the same parser: %v\n%s", err, rendered)
+				}
+				if err := patcher.verifyNonManaged(renderedConfig); err != nil {
+					t.Fatalf("verifyNonManaged rejected empty-inline-table edit: %v\n%s", err, rendered)
+				}
+				headersValue, ok := getPath(renderedConfig, "mcp_servers.magpie-web-search.http_headers")
+				if !ok {
+					t.Fatalf("http_headers statement was deleted instead of becoming an empty inline table:\n%s", rendered)
+				}
+				headers, ok := headersValue.(map[string]any)
+				if !ok || len(headers) != 0 {
+					t.Fatalf("expected empty inline http_headers table, got %#v\n%s", headersValue, rendered)
+				}
+				if !strings.Contains(rendered, "http_headers = {}") {
+					t.Fatalf("expected empty inline table spelling http_headers = {}:\n%s", rendered)
+				}
+				target := casing.token + ` = "old"`
+				if strings.Contains(rendered, target) {
+					t.Fatalf("managed auth key span %q survived:\n%s", target, rendered)
+				}
+				for _, comment := range layout.comments {
+					if strings.Count(rendered, comment) != 1 {
+						t.Errorf("comment %q not preserved exactly once:\n%s", comment, rendered)
+					}
+				}
+				if layout.trailing != "" {
+					found := false
+					for _, line := range strings.Split(rendered, "\n") {
+						if strings.Contains(line, layout.trailing) {
+							found = true
+							if !strings.Contains(line, "http_headers = {}") {
+								t.Errorf("trailing comment did not stay on the statement line: %q\n%s", line, rendered)
+							}
+						}
+					}
+					if !found {
+						t.Errorf("trailing comment %q not found on any line:\n%s", layout.trailing, rendered)
+					}
+				}
+				for _, comment := range layout.comments {
+					if comment == layout.trailing {
+						continue
+					}
+					for _, line := range strings.Split(rendered, "\n") {
+						if strings.Contains(line, comment) && strings.Contains(line, "http_headers = {}") {
+							t.Errorf("interior comment %q was not moved to a standalone comment line: %q\n%s", comment, line, rendered)
+						}
+					}
+				}
+			})
+		}
+	}
+	if ran == 0 {
+		t.Fatal("zero-remaining inline layout matrix generated no cases")
+	}
+}
+
+func TestCodexInlineOnlyAuthHeaderRenders(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		comments []string
+	}{
+		{
+			name:     "single trailing comment",
+			body:     `http_headers = { Authorization = "old" } # keep this trailing comment`,
+			comments: []string{"# keep this trailing comment"},
+		},
+		{
+			name: "multi comments",
+			body: `http_headers = {
+  # keep before
+  Authorization = "old"
+  # keep after
+}`,
+			comments: []string{"# keep before", "# keep after"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := setupTest(t)
+			path := filepath.Join(home, ".codex", "config.toml")
+			text := "[mcp_servers.magpie-web-search]\n" + tc.body + "\n"
+			if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, stderr, code := renderConfig(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(strings.ToLower(stderr), "warning") || strings.Contains(strings.ToLower(stderr), "refusing") {
+				t.Fatalf("unexpected warning while rendering zero-remaining inline table: %s", stderr)
+			}
+			rendered := readFile(t, path)
+			cfg, err := parseTOMLDocument(rendered)
+			if err != nil {
+				t.Fatalf("rendered TOML invalid: %v\n%s", err, rendered)
+			}
+			headersValue, ok := getPath(cfg, "mcp_servers.magpie-web-search.http_headers")
+			if !ok {
+				t.Fatalf("http_headers disappeared:\n%s", rendered)
+			}
+			if headers, ok := headersValue.(map[string]any); !ok || len(headers) != 0 {
+				t.Fatalf("expected empty inline http_headers, got %#v\n%s", headersValue, rendered)
+			}
+			if !strings.Contains(rendered, "http_headers = {}") {
+				t.Fatalf("expected empty inline table spelling:\n%s", rendered)
+			}
+			for _, comment := range tc.comments {
+				if strings.Count(rendered, comment) != 1 {
+					t.Errorf("expected comment %q preserved exactly once:\n%s", comment, rendered)
+				}
+			}
+			requireString(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", APIKeyEnv, "managed Codex MCP env ref")
+		})
+	}
+}
+
 func TestTomlInlineHeaderRemovalMultipleCaseVariants(t *testing.T) {
 	text := "[mcp_servers.magpie-web-search]\nhttp_headers = {\n  Authorization = \"old-a\",\n  authorization = \"old-b\",\n  \"X-Keep\" = \"keep\"\n}\n"
 	original, err := parseTOMLDocument(text)

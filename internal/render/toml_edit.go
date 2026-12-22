@@ -488,6 +488,48 @@ func (p *tomlPatcher) removeInlineKeyEdits(entry *tomlASTEntry, key string) (inl
 	return result, nil
 }
 
+// clearInlineTablePreservingComments removes the managed auth keys when no
+// other headers remain. It keeps the key as an empty inline table, preserves
+// comments inside the table as standalone comment lines, and leaves any
+// trailing comment after the closing brace in place.
+func (p *tomlPatcher) clearInlineTablePreservingComments(entry *tomlASTEntry, key string) (inlineRemoval, error) {
+	text := p.doc.text
+	result := inlineRemoval{}
+	var comments []string
+	for _, part := range entry.InlineParts {
+		if part.Start < entry.ValueStart || part.End > entry.ValueEnd || part.Start > part.End {
+			return inlineRemoval{}, fmt.Errorf("managed inline table %q has an uncertain source range", key)
+		}
+		if part.Comment {
+			comment := strings.TrimRight(text[part.Start:part.End], "\r\n")
+			if strings.TrimSpace(comment) != "" {
+				comments = append(comments, comment)
+			}
+			continue
+		}
+		if !equalFoldASCII(strings.TrimSpace(part.Key), key) {
+			continue
+		}
+		if part.Start >= part.End {
+			return inlineRemoval{}, fmt.Errorf("managed inline key %q has an uncertain source range", key)
+		}
+		result.removedKeys = append(result.removedKeys, part.Key)
+	}
+	if len(result.removedKeys) == 0 {
+		return inlineRemoval{}, nil
+	}
+	result.edits = append(result.edits, tomlEdit{start: entry.ValueStart, end: entry.ValueEnd, replacement: "{}"})
+	if len(comments) > 0 {
+		var block strings.Builder
+		for _, comment := range comments {
+			block.WriteString(comment)
+			block.WriteString("\n")
+		}
+		result.edits = append(result.edits, tomlEdit{start: entry.StatementStart, end: entry.StatementStart, replacement: block.String()})
+	}
+	return result, nil
+}
+
 func (p *tomlPatcher) sanitizeCodexMCPHeaders(tablePath []string, config map[string]any, server string) {
 	headerPath := append(copyStringSlice(tablePath), "http_headers")
 	inlineFound := false
@@ -501,7 +543,22 @@ func (p *tomlPatcher) sanitizeCodexMCPHeaders(tablePath []string, config map[str
 			continue
 		}
 		if len(remaining) == 0 {
-			p.removeEntry(entry)
+			removal, err := p.clearInlineTablePreservingComments(entry, "Authorization")
+			if err != nil {
+				if p.inlineError == nil {
+					p.inlineError = fmt.Errorf("cannot safely update inline http_headers for Codex MCP server %s: %v; leaving Codex config unchanged", server, err)
+				}
+				continue
+			}
+			if len(removal.edits) == 0 {
+				continue
+			}
+			p.edits = append(p.edits, removal.edits...)
+			for _, removedKey := range removal.removedKeys {
+				authPath := append(copyStringSlice(headerPath), removedKey)
+				p.recordTouched(authPath)
+				p.expectAbsent(authPath)
+			}
 			continue
 		}
 		removal, err := p.removeInlineKeyEdits(entry, "Authorization")
