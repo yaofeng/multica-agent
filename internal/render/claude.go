@@ -6,6 +6,13 @@ import (
 
 func (r *Renderer) renderClaude() (bool, error) {
 	settingsPath := filepath.Join(r.cfg.Home, ".claude", "settings.json")
+	userConfigPath := filepath.Join(r.cfg.Home, ".claude.json")
+	for _, path := range []string{settingsPath, userConfigPath} {
+		if _, err := checkSafePath(r.cfg.Home, path, controlledPathFile); err != nil {
+			r.warnf("skipping Claude Code configuration %s: %v", path, err)
+			return false, nil
+		}
+	}
 	settings, ok := r.loadJSON(settingsPath)
 	if !ok {
 		return false, nil
@@ -50,7 +57,6 @@ func (r *Renderer) renderClaude() (bool, error) {
 
 	// Validate both Claude files before writing either one. A corrupt
 	// ~/.claude.json must not leave a half-rendered settings.json behind.
-	userConfigPath := filepath.Join(r.cfg.Home, ".claude.json")
 	userConfig, ok := r.loadJSON(userConfigPath)
 	if !ok {
 		return false, nil
@@ -116,11 +122,27 @@ func (r *Renderer) renderClaude() (bool, error) {
 		servers.Set(server.Name, entry)
 	}
 
-	settingsChanged, settingsErr := r.writeIfChanged(settingsPath, dumpJSON(settings), 0o600)
+	for _, path := range []string{settingsPath, userConfigPath} {
+		if _, err := checkSafePath(r.cfg.Home, path, controlledPathFile); err != nil {
+			r.warnf("refusing to write %s: %v", path, err)
+			return false, nil
+		}
+	}
+	settingsText := dumpJSON(settings)
+	userText := dumpJSON(userConfig)
+	if _, err := parseJSONOrdered([]byte(settingsText)); err != nil {
+		r.warnf("refusing to write invalid JSON to %s: %v", settingsPath, err)
+		return false, nil
+	}
+	if _, err := parseJSONOrdered([]byte(userText)); err != nil {
+		r.warnf("refusing to write invalid JSON to %s: %v", userConfigPath, err)
+		return false, nil
+	}
+	settingsChanged, settingsErr := r.writeIfChanged(settingsPath, settingsText, 0o600)
 	if settingsErr != nil {
 		r.warnf("cannot write %s: %v", settingsPath, settingsErr)
 	}
-	userChanged, userErr := r.writeIfChanged(userConfigPath, dumpJSON(userConfig), 0o600)
+	userChanged, userErr := r.writeIfChanged(userConfigPath, userText, 0o600)
 	if userErr != nil {
 		r.warnf("cannot write %s: %v", userConfigPath, userErr)
 	}

@@ -268,27 +268,8 @@ func (r *Renderer) resolveCodexCatalogPath(configured string) (string, error) {
 	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("model_catalog_json path %s is outside CODEX_HOME", candidate)
 	}
-	parts := strings.Split(rel, string(filepath.Separator))
-	current := rootClean
-	for index, part := range parts {
-		current = filepath.Join(current, part)
-		info, err := os.Lstat(current)
-		if os.IsNotExist(err) {
-			break
-		}
-		if err != nil {
-			return "", err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("model_catalog_json path %s contains a symlink", current)
-		}
-		if index == len(parts)-1 {
-			if !info.Mode().IsRegular() {
-				return "", fmt.Errorf("model_catalog_json path %s is not a regular file", current)
-			}
-		} else if !info.IsDir() {
-			return "", fmt.Errorf("model_catalog_json parent %s is not a directory", current)
-		}
+	if _, err := checkSafePath(rootClean, candidate, controlledPathFile); err != nil {
+		return "", fmt.Errorf("model_catalog_json path %s is unsafe: %w", candidate, err)
 	}
 	return candidate, nil
 }
@@ -560,12 +541,17 @@ func formatInlineHeaders(pairs []headerPair) string {
 
 func (r *Renderer) renderCodex() (bool, error) {
 	path := filepath.Join(r.cfg.CodexHome, "config.toml")
-	text, err := readFileString(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			text = ""
-		} else {
-			r.warnf("cannot read %s: %v", path, err)
+	configExists, pathErr := checkSafePath(r.cfg.CodexHome, path, controlledPathFile)
+	if pathErr != nil {
+		r.warnf("skipping Codex configuration %s: %v", path, pathErr)
+		return false, nil
+	}
+	text := ""
+	if configExists {
+		var readErr error
+		text, readErr = readFileString(path)
+		if readErr != nil {
+			r.warnf("cannot read %s: %v", path, readErr)
 			return false, nil
 		}
 	}
@@ -664,6 +650,16 @@ func (r *Renderer) renderCodex() (bool, error) {
 		return false, nil
 	}
 
+	if _, err := checkSafePath(r.cfg.CodexHome, path, controlledPathFile); err != nil {
+		r.warnf("refusing to write %s: %v", path, err)
+		return false, nil
+	}
+	if catalogPlan.writeTarget {
+		if _, err := checkSafePath(r.cfg.CodexHome, catalogPlan.path, controlledPathFile); err != nil {
+			r.warnf("refusing to write Codex model catalog %s: %v", catalogPlan.path, err)
+			return false, nil
+		}
+	}
 	catalogChanged, err := r.writeCodexCatalogPlan(catalogPlan)
 	if err != nil {
 		r.warnf("cannot write Codex model catalog %s: %v", catalogPlan.path, err)

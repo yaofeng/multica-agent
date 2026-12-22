@@ -2,6 +2,7 @@ package render
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
@@ -17,7 +18,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	toml "github.com/pelletier/go-toml/v2"
 )
@@ -2822,4 +2825,165 @@ func TestDSHAnchoredModelOutsideBlockWarnsAndDoesNotWrite(t *testing.T) {
 	}
 	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
 	requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude still rendered after DSH anchored model refusal")
+}
+
+func TestFIFORenderHelper(t *testing.T) {
+	if os.Getenv("MUL_FIFO_HELPER") != "1" {
+		return
+	}
+	cfg := LoadConfig()
+	var stdout, stderr bytes.Buffer
+	cfg.Stdout = &stdout
+	cfg.Stderr = &stderr
+	code := Run(cfg)
+	result := fmt.Sprintf("code=%d\nstdout=%s\nstderr=%s\n", code, stdout.String(), stderr.String())
+	if err := os.WriteFile(os.Getenv("MUL_FIFO_RESULT"), []byte(result), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runRenderSubprocess(t *testing.T, home string, timeout time.Duration) (string, error) {
+	t.Helper()
+	resultPath := filepath.Join(t.TempDir(), "render-result.txt")
+	overrides := map[string]string{
+		"HOME":                 home,
+		"DSH_HOME":             filepath.Join(home, ".dsh"),
+		"CODEX_HOME":           filepath.Join(home, ".codex"),
+		"MAGPIE_BASE_URL":      testServer.URL,
+		"MAGPIE_API_KEY":       testKey,
+		"MAGPIE_DEFAULT_MODEL": testDefault,
+		"MUL_FIFO_HELPER":      "1",
+		"MUL_FIFO_RESULT":      resultPath,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFIFORenderHelper$", "-test.count=1")
+	cmd.Env = buildTestEnv(overrides)
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return "", fmt.Errorf("renderer blocked on FIFO for %s", timeout)
+	}
+	if err != nil {
+		return "", fmt.Errorf("helper failed: %v\n%s", err, output)
+	}
+	raw, err := os.ReadFile(resultPath)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func TestRendererDoesNotBlockOnFIFOConfigFiles(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+	}{
+		{name: "codex config.toml", path: ".codex/config.toml"},
+		{name: "claude .claude.json", path: ".claude.json"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			home := setupTest(t)
+			fifoPath := filepath.Join(home, filepath.FromSlash(testCase.path))
+			if err := os.Remove(fifoPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+				t.Skipf("mkfifo unavailable: %v", err)
+			}
+			settingsPath := filepath.Join(home, ".claude", "settings.json")
+			settingsBefore := readFile(t, settingsPath)
+			result, err := runRenderSubprocess(t, home, 1500*time.Millisecond)
+			if err != nil {
+				t.Fatalf("renderer did not finish on %s: %v", testCase.name, err)
+			}
+			if !strings.Contains(result, "code=0") || !strings.Contains(strings.ToLower(result), "warning") {
+				t.Fatalf("expected warning and exit 0, got %q", result)
+			}
+			info, statErr := os.Lstat(fifoPath)
+			if statErr != nil || info.Mode()&os.ModeNamedPipe == 0 {
+				t.Fatalf("%s was replaced or removed: %v %v", testCase.path, info, statErr)
+			}
+			if testCase.path == ".claude.json" {
+				if got := readFile(t, settingsPath); got != settingsBefore {
+					t.Fatalf("settings.json was written despite unsafe .claude.json:\n%s", got)
+				}
+				cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+				requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered when .claude.json was a FIFO")
+			} else {
+				settings := loadJSONFile(t, settingsPath)
+				requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered when Codex config was a FIFO")
+			}
+			entries := yamlEntries(t, filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml"))
+			requireString(t, valueAt(t, entries["llm-pi-ai"], "config.providers.magpie"), "baseURL", testServer.URL, "DSH rendered when another config was a FIFO")
+		})
+	}
+}
+
+func TestUnsafeClaudeUserConfigSymlinkDoesNotWriteSettings(t *testing.T) {
+	home := setupTest(t)
+	settingsPath := filepath.Join(home, ".claude", "settings.json")
+	settingsBefore := readFile(t, settingsPath)
+	userConfigPath := filepath.Join(home, ".claude.json")
+	outside := filepath.Join(t.TempDir(), "outside-claude.json")
+	if err := os.Rename(userConfigPath, outside); err != nil {
+		t.Fatal(err)
+	}
+	outsideBefore := readFile(t, outside)
+	if err := os.Symlink(outside, userConfigPath); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if !strings.Contains(strings.ToLower(stderr), "warning") {
+		t.Fatalf("expected warning for symlinked .claude.json, got %q", stderr)
+	}
+	if got := readFile(t, settingsPath); got != settingsBefore {
+		t.Fatalf("settings.json was written despite symlinked .claude.json:\n%s", got)
+	}
+	if got := readFile(t, outside); got != outsideBefore {
+		t.Fatalf("symlink target .claude.json was modified:\n%s", got)
+	}
+	if info, err := os.Lstat(userConfigPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf(".claude.json symlink was replaced: %v %v", info, err)
+	}
+	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+	requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered despite symlinked .claude.json")
+	entries := yamlEntries(t, filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml"))
+	requireString(t, valueAt(t, entries["llm-pi-ai"], "config.providers.magpie"), "baseURL", testServer.URL, "DSH rendered despite symlinked .claude.json")
+}
+
+func TestDSHSymlinkedRootDoesNotWriteThroughLink(t *testing.T) {
+	home := setupTest(t)
+	dshHome := filepath.Join(home, ".dsh")
+	outsideRoot := filepath.Join(t.TempDir(), "outside")
+	outsideDSH := filepath.Join(outsideRoot, ".dsh")
+	copyTree(t, dshHome, outsideDSH)
+	if err := os.RemoveAll(dshHome); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDSH, dshHome); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	beforeOutside := takeSnapshot(t, outsideDSH)
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if afterOutside := takeSnapshot(t, outsideDSH); !reflect.DeepEqual(beforeOutside, afterOutside) {
+		t.Fatalf("wrote through symlinked .dsh root:\n%s", readFile(t, filepath.Join(outsideDSH, "profiles", "multica", "cordis.patch.yml")))
+	}
+	lower := strings.ToLower(stderr)
+	if !strings.Contains(lower, "warning") || !strings.Contains(lower, "skipping dsh") {
+		t.Fatalf("expected DSH symlink root warning, got %q", stderr)
+	}
+	if info, err := os.Lstat(dshHome); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf(".dsh symlink was replaced: %v %v", info, err)
+	}
+	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+	requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered despite symlinked .dsh root")
+	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+	requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered despite symlinked .dsh root")
 }

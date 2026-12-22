@@ -10,6 +10,90 @@ import (
 	"strings"
 )
 
+type controlledPathKind int
+
+const (
+	controlledPathFile controlledPathKind = iota
+	controlledPathDir
+)
+
+// checkSafePath validates every existing path component from root down to
+// target with Lstat before callers read it. It rejects symlinks and
+// non-directory ancestors, and requires an existing leaf to match kind. A
+// missing root or missing component is reported as (false, nil) so callers
+// can treat the target as absent without following or creating anything.
+func checkSafePath(root, target string, kind controlledPathKind) (bool, error) {
+	if strings.TrimSpace(root) == "" {
+		return false, fmt.Errorf("controlled root is empty")
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return false, err
+	}
+	targetAbs, err := filepath.Abs(target)
+	if err != nil {
+		return false, err
+	}
+	rootClean := filepath.Clean(rootAbs)
+	targetClean := filepath.Clean(targetAbs)
+	rel, err := filepath.Rel(rootClean, targetClean)
+	if err != nil {
+		return false, err
+	}
+	if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false, fmt.Errorf("path %s is outside controlled root %s", targetClean, rootClean)
+	}
+	info, err := os.Lstat(rootClean)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%s is a symlink", rootClean)
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("%s is not a directory", rootClean)
+	}
+	if rel == "." {
+		if kind == controlledPathDir {
+			return true, nil
+		}
+		return false, fmt.Errorf("%s is not a regular file", rootClean)
+	}
+	current := rootClean
+	parts := strings.Split(rel, string(filepath.Separator))
+	for index, part := range parts {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("%s is a symlink", current)
+		}
+		last := index == len(parts)-1
+		if last {
+			if kind == controlledPathDir {
+				if !info.IsDir() {
+					return false, fmt.Errorf("%s is not a directory", current)
+				}
+			} else if !info.Mode().IsRegular() {
+				return false, fmt.Errorf("%s is not a regular file", current)
+			}
+			return true, nil
+		}
+		if !info.IsDir() {
+			return false, fmt.Errorf("%s is not a directory", current)
+		}
+	}
+	return false, fmt.Errorf("path check failed for %s", targetClean)
+}
+
 // writeIfChanged atomically writes text unless the target already has exactly
 // that content. Existing file modes are preserved; new files use newMode.
 // It refuses symlinked targets, symlinked parent directories, and non-regular

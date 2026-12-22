@@ -519,26 +519,21 @@ func entryProviderValue(entry any) string {
 }
 
 func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) bool {
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			r.warnf("skipping DSH profile patch %s: symlink or non-regular file", path)
-			return false
-		}
-	} else if !os.IsNotExist(err) {
-		r.warnf("cannot inspect %s: %v", path, err)
+	exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
+	if pathErr != nil {
+		r.warnf("skipping DSH profile patch %s: %v", path, pathErr)
 		return false
 	}
-	text, err := readFileString(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			if !create {
-				return false
-			}
-			text = ""
-		} else {
+	text := ""
+	if exists {
+		raw, err := readFileString(path)
+		if err != nil {
 			r.warnf("cannot read %s: %v", path, err)
 			return false
 		}
+		text = raw
+	} else if !create {
+		return false
 	}
 
 	originalData, parseErr := ensurePatchList(text)
@@ -660,6 +655,10 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) b
 		r.warnf("refusing to write %s: %v", path, err)
 		return false
 	}
+	if _, err := checkSafePath(r.cfg.DshHome, path, controlledPathFile); err != nil {
+		r.warnf("refusing to write %s: %v", path, err)
+		return false
+	}
 	written, err := r.writeIfChanged(path, newText, 0o644)
 	if err != nil {
 		r.warnf("cannot write %s: %v", path, err)
@@ -737,7 +736,12 @@ func (r *Renderer) profileIsEligible(name, directory string) bool {
 	if name == "multica" {
 		return true
 	}
-	raw, err := os.ReadFile(filepath.Join(directory, "package.json"))
+	packagePath := filepath.Join(directory, "package.json")
+	exists, pathErr := checkSafePath(r.cfg.DshHome, packagePath, controlledPathFile)
+	if pathErr != nil || !exists {
+		return false
+	}
+	raw, err := os.ReadFile(packagePath)
 	if err != nil {
 		return false
 	}
@@ -762,30 +766,39 @@ func (r *Renderer) profileIsEligible(name, directory string) bool {
 }
 
 func (r *Renderer) renderDSH() (bool, error) {
+	if _, err := checkSafePath(r.cfg.DshHome, r.cfg.DshHome, controlledPathDir); err != nil {
+		r.warnf("skipping DSH configuration: %v", err)
+		return false, nil
+	}
 	profilesRoot := filepath.Join(r.cfg.DshHome, "profiles")
 	directories := make(map[string]string)
 	profilesSafe := true
-	if info, err := os.Lstat(profilesRoot); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			r.warnf("skipping DSH profiles directory %s: symlink or non-directory", profilesRoot)
-			profilesSafe = false
-		} else if entries, readErr := os.ReadDir(profilesRoot); readErr != nil {
+	profilesExists, profilesErr := checkSafePath(r.cfg.DshHome, profilesRoot, controlledPathDir)
+	if profilesErr != nil {
+		r.warnf("skipping DSH profiles directory %s: %v", profilesRoot, profilesErr)
+		profilesSafe = false
+	} else if profilesExists {
+		entries, readErr := os.ReadDir(profilesRoot)
+		if readErr != nil {
 			r.warnf("cannot read DSH profiles directory %s: %v", profilesRoot, readErr)
 			profilesSafe = false
 		} else {
 			names := make([]string, 0, len(entries))
 			for _, entry := range entries {
 				directory := filepath.Join(profilesRoot, entry.Name())
-				info, err := os.Lstat(directory)
-				if err != nil {
-					r.warnf("cannot inspect DSH profile %s: %v", directory, err)
-					continue
-				}
-				if info.Mode()&os.ModeSymlink != 0 {
+				if entry.Type()&os.ModeSymlink != 0 {
 					r.warnf("skipping DSH profile %s: symlink", directory)
 					continue
 				}
-				if info.IsDir() {
+				if !entry.IsDir() {
+					continue
+				}
+				exists, pathErr := checkSafePath(r.cfg.DshHome, directory, controlledPathDir)
+				if pathErr != nil {
+					r.warnf("skipping DSH profile %s: %v", directory, pathErr)
+					continue
+				}
+				if exists {
 					names = append(names, entry.Name())
 				}
 			}
@@ -794,9 +807,6 @@ func (r *Renderer) renderDSH() (bool, error) {
 				directories[name] = filepath.Join(profilesRoot, name)
 			}
 		}
-	} else if !os.IsNotExist(err) {
-		r.warnf("cannot inspect DSH profiles directory %s: %v", profilesRoot, err)
-		profilesSafe = false
 	}
 	if profilesSafe {
 		if _, ok := directories["multica"]; !ok {
@@ -817,30 +827,25 @@ func (r *Renderer) renderDSH() (bool, error) {
 			continue
 		}
 		path := filepath.Join(directory, "cordis.patch.yml")
-		info, statErr := os.Lstat(path)
-		if statErr == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
-			r.warnf("skipping DSH profile patch %s: symlink or non-regular file", path)
+		exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
+		if pathErr != nil {
+			r.warnf("skipping DSH profile patch %s: %v", path, pathErr)
 			continue
 		}
-		if statErr != nil && !os.IsNotExist(statErr) {
-			r.warnf("cannot inspect %s: %v", path, statErr)
-			continue
-		}
-		create := name == "multica" || statErr == nil
+		create := name == "multica" || exists
 		if r.updateProfilePatch(path, create, true) {
 			changed = true
 		}
 	}
 
 	globalPatch := filepath.Join(r.cfg.DshHome, "cordis.patch.yml")
-	if info, err := os.Lstat(globalPatch); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			r.warnf("skipping DSH profile patch %s: symlink or non-regular file", globalPatch)
-		} else if r.updateProfilePatch(globalPatch, false, false) {
+	globalExists, globalErr := checkSafePath(r.cfg.DshHome, globalPatch, controlledPathFile)
+	if globalErr != nil {
+		r.warnf("skipping DSH profile patch %s: %v", globalPatch, globalErr)
+	} else if globalExists {
+		if r.updateProfilePatch(globalPatch, false, false) {
 			changed = true
 		}
-	} else if !os.IsNotExist(err) {
-		r.warnf("cannot inspect %s: %v", globalPatch, err)
 	}
 	return changed, nil
 }
@@ -1077,24 +1082,19 @@ func dshMCPItemPresent(text, server string) bool {
 func (r *Renderer) prepareMCPInFile(path string) (map[string]bool, preparedMCPFile) {
 	found := make(map[string]bool)
 	file := preparedMCPFile{path: path}
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			r.warnf("skipping DSH patch %s: symlink or non-regular file", path)
-			file.failed = true
-			file.exists = true
-			return found, file
-		}
-		file.exists = true
-	} else if !os.IsNotExist(err) {
-		r.warnf("cannot inspect %s: %v", path, err)
+	exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
+	if pathErr != nil {
+		r.warnf("skipping DSH patch %s: %v", path, pathErr)
 		file.failed = true
+		file.exists = true
 		return found, file
 	}
+	if !exists {
+		return found, file
+	}
+	file.exists = true
 	text, err := readFileString(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return found, file
-		}
 		r.warnf("cannot read %s: %v", path, err)
 		file.failed = true
 		return found, file
@@ -1269,13 +1269,19 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 }
 
 func (r *Renderer) renderDSHMCP() (bool, error) {
+	if _, err := checkSafePath(r.cfg.DshHome, r.cfg.DshHome, controlledPathDir); err != nil {
+		r.warnf("skipping DSH MCP configuration: %v", err)
+		return false, nil
+	}
 	globalPatch := filepath.Join(r.cfg.DshHome, "cordis.patch.yml")
 	patchFiles := []string{globalPatch}
 	profilesRoot := filepath.Join(r.cfg.DshHome, "profiles")
-	if info, err := os.Lstat(profilesRoot); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			r.warnf("skipping DSH profiles directory %s: symlink or non-directory", profilesRoot)
-		} else if entries, readErr := os.ReadDir(profilesRoot); readErr != nil {
+	profilesExists, profilesErr := checkSafePath(r.cfg.DshHome, profilesRoot, controlledPathDir)
+	if profilesErr != nil {
+		r.warnf("skipping DSH profiles directory %s: %v", profilesRoot, profilesErr)
+	} else if profilesExists {
+		entries, readErr := os.ReadDir(profilesRoot)
+		if readErr != nil {
 			r.warnf("cannot read DSH profiles directory %s: %v", profilesRoot, readErr)
 		} else {
 			names := make([]string, 0, len(entries))
@@ -1285,33 +1291,37 @@ func (r *Renderer) renderDSHMCP() (bool, error) {
 			sort.Strings(names)
 			for _, name := range names {
 				directory := filepath.Join(profilesRoot, name)
-				dirInfo, dirErr := os.Lstat(directory)
-				if dirErr != nil {
-					r.warnf("cannot inspect DSH profile %s: %v", directory, dirErr)
+				entryInfo, entryErr := os.Lstat(directory)
+				if entryErr != nil {
+					r.warnf("cannot inspect DSH profile %s: %v", directory, entryErr)
 					continue
 				}
-				if dirInfo.Mode()&os.ModeSymlink != 0 {
+				if entryInfo.Mode()&os.ModeSymlink != 0 {
 					r.warnf("skipping DSH profile %s: symlink", directory)
 					continue
 				}
-				if !dirInfo.IsDir() {
+				if !entryInfo.IsDir() {
+					continue
+				}
+				exists, pathErr := checkSafePath(r.cfg.DshHome, directory, controlledPathDir)
+				if pathErr != nil {
+					r.warnf("skipping DSH profile %s: %v", directory, pathErr)
+					continue
+				}
+				if !exists {
 					continue
 				}
 				patch := filepath.Join(directory, "cordis.patch.yml")
-				patchInfo, patchErr := os.Lstat(patch)
-				if patchErr == nil {
-					if patchInfo.Mode()&os.ModeSymlink != 0 || !patchInfo.Mode().IsRegular() {
-						r.warnf("skipping DSH patch %s: symlink or non-regular file", patch)
-						continue
-					}
+				patchExists, patchErr := checkSafePath(r.cfg.DshHome, patch, controlledPathFile)
+				if patchErr != nil {
+					r.warnf("skipping DSH patch %s: %v", patch, patchErr)
+					continue
+				}
+				if patchExists {
 					patchFiles = append(patchFiles, patch)
-				} else if !os.IsNotExist(patchErr) {
-					r.warnf("cannot inspect %s: %v", patch, patchErr)
 				}
 			}
 		}
-	} else if !os.IsNotExist(err) {
-		r.warnf("cannot inspect DSH profiles directory %s: %v", profilesRoot, err)
 	}
 	found := make(map[string]bool)
 	prepared := make([]preparedMCPFile, 0, len(patchFiles))
@@ -1347,6 +1357,12 @@ func (r *Renderer) renderDSHMCP() (bool, error) {
 		}
 		prepared[0].text = newText
 		prepared[0].changed = true
+	}
+	for _, file := range prepared {
+		if _, err := checkSafePath(r.cfg.DshHome, file.path, controlledPathFile); err != nil {
+			r.warnf("refusing to write %s: %v", file.path, err)
+			return false, nil
+		}
 	}
 	changed := false
 	for _, file := range prepared {
