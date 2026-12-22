@@ -2296,3 +2296,146 @@ func TestWithKeySkipsMCPUpdatesRetainingOldCredentialHeaders(t *testing.T) {
 	requireString(t, claudeUser, "mcpServers.magpie-image-gen.url", testServer.URL+"/mcp/magpie/image", "claude server with only managed Authorization updates URL")
 	requireString(t, claudeUser, "mcpServers.magpie-image-gen.headers.Authorization", "Bearer "+testKey, "claude updated Authorization uses new key")
 }
+
+func TestCodexTomlInsertAddsLineSeparatorAtUnterminatedEnd(t *testing.T) {
+	for _, testCase := range []struct {
+		name string
+		text string
+	}{
+		{name: "with trailing comment", text: `model = "old" # keep`},
+		{name: "without trailing comment", text: `model = "old"`},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			home := setupTest(t)
+			path := filepath.Join(home, ".codex", "config.toml")
+			if err := os.WriteFile(path, []byte(testCase.text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, stderr, code := renderConfig(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing to write TOML") {
+				t.Fatalf("unexpected refusal: %s", stderr)
+			}
+			rendered := readFile(t, path)
+			if strings.Contains(testCase.text, "# keep") && !strings.Contains(rendered, "# keep\nmodel_provider = \"magpie\"") {
+				t.Fatalf("trailing comment was not separated from inserted key:\n%s", rendered)
+			}
+			cfg := loadTOMLFile(t, path)
+			requireString(t, cfg, "model", testDefault, "managed model updated")
+			requireString(t, cfg, "model_provider", "magpie", "managed provider inserted")
+			requireString(t, cfg, "mcp_servers.magpie-web-search.url", testServer.URL+"/mcp/magpie/web-search", "MCP table still rendered")
+		})
+	}
+}
+
+func TestCodexMultilineInlineHeadersKeepCustomComments(t *testing.T) {
+	home := setupTest(t)
+	path := filepath.Join(home, ".codex", "config.toml")
+	text := readFile(t, path)
+	text = strings.Replace(text,
+		`http_headers = { Authorization = "Bearer old-token" }`+"\n# user comment after magpie web-search: keep me",
+		"http_headers = {\n"+
+			"  Authorization = \"Bearer old-token\", # auth web-search comment\n"+
+			"  \"X-Custom\" = \"keep\" # custom web-search comment\n"+
+			"}\n# user comment after magpie web-search: keep me", 1)
+	text = strings.Replace(text,
+		`http_headers = { Authorization = "Bearer old-token" }`+"\n# user comment after magpie hub: keep me",
+		"http_headers = {\n"+
+			"  \"X-Api-Custom\" = \"keep-hub\", # custom hub comment\n"+
+			"  Authorization = \"Bearer old-token\" # auth hub comment\n"+
+			"}\n# user comment after magpie hub: keep me", 1)
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if strings.Contains(stderr, "refusing to write TOML") {
+		t.Fatalf("unexpected refusal: %s", stderr)
+	}
+	rendered := readFile(t, path)
+	for _, comment := range []string{"# custom web-search comment", "# custom hub comment"} {
+		if !strings.Contains(rendered, comment) {
+			t.Errorf("multiline inline custom header comment lost: %q\n%s", comment, rendered)
+		}
+	}
+	cfg := loadTOMLFile(t, path)
+	requireMissing(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "web-search Authorization removed")
+	requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.X-Custom", "keep", "web-search custom header preserved")
+	requireMissing(t, cfg, "mcp_servers.magpie-hub.http_headers.Authorization", "hub Authorization removed")
+	requireString(t, cfg, "mcp_servers.magpie-hub.http_headers.X-Api-Custom", "keep-hub", "hub custom header preserved")
+}
+
+func TestTomlPatcherInlineHeaderReadbackKeepsCustomHeadersManaged(t *testing.T) {
+	originalText := strings.Join([]string{
+		`[mcp_servers.magpie-web-search]`,
+		`http_headers = {`,
+		`  Authorization = "Bearer old-token", # auth comment`,
+		`  "X-Custom" = "keep" # custom comment`,
+		`}`,
+		``,
+	}, "\n")
+	original, err := parseTOMLDocument(originalText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := parseTOMLForEdit(originalText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patcher := newTOMLPatcher(document, original)
+	patcher.sanitizeCodexMCPHeaders([]string{"mcp_servers", "magpie-web-search"}, original, "magpie-web-search")
+	rendered, changed, err := patcher.apply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed || strings.Contains(rendered, "Authorization") {
+		t.Fatalf("inline Authorization was not removed:\n%s", rendered)
+	}
+	renderedConfig, err := parseTOMLDocument(rendered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := patcher.verifyNonManaged(renderedConfig); err != nil {
+		t.Fatalf("verifyNonManaged rejected unchanged custom header: %v", err)
+	}
+	servers := renderedConfig["mcp_servers"].(map[string]any)
+	server := servers["magpie-web-search"].(map[string]any)
+	headers := server["http_headers"].(map[string]any)
+	headers["X-Custom"] = "tampered"
+	if err := patcher.verifyNonManaged(renderedConfig); err == nil {
+		t.Fatal("verifyNonManaged ignored a change to a custom inline header")
+	}
+}
+
+func TestTomlPatcherVerifiesManagedValuesTookEffect(t *testing.T) {
+	originalText := "model = \"user/current\"\n"
+	original, err := parseTOMLDocument(originalText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := parseTOMLForEdit(originalText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patcher := newTOMLPatcher(document, original)
+	patcher.setTopLevelValue("model_provider", `"magpie"`)
+	rendered, _, err := patcher.apply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	renderedConfig, err := parseTOMLDocument(rendered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := patcher.verifyNonManaged(renderedConfig); err != nil {
+		t.Fatalf("verifyNonManaged rejected correct managed value: %v", err)
+	}
+	delete(renderedConfig, "model_provider")
+	if err := patcher.verifyNonManaged(renderedConfig); err == nil {
+		t.Fatal("verifyNonManaged accepted a candidate whose managed value was not applied")
+	}
+}

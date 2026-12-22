@@ -19,6 +19,12 @@ type tomlAppendTable struct {
 	lines []string
 }
 
+type tomlExpectation struct {
+	path    []string
+	present bool
+	value   any
+}
+
 type tomlPatcher struct {
 	doc          *tomlASTDocument
 	original     map[string]any
@@ -26,6 +32,7 @@ type tomlPatcher struct {
 	inserts      map[int][]string
 	removed      map[*tomlASTEntry]bool
 	touched      [][]string
+	expectations []tomlExpectation
 	appendTables []tomlAppendTable
 }
 
@@ -108,6 +115,34 @@ func (p *tomlPatcher) recordTouched(path []string) {
 	p.touched = append(p.touched, copyStringSlice(path))
 }
 
+func parseTOMLValueLiteral(literal string) (any, bool) {
+	document, err := parseTOMLDocument("value = " + literal)
+	if err != nil {
+		return nil, false
+	}
+	value, ok := document["value"]
+	return value, ok
+}
+
+func (p *tomlPatcher) expectValue(path []string, literal string) {
+	value, ok := parseTOMLValueLiteral(literal)
+	if !ok {
+		return
+	}
+	p.expectations = append(p.expectations, tomlExpectation{
+		path:    copyStringSlice(path),
+		present: true,
+		value:   value,
+	})
+}
+
+func (p *tomlPatcher) expectAbsent(path []string) {
+	p.expectations = append(p.expectations, tomlExpectation{
+		path:    copyStringSlice(path),
+		present: false,
+	})
+}
+
 func (p *tomlPatcher) replaceValue(entry *tomlASTEntry, value string) bool {
 	raw := p.doc.text[entry.ValueStart:entry.ValueEnd]
 	if raw == value {
@@ -115,6 +150,7 @@ func (p *tomlPatcher) replaceValue(entry *tomlASTEntry, value string) bool {
 	}
 	p.edits = append(p.edits, tomlEdit{start: entry.ValueStart, end: entry.ValueEnd, replacement: value})
 	p.recordTouched(entry.Path)
+	p.expectValue(entry.Path, value)
 	return true
 }
 
@@ -125,6 +161,7 @@ func (p *tomlPatcher) removeEntry(entry *tomlASTEntry) bool {
 	p.removed[entry] = true
 	p.edits = append(p.edits, tomlEdit{start: entry.StatementStart, end: entry.StatementEnd, replacement: ""})
 	p.recordTouched(entry.Path)
+	p.expectAbsent(entry.Path)
 	return true
 }
 
@@ -162,6 +199,7 @@ func (p *tomlPatcher) setTopLevelValue(key, value string) {
 	}
 	p.addInsert(p.rootInsertionOffset(), tomlKeyString(key)+" = "+value+"\n")
 	p.recordTouched(path)
+	p.expectValue(path, value)
 }
 
 func tomlPathExpression(parts []string) string {
@@ -251,17 +289,20 @@ func (p *tomlPatcher) addMissingTableKey(tablePath []string, key, value string) 
 	if table := p.doc.byPath[tomlPathKey(tablePath)]; table != nil && !table.Array {
 		p.addInsert(p.tableInsertionOffset(table), tomlKeyString(key)+" = "+value+"\n")
 		p.recordTouched(targetPath)
+		p.expectValue(targetPath, value)
 		return
 	}
 	if ancestor := p.nearestAncestorTable(tablePath); ancestor != nil {
 		relative := append(copyStringSlice(tablePath[len(ancestor.Path):]), key)
 		p.addInsert(p.tableInsertionOffset(ancestor), tomlPathExpression(relative)+" = "+value+"\n")
 		p.recordTouched(targetPath)
+		p.expectValue(targetPath, value)
 		return
 	}
 	if p.hasRootEntriesWithPrefix(tablePath) {
 		p.addInsert(p.rootInsertionOffset(), tomlPathExpression(targetPath)+" = "+value+"\n")
 		p.recordTouched(targetPath)
+		p.expectValue(targetPath, value)
 		return
 	}
 	line := tomlKeyString(key) + " = " + value + "\n"
@@ -269,6 +310,7 @@ func (p *tomlPatcher) addMissingTableKey(tablePath []string, key, value string) 
 		if tomlPathsEqual(p.appendTables[index].path, tablePath) {
 			p.appendTables[index].lines = append(p.appendTables[index].lines, line)
 			p.recordTouched(targetPath)
+			p.expectValue(targetPath, value)
 			return
 		}
 	}
@@ -277,6 +319,7 @@ func (p *tomlPatcher) addMissingTableKey(tablePath []string, key, value string) 
 		lines: []string{line},
 	})
 	p.recordTouched(targetPath)
+	p.expectValue(targetPath, value)
 }
 
 func (p *tomlPatcher) removeEmptyHeaderTable(tablePath []string) {
@@ -308,6 +351,114 @@ func appendUniquePath(paths [][]string, path []string) [][]string {
 	return append(paths, copyStringSlice(path))
 }
 
+func findInlineComma(text string, start, end int, comments []tomlInlinePart) int {
+	for index := start; index < end && index < len(text); index++ {
+		skipped := false
+		for _, comment := range comments {
+			if comment.Comment && index >= comment.Start && index < comment.End {
+				index = comment.End - 1
+				skipped = true
+				break
+			}
+		}
+		if skipped {
+			continue
+		}
+		if text[index] == ',' {
+			return index
+		}
+	}
+	return -1
+}
+
+func inlineLineEnd(text string, offset int) (int, int) {
+	index := strings.IndexByte(text[offset:], '\n')
+	if index < 0 {
+		return len(text), len(text)
+	}
+	lineEnd := offset + index
+	return lineEnd, lineEnd + 1
+}
+
+func onlyInlineSeparatorAndComment(suffix string) bool {
+	trimmed := strings.TrimSpace(suffix)
+	if strings.HasPrefix(trimmed, ",") {
+		trimmed = strings.TrimSpace(trimmed[1:])
+	}
+	return trimmed == "" || strings.HasPrefix(trimmed, "#")
+}
+
+func (p *tomlPatcher) removeInlineKeyEdits(entry *tomlASTEntry, key string) ([]tomlEdit, bool) {
+	text := p.doc.text
+	targetIndex := -1
+	for index := range entry.InlineParts {
+		part := entry.InlineParts[index]
+		if !part.Comment && equalFoldASCII(strings.TrimSpace(part.Key), key) {
+			targetIndex = index
+			break
+		}
+	}
+	if targetIndex < 0 {
+		return nil, false
+	}
+	target := entry.InlineParts[targetIndex]
+	var prevPart, nextPart *tomlInlinePart
+	comments := make([]tomlInlinePart, 0)
+	for index := range entry.InlineParts {
+		part := entry.InlineParts[index]
+		if part.Comment {
+			comments = append(comments, part)
+			continue
+		}
+		if part.End <= target.Start && (prevPart == nil || part.End > prevPart.End) {
+			selected := entry.InlineParts[index]
+			prevPart = &selected
+		}
+		if part.Start >= target.End && (nextPart == nil || part.Start < nextPart.Start) {
+			selected := entry.InlineParts[index]
+			nextPart = &selected
+		}
+	}
+	if prevPart != nil && prevPart.Start == target.Start {
+		return nil, false
+	}
+	lineStart := tomlLineStart(text, target.Start)
+	lineEnd, lineEndWithNewline := inlineLineEnd(text, target.End)
+	prefix := text[lineStart:target.Start]
+	suffix := text[target.End:lineEnd]
+	if lineStart >= entry.ValueStart+1 && lineEnd <= entry.ValueEnd &&
+		strings.TrimSpace(prefix) == "" && onlyInlineSeparatorAndComment(suffix) {
+		edits := []tomlEdit{{start: lineStart, end: lineEndWithNewline, replacement: ""}}
+		if nextPart == nil && prevPart != nil {
+			comma := findInlineComma(text, prevPart.End, target.Start, comments)
+			if comma < 0 {
+				return nil, false
+			}
+			edits = append(edits, tomlEdit{start: comma, end: comma + 1, replacement: ""})
+		}
+		return edits, true
+	}
+	if nextPart != nil {
+		comma := findInlineComma(text, target.End, nextPart.Start, comments)
+		if comma < 0 {
+			return nil, false
+		}
+		end := comma + 1
+		for end < len(text) && (text[end] == ' ' || text[end] == '\t') {
+			end++
+		}
+		return []tomlEdit{{start: target.Start, end: end, replacement: ""}}, true
+	}
+	if prevPart != nil {
+		comma := findInlineComma(text, prevPart.End, target.Start, comments)
+		if comma < 0 {
+			return nil, false
+		}
+		return []tomlEdit{{start: comma, end: target.End, replacement: ""}}, true
+	}
+	return nil, false
+}
+
 func (p *tomlPatcher) sanitizeCodexMCPHeaders(tablePath []string, config map[string]any, server string) {
 	headerPath := append(copyStringSlice(tablePath), "http_headers")
 	inlineFound := false
@@ -320,16 +471,18 @@ func (p *tomlPatcher) sanitizeCodexMCPHeaders(tablePath []string, config map[str
 		if !present {
 			continue
 		}
+		authPath := append(copyStringSlice(headerPath), "Authorization")
 		if len(remaining) == 0 {
 			p.removeEntry(entry)
-			p.touched = appendUniquePath(p.touched, append(copyStringSlice(headerPath), "Authorization"))
 			continue
 		}
-		if p.replaceValue(entry, formatInlineHeaders(remaining)) {
-			// The inline table only changed by removing managed Authorization;
-			// compare non-managed headers by ignoring that path in both copies.
-			p.touched = appendUniquePath(p.touched, append(copyStringSlice(headerPath), "Authorization"))
+		edits, ok := p.removeInlineKeyEdits(entry, "Authorization")
+		if !ok {
+			continue
 		}
+		p.edits = append(p.edits, edits...)
+		p.recordTouched(authPath)
+		p.expectAbsent(authPath)
 	}
 	if inlineFound {
 		return
@@ -373,7 +526,12 @@ func (p *tomlPatcher) apply() (string, bool, error) {
 		p.addInsert(len(text), appended.String())
 	}
 	for offset, lines := range p.inserts {
-		p.edits = append(p.edits, tomlEdit{start: offset, end: offset, replacement: strings.Join(lines, "")})
+		replacement := strings.Join(lines, "")
+		if offset > 0 && offset <= len(p.doc.text) && replacement != "" &&
+			p.doc.text[offset-1] != '\n' && !strings.HasPrefix(replacement, "\n") {
+			replacement = "\n" + replacement
+		}
+		p.edits = append(p.edits, tomlEdit{start: offset, end: offset, replacement: replacement})
 	}
 	if len(p.edits) == 0 {
 		return p.doc.text, false, nil
@@ -450,7 +608,33 @@ func removeEmptyConfigMaps(value any) any {
 	}
 }
 
+func tomlLookupPath(root map[string]any, path []string) (any, bool) {
+	var current any = root
+	for _, part := range path {
+		currentMap, ok := current.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		next, ok := currentMap[part]
+		if !ok {
+			return nil, false
+		}
+		current = next
+	}
+	return current, true
+}
+
 func (p *tomlPatcher) verifyNonManaged(rendered map[string]any) error {
+	for _, expectation := range p.expectations {
+		value, ok := tomlLookupPath(rendered, expectation.path)
+		if expectation.present {
+			if !ok || !reflect.DeepEqual(value, expectation.value) {
+				return fmt.Errorf("managed TOML value %s did not take effect", strings.Join(expectation.path, "."))
+			}
+		} else if ok {
+			return fmt.Errorf("managed TOML key %s was not removed", strings.Join(expectation.path, "."))
+		}
+	}
 	original := deepCopyMap(p.original)
 	renderedCopy := deepCopyMap(rendered)
 	for _, path := range p.touched {

@@ -101,6 +101,13 @@ const (
 
 // tomlASTEntry is a key/value expression from the parser AST together with
 // its effective full key path and byte ranges in the source document.
+type tomlInlinePart struct {
+	Key     string
+	Start   int
+	End     int
+	Comment bool
+}
+
 type tomlASTEntry struct {
 	Path           []string
 	KeyParts       []string
@@ -110,6 +117,7 @@ type tomlASTEntry struct {
 	StatementStart int
 	StatementEnd   int
 	ValueKind      tomlEntryKind
+	InlineParts    []tomlInlinePart
 	Table          *tomlASTTable
 }
 
@@ -202,7 +210,7 @@ func parseTOMLForEdit(text string) (*tomlASTDocument, error) {
 		return document, nil
 	}
 	data := []byte(text)
-	parser := &unstable.Parser{}
+	parser := &unstable.Parser{KeepComments: true}
 	parser.Reset(data)
 	var currentTable *tomlASTTable
 	for parser.NextExpression() {
@@ -266,6 +274,27 @@ func parseTOMLForEdit(text string) (*tomlASTDocument, error) {
 			}
 			if valueNode.Kind == unstable.InlineTable {
 				entry.ValueKind = tomlEntryInlineTable
+				for child := valueNode.Child(); child != nil; child = child.Next() {
+					start, end := tomlNodeRange(child)
+					switch child.Kind {
+					case unstable.KeyValue:
+						keys := tomlNodeKeyParts(child)
+						if len(keys) == 0 {
+							continue
+						}
+						entry.InlineParts = append(entry.InlineParts, tomlInlinePart{
+							Key:   strings.Join(keys, "."),
+							Start: start,
+							End:   end,
+						})
+					case unstable.Comment:
+						entry.InlineParts = append(entry.InlineParts, tomlInlinePart{
+							Start:   start,
+							End:     end,
+							Comment: true,
+						})
+					}
+				}
 			}
 			document.entries = append(document.entries, entry)
 		}
