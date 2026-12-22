@@ -1510,7 +1510,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 	if err != nil {
 		failedPath, failedLocation, cause, rollback := dshWriteFailure(writePlans, err)
 		if failedPath == "" {
-			r.warnf("cannot write DSH configuration: %v; leaving DSH profile unchanged", err)
+			r.warnf("cannot write DSH configuration: %v", err)
 		} else {
 			r.warnDSHWriteFailure(failedPath, failedLocation, cause, rollback)
 		}
@@ -1803,31 +1803,6 @@ func mcpItemExactEnd(lines []string, span yamlMCPItemSpan) int {
 		last = index + 1
 	}
 	return last
-}
-
-func (r *Renderer) prepareMCPInFile(path string) (map[string]bool, preparedMCPFile) {
-	exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
-	if pathErr != nil {
-		r.warnf("skipping DSH patch %s: %v", path, pathErr)
-		return map[string]bool{}, preparedMCPFile{path: path, failed: true, exists: true}
-	}
-	if !exists {
-		return map[string]bool{}, preparedMCPFile{path: path}
-	}
-	text, err := readFileString(path)
-	if err != nil {
-		r.warnf("cannot read %s: %v", path, err)
-		return map[string]bool{}, preparedMCPFile{path: path, failed: true, exists: true}
-	}
-	scope := dshFileManagedScope{}
-	cleanPath := filepath.Clean(path)
-	if cleanPath == filepath.Clean(filepath.Join(r.cfg.DshHome, "cordis.patch.yml")) {
-		scope = dshGlobalFileManagedScope(true)
-	} else if profilesRoot := filepath.Join(r.cfg.DshHome, "profiles"); filepath.Clean(filepath.Dir(filepath.Dir(path))) == filepath.Clean(profilesRoot) {
-		directory := filepath.Dir(path)
-		scope = r.profileFileManagedScope(filepath.Base(directory), directory)
-	}
-	return r.prepareMCPInText(path, text, true, scope)
 }
 
 func validateDSHManagedFlowNode(lines []string, node *yaml.Node, path string, fallbackLine int) *dshLayoutError {
