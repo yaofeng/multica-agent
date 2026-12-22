@@ -593,3 +593,47 @@ func snapshotsEqual(first, second map[string]snapshotEntry) bool {
 	}
 	return true
 }
+
+func TestDSHWriteFailureDiskFullUsesENOSPCErrorNotPathText(t *testing.T) {
+	home := setupTest(t)
+	removeDSHGlobalFixture(t, home)
+	t.Setenv("MAGPIE_BASE_URL", testServer.URL)
+	cfg := LoadConfig()
+	var stdout, stderr bytes.Buffer
+	cfg.Stdout = &stdout
+	cfg.Stderr = &stderr
+	renderer := NewRenderer(cfg)
+	renderer.fileRename = func(oldName, newName string) error {
+		return &os.PathError{
+			Op:   "rename",
+			Path: filepath.Join("/tmp", "enospc-not-disk-full", filepath.Base(newName)),
+			Err:  syscall.EACCES,
+		}
+	}
+	before := takeSnapshot(t, filepath.Join(home, ".dsh"))
+	changed, err := renderer.renderDSH()
+	if err != nil {
+		t.Fatalf("renderDSH error: %v", err)
+	}
+	if changed {
+		t.Fatal("renderDSH reported changes after injected write failure")
+	}
+	text := stderr.String()
+	if got := countLinesContaining(text, "warning"); got != 1 {
+		t.Fatalf("expected exactly one structured warning, got %d: %q", got, text)
+	}
+	warning, ok := warningLineContaining(text, "warning")
+	if !ok {
+		t.Fatalf("expected structured write warning, got %q", text)
+	}
+	lower := strings.ToLower(warning)
+	for _, part := range []string{"permission denied", "writable", "rerun", "leaving dsh profile unchanged"} {
+		if !strings.Contains(lower, part) {
+			t.Errorf("warning %q missing %q", warning, part)
+		}
+	}
+	if strings.Contains(lower, "free disk space") {
+		t.Errorf("permission warning with enospc in path %q should not suggest freeing disk space", warning)
+	}
+	assertDSHSnapshotUnchanged(t, home, before)
+}

@@ -665,7 +665,7 @@ func (r *Renderer) warnDSHWriteFailure(path string, location dshWriteLocation, c
 		reason = "write failed"
 	}
 	remediation := dshWriteRefusalRemediation
-	if dshWriteCauseIsDiskFull(cause, rawReason) {
+	if dshWriteCauseIsDiskFull(cause) {
 		remediation = dshDiskFullRemediation
 	}
 	outcome := "leaving DSH profile unchanged"
@@ -686,12 +686,8 @@ func (r *Renderer) warnDSHWriteFailure(path string, location dshWriteLocation, c
 	r.markDSHFileRefused(path)
 }
 
-func dshWriteCauseIsDiskFull(cause error, reason string) bool {
-	if errors.Is(cause, syscall.ENOSPC) {
-		return true
-	}
-	lower := strings.ToLower(reason)
-	return strings.Contains(lower, "no space left on device") || strings.Contains(lower, "enospc")
+func dshWriteCauseIsDiskFull(cause error) bool {
+	return errors.Is(cause, syscall.ENOSPC)
 }
 
 func dshWriteLocationForPath(plans []dshWritePlan, path string) (string, dshWriteLocation) {
@@ -709,14 +705,11 @@ func dshWriteLocationForPath(plans []dshWritePlan, path string) (string, dshWrit
 
 func dshWriteFailure(plans []dshWritePlan, err error) (string, dshWriteLocation, error, fileGroupRollback) {
 	var writeErr *fileGroupWriteError
-	if errors.As(err, &writeErr) {
-		path, location := dshWriteLocationForPath(plans, writeErr.failedPath)
-		return path, location, writeErr.cause, writeErr.rollback
+	if !errors.As(err, &writeErr) {
+		return "", dshWriteLocation{}, err, fileGroupRollback{}
 	}
-	if len(plans) > 0 {
-		return plans[0].entry.path, plans[0].location, err, fileGroupRollback{}
-	}
-	return "", dshWriteLocation{line: 1, path: "insert[id=mcp-" + MCPServers[0].Name + "]"}, err, fileGroupRollback{}
+	path, location := dshWriteLocationForPath(plans, writeErr.failedPath)
+	return path, location, writeErr.cause, writeErr.rollback
 }
 
 func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool, scope dshFileManagedScope) (bool, fileTransactionEntry, dshWriteLocation) {
@@ -1513,14 +1506,14 @@ func (r *Renderer) renderDSH() (bool, error) {
 		}
 		return false, nil
 	}
-	writeGroup := r.writeFileGroup
-	if r.dshWriteGroup != nil {
-		writeGroup = r.dshWriteGroup
-	}
-	written, err := writeGroup(writes)
+	written, err := r.writeFileGroup(writes)
 	if err != nil {
 		failedPath, failedLocation, cause, rollback := dshWriteFailure(writePlans, err)
-		r.warnDSHWriteFailure(failedPath, failedLocation, cause, rollback)
+		if failedPath == "" {
+			r.warnf("cannot write DSH configuration: %v; leaving DSH profile unchanged", err)
+		} else {
+			r.warnDSHWriteFailure(failedPath, failedLocation, cause, rollback)
+		}
 		for _, plan := range writePlans {
 			r.markDSHFileRefused(plan.entry.path)
 		}
