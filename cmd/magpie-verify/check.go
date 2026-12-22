@@ -330,24 +330,30 @@ type fileState struct {
 	mtime int64
 }
 
-func snapshotTree(root string) map[string]fileState {
+func snapshotTree(root string) (map[string]fileState, error) {
 	state := make(map[string]fileState)
-	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
 			return nil
 		}
 		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
 			return nil
 		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			return nil
+			return err
 		}
 		sum := sha256.Sum256(raw)
 		relative, err := filepath.Rel(root, path)
 		if err != nil {
-			return nil
+			return err
 		}
 		state[filepath.ToSlash(relative)] = fileState{
 			hash:  hex.EncodeToString(sum[:]),
@@ -355,7 +361,10 @@ func snapshotTree(root string) map[string]fileState {
 		}
 		return nil
 	})
-	return state
+	if err != nil {
+		return nil, err
+	}
+	return state, nil
 }
 
 func runCheck() int {
@@ -690,11 +699,17 @@ func runCheck() int {
 	check(!strings.Contains(string(claudeRaw), oldToken), "Claude MCP old token replaced")
 
 	// --- Idempotency: a second run must not write anything ------------------
-	before := snapshotTree(home)
+	before, beforeErr := snapshotTree(home)
+	if beforeErr != nil {
+		check(false, fmt.Sprintf("snapshot before second render succeeds: %v", beforeErr))
+	}
 	second := render()
 	check(second.returncode == 0, fmt.Sprintf("second render-config exits 0: %s", truncateRunes(second.stderr, 300)))
-	after := snapshotTree(home)
-	same := len(before) == len(after)
+	after, afterErr := snapshotTree(home)
+	if afterErr != nil {
+		check(false, fmt.Sprintf("snapshot after second render succeeds: %v", afterErr))
+	}
+	same := beforeErr == nil && afterErr == nil && len(before) == len(after)
 	if same {
 		for name, state := range before {
 			if afterState, ok := after[name]; !ok || afterState != state {

@@ -2,7 +2,6 @@ package render
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
@@ -19,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	toml "github.com/pelletier/go-toml/v2"
 )
@@ -30,14 +28,13 @@ const (
 )
 
 var (
-	testRoot        string
-	testFixtures    string
-	testModelsJSON  []byte
-	testServer      *httptest.Server
-	testServerMu    sync.Mutex
-	testSeen        [][2]string
-	codexTemplate   *Map
-	codexTemplateOK bool
+	testRoot           string
+	testFixtures       string
+	testModelsJSON     []byte
+	testServer         *httptest.Server
+	testServerMu       sync.Mutex
+	testSeen           [][2]string
+	fixedCodexTemplate *Map
 )
 
 func TestMain(m *testing.M) {
@@ -66,38 +63,22 @@ func TestMain(m *testing.M) {
 		writer.Header().Set("Content-Type", "application/json")
 		_, _ = writer.Write(testModelsJSON)
 	}))
-	codexTemplate = readCodexTemplate()
-	codexTemplateOK = codexTemplate != nil
+	fixedCodexTemplate = loadFixedCodexTemplate()
+	if fixedCodexTemplate == nil {
+		fmt.Fprintln(os.Stderr, "load fixed codex template fixture failed")
+		os.Exit(1)
+	}
 	code := m.Run()
 	testServer.Close()
 	os.Exit(code)
 }
 
-func readCodexTemplate() *Map {
-	executable, err := exec.LookPath("codex")
-	if err != nil || executable == "" {
-		return nil
-	}
-	tmp, err := os.MkdirTemp("", "magpie-codex-template.")
+func loadFixedCodexTemplate() *Map {
+	raw, err := os.ReadFile(filepath.Join(testFixtures, "image-check", "home", ".codex", "models.json"))
 	if err != nil {
 		return nil
 	}
-	defer os.RemoveAll(tmp)
-	codexHome := filepath.Join(tmp, ".codex")
-	if err := os.MkdirAll(codexHome, 0o755); err != nil {
-		return nil
-	}
-	env := buildTestEnv(map[string]string{"HOME": tmp, "CODEX_HOME": codexHome})
-	ctx, cancel := contextWithTimeout(60 * time.Second)
-	defer cancel()
-	command := exec.CommandContext(ctx, executable, "debug", "models")
-	command.Env = env
-	var stdout bytes.Buffer
-	command.Stdout = &stdout
-	if err := command.Run(); err != nil {
-		return nil
-	}
-	value, err := parseJSONOrdered(stdout.Bytes())
+	value, err := parseJSONOrdered(raw)
 	if err != nil {
 		return nil
 	}
@@ -118,10 +99,6 @@ func readCodexTemplate() *Map {
 		return nil
 	}
 	return template.Clone()
-}
-
-func contextWithTimeout(duration time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), duration)
 }
 
 func buildTestEnv(overrides map[string]string) []string {
@@ -242,21 +219,17 @@ func setupTest(t *testing.T) string {
 	home := filepath.Join(tmp, "home")
 	copyTree(t, filepath.Join(testFixtures, "home"), home)
 	catalogPath := filepath.Join(home, ".codex", "models.json")
-	if codexTemplateOK {
-		template := codexTemplate.Clone()
-		user := codexTemplate.Clone()
-		user.Set("slug", "user/current")
-		user.Set("display_name", "User Current")
-		defaultEntry := codexTemplate.Clone()
-		defaultEntry.Set("slug", testDefault)
-		defaultEntry.Set("display_name", "DeepSeek V4.1 Flash")
-		catalog := NewMap()
-		catalog.Set("models", []any{template, user, defaultEntry})
-		if err := os.WriteFile(catalogPath, []byte(formatJSON(catalog, false)), 0o644); err != nil {
-			t.Fatalf("write codex template catalog: %v", err)
-		}
-	} else {
-		_ = os.Remove(catalogPath)
+	template := fixedCodexTemplate.Clone()
+	user := fixedCodexTemplate.Clone()
+	user.Set("slug", "user/current")
+	user.Set("display_name", "User Current")
+	defaultEntry := fixedCodexTemplate.Clone()
+	defaultEntry.Set("slug", testDefault)
+	defaultEntry.Set("display_name", "DeepSeek V4.1 Flash")
+	catalog := NewMap()
+	catalog.Set("models", []any{template, user, defaultEntry})
+	if err := os.WriteFile(catalogPath, []byte(formatJSON(catalog, false)), 0o644); err != nil {
+		t.Fatalf("write codex template catalog: %v", err)
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("DSH_HOME", filepath.Join(home, ".dsh"))
@@ -574,34 +547,33 @@ func TestRendersModelsAndMCPIntoAllTools(t *testing.T) {
 	requireString(t, config, "model_provider", "magpie", "codex model_provider")
 	requireNumber(t, config, "model_context_window", 1048576, "codex context window")
 	requireString(t, config, "approval_policy", "never", "codex approval")
-	webSearch, _ := getPath(config, "tools.web_search")
-	if enabled, ok := webSearch.(bool); !ok || enabled {
-		t.Errorf("tools.web_search = %#v, want false", webSearch)
+	tools := valueAt(t, config, "tools")
+	expectedTools := map[string]any{"web_search": false}
+	if !reflect.DeepEqual(tools, expectedTools) {
+		t.Errorf("tools = %#v, want %#v", tools, expectedTools)
 	}
-	if codexTemplateOK {
-		requireString(t, config, "model_catalog_json", filepath.Join(home, ".codex", "models.json"), "codex catalog path")
-		catalog := loadJSONFile(t, filepath.Join(home, ".codex", "models.json"))
-		modelsValue, _ := catalog.Get("models")
-		catalogModels, _ := modelsValue.([]any)
-		bySlug := make(map[string]*Map)
-		for _, raw := range catalogModels {
-			entry, ok := raw.(*Map)
-			if !ok {
-				continue
-			}
-			if slug, ok := entry.GetString("slug"); ok {
-				bySlug[slug] = entry
-			}
+	requireString(t, config, "model_catalog_json", filepath.Join(home, ".codex", "models.json"), "codex catalog path")
+	catalog := loadJSONFile(t, filepath.Join(home, ".codex", "models.json"))
+	modelsValue, _ := catalog.Get("models")
+	catalogModels, _ := modelsValue.([]any)
+	bySlug := make(map[string]*Map)
+	for _, raw := range catalogModels {
+		entry, ok := raw.(*Map)
+		if !ok {
+			continue
 		}
-		if bySlug["user/current"] == nil {
-			t.Error("user/current catalog entry lost")
+		if slug, ok := entry.GetString("slug"); ok {
+			bySlug[slug] = entry
 		}
-		requireNumber(t, bySlug[testDefault], "context_window", 1048576, "catalog default context")
-		requireString(t, bySlug[testDefault], "display_name", "DeepSeek V4.1 Flash", "catalog display name kept")
-		requireNumber(t, bySlug["group/glm-5.3-flash"], "context_window", 1000000, "catalog glm context")
-		requireString(t, bySlug["group/glm-5.3-flash"], "display_name", "GLM 5.3 Flash", "catalog glm display")
-		requireSliceStrings(t, valueAt(t, bySlug["nanogpt/z-ai/glm-5.3-uncensored"], "input_modalities"), []string{"text"}, "catalog nanogpt input")
 	}
+	if bySlug["user/current"] == nil {
+		t.Error("user/current catalog entry lost")
+	}
+	requireNumber(t, bySlug[testDefault], "context_window", 1048576, "catalog default context")
+	requireString(t, bySlug[testDefault], "display_name", "DeepSeek V4.1 Flash", "catalog display name kept")
+	requireNumber(t, bySlug["group/glm-5.3-flash"], "context_window", 1000000, "catalog glm context")
+	requireString(t, bySlug["group/glm-5.3-flash"], "display_name", "GLM 5.3 Flash", "catalog glm display")
+	requireSliceStrings(t, valueAt(t, bySlug["nanogpt/z-ai/glm-5.3-uncensored"], "input_modalities"), []string{"text"}, "catalog nanogpt input")
 
 	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
 	requireString(t, settings, "env.KEEP_ME", "yes", "claude user env")
@@ -759,7 +731,7 @@ func TestProfileScopedMCPIsUpdatedNotDuplicated(t *testing.T) {
 }
 
 func TestCodexCatalogIsGeneratedWhenMissing(t *testing.T) {
-	if !codexTemplateOK {
+	if _, err := exec.LookPath("codex"); err != nil {
 		t.Skip("codex CLI not available")
 	}
 	home := setupTest(t)
@@ -768,6 +740,8 @@ func TestCodexCatalogIsGeneratedWhenMissing(t *testing.T) {
 	}
 	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
 		t.Fatalf("exit code %d: %s", code, stderr)
+	} else if strings.Contains(stderr, "cannot update the Codex model catalog") {
+		t.Fatalf("catalog generation with installed codex CLI failed: %s", stderr)
 	}
 	catalog := loadJSONFile(t, filepath.Join(home, ".codex", "models.json"))
 	modelsValue, _ := catalog.Get("models")
