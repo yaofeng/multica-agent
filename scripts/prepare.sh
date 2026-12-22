@@ -35,7 +35,66 @@ FORCE=0
 
 info() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m ✓\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m !\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m ✗\033[0m %s\n' "$*" >&2; exit 1; }
+
+RETRY_ATTEMPTS="${PREPARE_RETRY_ATTEMPTS:-4}"
+RETRY_DELAY="${PREPARE_RETRY_DELAY:-2}"
+case "$RETRY_ATTEMPTS" in ''|*[!0-9]*|0) RETRY_ATTEMPTS=4 ;; esac
+case "$RETRY_DELAY" in ''|*[!0-9]*) RETRY_DELAY=2 ;; esac
+
+retry() {
+    local description="$1"
+    shift
+    local attempt=1 status=0
+    while true; do
+        status=0
+        "$@" || status=$?
+        if [ "$status" -eq 0 ]; then
+            return 0
+        fi
+        if [ "$attempt" -ge "$RETRY_ATTEMPTS" ]; then
+            warn "$description failed after ${attempt} attempt(s) (exit ${status})"
+            return "$status"
+        fi
+        warn "$description failed (attempt ${attempt}/${RETRY_ATTEMPTS}, exit ${status}); retrying"
+        if [ "$RETRY_DELAY" != 0 ]; then
+            sleep "$RETRY_DELAY"
+        fi
+        attempt=$((attempt + 1))
+    done
+}
+
+sha256_file() {
+    sha256sum "$1" | awk '{print $1}'
+}
+
+# Fetches a checksum list with retries and stores the checksum for `filename`
+# in CHECKSUM_VALUE. Command substitution is deliberately avoided at call
+# sites so a network failure always reaches our explicit die message instead
+# of silently tripping `set -e`.
+CHECKSUM_VALUE=""
+fetch_checksum_value() {
+    local description="$1"
+    local filename="$2"
+    shift 2
+    CHECKSUM_VALUE=""
+    local tmp url found
+    tmp="$(mktemp "${TMPDIR:-/tmp}/multica-checksum.XXXXXX")"
+    for url in "$@"; do
+        if retry "$description from $url" curl -fsSL -o "$tmp" "$url"; then
+            found="$(awk -v f="$filename" '$2==f {print $1; exit}' "$tmp")"
+            if [ -n "$found" ]; then
+                CHECKSUM_VALUE="$found"
+                rm -f "$tmp"
+                return 0
+            fi
+            warn "$description from $url does not list ${filename}"
+        fi
+    done
+    rm -f "$tmp"
+    return 1
+}
 
 command -v docker >/dev/null || die "docker not found"
 docker compose version >/dev/null || die "docker compose not found"
@@ -46,31 +105,61 @@ mkdir -p "$OFFLINE/debs" "$OFFLINE/bin" "$OFFLINE/go"
 # ---------------------------------------------------------------------------
 if ! docker image inspect ubuntu:24.04 >/dev/null 2>&1 || [ "$FORCE" = 1 ]; then
     info "Pulling ubuntu:24.04"
-    docker pull ubuntu:24.04
+    retry "pull ubuntu:24.04" docker pull ubuntu:24.04 \
+        || die "Could not pull ubuntu:24.04 after retries; check Docker/network access or preload the image"
 else
     ok "ubuntu:24.04 already present"
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Node.js tarball
+# 2. Node.js tarball. The archive is downloaded to a temporary file and only
+#    replaces the cache after its checksum matches SHASUMS256.txt. The cached
+#    tarball is re-verified on every run.
 # ---------------------------------------------------------------------------
-NODE_TARBALL="$OFFLINE/node-${NODE_VERSION}-linux-x64.tar.xz"
+NODE_ARCHIVE_NAME="node-${NODE_VERSION}-linux-x64.tar.xz"
+NODE_TARBALL="$OFFLINE/${NODE_ARCHIVE_NAME}"
+NODE_ARCHIVE_URLS=(
+    "https://registry.npmmirror.com/-/binary/node/${NODE_VERSION}/${NODE_ARCHIVE_NAME}"
+    "https://nodejs.org/dist/${NODE_VERSION}/${NODE_ARCHIVE_NAME}"
+)
+NODE_CHECKSUM_URLS=(
+    "https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt"
+    "https://registry.npmmirror.com/-/binary/node/${NODE_VERSION}/SHASUMS256.txt"
+)
+if ! fetch_checksum_value "Node checksum list" "$NODE_ARCHIVE_NAME" "${NODE_CHECKSUM_URLS[@]}"; then
+    die "Could not obtain the Node checksum list for ${NODE_ARCHIVE_NAME} from ${NODE_CHECKSUM_URLS[*]} after retries; check network/proxy (HTTPS_PROXY/HTTP_PROXY) or manually download the archive to ${NODE_TARBALL} and retry"
+fi
+NODE_EXPECTED="$CHECKSUM_VALUE"
 if [ ! -f "$NODE_TARBALL" ] || [ "$FORCE" = 1 ]; then
     info "Downloading Node ${NODE_VERSION}"
-    curl -fL --retry 3 -o "$NODE_TARBALL" \
-        "https://registry.npmmirror.com/-/binary/node/${NODE_VERSION}/node-${NODE_VERSION}-linux-x64.tar.xz"
-    expected="$(curl -fsSL --retry 2 "https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt" \
-        | awk -v f="node-${NODE_VERSION}-linux-x64.tar.xz" '$2==f {print $1}')"
-    if [ -z "$expected" ]; then
-        expected="$(curl -fsSL --retry 2 "https://registry.npmmirror.com/-/binary/node/${NODE_VERSION}/SHASUMS256.txt" \
-            | awk -v f="node-${NODE_VERSION}-linux-x64.tar.xz" '$2==f {print $1}')"
+    NODE_TMP="$(mktemp "$OFFLINE/.node-download.XXXXXX")"
+    node_downloaded=0
+    for url in "${NODE_ARCHIVE_URLS[@]}"; do
+        if retry "download Node ${NODE_VERSION} from $url" curl -fsSL -o "$NODE_TMP" "$url"; then
+            node_downloaded=1
+            break
+        fi
+    done
+    if [ "$node_downloaded" != 1 ]; then
+        rm -f "$NODE_TMP"
+        die "Could not download Node ${NODE_VERSION} from ${NODE_ARCHIVE_URLS[*]} after retries; check network/proxy (HTTPS_PROXY/HTTP_PROXY) or manually download the archive to ${NODE_TARBALL}"
     fi
-    [ -n "$expected" ] || die "Could not obtain the Node checksum list"
-    actual="$(sha256sum "$NODE_TARBALL" | awk '{print $1}')"
-    [ "$expected" = "$actual" ] || die "Node tarball checksum mismatch"
+    actual="$(sha256_file "$NODE_TMP")"
+    if [ "$actual" != "$NODE_EXPECTED" ]; then
+        rm -f "$NODE_TMP"
+        die "Node tarball checksum mismatch (expected ${NODE_EXPECTED}, got ${actual}) from ${NODE_ARCHIVE_URLS[*]}; keeping any existing cached tarball"
+    fi
+    if ! mv -f "$NODE_TMP" "$NODE_TARBALL"; then
+        rm -f "$NODE_TMP"
+        die "Could not install the verified Node tarball at ${NODE_TARBALL}"
+    fi
     ok "Node tarball verified"
 else
-    ok "Node tarball already present"
+    actual="$(sha256_file "$NODE_TARBALL")"
+    if [ "$actual" != "$NODE_EXPECTED" ]; then
+        die "Cached Node tarball checksum mismatch (expected ${NODE_EXPECTED}, got ${actual}) for ${NODE_TARBALL}; rerun with --force to redownload"
+    fi
+    ok "Node tarball already present and verified"
 fi
 
 # ---------------------------------------------------------------------------
@@ -78,21 +167,23 @@ fi
 #     when reused from the cache; Dockerfile extracts it only in the build stage.
 # ---------------------------------------------------------------------------
 GO_TARBALL="$OFFLINE/go/go${GO_VERSION}.linux-amd64.tar.gz"
+GO_ARCHIVE_URLS=(
+    "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz"
+    "https://mirrors.aliyun.com/golang/go${GO_VERSION}.linux-amd64.tar.gz"
+)
 if [ ! -f "$GO_TARBALL" ] || [ "$FORCE" = 1 ]; then
     info "Downloading Go ${GO_VERSION} for linux-amd64"
     tmp="$(mktemp)"
     downloaded=0
-    for url in \
-        "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
-        "https://mirrors.aliyun.com/golang/go${GO_VERSION}.linux-amd64.tar.gz"; do
-        if curl -fL --retry 3 -o "$tmp" "$url"; then
+    for url in "${GO_ARCHIVE_URLS[@]}"; do
+        if retry "download Go ${GO_VERSION} from $url" curl -fsSL -o "$tmp" "$url"; then
             downloaded=1
             break
         fi
     done
     if [ "$downloaded" != 1 ]; then
         rm -f "$tmp"
-        die "Could not download Go ${GO_VERSION}"
+        die "Could not download Go ${GO_VERSION} from ${GO_ARCHIVE_URLS[*]} after retries; check network/proxy (HTTPS_PROXY/HTTP_PROXY) or pre-place the verified tarball at ${GO_TARBALL}"
     fi
     # Verify before replacing the cached tarball so a corrupt download never
     # overwrites a previously verified package.
@@ -195,25 +286,50 @@ if [ "$FORCE" = 1 ] || [ ! -f "$VENDOR_DIR/modules.txt" ] \
     fi
     restore_vendor_backup() {
         if [ -z "$VENDOR_BACKUP" ]; then
-            rm -rf "$VENDOR_DIR" || true
+            if [ -e "$VENDOR_DIR" ] || [ -L "$VENDOR_DIR" ]; then
+                if ! rm -rf "$VENDOR_DIR"; then
+                    printf '\033[1;31m ✗\033[0m could not remove the failed Go vendor directory %s\n' "$VENDOR_DIR" >&2
+                    return 1
+                fi
+            fi
+            if [ -e "$VENDOR_DIR" ] || [ -L "$VENDOR_DIR" ]; then
+                printf '\033[1;31m ✗\033[0m failed Go vendor directory %s still exists after cleanup\n' "$VENDOR_DIR" >&2
+                return 1
+            fi
             return 0
         fi
-        rm -rf "$VENDOR_DIR" || true
-        if mv "$VENDOR_BACKUP" "$VENDOR_DIR"; then
-            VENDOR_BACKUP=""
-            return 0
+        if [ -e "$VENDOR_DIR" ] || [ -L "$VENDOR_DIR" ]; then
+            if ! rm -rf "$VENDOR_DIR"; then
+                printf '\033[1;31m ✗\033[0m could not clear failed Go vendor directory %s before restore; backup location: %s\n' "$VENDOR_DIR" "$VENDOR_BACKUP" >&2
+                return 1
+            fi
         fi
-        printf '\033[1;31m ✗\033[0m could not restore the previous Go vendor cache; backup location: %s\n' "$VENDOR_BACKUP" >&2
-        return 1
+        if [ -e "$VENDOR_DIR" ] || [ -L "$VENDOR_DIR" ]; then
+            printf '\033[1;31m ✗\033[0m failed Go vendor directory %s still exists after cleanup; refusing to move backup %s inside it\n' "$VENDOR_DIR" "$VENDOR_BACKUP" >&2
+            return 1
+        fi
+        if ! mv "$VENDOR_BACKUP" "$VENDOR_DIR"; then
+            printf '\033[1;31m ✗\033[0m could not restore the previous Go vendor cache; backup location: %s\n' "$VENDOR_BACKUP" >&2
+            return 1
+        fi
+        if [ ! -e "$VENDOR_DIR" ] || [ -e "$VENDOR_BACKUP" ] || [ -L "$VENDOR_BACKUP" ]; then
+            printf '\033[1;31m ✗\033[0m restore verification failed for Go vendor cache; backup location: %s\n' "$VENDOR_BACKUP" >&2
+            return 1
+        fi
+        VENDOR_BACKUP=""
+        return 0
     }
     fail_vendor_install() {
         local message="$1"
-        rm -f "$VENDOR_STAMP_TMP"
-        rm -rf "$VENDOR_TMP"
+        rm -f "$VENDOR_STAMP_TMP" || true
+        rm -rf "$VENDOR_TMP" || true
         if restore_vendor_backup; then
             die "$message; restored the previous Go vendor cache"
         fi
-        die "$message; could not restore the previous Go vendor cache; backup location: $VENDOR_BACKUP"
+        if [ -n "$VENDOR_BACKUP" ]; then
+            die "$message; could not restore the previous Go vendor cache; backup location: $VENDOR_BACKUP"
+        fi
+        die "$message; could not clean up the failed Go vendor directory"
     }
     if ! mv "$VENDOR_TMP/vendor" "$VENDOR_DIR"; then
         fail_vendor_install "could not install the new Go vendor tree"
@@ -249,17 +365,37 @@ fi
 MULTICA_BIN="$OFFLINE/bin/multica"
 if [ ! -x "$MULTICA_BIN" ] || [ "$FORCE" = 1 ]; then
     if [ -z "$MULTICA_VERSION" ]; then
-        MULTICA_VERSION="$(curl -sI https://github.com/multica-ai/multica/releases/latest \
-            | sed -n 's#^[Ll]ocation: .*/tag/v\{0,1\}##p' | tr -d '\r\n')"
-        [ -n "$MULTICA_VERSION" ] || die "Could not resolve the latest Multica release"
+        MULTICA_RELEASE_URL="https://github.com/multica-ai/multica/releases/latest"
+        MULTICA_HEADERS="$(mktemp)"
+        if ! retry "resolve latest Multica release from $MULTICA_RELEASE_URL" \
+            curl -fsSI -o "$MULTICA_HEADERS" "$MULTICA_RELEASE_URL"; then
+            rm -f "$MULTICA_HEADERS"
+            die "Could not resolve the latest Multica release from ${MULTICA_RELEASE_URL} after retries; set MULTICA_VERSION=<version> or check network/proxy (HTTPS_PROXY/HTTP_PROXY)"
+        fi
+        MULTICA_VERSION="$(sed -n 's#^[Ll]ocation: .*/tag/v\{0,1\}##p' "$MULTICA_HEADERS" | tr -d '\r\n')" || true
+        rm -f "$MULTICA_HEADERS"
+        [ -n "$MULTICA_VERSION" ] || die "Could not resolve the latest Multica release from ${MULTICA_RELEASE_URL} (no Location tag); set MULTICA_VERSION=<version>"
     fi
     info "Downloading Multica CLI ${MULTICA_VERSION}"
+    MULTICA_URL="https://github.com/multica-ai/multica/releases/download/v${MULTICA_VERSION}/multica-cli-${MULTICA_VERSION}-linux-amd64.tar.gz"
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
-    curl -fL --retry 3 -o "$tmp/multica.tar.gz" \
-        "https://github.com/multica-ai/multica/releases/download/v${MULTICA_VERSION}/multica-cli-${MULTICA_VERSION}-linux-amd64.tar.gz"
-    tar -xzf "$tmp/multica.tar.gz" -C "$tmp" multica
-    install -m 0755 "$tmp/multica" "$MULTICA_BIN"
+    if ! retry "download Multica CLI ${MULTICA_VERSION} from $MULTICA_URL" \
+        curl -fsSL -o "$tmp/multica.tar.gz" "$MULTICA_URL"; then
+        rm -rf "$tmp"
+        trap - EXIT
+        die "Could not download Multica CLI ${MULTICA_VERSION} from ${MULTICA_URL} after retries; set MULTICA_VERSION=<version> to try another release or check network/proxy (HTTPS_PROXY/HTTP_PROXY)"
+    fi
+    if ! tar -xzf "$tmp/multica.tar.gz" -C "$tmp" multica; then
+        rm -rf "$tmp"
+        trap - EXIT
+        die "Could not extract Multica CLI ${MULTICA_VERSION} from ${MULTICA_URL}"
+    fi
+    if ! install -m 0755 "$tmp/multica" "$MULTICA_BIN"; then
+        rm -rf "$tmp"
+        trap - EXIT
+        die "Could not install Multica CLI ${MULTICA_VERSION} to ${MULTICA_BIN}"
+    fi
     rm -rf "$tmp"
     trap - EXIT
     ok "Multica CLI $( "$MULTICA_BIN" version | head -n 1 | awk '{print $2}' )"
@@ -272,21 +408,43 @@ fi
 #     on the host; the Dockerfile installs it locally with apt, so the build
 #     stays offline.
 # ---------------------------------------------------------------------------
-GH_DEB="$OFFLINE/gh/gh_${GH_VERSION}_linux_amd64.deb"
+GH_DEB_NAME="gh_${GH_VERSION}_linux_amd64.deb"
+GH_DEB="$OFFLINE/gh/${GH_DEB_NAME}"
+GH_ARCHIVE_URL="https://github.com/cli/cli/releases/download/v${GH_VERSION}/${GH_DEB_NAME}"
+GH_CHECKSUM_URL="https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_checksums.txt"
+if ! fetch_checksum_value "gh ${GH_VERSION} checksum list" "$GH_DEB_NAME" "$GH_CHECKSUM_URL"; then
+    die "Could not obtain the gh ${GH_VERSION} checksum list from ${GH_CHECKSUM_URL} after retries; set GH_VERSION=<version> to try another release or check network/proxy (HTTPS_PROXY/HTTP_PROXY)"
+fi
+GH_EXPECTED="$CHECKSUM_VALUE"
 if [ ! -f "$GH_DEB" ] || [ "$FORCE" = 1 ]; then
     info "Downloading GitHub CLI ${GH_VERSION} (.deb)"
     mkdir -p "$OFFLINE/gh"
-    rm -f "$OFFLINE"/gh/gh_*.deb "$OFFLINE"/gh/gh_*.tar.gz "$OFFLINE/bin/gh"
-    curl -fL --retry 3 -o "$GH_DEB" \
-        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.deb"
-    expected="$(curl -fsSL --retry 2 "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_checksums.txt" \
-        | awk -v f="gh_${GH_VERSION}_linux_amd64.deb" '$2==f {print $1}')"
-    [ -n "$expected" ] || die "Could not obtain the gh checksum"
-    actual="$(sha256sum "$GH_DEB" | awk '{print $1}')"
-    [ "$expected" = "$actual" ] || die "gh .deb checksum mismatch"
+    GH_TMP="$(mktemp "$OFFLINE/gh/.gh-download.XXXXXX")"
+    if ! retry "download gh ${GH_VERSION} from $GH_ARCHIVE_URL" \
+        curl -fsSL -o "$GH_TMP" "$GH_ARCHIVE_URL"; then
+        rm -f "$GH_TMP"
+        die "Could not download gh ${GH_VERSION} from ${GH_ARCHIVE_URL} after retries; set GH_VERSION=<version> to try another release or check network/proxy (HTTPS_PROXY/HTTP_PROXY)"
+    fi
+    actual="$(sha256_file "$GH_TMP")"
+    if [ "$actual" != "$GH_EXPECTED" ]; then
+        rm -f "$GH_TMP"
+        die "gh .deb checksum mismatch (expected ${GH_EXPECTED}, got ${actual}) from ${GH_ARCHIVE_URL}; keeping any existing cached .deb"
+    fi
+    if ! mv -f "$GH_TMP" "$GH_DEB"; then
+        rm -f "$GH_TMP"
+        die "Could not install the verified gh .deb at ${GH_DEB}"
+    fi
+    for old_deb in "$OFFLINE"/gh/gh_*.deb; do
+        [ "$old_deb" = "$GH_DEB" ] || rm -f "$old_deb"
+    done
+    rm -f "$OFFLINE"/gh/gh_*.tar.gz "$OFFLINE/bin/gh"
     ok "GitHub CLI .deb verified"
 else
-    ok "GitHub CLI .deb already present"
+    actual="$(sha256_file "$GH_DEB")"
+    if [ "$actual" != "$GH_EXPECTED" ]; then
+        die "Cached gh .deb checksum mismatch (expected ${GH_EXPECTED}, got ${actual}) for ${GH_DEB} (GH_VERSION=${GH_VERSION}); rerun with --force to redownload"
+    fi
+    ok "GitHub CLI .deb already present and verified"
 fi
 
 # ---------------------------------------------------------------------------
@@ -295,21 +453,40 @@ fi
 #     on the first start (MULTICA_DSH_PROFILE_BUNDLE points at it).
 # ---------------------------------------------------------------------------
 BUNDLE_TGZ="$OFFLINE/dsh-bundle/dsh-runtime.tgz"
+DSH_BUNDLE_URL="https://github.com/multica-ai/dsh-multica-runtime.git"
 if [ ! -f "$BUNDLE_TGZ" ] || [ "$FORCE" = 1 ]; then
     info "Building DSH runtime bundle"
     mkdir -p "$OFFLINE/dsh-bundle"
     tmp="$(mktemp -d)"
-    rm -f "$OFFLINE"/dsh-bundle/*.tgz
-    git clone --depth 1 https://github.com/multica-ai/dsh-multica-runtime.git "$tmp/src"
-    (
+    clone_bundle_repo() {
+        rm -rf "$tmp/src"
+        git clone --depth 1 "$DSH_BUNDLE_URL" "$tmp/src"
+    }
+    if ! retry "clone DSH runtime bundle from $DSH_BUNDLE_URL" clone_bundle_repo; then
+        rm -rf "$tmp"
+        die "Could not clone DSH runtime bundle from ${DSH_BUNDLE_URL} after retries; check network/proxy (HTTPS_PROXY/HTTP_PROXY) and rerun"
+    fi
+    mkdir -p "$tmp/packed"
+    if ! (
         cd "$tmp/src"
         # koffi's build script is a dev-only dependency; pnpm's strict
         # dep-build check would otherwise fail the install.
         "$OFFLINE/npm-global/bin/pnpm" install --frozen-lockfile --config.strict-dep-builds=false
         "$OFFLINE/npm-global/bin/pnpm" build
-        "$OFFLINE/npm-global/bin/pnpm" pack --pack-destination "$OFFLINE/dsh-bundle" >/dev/null
-    )
-    mv "$OFFLINE/dsh-bundle"/multica-ai-dsh-runtime-*.tgz "$BUNDLE_TGZ"
+        "$OFFLINE/npm-global/bin/pnpm" pack --pack-destination "$tmp/packed" >/dev/null
+    ); then
+        rm -rf "$tmp"
+        die "Could not build DSH runtime bundle from ${DSH_BUNDLE_URL}; existing bundle cache preserved"
+    fi
+    packed="$(find "$tmp/packed" -maxdepth 1 -type f -name 'multica-ai-dsh-runtime-*.tgz' -print -quit)"
+    if [ -z "$packed" ] || [ ! -f "$packed" ]; then
+        rm -rf "$tmp"
+        die "DSH bundle build from ${DSH_BUNDLE_URL} did not produce a .tgz; existing bundle cache preserved"
+    fi
+    if ! mv -f "$packed" "$BUNDLE_TGZ"; then
+        rm -rf "$tmp"
+        die "Could not install the DSH runtime bundle at ${BUNDLE_TGZ}"
+    fi
     rm -rf "$tmp"
     ok "DSH bundle built ($(du -h "$BUNDLE_TGZ" | cut -f1))"
 else
