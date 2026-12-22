@@ -188,7 +188,13 @@ if docker exec -u ubuntu "$NAME" sh -c '
     '; then
     echo "PASS: web-init generated certificate, password digest and master key"
 else
-    fail "web-init failed inside the image: $(docker exec -u ubuntu "$NAME" cat /tmp/multica-web-verify/init.log 2>/dev/null)"
+    web_init_rc=$?
+    init_log_bytes="$(docker exec -u ubuntu "$NAME" sh -c '
+        log=/tmp/multica-web-verify/init.log
+        if [ -f "$log" ]; then wc -c <"$log"; else printf 0; fi
+    ' 2>/dev/null | tr -d '[:space:]' || true)"
+    init_log_bytes="${init_log_bytes:-unknown}"
+    fail "web-init failed inside the image (exit code $web_init_rc; init.log ${init_log_bytes} bytes). Inspect the log manually with: docker exec -u ubuntu $NAME cat /tmp/multica-web-verify/init.log"
 fi
 if docker exec -i -u ubuntu "$NAME" python3 - <<'WEBPY'
 import base64
