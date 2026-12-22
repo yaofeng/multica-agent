@@ -517,6 +517,48 @@ func (r *Renderer) defaultContextWindow() *int {
 	return meta.ContextWindow
 }
 
+func configString(value any) string {
+	text, _ := value.(string)
+	return text
+}
+
+func hasNonEmptyStringValue(value any) bool {
+	text, ok := value.(string)
+	return ok && strings.TrimSpace(text) != ""
+}
+
+func hasCredentialHeader(headers map[string]any) bool {
+	for key, raw := range headers {
+		if !hasNonEmptyStringValue(raw) {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimSpace(key))
+		if lower == "authorization" || lower == "proxy-authorization" ||
+			lower == "cookie" || lower == "x-api-key" || lower == "api-key" ||
+			lower == "x-auth-token" || strings.Contains(lower, "secret") ||
+			strings.HasSuffix(lower, "token") || strings.HasSuffix(lower, "api-key") {
+			return true
+		}
+	}
+	return false
+}
+
+func codexMCPHasExistingCredentials(config map[string]any, server string) bool {
+	value, ok := getPath(config, "mcp_servers."+server+".http_headers")
+	if !ok {
+		return false
+	}
+	headers, ok := value.(map[string]any)
+	if !ok {
+		return false
+	}
+	return hasCredentialHeader(headers)
+}
+
+func sameServiceBase(a, b string) bool {
+	return strings.TrimRight(strings.TrimSpace(a), "/") == strings.TrimRight(strings.TrimSpace(b), "/")
+}
+
 type headerPair struct {
 	key   string
 	value string
@@ -680,33 +722,59 @@ func (r *Renderer) renderCodex() (bool, error) {
 		lines = setTopLevel(lines, "model_catalog_json", tomlString(catalogPath))
 	}
 
-	providerManaged := []tomlKV{
-		{"name", tomlString("magpie")},
-		{"base_url", tomlString(r.cfg.BaseURL + "/v1")},
-		{"wire_api", tomlString("responses")},
+	providerBasePath := "model_providers." + Provider + ".base_url"
+	providerTokenPath := "model_providers." + Provider + ".experimental_bearer_token"
+	providerTargetBase := r.cfg.BaseURL + "/v1"
+	providerConflicted := false
+	if r.cfg.APIKey == "" {
+		existingBase, hasBase := getPath(config, providerBasePath)
+		existingToken, hasToken := getPath(config, providerTokenPath)
+		baseChanged := !hasBase || !sameServiceBase(configString(existingBase), providerTargetBase)
+		if baseChanged && hasToken && hasNonEmptyStringValue(existingToken) {
+			r.warnf("skipping Codex model_providers.%s update: changing base_url would send the existing experimental_bearer_token to the new address", Provider)
+			providerConflicted = true
+		}
 	}
-	if r.cfg.APIKey != "" {
-		providerManaged = append(providerManaged, tomlKV{"env_key", tomlString(APIKeyEnv)})
+	if !providerConflicted {
+		providerManaged := []tomlKV{
+			{"name", tomlString("magpie")},
+			{"base_url", tomlString(providerTargetBase)},
+			{"wire_api", tomlString("responses")},
+		}
+		if r.cfg.APIKey != "" {
+			providerManaged = append(providerManaged, tomlKV{"env_key", tomlString(APIKeyEnv)})
+		}
+		providerManaged = append(providerManaged, tomlKV{"requires_openai_auth", "false"})
+		providerRemove := map[string]bool{}
+		if r.cfg.APIKey != "" {
+			providerRemove["experimental_bearer_token"] = true
+		} else {
+			providerRemove["env_key"] = true
+		}
+		upsertTable(&lines, "model_providers."+Provider, providerManaged, providerRemove)
 	}
-	providerManaged = append(providerManaged, tomlKV{"requires_openai_auth", "false"})
-	providerRemove := map[string]bool{}
-	if r.cfg.APIKey != "" {
-		providerRemove["experimental_bearer_token"] = true
-	} else {
-		providerRemove["env_key"] = true
-	}
-	upsertTable(&lines, "model_providers."+Provider, providerManaged, providerRemove)
 
 	for _, server := range MCPServers {
-		managed := []tomlKV{{"url", tomlString(r.cfg.BaseURL + server.Path)}}
+		targetURL := r.cfg.BaseURL + server.Path
+		serverPath := "mcp_servers." + server.Name
+		if r.cfg.APIKey == "" && codexMCPHasExistingCredentials(config, server.Name) {
+			existingURL, hasURL := getPath(config, serverPath+".url")
+			if !hasURL || configString(existingURL) != targetURL {
+				r.warnf("skipping Codex MCP server %s update: changing url would send existing credentials to the new address", server.Name)
+				continue
+			}
+		}
+		managed := []tomlKV{{"url", tomlString(targetURL)}}
 		remove := map[string]bool{}
 		if r.cfg.APIKey != "" {
 			managed = append(managed, tomlKV{"bearer_token_env_var", tomlString(APIKeyEnv)})
 		} else {
 			remove["bearer_token_env_var"] = true
 		}
-		upsertTable(&lines, "mcp_servers."+server.Name, managed, remove)
-		lines = r.sanitizeMCPHeaders(lines, server.Name, config)
+		upsertTable(&lines, serverPath, managed, remove)
+		if r.cfg.APIKey != "" {
+			lines = r.sanitizeMCPHeaders(lines, server.Name, config)
+		}
 	}
 
 	rendered := joinLines(lines)

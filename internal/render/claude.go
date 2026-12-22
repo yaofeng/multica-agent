@@ -22,7 +22,23 @@ func (r *Renderer) renderClaude() (bool, error) {
 		environment = NewMap()
 		settings.Set("env", environment)
 	}
-	environment.Set("ANTHROPIC_BASE_URL", r.cfg.BaseURL)
+	baseChanged := true
+	if value, exists := environment.Get("ANTHROPIC_BASE_URL"); exists {
+		if current, ok := value.(string); ok && sameServiceBase(current, r.cfg.BaseURL) {
+			baseChanged = false
+		}
+	}
+	hasExistingToken := false
+	for _, key := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"} {
+		if value, exists := environment.Get(key); exists && hasNonEmptyStringValue(value) {
+			hasExistingToken = true
+		}
+	}
+	if r.cfg.APIKey == "" && baseChanged && hasExistingToken {
+		r.warnf("skipping Claude Code ANTHROPIC_BASE_URL update: changing base URL would send the existing credential to the new address")
+	} else {
+		environment.Set("ANTHROPIC_BASE_URL", r.cfg.BaseURL)
+	}
 	if r.cfg.APIKey != "" {
 		environment.Set("ANTHROPIC_AUTH_TOKEN", r.cfg.APIKey)
 	}

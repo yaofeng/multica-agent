@@ -1083,8 +1083,12 @@ func TestCustomMCPFieldsAndHeadersArePreserved(t *testing.T) {
 		home := setupTest(t)
 		t.Setenv("MAGPIE_API_KEY", "")
 		prepareCustomMCPFixture(t, home)
-		if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
 			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "warning") {
+			t.Errorf("expected credential conflict warning, got %q", stderr)
 		}
 		assertCustomMCPFixture(t, home, false)
 	})
@@ -1159,12 +1163,21 @@ func assertCustomMCPFixture(t *testing.T, home string, withKey bool) {
 
 	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
 	requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.X-Codex-Custom", "keep-codex", "codex inline custom header")
-	requireMissing(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "codex inline auth removed")
 	requireString(t, cfg, "mcp_servers.magpie-vision.http_headers.X-Vision-Custom", "keep-vision", "codex nested custom header")
-	requireMissing(t, cfg, "mcp_servers.magpie-vision.http_headers.Authorization", "codex nested auth removed")
 	if withKey {
+		requireString(t, cfg, "mcp_servers.magpie-web-search.url", testServer.URL+"/mcp/magpie/web-search", "codex inline URL updated")
+		requireString(t, cfg, "mcp_servers.magpie-vision.url", testServer.URL+"/mcp/magpie/vision", "codex nested URL updated")
+		requireMissing(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "codex inline auth removed")
+		requireMissing(t, cfg, "mcp_servers.magpie-vision.http_headers.Authorization", "codex nested auth removed")
 		requireString(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", "MAGPIE_API_KEY", "codex env ref")
 	} else {
+		// Changing the address while a handwritten Authorization header exists
+		// must skip the conflicting entry instead of carrying the old token to
+		// the new gateway.
+		requireString(t, cfg, "mcp_servers.magpie-web-search.url", "https://old.example/mcp/magpie/web-search", "conflicting codex inline URL kept")
+		requireString(t, cfg, "mcp_servers.magpie-vision.url", "https://old.example/mcp/magpie/vision", "conflicting codex nested URL kept")
+		requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "Bearer old-token", "codex inline auth preserved")
+		requireString(t, cfg, "mcp_servers.magpie-vision.http_headers.Authorization", "Bearer old-token", "codex nested auth preserved")
 		requireMissing(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", "codex env ref omitted")
 	}
 
@@ -1266,4 +1279,60 @@ func TestProxyHelperProcess(t *testing.T) {
 	if transport.TLSClientConfig == nil || transport.TLSClientConfig.MinVersion < tls.VersionTLS12 {
 		t.Errorf("TLS minimum version = %v, want TLS 1.2 or newer", transport.TLSClientConfig)
 	}
+}
+
+func TestCodexNoKeyKeepsHandwrittenHeadersAtSameAddress(t *testing.T) {
+	home := setupTest(t)
+	t.Setenv("MAGPIE_API_KEY", "")
+	configPath := filepath.Join(home, ".codex", "config.toml")
+	text := strings.ReplaceAll(readFile(t, configPath), "https://old.example", testServer.URL)
+	text = strings.Replace(text,
+		`http_headers = { Authorization = "Bearer old-token" }`,
+		`http_headers = { Authorization = "Bearer handwritten-token", "X-Custom" = "keep" }`, 1)
+	if err := os.WriteFile(configPath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	cfg := loadTOMLFile(t, configPath)
+	requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "Bearer handwritten-token", "handwritten inline auth kept")
+	requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.X-Custom", "keep", "custom inline header kept")
+	requireString(t, cfg, "mcp_servers.magpie-hub.http_headers.Authorization", "Bearer old-token", "same-address hub auth kept")
+	requireString(t, cfg, "model_providers.magpie.experimental_bearer_token", "old-token", "same-address provider token kept")
+	for _, pair := range MCPServers {
+		requireMissing(t, cfg, "mcp_servers."+pair.Name+".bearer_token_env_var", "no managed env ref without key")
+	}
+	requireMissing(t, cfg, "model_providers.magpie.env_key", "no managed provider env ref without key")
+}
+
+func TestNoKeyAddressChangeSkipsCredentialConflicts(t *testing.T) {
+	home := setupTest(t)
+	t.Setenv("MAGPIE_API_KEY", "")
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if !strings.Contains(strings.ToLower(stderr), "warning") {
+		t.Fatalf("expected conflict warning, got %q", stderr)
+	}
+	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+	requireString(t, cfg, "model_providers.magpie.base_url", "https://old.example/v1", "conflicting provider base kept")
+	requireString(t, cfg, "model_providers.magpie.experimental_bearer_token", "old-token", "conflicting provider token kept")
+	requireString(t, cfg, "mcp_servers.magpie-web-search.url", "https://old.example/mcp/magpie/web-search", "conflicting web-search URL kept")
+	requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "Bearer old-token", "conflicting web-search auth kept")
+	requireString(t, cfg, "mcp_servers.magpie-hub.url", "https://old.example/mcp/magpie/hub", "conflicting hub URL kept")
+	requireString(t, cfg, "mcp_servers.magpie-hub.http_headers.Authorization", "Bearer old-token", "conflicting hub auth kept")
+	requireString(t, cfg, "mcp_servers.magpie-image-gen.url", testServer.URL+"/mcp/magpie/image", "new image MCP uses new URL")
+	requireString(t, cfg, "mcp_servers.magpie-vision.url", testServer.URL+"/mcp/magpie/vision", "new vision MCP uses new URL")
+
+	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+	requireString(t, settings, "env.ANTHROPIC_BASE_URL", "https://old.example", "conflicting Claude base kept")
+	requireString(t, settings, "env.ANTHROPIC_AUTH_TOKEN", "old-token", "conflicting Claude token kept")
+	for _, alias := range ClaudeAliases {
+		requireString(t, settings, "env."+alias, testDefault, "safe Claude alias updated")
+	}
+	claudeUser := loadJSONFile(t, filepath.Join(home, ".claude.json"))
+	requireString(t, claudeUser, "mcpServers.magpie-vision.url", testServer.URL+"/mcp/magpie/vision", "Claude MCP URL updated after auth removal")
+	requireMissing(t, claudeUser, "mcpServers.magpie-vision.headers.Authorization", "Claude MCP auth removed without key")
 }
