@@ -46,6 +46,8 @@ type DaemonRunner struct {
 	startedFor      string
 	lastFailure     *FailureInfo
 	pendingErr      error
+	cleanupErr      error
+	stopDeadline    time.Time
 	contextMode     string
 	contextTarget   CredentialTarget
 	instance        uint64
@@ -187,6 +189,8 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	d.lastExit = ""
 	d.lastFailure = nil
 	d.startedFor = startedFor
+	d.cleanupErr = nil
+	d.stopDeadline = time.Time{}
 	d.instance++
 	grace := d.cfg.DaemonStartGrace
 	pid := cmd.Process.Pid
@@ -196,19 +200,31 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 		// group before recording exit or closing done, so a restart can never
 		// overlap a lingering grandchild from the previous daemon generation.
 		close(exited)
-		cleanupProcessGroup(pid)
+		d.mu.Lock()
+		cleanupDeadline := d.stopDeadline
+		d.mu.Unlock()
+		cleanupErr := cleanupProcessGroup(pid, cleanupDeadline)
 		d.mu.Lock()
 		if d.cmd == cmd {
+			d.cleanupErr = cleanupErr
 			if !d.intentionalStop {
-				if err != nil {
-					d.lastExit = "daemon 异常退出；可在管理台单独重试启动。"
+				if cleanupErr != nil {
+					d.lastExit = "daemon 进程组未在截止时间内完成清理。"
+					failure := failureForClass(FailureUnknown)
+					failure.Reason = d.lastExit
+					failure.NextStep = "请检查残留 daemon 进程后重试。"
+					d.lastFailure = &failure
 				} else {
-					d.lastExit = "daemon 已退出；可在管理台单独重试启动。"
+					if err != nil {
+						d.lastExit = "daemon 异常退出；可在管理台单独重试启动。"
+					} else {
+						d.lastExit = "daemon 已退出；可在管理台单独重试启动。"
+					}
+					failure := failureForClass(FailureUnknown)
+					failure.Reason = d.lastExit
+					failure.NextStep = "请在管理台单独重试启动 daemon。"
+					d.lastFailure = &failure
 				}
-				failure := failureForClass(FailureUnknown)
-				failure.Reason = d.lastExit
-				failure.NextStep = "请在管理台单独重试启动 daemon。"
-				d.lastFailure = &failure
 			}
 			d.cmd = nil
 			d.pid = 0
@@ -264,8 +280,33 @@ func (d *DaemonRunner) Running() bool {
 }
 
 // Stop terminates only the child process started by this runner. It waits for
-// the configured grace period and then kills that exact child.
+// the configured grace period and then kills that exact process group.
 func (d *DaemonRunner) Stop(grace time.Duration) error {
+	if grace <= 0 {
+		grace = DefaultDaemonStopGrace
+	}
+	return d.StopContext(context.Background(), grace)
+}
+
+// StopContext is Stop with cancellation support for callers whose own
+// request context may be cancelled by service shutdown. A cancelled wait
+// returns without claiming the child was cleaned up; the layer performing
+// shutdown still owns a bounded StopUntil call.
+func (d *DaemonRunner) StopContext(ctx context.Context, grace time.Duration) error {
+	if grace <= 0 {
+		grace = DefaultDaemonStopGrace
+	}
+	return d.stopUntil(ctx, time.Now().Add(grace))
+}
+
+// StopUntil stops the child within an absolute deadline shared with the rest
+// of service shutdown. It reserves time for SIGKILL and process-group cleanup
+// inside that same deadline.
+func (d *DaemonRunner) StopUntil(deadline time.Time) error {
+	return d.stopUntil(context.Background(), deadline)
+}
+
+func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error {
 	d.mu.Lock()
 	cmd := d.cmd
 	done := d.done
@@ -275,50 +316,83 @@ func (d *DaemonRunner) Stop(grace time.Duration) error {
 	}
 	select {
 	case <-done:
+		err := d.cleanupErr
 		d.mu.Unlock()
-		return nil
+		return err
 	default:
 	}
 	d.intentionalStop = true
+	d.stopDeadline = deadline
 	pid := cmd.Process.Pid
 	d.mu.Unlock()
-	if grace <= 0 {
-		grace = DefaultDaemonStopGrace
+	cleanupErr := func() error {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.cleanupErr
+	}
+	if !time.Now().Before(deadline) {
+		return errors.New("停止 daemon 已超过退出预算。")
 	}
 	// The child was started in its own process group (Setpgid). Signal the
 	// whole group so task processes cannot outlive the daemon.
 	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 	}
+	// Reserve part of the shared deadline for SIGKILL and process-group
+	// cleanup; never wait the whole grace window and then overrun it.
+	termDeadline := deadline.Add(-500 * time.Millisecond)
+	if termDeadline.Before(time.Now()) {
+		termDeadline = time.Now()
+	}
+	termTimer := time.NewTimer(time.Until(termDeadline))
+	defer termTimer.Stop()
 	select {
 	case <-done:
-		return nil
-	case <-time.After(grace):
+		return cleanupErr()
+	case <-ctx.Done():
+		return errors.New("daemon 停止被取消。")
+	case <-termTimer.C:
 	}
 	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
 		_ = cmd.Process.Signal(syscall.SIGKILL)
 	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return errors.New("daemon 子进程未在截止时间内退出。")
+	}
+	killTimer := time.NewTimer(remaining)
+	defer killTimer.Stop()
 	select {
 	case <-done:
-		return nil
-	case <-time.After(time.Second):
-		return errors.New("daemon 子进程未在宽限期内退出。")
+		return cleanupErr()
+	case <-ctx.Done():
+		return errors.New("daemon 停止被取消。")
+	case <-killTimer.C:
+		return errors.New("daemon 子进程未在截止时间内退出。")
 	}
 }
 
-func cleanupProcessGroup(pid int) {
+// cleanupProcessGroup kills and waits for the process group within deadline
+// (or 500ms when no shutdown deadline was supplied). A timeout is returned,
+// never treated as a completed cleanup.
+func cleanupProcessGroup(pid int, deadline time.Time) error {
 	if pid <= 0 {
-		return
+		return nil
+	}
+	if deadline.IsZero() {
+		deadline = time.Now().Add(500 * time.Millisecond)
 	}
 	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
 		if err == syscall.ESRCH {
-			return
+			return nil
 		}
 	}
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
+	for {
 		if err := syscall.Kill(-pid, 0); err == syscall.ESRCH {
-			return
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return errors.New("daemon 进程组未在截止时间内完成清理。")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -358,7 +432,9 @@ func (d *DaemonRunner) StartedForMismatch(current string) bool {
 // summary. Only an explicit allowlist of scalar fields is extracted.
 func (d *DaemonRunner) StatusView() DaemonStatusView {
 	d.mu.Lock()
-	running := d.cmd != nil
+	cmd := d.cmd
+	done := d.done
+	running := cmd != nil
 	started := d.startedAt
 	lastExit := d.lastExit
 	lastStarted := d.lastStarted
@@ -370,9 +446,9 @@ func (d *DaemonRunner) StatusView() DaemonStatusView {
 		lastFailure = &copied
 	}
 	d.mu.Unlock()
-	if running {
+	if running && done != nil {
 		select {
-		case <-d.done:
+		case <-done:
 			running = false
 		default:
 		}
@@ -455,13 +531,24 @@ func (d *DaemonRunner) queryStatus(mode string, target CredentialTarget) (saniti
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = nil
-	_ = cmd.Run()
+	runErr := cmd.Run()
 	if ctx.Err() != nil {
 		return sanitizedDaemonStatus{}, false
 	}
-	// Exit code 1 still carries valid JSON for unknown_profile, so JSON
-	// validity is checked after the timeout only; unknown fields are ignored
-	// and never echoed.
+	exitCode := 0
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(runErr, &exitErr) {
+			return sanitizedDaemonStatus{}, false
+		}
+		exitCode = exitErr.ExitCode()
+		if exitCode != 1 {
+			return sanitizedDaemonStatus{}, false
+		}
+	}
+	// Exit code 1 is accepted only when the response is the known
+	// unknown_profile outcome; every other result must be exit 0. Unknown
+	// fields are ignored and never echoed.
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(stdout.Bytes(), &fields); err != nil {
 		return sanitizedDaemonStatus{}, false
@@ -511,6 +598,13 @@ func (d *DaemonRunner) queryStatus(mode string, target CredentialTarget) (saniti
 	}
 	if result.Workspaces < 0 || result.Workspaces > 100000 {
 		result.Workspaces = 0
+	}
+	if exitCode == 1 {
+		if result.Status != "unknown_profile" {
+			return sanitizedDaemonStatus{}, false
+		}
+	} else if result.Status == "" {
+		return sanitizedDaemonStatus{}, false
 	}
 	return result, true
 }

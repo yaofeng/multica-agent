@@ -187,6 +187,9 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 		}
 		return &info
 	}
+	if c.shutting.Load() {
+		return c.shutdownFailure()
+	}
 	if targetFailure := checkTargetBeforeLogin(c.cfg, target); targetFailure != nil {
 		return targetFailure
 	}
@@ -206,7 +209,7 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 		info := failureForClass(FailureCLI)
 		return &info
 	}
-	proxy, proxyErr := startLoginEgressProxy(c.cfg, target)
+	proxy, proxyErr := startLoginEgressProxyWithContext(c.rootContext(), c.cfg, target)
 	if proxyErr != nil {
 		info := failureForClass(FailureUnknown)
 		info.Reason = "无法启动登录出口代理，未执行登录。"
@@ -216,7 +219,7 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 	env := sanitizedLoginEnvironment(c.cfg, tempHome)
 	env = append(env, "MULTICA_SERVER_URL="+normalizedTargetRoot(target))
 	env = applyLoginProxyEnvironment(env, proxy.URL())
-	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.LoginTimeout)
+	ctx, cancel := context.WithTimeout(c.rootContext(), c.cfg.LoginTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "--profile", profile, "login", "--token")
 	cmd.Env = env
@@ -269,6 +272,9 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 		info.Reason = verifyErr.Error()
 		return &info
 	}
+	if c.shutting.Load() || ctx.Err() != nil {
+		return c.shutdownFailure()
+	}
 	if guard != nil {
 		if gerr := guard(); gerr != nil {
 			return connectionChangedFailure()
@@ -308,6 +314,16 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 			info.Reason = "已写入 profile 但回读校验失败，且无法恢复原 profile，请人工核对。"
 		}
 		return &info
+	}
+	if c.shutting.Load() || ctx.Err() != nil {
+		rollbackErr := restoreProfileFile(profilePath, originalProfile)
+		info := c.shutdownFailure()
+		if rollbackErr == nil {
+			info.Reason = "管理服务正在停止，已恢复原 profile，未提交登录。"
+		} else {
+			info.Reason = "管理服务正在停止，且无法恢复原 profile，请人工核对。"
+		}
+		return info
 	}
 	now := c.cfg.Now().UTC().Format(time.RFC3339Nano)
 	var updateErr error
@@ -650,12 +666,16 @@ func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard 
 	if specified == "" {
 		specified = c.cfg.DefaultWorkspace
 	}
+	if c.shutting.Load() {
+		info := c.shutdownFailure()
+		return workspaceQueryResult{Failure: info, Message: info.Reason}
+	}
 	path, err := multicaCLIPath(c.cfg)
 	if err != nil {
 		info := failureForClass(FailureCLI)
 		return workspaceQueryResult{Failure: &info}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.WorkspaceTimeout)
+	ctx, cancel := context.WithTimeout(c.rootContext(), c.cfg.WorkspaceTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "--profile", profile, "workspace", "list", "--output", "json")
 	cmd.Env = workspaceCLIEnv(c.cfg, mode, target)
@@ -762,12 +782,15 @@ func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard 
 }
 
 func (c *RuntimeController) switchWorkspaceCLI(mode string, target CredentialTarget, value string) *FailureInfo {
+	if c.shutting.Load() {
+		return c.shutdownFailure()
+	}
 	path, err := multicaCLIPath(c.cfg)
 	if err != nil {
 		info := failureForClass(FailureCLI)
 		return &info
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.WorkspaceTimeout)
+	ctx, cancel := context.WithTimeout(c.rootContext(), c.cfg.WorkspaceTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "--profile", NormalizeRuntimeProfile(c.cfg.Profile), "workspace", "switch", value)
 	cmd.Env = workspaceCLIEnv(c.cfg, mode, target)
@@ -918,7 +941,13 @@ func (c *RuntimeController) startupAuto() {
 				return
 			}
 		}
+		if c.shutting.Load() {
+			return
+		}
 		c.queryAndSelectWorkspacesLocked(true, nil)
+		if c.shutting.Load() {
+			return
+		}
 		after, snapErr := c.store.Snapshot()
 		if snapErr != nil {
 			return
@@ -932,6 +961,9 @@ func (c *RuntimeController) startupAuto() {
 	case ConnectionModeTakeover:
 		profile := NormalizeRuntimeProfile(c.cfg.Profile)
 		profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
+		if c.shutting.Load() {
+			return
+		}
 		effective := c.effectiveRecord(snapshot, profileCfg)
 		if effective == nil {
 			return

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,8 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var errServiceShuttingDown = errors.New("管理服务正在停止，暂不接受新的运行写操作。")
 
 const (
 	MulticaStateNeedLogin   = "need_login"
@@ -109,7 +113,10 @@ type RuntimeController struct {
 	lock      *RuntimeLock
 	lockErr   error
 	mu        sync.Mutex
-	opMu      sync.Mutex
+	opMu      chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
+	shutting  atomic.Bool
 	recovery  error
 	stateErr  error
 	daemon    *DaemonRunner
@@ -121,16 +128,24 @@ type RuntimeController struct {
 	workspaces   workspaceState
 	shutdownOnce sync.Once
 	shutdownDone chan struct{}
+
+	// stopDaemonOverride is a test seam for deterministic Stop failure tests;
+	// production always uses DaemonRunner.StopContext.
+	stopDaemonOverride func(context.Context, time.Duration) error
 }
 
 func newRuntimeController(cfg Config, store *Store, lock *RuntimeLock, lockErr error) *RuntimeController {
 	cfg = cfg.withDefaults()
+	ctx, cancel := context.WithCancel(context.Background())
 	controller := &RuntimeController{
 		cfg:          cfg,
 		store:        store,
 		lock:         lock,
 		lockErr:      lockErr,
 		daemon:       NewDaemonRunner(cfg),
+		opMu:         make(chan struct{}, 1),
+		ctx:          ctx,
+		cancel:       cancel,
 		shutdownDone: make(chan struct{}),
 	}
 	controller.ops = NewOperationManager(controller)
@@ -1222,10 +1237,32 @@ func (c *RuntimeController) refreshVersionGate() VersionGate {
 	return c.versionGate()
 }
 
+func (c *RuntimeController) rootContext() context.Context {
+	if c.ctx != nil {
+		return c.ctx
+	}
+	return context.Background()
+}
+
+func (c *RuntimeController) stopDaemon(ctx context.Context, grace time.Duration) error {
+	if c.stopDaemonOverride != nil {
+		return c.stopDaemonOverride(ctx, grace)
+	}
+	return c.daemon.StopContext(ctx, grace)
+}
+
+func (c *RuntimeController) shutdownFailure() *FailureInfo {
+	return &FailureInfo{
+		Class:    FailureUnknown,
+		Reason:   "管理服务正在停止，未提交登录。",
+		NextStep: "请重启管理服务后重试。",
+	}
+}
+
 func (c *RuntimeController) close() {
 	grace := c.cfg.DaemonStopGrace
 	// Leave margin inside Docker's default 10s stop timeout: Admin HTTP
-	// shutdown runs concurrently with this bounded daemon stop.
+	// shutdown runs concurrently with this total shutdown budget.
 	if grace <= 0 || grace > 7*time.Second {
 		grace = 7 * time.Second
 	}
@@ -1234,9 +1271,24 @@ func (c *RuntimeController) close() {
 
 func (c *RuntimeController) shutdown(grace time.Duration) {
 	c.shutdownOnce.Do(func() {
-		if c.daemon != nil {
-			_ = c.daemon.Stop(grace)
+		if grace <= 0 || grace > 7*time.Second {
+			grace = 7 * time.Second
 		}
+		deadline := time.Now().Add(grace)
+		// 1. Stop accepting new runtime writes, then cancel in-flight CLI and
+		// proxy work so the current operation can unwind quickly.
+		c.shutting.Store(true)
+		if c.cancel != nil {
+			c.cancel()
+		}
+		// 2. Wait for the in-flight operation (if any) to release opMu. New
+		// writers are already rejected by beginWrite.
+		c.waitInFlightWrites(deadline)
+		// 3. Stop the owned daemon inside the remaining shared budget.
+		if c.daemon != nil {
+			_ = c.daemon.StopUntil(deadline)
+		}
+		// 4. Release the shared runtime lock only after cleanup completes.
 		if c.lock != nil {
 			_ = c.lock.Release()
 			c.lock = nil
@@ -1244,6 +1296,23 @@ func (c *RuntimeController) shutdown(grace time.Duration) {
 		close(c.shutdownDone)
 	})
 	<-c.shutdownDone
+}
+
+func (c *RuntimeController) waitInFlightWrites(deadline time.Time) {
+	if c.opMu == nil {
+		return
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case c.opMu <- struct{}{}:
+		<-c.opMu
+	case <-timer.C:
+	}
 }
 
 func parseJSONObject(raw []byte) (map[string]json.RawMessage, error) {

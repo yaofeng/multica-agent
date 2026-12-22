@@ -30,6 +30,8 @@ type loginEgressProxy struct {
 	cfg      Config
 	target   CredentialTarget
 	listener net.Listener
+	ctx      context.Context
+	cancel   context.CancelFunc
 
 	mu           sync.Mutex
 	tunnel       bool
@@ -41,12 +43,18 @@ type loginEgressProxy struct {
 }
 
 func startLoginEgressProxy(cfg Config, target CredentialTarget) (*loginEgressProxy, error) {
+	return startLoginEgressProxyWithContext(context.Background(), cfg, target)
+}
+
+func startLoginEgressProxyWithContext(parent context.Context, cfg Config, target CredentialTarget) (*loginEgressProxy, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(parent)
 	proxy := &loginEgressProxy{
 		cfg: cfg.withDefaults(), target: target, listener: listener,
+		ctx: ctx, cancel: cancel,
 		conns: make(map[net.Conn]struct{}),
 	}
 	proxy.wg.Add(1)
@@ -205,7 +213,7 @@ func (p *loginEgressProxy) handle(client net.Conn) {
 	var dialErr error
 	for _, addr := range addrs {
 		dialAddr := net.JoinHostPort(addr, strconv.Itoa(port))
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
 		upstream, dialErr = dial(ctx, "tcp", dialAddr)
 		cancel()
 		if dialErr == nil {
@@ -255,6 +263,9 @@ func (p *loginEgressProxy) Close() {
 		return
 	}
 	p.closed = true
+	if p.cancel != nil {
+		p.cancel()
+	}
 	_ = p.listener.Close()
 	for conn := range p.conns {
 		_ = conn.Close()

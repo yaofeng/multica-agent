@@ -219,10 +219,19 @@ func (c *RuntimeController) beginWrite() (func(), error) {
 	if err := c.canOperate(); err != nil {
 		return nil, err
 	}
-	if !c.opMu.TryLock() {
+	if c.shutting.Load() {
+		return nil, errServiceShuttingDown
+	}
+	select {
+	case c.opMu <- struct{}{}:
+	default:
 		return nil, ErrOperationConflict
 	}
-	return c.opMu.Unlock, nil
+	if c.shutting.Load() {
+		<-c.opMu
+		return nil, errServiceShuttingDown
+	}
+	return func() { <-c.opMu }, nil
 }
 
 // StartLoginOwned starts the asynchronous three-step login while the caller
@@ -367,7 +376,20 @@ func (m *OperationManager) runLogin(opID string, target CredentialTarget, pat st
 			m.failConflict(opID, 3)
 			return
 		}
-		_ = c.daemon.Stop(c.cfg.DaemonStopGrace)
+		if err := c.stopDaemon(c.rootContext(), c.cfg.DaemonStopGrace); err != nil {
+			info := FailureInfo{
+				Class:    FailureUnknown,
+				Reason:   "中断 daemon 失败，未执行登录，profile 未修改。",
+				NextStep: "请确认 daemon 状态后重试。",
+			}
+			m.setStep(opID, 1, "failed", info.Reason, &info)
+			if !onlyStep1 {
+				m.setStep(opID, 2, "skipped", "等待步骤 1 成功", nil)
+				m.setStep(opID, 3, "skipped", "等待步骤 1 成功", nil)
+			}
+			m.finishLogin(opID, "failed", info.Reason)
+			return
+		}
 	}
 	// Step 1: explicit login always invokes the CLI even when the profile
 	// already contains a token.
@@ -461,6 +483,9 @@ func (c *RuntimeController) startDaemonOwned() error {
 }
 
 func (c *RuntimeController) startDaemonOwnedLocked() error {
+	if c.shutting.Load() {
+		return errServiceShuttingDown
+	}
 	if err := c.canOperate(); err != nil {
 		return errors.New("当前不能启动 daemon：" + runtimeBlockedMessage(err, c.lockErr))
 	}
@@ -519,7 +544,7 @@ func (c *RuntimeController) stopDaemonOwnedLocked() error {
 	if c.daemon == nil || !c.daemon.Running() {
 		return nil
 	}
-	return c.daemon.Stop(c.cfg.DaemonStopGrace)
+	return c.stopDaemon(c.rootContext(), c.cfg.DaemonStopGrace)
 }
 
 func (c *RuntimeController) refreshStartupError() string {

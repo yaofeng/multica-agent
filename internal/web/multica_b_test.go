@@ -1131,6 +1131,14 @@ func TestFakeMulticaHelper(t *testing.T) {
 			_ = os.WriteFile(logPath+".child", []byte(strconv.Itoa(child.Process.Pid)), 0o600)
 		}
 		time.Sleep(600 * time.Millisecond)
+	case "tunnel-sleep":
+		u, _ := url.Parse(serverURL)
+		hostport := u.Host
+		if u.Port() == "" {
+			hostport = u.Hostname() + ":443"
+		}
+		connect(hostport)
+		time.Sleep(600 * time.Millisecond)
 	}
 	dir := filepath.Join(os.Getenv("HOME"), ".multica", "profiles", profile)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -2612,12 +2620,27 @@ exit 3`)
 }
 
 func TestPageJSONNeverExposesStartedForOrCredentialMarkersInInheritedAndTakeover(t *testing.T) {
+	const daemonScript = `if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then exec sleep 30; fi
+if [ "$3" = "daemon" ] && [ "$4" = "status" ]; then echo '{"status":"running"}'; exit 0; fi
+exit 0`
+	assertNoFingerprint := func(t *testing.T, payload []byte, markers ...string) {
+		t.Helper()
+		text := string(payload)
+		for _, marker := range append(markers, "started_for", "startedFor") {
+			if marker != "" && strings.Contains(text, marker) {
+				t.Fatalf("page JSON leaked marker %q: %s", marker, text)
+			}
+		}
+	}
 	t.Run("inherited", func(t *testing.T) {
 		const tokenMarker = "pat-inherited-synthetic-marker"
+		const oldFingerprint = "synthetic-inherited-started-for-fingerprint"
 		srv, env := startBEnv(t, func(env *testEnv) {
+			env.cfg.DaemonStartGrace = 50 * time.Millisecond
 			env.cfg.Environ = func() []string {
 				return []string{"PATH=/usr/bin:/bin", "MULTICA_TOKEN=" + tokenMarker}
 			}
+			writeFakeMultica(t, env.cfg.MulticaCLI, daemonScript)
 		})
 		profilePath, _ := profileConfigPath(env.cfg.Home, "main")
 		if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
@@ -2626,19 +2649,56 @@ func TestPageJSONNeverExposesStartedForOrCredentialMarkersInInheritedAndTakeover
 		if err := os.WriteFile(profilePath, []byte(`{"token":"`+tokenMarker+`","server_url":"https://example.test","theme":"dark"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		payload, _ := json.Marshal(srv.runtime.pageView())
-		if strings.Contains(string(payload), tokenMarker) || strings.Contains(string(payload), "started_for") {
-			t.Fatalf("inherited page JSON leaked sensitive marker: %s", payload)
+		if err := srv.runtime.daemon.Start(ConnectionModeInherited, CredentialTarget{}, oldFingerprint); err != nil {
+			t.Fatalf("start fake daemon: %v", err)
 		}
+		snapshot, _ := srv.runtime.store.Snapshot()
+		profileCfg, _ := readProfileConfig(env.cfg.Home, "main")
+		current := srv.runtime.loginFingerprint(snapshot, profileCfg, ConnectionModeInherited)
+		if current == "" || !srv.runtime.daemon.StartedForMismatch(current) {
+			t.Fatalf("fingerprint current=%q mismatch=%v", current, srv.runtime.daemon.StartedForMismatch(current))
+		}
+		view := srv.runtime.pageView()
+		if !view.Daemon.Running || view.Status.State != MulticaStateRestart {
+			t.Fatalf("daemon/status = %+v / %+v", view.Daemon, view.Status)
+		}
+		payload, _ := json.Marshal(view)
+		assertNoFingerprint(t, payload, tokenMarker, tokenFingerprint(tokenMarker), oldFingerprint, current)
 	})
 	t.Run("takeover", func(t *testing.T) {
 		const tokenMarker = "pat-takeover-synthetic-marker"
-		srv, _ := startBEnv(t, nil)
-		saveTestConnection(t, srv, "https://example.test", tokenMarker)
-		payload, _ := json.Marshal(srv.runtime.pageView())
-		if strings.Contains(string(payload), tokenMarker) || strings.Contains(string(payload), "started_for") {
-			t.Fatalf("takeover page JSON leaked sensitive marker: %s", payload)
+		const oldFingerprint = "synthetic-takeover-started-for-fingerprint"
+		srv, env := startBEnv(t, func(env *testEnv) {
+			env.cfg.DaemonStartGrace = 50 * time.Millisecond
+			writeFakeMultica(t, env.cfg.MulticaCLI, daemonScript)
+		})
+		target, err := ParseCredentialTarget("https://example.test")
+		if err != nil {
+			t.Fatal(err)
 		}
+		saveTestConnection(t, srv, target.String(), tokenMarker)
+		profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+		if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(profilePath, []byte(`{"token":"`+tokenMarker+`","server_url":"https://example.test","theme":"dark"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.runtime.daemon.Start(ConnectionModeTakeover, target, oldFingerprint); err != nil {
+			t.Fatalf("start fake daemon: %v", err)
+		}
+		snapshot, _ := srv.runtime.store.Snapshot()
+		profileCfg, _ := readProfileConfig(env.cfg.Home, "main")
+		current := srv.runtime.loginFingerprint(snapshot, profileCfg, ConnectionModeTakeover)
+		if current == "" || !srv.runtime.daemon.StartedForMismatch(current) {
+			t.Fatalf("fingerprint current=%q mismatch=%v", current, srv.runtime.daemon.StartedForMismatch(current))
+		}
+		view := srv.runtime.pageView()
+		if !view.Daemon.Running || view.Status.State != MulticaStateRestart {
+			t.Fatalf("daemon/status = %+v / %+v", view.Daemon, view.Status)
+		}
+		payload, _ := json.Marshal(view)
+		assertNoFingerprint(t, payload, tokenMarker, oldFingerprint, current)
 	})
 }
 
@@ -2653,18 +2713,8 @@ func TestDaemonStatusDropsArbitraryFreeTextAndExtraValues(t *testing.T) {
 	cfg := env.cfg.withDefaults()
 	cfg.MulticaCLI = script
 	runner := NewDaemonRunner(cfg)
-	summary, ok := runner.queryStatus(ConnectionModeTakeover, CredentialTarget{})
-	if !ok {
-		t.Fatal("queryStatus failed")
-	}
-	payload, _ := json.Marshal(summary)
-	for _, marker := range []string{"synthetic-status-marker", "synthetic-state-marker", "synthetic-version-marker", "synthetic-device-marker", "synthetic-extra-marker"} {
-		if strings.Contains(string(payload), marker) {
-			t.Fatalf("queryStatus leaked arbitrary marker %q: %s", marker, payload)
-		}
-	}
-	if summary.Status != "" || summary.Version != "" || summary.Device != "" || summary.Workspaces != 0 {
-		t.Fatalf("unexpected sanitized summary: %+v", summary)
+	if summary, ok := runner.queryStatus(ConnectionModeTakeover, CredentialTarget{}); ok {
+		t.Fatalf("queryStatus accepted unknown status word: %+v", summary)
 	}
 	if streams := env.stdout.String() + env.stderr.String(); strings.Contains(streams, "synthetic-") {
 		t.Fatalf("daemon status probe leaked output to server streams: %q", streams)
@@ -2677,6 +2727,432 @@ func TestDaemonStatusDropsArbitraryFreeTextAndExtraValues(t *testing.T) {
 	if !ok || valid.Status != "stopped" || valid.Version != "0.17.1" || valid.Device != "dev-test" || valid.Workspaces != 2 {
 		t.Fatalf("valid sanitized summary = %+v ok=%v", valid, ok)
 	}
+}
+
+func TestDaemonStatusQueryAcceptsOnlyExitZeroOrUnknownProfileExitOne(t *testing.T) {
+	secretMarker := "synthetic-secret-extra-marker"
+	cases := []struct {
+		name       string
+		body       string
+		timeout    time.Duration
+		wantOK     bool
+		wantStatus string
+	}{
+		{name: "exit zero running", body: `echo '{"status":"running"}'; exit 0`, wantOK: true, wantStatus: "running"},
+		{name: "exit zero stopped", body: `echo '{"status":"stopped"}'; exit 0`, wantOK: true, wantStatus: "stopped"},
+		{name: "exit one unknown profile", body: `echo '{"status":"unknown_profile","secret_extra":"` + secretMarker + `"}'; exit 1`, wantOK: true, wantStatus: "unknown_profile"},
+		{name: "exit one other status", body: `echo '{"status":"stopped"}'; exit 1`},
+		{name: "exit one unknown status", body: `echo '{"status":"` + secretMarker + `"}'; exit 1`},
+		{name: "exit one plain text", body: `echo '` + secretMarker + `'; exit 1`},
+		{name: "exit two valid json", body: `echo '{"status":"running"}'; exit 2`},
+		{name: "exit zero unknown status word", body: `echo '{"status":"` + secretMarker + `"}'; exit 0`},
+		{name: "exit zero empty object", body: `echo '{}'; exit 0`},
+		{name: "exit zero invalid json", body: `echo '` + secretMarker + `'; exit 0`},
+		{name: "timeout", body: `exec sleep 5`, timeout: 80 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			script := filepath.Join(env.dir, "fake-multica")
+			if err := os.WriteFile(script, []byte("#!/bin/sh\n"+tc.body+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cfg := env.cfg.withDefaults()
+			cfg.MulticaCLI = script
+			if tc.timeout > 0 {
+				cfg.StatusTimeout = tc.timeout
+			}
+			summary, ok := NewDaemonRunner(cfg).queryStatus(ConnectionModeTakeover, CredentialTarget{})
+			if ok != tc.wantOK {
+				t.Fatalf("queryStatus ok=%v summary=%+v, want ok=%v", ok, summary, tc.wantOK)
+			}
+			if tc.wantOK && summary.Status != tc.wantStatus {
+				t.Fatalf("status = %q, want %q", summary.Status, tc.wantStatus)
+			}
+			payload, _ := json.Marshal(summary)
+			if strings.Contains(string(payload), secretMarker) {
+				t.Fatalf("summary leaked marker: %s", payload)
+			}
+			if streams := env.stdout.String() + env.stderr.String(); strings.Contains(streams, secretMarker) {
+				t.Fatalf("streams leaked marker: %q", streams)
+			}
+		})
+	}
+}
+
+func TestDaemonStatusViewKeepsOwnedLivenessButDropsNonConformingStatusDetail(t *testing.T) {
+	env := newTestEnv(t)
+	script := filepath.Join(env.dir, "fake-multica")
+	body := `#!/bin/sh
+if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then exec sleep 30; fi
+if [ "$3" = "daemon" ] && [ "$4" = "status" ]; then echo '{"status":"synthetic-status-marker","version":"multica 0.17.1","device_name":"dev-test"}'; exit 0; fi
+exit 0
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := env.cfg.withDefaults()
+	cfg.MulticaCLI = script
+	cfg.DaemonStartGrace = 50 * time.Millisecond
+	runner := NewDaemonRunner(cfg)
+	target, _ := ParseCredentialTarget("https://example.test")
+	if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = runner.Stop(time.Second) })
+	view := runner.StatusView()
+	if !view.Running || !view.Owned {
+		t.Fatalf("owned child should keep running state: %+v", view)
+	}
+	if view.StatusSummary != "daemon 状态查询暂不可用" || view.Version != "" || view.Device != "" {
+		t.Fatalf("nonconforming status published detail: %+v", view)
+	}
+	payload, _ := json.Marshal(view)
+	if strings.Contains(string(payload), "synthetic-status-marker") {
+		t.Fatalf("status view leaked marker: %s", payload)
+	}
+}
+
+func TestDaemonStatusViewConcurrentWithStopAndStart(t *testing.T) {
+	env := newTestEnv(t)
+	script := filepath.Join(env.dir, "fake-multica")
+	body := `#!/bin/sh
+if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then exec sleep 30; fi
+if [ "$3" = "daemon" ] && [ "$4" = "status" ]; then echo '{"status":"running","version":"multica 0.17.1","device_name":"dev-test"}'; exit 0; fi
+exit 0
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := env.cfg.withDefaults()
+	cfg.MulticaCLI = script
+	cfg.DaemonStartGrace = 20 * time.Millisecond
+	runner := NewDaemonRunner(cfg)
+	target, _ := ParseCredentialTarget("https://example.test")
+	if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = runner.Stop(time.Second) })
+	stopReader := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopReader:
+				return
+			default:
+				_ = runner.StatusView()
+			}
+		}
+	}()
+	for i := 0; i < 8; i++ {
+		if err := runner.Stop(500 * time.Millisecond); err != nil {
+			close(stopReader)
+			wg.Wait()
+			t.Fatalf("stop iteration %d: %v", i, err)
+		}
+		if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+			close(stopReader)
+			wg.Wait()
+			t.Fatalf("start iteration %d: %v", i, err)
+		}
+	}
+	close(stopReader)
+	wg.Wait()
+}
+
+func waitForTestCondition(t *testing.T, timeout time.Duration, description string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if condition() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", description)
+}
+
+func TestShutdownCancelsInFlightLoginAndWaitsBeforeReleasingLock(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	logPath, target, stopListener := fakeMulticaWrapper(t, env, "tunnel-sleep")
+	defer stopListener()
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	saveTestConnection(t, restarted, target.String(), "pat-shutdown")
+	profilePath, before := originalProfile(t, env, target)
+	infoBefore, _ := os.Stat(profilePath)
+	release, err := restarted.runtime.beginWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err := restarted.runtime.ops.StartLoginOwned("session-shutdown", false, true, release)
+	if err != nil {
+		release()
+		t.Fatalf("StartLoginOwned: %v", err)
+	}
+	waitForTestCondition(t, 2*time.Second, "login CLI start", func() bool {
+		_, err := os.Stat(logPath)
+		return err == nil
+	})
+	started := time.Now()
+	restarted.Close()
+	elapsed := time.Since(started)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("shutdown waited for login instead of cancelling: %v", elapsed)
+	}
+	opAfter, ok := restarted.runtime.ops.snapshotOperation(op.ID, "session-shutdown")
+	if !ok || opAfter.Status == "running" {
+		t.Fatalf("shutdown returned with login still running: op=%+v ok=%v", opAfter, ok)
+	}
+	// Wait beyond the helper's 600ms work window to catch a late background
+	// commit from an uncancelled login goroutine.
+	time.Sleep(700 * time.Millisecond)
+	assertFileBytesEqual(t, profilePath, before)
+	infoAfter, _ := os.Stat(profilePath)
+	if infoAfter.Mode().Perm() != 0o640 || !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
+		t.Fatalf("profile metadata changed: mode=%o before=%v after=%v", infoAfter.Mode().Perm(), infoBefore.ModTime(), infoAfter.ModTime())
+	}
+	if restarted.runtime.daemon.Running() {
+		t.Fatal("daemon started after shutdown")
+	}
+	if _, err := restarted.runtime.beginWrite(); !errors.Is(err, errServiceShuttingDown) {
+		t.Fatalf("write admission after shutdown = %v, want shutting down", err)
+	}
+	if err := restarted.runtime.startDaemonOwned(); !errors.Is(err, errServiceShuttingDown) {
+		t.Fatalf("start daemon after shutdown = %v, want shutting down", err)
+	}
+	lock, err := AcquireRuntimeLock(env.cfg.Home)
+	if err != nil {
+		t.Fatalf("runtime lock still held after shutdown: %v", err)
+	}
+	lock.Release()
+}
+
+func TestShutdownOverlapsDaemonRestartWithBoundedBudget(t *testing.T) {
+	env := newTestEnv(t)
+	script := filepath.Join(env.dir, "fake-multica")
+	startsPath := filepath.Join(env.dir, "starts.log")
+	termsPath := filepath.Join(env.dir, "terms.log")
+	pidPath := filepath.Join(env.dir, "daemon.pid")
+	body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
+  echo start >> %q
+  echo $$ > %q
+  trap 'echo term >> %q' TERM
+  while :; do sleep 0.2; done
+fi
+exit 0
+`, startsPath, pidPath, termsPath)
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env.cfg.MulticaCLI = script
+	env.cfg.RunCommand = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("multica 0.17.1\n"), nil
+	}
+	env.cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"93.184.216.34"}, nil }
+	env.cfg.Env = func(string) string { return "" }
+	env.cfg.Environ = func() []string { return []string{"PATH=/usr/bin:/bin"} }
+	env.cfg.DaemonStartGrace = 100 * time.Millisecond
+	env.cfg.DaemonStopGrace = 1200 * time.Millisecond
+	srv, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	target, _ := ParseCredentialTarget("https://example.test")
+	saveTestConnection(t, srv, target.String(), "pat-restart")
+	profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+	if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profilePath, []byte(fmt.Sprintf(`{"token":"pat-restart","server_url":%q}`, target.String())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.runtime.startDaemonOwned(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	waitForTestCondition(t, 2*time.Second, "daemon pid", func() bool {
+		_, err := os.Stat(pidPath)
+		return err == nil
+	})
+	pidRaw, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("pid=%q err=%v", pidRaw, err)
+	}
+	restartDone := make(chan error, 1)
+	go func() { restartDone <- srv.runtime.restartDaemonOwned() }()
+	waitForTestCondition(t, 2*time.Second, "restart stop phase TERM", func() bool {
+		_, err := os.Stat(termsPath)
+		return err == nil
+	})
+	started := time.Now()
+	srv.Close()
+	elapsed := time.Since(started)
+	if elapsed > 3*time.Second {
+		t.Fatalf("shutdown exceeded bounded budget: %v", elapsed)
+	}
+	select {
+	case restartErr := <-restartDone:
+		if restartErr == nil {
+			t.Fatal("restart succeeded after shutdown started")
+		}
+	default:
+		t.Fatal("shutdown returned before overlapping restart finished")
+	}
+	startsRaw, _ := os.ReadFile(startsPath)
+	if lines := strings.Count(strings.TrimSpace(string(startsRaw)), "start"); lines != 1 {
+		t.Fatalf("daemon started %d times across shutdown overlap: %q", lines, startsRaw)
+	}
+	if srv.runtime.daemon.Running() {
+		t.Fatal("daemon still running after shutdown")
+	}
+	if err := syscall.Kill(-pid, 0); err != syscall.ESRCH {
+		t.Fatalf("daemon process group still exists after shutdown: %v", err)
+	}
+	lock, err := AcquireRuntimeLock(env.cfg.Home)
+	if err != nil {
+		t.Fatalf("runtime lock still held after shutdown: %v", err)
+	}
+	lock.Release()
+}
+
+func TestLoginInterruptDaemonStopFailureAbortsWithoutProfileOrCLI(t *testing.T) {
+	env := newTestEnv(t)
+	script := filepath.Join(env.dir, "fake-multica")
+	loginMarker := filepath.Join(env.dir, "login-invoked")
+	body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then exec sleep 30; fi
+echo invoked >> %q
+exec sleep 30
+`, loginMarker)
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env.cfg.MulticaCLI = script
+	env.cfg.RunCommand = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("multica 0.17.1\n"), nil
+	}
+	env.cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"93.184.216.34"}, nil }
+	env.cfg.Env = func(string) string { return "" }
+	env.cfg.Environ = func() []string { return []string{"PATH=/usr/bin:/bin"} }
+	env.cfg.DaemonStartGrace = 50 * time.Millisecond
+	srv, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	target, _ := ParseCredentialTarget("https://example.test")
+	saveTestConnection(t, srv, target.String(), "pat-stopfail")
+	profilePath, original := originalProfile(t, env, target)
+	infoBefore, _ := os.Stat(profilePath)
+	if err := srv.runtime.daemon.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	if !srv.runtime.daemon.Running() {
+		t.Fatal("precondition: daemon not running")
+	}
+	srv.runtime.stopDaemonOverride = func(context.Context, time.Duration) error {
+		return errors.New("synthetic stop failure")
+	}
+	release, err := srv.runtime.beginWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err := srv.runtime.ops.StartLoginOwned("session-stopfail", true, false, release)
+	if err != nil {
+		release()
+		t.Fatalf("StartLoginOwned: %v", err)
+	}
+	waitForTestCondition(t, 2*time.Second, "login operation terminal", func() bool {
+		current, ok := srv.runtime.ops.snapshotOperation(op.ID, "session-stopfail")
+		return ok && current.Status != "running"
+	})
+	srv.runtime.stopDaemonOverride = nil
+	current, _ := srv.runtime.ops.snapshotOperation(op.ID, "session-stopfail")
+	if current.Status != "failed" || len(current.Steps) != 3 {
+		t.Fatalf("operation = %+v", current)
+	}
+	if current.Steps[0].Status != "failed" || current.Steps[0].Failure == nil ||
+		!strings.Contains(current.Steps[0].Failure.Reason, "中断 daemon 失败，未执行登录，profile 未修改。") {
+		t.Fatalf("step 1 = %+v", current.Steps[0])
+	}
+	if current.Steps[1].Status != "skipped" || current.Steps[2].Status != "skipped" {
+		t.Fatalf("steps after interruption failure = %+v", current.Steps)
+	}
+	if _, err := os.Stat(loginMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("login CLI was invoked despite daemon stop failure: %v", err)
+	}
+	assertFileBytesEqual(t, profilePath, original)
+	infoAfter, _ := os.Stat(profilePath)
+	if infoAfter.Mode().Perm() != 0o640 || !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
+		t.Fatalf("profile metadata changed: mode=%o before=%v after=%v", infoAfter.Mode().Perm(), infoBefore.ModTime(), infoAfter.ModTime())
+	}
+	if !srv.runtime.daemon.Running() {
+		t.Fatal("daemon unexpectedly stopped after synthetic stop failure")
+	}
+}
+
+func TestServeWithContextPortBusyReleasesLockAndCancelsStartupAuto(t *testing.T) {
+	env := newTestEnv(t)
+	_, target, stopListener := fakeMulticaWrapper(t, env, "tunnel-sleep")
+	defer stopListener()
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	env.cfg.ListenAddr = occupied.Addr().String()
+	env.cfg.ServerURL = target.String()
+	env.cfg.Env = func(key string) string {
+		if key == "MULTICA_TOKEN" {
+			return "inherited-secret"
+		}
+		return ""
+	}
+	env.cfg.LoginTimeout = 5 * time.Second
+	env.cfg.DaemonStopGrace = time.Second
+	env.cfg.DaemonStartGrace = 50 * time.Millisecond
+	started := time.Now()
+	code := serveWithContext(context.Background(), env.cfg)
+	elapsed := time.Since(started)
+	if code != 1 {
+		t.Fatalf("serveWithContext port busy code = %d, want 1; stderr=%s", code, env.stderr.String())
+	}
+	if elapsed > time.Second {
+		t.Fatalf("serveWithContext port busy took %v", elapsed)
+	}
+	if !strings.Contains(env.stderr.String(), "admin server error") {
+		t.Fatalf("missing admin server error log: %q", env.stderr.String())
+	}
+	// Wait beyond the helper's 600ms work window: an uncancelled startup login
+	// would merge the real profile and update state after serve returned.
+	time.Sleep(800 * time.Millisecond)
+	profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+	if _, err := os.Stat(profilePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("startup auto login committed profile after serve returned: %v", err)
+	}
+	snapshot, err := NewStore(env.cfg.StateFile, env.cfg.MasterKeyFile, env.cfg.Now).Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Connections.Multica.Effective != nil || (snapshot.LastLogin != nil && snapshot.LastLogin.Status == "成功") {
+		t.Fatalf("startup auto committed state after serve returned: effective=%+v last=%+v", snapshot.Connections.Multica.Effective, snapshot.LastLogin)
+	}
+	lock, err := AcquireRuntimeLock(env.cfg.Home)
+	if err != nil {
+		t.Fatalf("runtime lock still held after port-busy exit: %v", err)
+	}
+	lock.Release()
 }
 
 func TestOverviewLoginFailureNoticeScopedToCurrentSavedCredentialVersion(t *testing.T) {
