@@ -15,14 +15,7 @@ import (
 	"time"
 )
 
-var (
-	tableHeaderRe = regexp.MustCompile(`^\s*\[\[?([^\]]+)\]\]?\s*(?:#.*)?$`)
-	tomlKeyRe     = regexp.MustCompile(
-		`^(\s*)((?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+')(?:\s*\.\s*(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+'))*)\s*=`,
-	)
-	topTableLineRe = regexp.MustCompile(`^\s*\[`)
-	bareTomlKeyRe  = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-)
+var bareTomlKeyRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 type tomlKV struct {
 	key   string
@@ -38,165 +31,6 @@ func tomlKeyString(key string) string {
 		return key
 	}
 	return tomlString(key)
-}
-
-func tomlKeyName(raw string) string {
-	parts := strings.Split(strings.TrimSpace(raw), ".")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if len(part) >= 2 && part[0] == part[len(part)-1] && (part[0] == '"' || part[0] == '\'') {
-			part = part[1 : len(part)-1]
-		}
-		out = append(out, part)
-	}
-	return strings.Join(out, ".")
-}
-
-func normalizeTableName(raw string) string {
-	parts := strings.Split(raw, ".")
-	for index, part := range parts {
-		part = strings.TrimSpace(part)
-		part = strings.Trim(part, `"`)
-		part = strings.Trim(part, `'`)
-		parts[index] = part
-	}
-	return strings.Join(parts, ".")
-}
-
-func findTable(lines []string, name string) (int, int, bool) {
-	for index, line := range lines {
-		match := tableHeaderRe.FindStringSubmatch(line)
-		if match == nil {
-			continue
-		}
-		if normalizeTableName(match[1]) != name {
-			continue
-		}
-		end := index + 1
-		for end < len(lines) && !tableHeaderRe.MatchString(lines[end]) {
-			end++
-		}
-		return index, end, true
-	}
-	return 0, 0, false
-}
-
-type tomlGroup struct {
-	isKey  bool
-	key    string
-	indent string
-	lines  []string
-}
-
-func tomlTableGroups(lines []string, start, end int) []tomlGroup {
-	var groups []tomlGroup
-	cursor := start + 1
-	for cursor < end {
-		line := lines[cursor]
-		stripped := strings.TrimSpace(line)
-		if stripped == "" || strings.HasPrefix(stripped, "#") {
-			groups = append(groups, tomlGroup{isKey: false, lines: []string{line}})
-			cursor++
-			continue
-		}
-		match := tomlKeyRe.FindStringSubmatch(line)
-		if match == nil {
-			groups = append(groups, tomlGroup{isKey: false, lines: []string{line}})
-			cursor++
-			continue
-		}
-		key := tomlKeyName(match[2])
-		indent := match[1]
-		groupLines := []string{line}
-		cursor++
-		for cursor < end {
-			following := lines[cursor]
-			if tomlKeyRe.MatchString(following) || tableHeaderRe.MatchString(following) {
-				break
-			}
-			if strings.TrimSpace(following) == "" || strings.HasPrefix(strings.TrimLeft(following, " \t"), "#") {
-				break
-			}
-			groupLines = append(groupLines, following)
-			cursor++
-		}
-		groups = append(groups, tomlGroup{isKey: true, key: key, indent: indent, lines: groupLines})
-	}
-	return groups
-}
-
-// upsertTable merges managed keys into one TOML table without disturbing
-// comments, blank lines or keys the user added inside the table.
-func upsertTable(lines *[]string, name string, managed []tomlKV, remove map[string]bool) {
-	start, end, ok := findTable(*lines, name)
-	if !ok {
-		if len(*lines) > 0 && strings.TrimSpace((*lines)[len(*lines)-1]) != "" {
-			*lines = append(*lines, "")
-		}
-		*lines = append(*lines, "["+name+"]")
-		for _, kv := range managed {
-			*lines = append(*lines, kv.key+" = "+kv.value)
-		}
-		return
-	}
-
-	managedMap := make(map[string]string, len(managed))
-	for _, kv := range managed {
-		managedMap[kv.key] = kv.value
-	}
-	groups := tomlTableGroups(*lines, start, end)
-	var body []string
-	seen := make(map[string]bool)
-	lastKeyEnd := 0
-	for _, group := range groups {
-		if !group.isKey {
-			body = append(body, group.lines...)
-			continue
-		}
-		if remove[group.key] {
-			continue
-		}
-		if value, ok := managedMap[group.key]; ok {
-			body = append(body, group.indent+group.key+" = "+value)
-			seen[group.key] = true
-		} else {
-			body = append(body, group.lines...)
-		}
-		lastKeyEnd = len(body)
-	}
-	var missing []string
-	for _, kv := range managed {
-		if !seen[kv.key] {
-			missing = append(missing, kv.key+" = "+kv.value)
-		}
-	}
-	if len(missing) > 0 {
-		body = insertLinesAt(body, lastKeyEnd, missing)
-	}
-	*lines = replaceLineRange(*lines, start, end, append([]string{(*lines)[start]}, body...))
-}
-
-func setTopLevel(lines []string, key, value string) []string {
-	firstTable := len(lines)
-	for index, line := range lines {
-		if topTableLineRe.MatchString(line) {
-			firstTable = index
-			break
-		}
-	}
-	pattern := regexp.MustCompile(`^\s*` + regexp.QuoteMeta(key) + `\s*=`)
-	for index := 0; index < firstTable; index++ {
-		if pattern.MatchString(lines[index]) {
-			lines[index] = key + " = " + value
-			return lines
-		}
-	}
-	insertAt := firstTable
-	for insertAt > 0 && strings.TrimSpace(lines[insertAt-1]) == "" {
-		insertAt--
-	}
-	return insertLinesAt(lines, insertAt, []string{key + " = " + value})
 }
 
 func expandUser(path, home string) string {
@@ -604,93 +438,6 @@ func formatInlineHeaders(pairs []headerPair) string {
 	return "{ " + strings.Join(parts, ", ") + " }"
 }
 
-func rewriteInlineHeaders(lines []string, server string, remaining []headerPair) ([]string, bool) {
-	start, end, ok := findTable(lines, "mcp_servers."+server)
-	if !ok {
-		return lines, false
-	}
-	var body []string
-	found := false
-	cursor := start + 1
-	for cursor < end {
-		line := lines[cursor]
-		stripped := strings.TrimSpace(line)
-		if stripped == "" || strings.HasPrefix(stripped, "#") {
-			body = append(body, line)
-			cursor++
-			continue
-		}
-		match := tomlKeyRe.FindStringSubmatch(line)
-		if match == nil {
-			body = append(body, line)
-			cursor++
-			continue
-		}
-		key := tomlKeyName(match[2])
-		indent := match[1]
-		groupStart := cursor
-		cursor++
-		for cursor < end {
-			following := lines[cursor]
-			if tomlKeyRe.MatchString(following) || tableHeaderRe.MatchString(following) {
-				break
-			}
-			if strings.TrimSpace(following) == "" || strings.HasPrefix(strings.TrimLeft(following, " \t"), "#") {
-				break
-			}
-			cursor++
-		}
-		if key == "http_headers" {
-			found = true
-			if len(remaining) > 0 {
-				body = append(body, indent+"http_headers = "+formatInlineHeaders(remaining))
-			}
-			continue
-		}
-		body = append(body, lines[groupStart:cursor]...)
-	}
-	if !found {
-		return lines, false
-	}
-	return replaceLineRange(lines, start, end, append([]string{lines[start]}, body...)), true
-}
-
-func sanitizeNestedHeaders(lines []string, fullName string) []string {
-	start, end, ok := findTable(lines, fullName)
-	if !ok {
-		return lines
-	}
-	groups := tomlTableGroups(lines, start, end)
-	var body []string
-	keptKeys := 0
-	for _, group := range groups {
-		if group.isKey {
-			if equalFoldASCII(group.key, "Authorization") {
-				continue
-			}
-			keptKeys++
-			body = append(body, group.lines...)
-		} else {
-			body = append(body, group.lines...)
-		}
-	}
-	if keptKeys == 0 {
-		return replaceLineRange(lines, start, end, body)
-	}
-	return replaceLineRange(lines, start, end, append([]string{lines[start]}, body...))
-}
-
-func (r *Renderer) sanitizeMCPHeaders(lines []string, server string, config map[string]any) []string {
-	remaining, present := mcpHeadersFromConfig(config, server)
-	if !present {
-		return lines
-	}
-	if updated, found := rewriteInlineHeaders(lines, server, remaining); found {
-		return updated
-	}
-	return sanitizeNestedHeaders(lines, "mcp_servers."+server+".http_headers")
-}
-
 func (r *Renderer) renderCodex() (bool, error) {
 	path := filepath.Join(r.cfg.CodexHome, "config.toml")
 	text, err := readFileString(path)
@@ -707,19 +454,24 @@ func (r *Renderer) renderCodex() (bool, error) {
 		r.warnf("cannot parse %s: %v", path, err)
 		return false, nil
 	}
+	document, err := parseTOMLForEdit(text)
+	if err != nil {
+		r.warnf("cannot parse %s: %v", path, err)
+		return false, nil
+	}
+	patcher := newTOMLPatcher(document, config)
 
 	catalogPath, catalogUsable, catalogChanged := r.renderCodexCatalog(config)
-	lines := splitLines(text)
 
 	if r.cfg.DefaultModel != "" {
-		lines = setTopLevel(lines, "model", tomlString(r.cfg.DefaultModel))
-		lines = setTopLevel(lines, "model_provider", tomlString(Provider))
+		patcher.setTopLevelValue("model", tomlString(r.cfg.DefaultModel))
+		patcher.setTopLevelValue("model_provider", tomlString(Provider))
 		if contextWindow := r.defaultContextWindow(); contextWindow != nil && *contextWindow != 0 {
-			lines = setTopLevel(lines, "model_context_window", strconv.Itoa(*contextWindow))
+			patcher.setTopLevelValue("model_context_window", strconv.Itoa(*contextWindow))
 		}
 	}
 	if catalogUsable {
-		lines = setTopLevel(lines, "model_catalog_json", tomlString(catalogPath))
+		patcher.setTopLevelValue("model_catalog_json", tomlString(catalogPath))
 	}
 
 	providerBasePath := "model_providers." + Provider + ".base_url"
@@ -751,7 +503,7 @@ func (r *Renderer) renderCodex() (bool, error) {
 		} else {
 			providerRemove["env_key"] = true
 		}
-		upsertTable(&lines, "model_providers."+Provider, providerManaged, providerRemove)
+		patcher.upsertTable([]string{"model_providers", Provider}, providerManaged, providerRemove)
 	}
 
 	for _, server := range MCPServers {
@@ -771,15 +523,25 @@ func (r *Renderer) renderCodex() (bool, error) {
 		} else {
 			remove["bearer_token_env_var"] = true
 		}
-		upsertTable(&lines, serverPath, managed, remove)
+		tablePath := []string{"mcp_servers", server.Name}
+		patcher.upsertTable(tablePath, managed, remove)
 		if r.cfg.APIKey != "" {
-			lines = r.sanitizeMCPHeaders(lines, server.Name, config)
+			patcher.sanitizeCodexMCPHeaders(tablePath, config, server.Name)
 		}
 	}
 
-	rendered := joinLines(lines)
-	if _, err := parseTOMLDocument(rendered); err != nil {
+	rendered, _, err := patcher.apply()
+	if err != nil {
+		r.warnf("refusing to write TOML to %s: %v", path, err)
+		return false, nil
+	}
+	renderedConfig, err := parseTOMLDocument(rendered)
+	if err != nil {
 		r.warnf("refusing to write invalid TOML to %s: %v", path, err)
+		return false, nil
+	}
+	if err := patcher.verifyNonManaged(renderedConfig); err != nil {
+		r.warnf("refusing to write TOML to %s: %v", path, err)
 		return false, nil
 	}
 	changed := r.writeIfChanged(path, rendered, 0o600)

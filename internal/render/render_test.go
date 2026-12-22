@@ -1435,3 +1435,147 @@ func TestModelFetchResponseLimit(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexTomlEditsUseParsedPathsAndPreserveComments(t *testing.T) {
+	home := setupTest(t)
+	configPath := filepath.Join(home, ".codex", "config.toml")
+	text := readFile(t, configPath)
+	text = "developer_instructions = \"\"\"\nExample text:\nmodel = \"example/keep-inside-string\"\nmodel_provider = \"example-provider\"\n\"\"\"\n" + text
+	text = strings.Replace(text,
+		`base_url = "https://old.example/v1"`,
+		`base_url = "https://old.example/v1" # keep provider url comment`, 1)
+	text = strings.Replace(text,
+		`url = "https://old.example/mcp/magpie/web-search"`,
+		`url = "https://old.example/mcp/magpie/web-search" # keep mcp url comment`, 1)
+	text = strings.Replace(text,
+		`http_headers = { Authorization = "Bearer old-token" }`+"\n# user comment after magpie web-search: keep me",
+		"http_headers.Authorization = \"Bearer old-token\"\n"+
+			"http_headers.X-Point-Custom = \"keep-point\"\n"+
+			"# user comment after magpie web-search: keep me", 1)
+	text = strings.Replace(text,
+		`http_headers = { Authorization = "Bearer old-token" }`+"\n# user comment after magpie hub: keep me",
+		"[mcp_servers.magpie-hub.http_headers]\n"+
+			"Authorization = \"Bearer old-token\"\n"+
+			"X-Nested-Custom = \"keep-nested\"\n"+
+			"# user comment after magpie hub: keep me", 1)
+	if err := os.WriteFile(configPath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	rendered := readFile(t, configPath)
+	for _, snippet := range []string{
+		`model = "example/keep-inside-string"`,
+		`model_provider = "example-provider"`,
+		"# keep provider url comment",
+		"# keep mcp url comment",
+		"# user comment after magpie web-search: keep me",
+		"# user comment after magpie hub: keep me",
+	} {
+		if !strings.Contains(rendered, snippet) {
+			t.Errorf("rendered config lost %q:\n%s", snippet, rendered)
+		}
+	}
+	cfg := loadTOMLFile(t, configPath)
+	requireString(t, cfg, "model", testDefault, "top-level model updated")
+	requireString(t, cfg, "model_provider", "magpie", "top-level provider updated")
+	requireNumber(t, cfg, "model_context_window", 1048576, "top-level context updated")
+	requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "provider base updated")
+	requireString(t, cfg, "model_providers.magpie.wire_api", "responses", "provider wire_api")
+	requireString(t, cfg, "model_providers.magpie.env_key", "MAGPIE_API_KEY", "provider env_key")
+	requireMissing(t, cfg, "model_providers.magpie.experimental_bearer_token", "provider plaintext removed")
+	requireNumber(t, cfg, "model_providers.magpie.request_max_retries", 3, "provider custom key kept")
+
+	requireString(t, cfg, "mcp_servers.magpie-web-search.url", testServer.URL+"/mcp/magpie/web-search", "web-search URL updated")
+	requireMissing(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "point-style Authorization removed")
+	requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.X-Point-Custom", "keep-point", "point-style custom header kept")
+	requireString(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", "MAGPIE_API_KEY", "web-search env ref")
+
+	requireString(t, cfg, "mcp_servers.magpie-hub.url", testServer.URL+"/mcp/magpie/hub", "hub URL updated")
+	requireMissing(t, cfg, "mcp_servers.magpie-hub.http_headers.Authorization", "nested Authorization removed")
+	requireString(t, cfg, "mcp_servers.magpie-hub.http_headers.X-Nested-Custom", "keep-nested", "nested custom header kept")
+	requireString(t, cfg, "mcp_servers.magpie-hub.bearer_token_env_var", "MAGPIE_API_KEY", "hub env ref")
+	requireNumber(t, cfg, "mcp_servers.magpie-web-search.startup_timeout_sec", 42, "web-search custom key kept")
+}
+
+func TestTomlPatcherRejectsNonManagedReadbackChanges(t *testing.T) {
+	originalText := strings.Join([]string{
+		`model = "user/current"`,
+		`approval_policy = "never"`,
+		``,
+		`[model_providers.magpie]`,
+		`base_url = "https://old.example/v1"`,
+		`request_max_retries = 3`,
+		``,
+	}, "\n")
+	original, err := parseTOMLDocument(originalText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := parseTOMLForEdit(originalText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patcher := newTOMLPatcher(document, original)
+	patcher.recordTouched([]string{"model_providers", "magpie", "base_url"})
+
+	changedText := strings.Replace(originalText, `approval_policy = "never"`, `approval_policy = "on-request"`, 1)
+	changed, err := parseTOMLDocument(changedText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := patcher.verifyNonManaged(changed); err == nil {
+		t.Fatal("verifyNonManaged accepted a change to an unmanaged field")
+	}
+
+	managedText := strings.Replace(originalText, `https://old.example/v1`, `https://new.example/v1`, 1)
+	managed, err := parseTOMLDocument(managedText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := patcher.verifyNonManaged(managed); err != nil {
+		t.Fatalf("verifyNonManaged rejected a managed-only change: %v", err)
+	}
+}
+
+func TestCodexDottedManagedKeysAreUpdatedInPlace(t *testing.T) {
+	home := setupTest(t)
+	configPath := filepath.Join(home, ".codex", "config.toml")
+	text := strings.Join([]string{
+		`model = "user/current"`,
+		`model_provider = "user"`,
+		`model_context_window = 4096`,
+		`model_providers.magpie.base_url = "https://old.example/v1" # dotted provider comment`,
+		`model_providers.magpie.request_max_retries = 3`,
+		`mcp_servers.magpie-web-search.url = "https://old.example/mcp/magpie/web-search" # dotted mcp comment`,
+		`mcp_servers.magpie-web-search.startup_timeout_sec = 42`,
+		``,
+		`[tools]`,
+		`web_search = false`,
+		``,
+	}, "\n")
+	if err := os.WriteFile(configPath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	rendered := readFile(t, configPath)
+	for _, comment := range []string{"# dotted provider comment", "# dotted mcp comment"} {
+		if !strings.Contains(rendered, comment) {
+			t.Errorf("dotted comment lost %q:\n%s", comment, rendered)
+		}
+	}
+	cfg := loadTOMLFile(t, configPath)
+	requireString(t, cfg, "model", testDefault, "dotted top-level model")
+	requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "dotted provider base")
+	requireString(t, cfg, "model_providers.magpie.wire_api", "responses", "dotted provider wire_api")
+	requireNumber(t, cfg, "model_providers.magpie.request_max_retries", 3, "dotted provider custom key")
+	requireString(t, cfg, "mcp_servers.magpie-web-search.url", testServer.URL+"/mcp/magpie/web-search", "dotted mcp URL")
+	requireString(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", "MAGPIE_API_KEY", "dotted mcp env ref")
+	requireNumber(t, cfg, "mcp_servers.magpie-web-search.startup_timeout_sec", 42, "dotted mcp custom key")
+	for _, pair := range MCPServers {
+		requireString(t, cfg, "mcp_servers."+pair.Name+".url", testServer.URL+pair.Path, "all MCP URLs rendered")
+	}
+}

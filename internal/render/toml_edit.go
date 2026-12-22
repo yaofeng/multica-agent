@@ -1,0 +1,466 @@
+package render
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+)
+
+type tomlEdit struct {
+	start       int
+	end         int
+	replacement string
+}
+
+type tomlAppendTable struct {
+	path  []string
+	lines []string
+}
+
+type tomlPatcher struct {
+	doc          *tomlASTDocument
+	original     map[string]any
+	edits        []tomlEdit
+	inserts      map[int][]string
+	removed      map[*tomlASTEntry]bool
+	touched      [][]string
+	appendTables []tomlAppendTable
+}
+
+func newTOMLPatcher(doc *tomlASTDocument, original map[string]any) *tomlPatcher {
+	return &tomlPatcher{
+		doc:      doc,
+		original: deepCopyMap(original),
+		inserts:  make(map[int][]string),
+		removed:  make(map[*tomlASTEntry]bool),
+	}
+}
+
+func deepCopyMap(value map[string]any) map[string]any {
+	if value == nil {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(value))
+	for key, item := range value {
+		out[key] = deepCopyMapValue(item)
+	}
+	return out
+}
+
+func deepCopyMapValue(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		return deepCopyMap(typed)
+	case []any:
+		out := make([]any, len(typed))
+		for index, item := range typed {
+			out[index] = deepCopyMapValue(item)
+		}
+		return out
+	case []map[string]any:
+		out := make([]any, len(typed))
+		for index, item := range typed {
+			out[index] = deepCopyMap(item)
+		}
+		return out
+	default:
+		return typed
+	}
+}
+
+func tomlPathsEqual(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func tomlPathHasPrefix(path, prefix []string) bool {
+	if len(path) < len(prefix) {
+		return false
+	}
+	for index := range prefix {
+		if path[index] != prefix[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *tomlPatcher) entriesWithPath(path []string) []*tomlASTEntry {
+	var out []*tomlASTEntry
+	for _, entry := range p.doc.entries {
+		if tomlPathsEqual(entry.Path, path) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func (p *tomlPatcher) recordTouched(path []string) {
+	p.touched = append(p.touched, copyStringSlice(path))
+}
+
+func (p *tomlPatcher) replaceValue(entry *tomlASTEntry, value string) bool {
+	raw := p.doc.text[entry.ValueStart:entry.ValueEnd]
+	if raw == value {
+		return false
+	}
+	p.edits = append(p.edits, tomlEdit{start: entry.ValueStart, end: entry.ValueEnd, replacement: value})
+	p.recordTouched(entry.Path)
+	return true
+}
+
+func (p *tomlPatcher) removeEntry(entry *tomlASTEntry) bool {
+	if p.removed[entry] {
+		return false
+	}
+	p.removed[entry] = true
+	p.edits = append(p.edits, tomlEdit{start: entry.StatementStart, end: entry.StatementEnd, replacement: ""})
+	p.recordTouched(entry.Path)
+	return true
+}
+
+func (p *tomlPatcher) addInsert(offset int, line string) {
+	if line == "" {
+		return
+	}
+	p.inserts[offset] = append(p.inserts[offset], line)
+}
+
+func (p *tomlPatcher) rootInsertionOffset() int {
+	offset := -1
+	for _, entry := range p.doc.entries {
+		if entry.Table == nil && !p.removed[entry] {
+			if entry.StatementEnd > offset {
+				offset = entry.StatementEnd
+			}
+		}
+	}
+	if offset >= 0 {
+		return offset
+	}
+	if len(p.doc.tables) > 0 {
+		return p.doc.tables[0].HeaderStart
+	}
+	return len(p.doc.text)
+}
+
+func (p *tomlPatcher) setTopLevelValue(key, value string) {
+	path := []string{key}
+	entries := p.entriesWithPath(path)
+	if len(entries) > 0 {
+		p.replaceValue(entries[0], value)
+		return
+	}
+	p.addInsert(p.rootInsertionOffset(), tomlKeyString(key)+" = "+value+"\n")
+	p.recordTouched(path)
+}
+
+func tomlPathExpression(parts []string) string {
+	quoted := make([]string, len(parts))
+	for index, part := range parts {
+		quoted[index] = tomlKeyString(part)
+	}
+	return strings.Join(quoted, ".")
+}
+
+func (p *tomlPatcher) tableSectionEntries(table *tomlASTTable) []*tomlASTEntry {
+	var out []*tomlASTEntry
+	for _, entry := range p.doc.entries {
+		if entry.StatementStart >= table.HeaderEnd && entry.StatementStart < table.SectionEnd {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func (p *tomlPatcher) tableInsertionOffset(table *tomlASTTable) int {
+	offset := table.HeaderEnd
+	for _, entry := range p.tableSectionEntries(table) {
+		if p.removed[entry] {
+			continue
+		}
+		if entry.StatementEnd > offset {
+			offset = entry.StatementEnd
+		}
+	}
+	return offset
+}
+
+func (p *tomlPatcher) nearestAncestorTable(tablePath []string) *tomlASTTable {
+	var best *tomlASTTable
+	for _, table := range p.doc.tables {
+		if table.Array {
+			continue
+		}
+		if len(table.Path) >= len(tablePath) || !tomlPathHasPrefix(tablePath, table.Path) {
+			continue
+		}
+		if best == nil || len(table.Path) > len(best.Path) {
+			best = table
+		}
+	}
+	return best
+}
+
+func (p *tomlPatcher) hasRootEntriesWithPrefix(prefix []string) bool {
+	for _, entry := range p.doc.entries {
+		if entry.Table == nil && !p.removed[entry] && tomlPathHasPrefix(entry.Path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *tomlPatcher) upsertTable(tablePath []string, managed []tomlKV, removeKeys map[string]bool) {
+	if removeKeys == nil {
+		removeKeys = map[string]bool{}
+	}
+	removeNames := make([]string, 0, len(removeKeys))
+	for key := range removeKeys {
+		removeNames = append(removeNames, key)
+	}
+	sort.Strings(removeNames)
+	for _, key := range removeNames {
+		path := append(copyStringSlice(tablePath), key)
+		for _, entry := range p.entriesWithPath(path) {
+			p.removeEntry(entry)
+		}
+	}
+	for _, kv := range managed {
+		path := append(copyStringSlice(tablePath), kv.key)
+		entries := p.entriesWithPath(path)
+		if len(entries) > 0 {
+			p.replaceValue(entries[0], kv.value)
+			continue
+		}
+		p.addMissingTableKey(tablePath, kv.key, kv.value)
+	}
+}
+
+func (p *tomlPatcher) addMissingTableKey(tablePath []string, key, value string) {
+	targetPath := append(copyStringSlice(tablePath), key)
+	if table := p.doc.byPath[tomlPathKey(tablePath)]; table != nil && !table.Array {
+		p.addInsert(p.tableInsertionOffset(table), tomlKeyString(key)+" = "+value+"\n")
+		p.recordTouched(targetPath)
+		return
+	}
+	if ancestor := p.nearestAncestorTable(tablePath); ancestor != nil {
+		relative := append(copyStringSlice(tablePath[len(ancestor.Path):]), key)
+		p.addInsert(p.tableInsertionOffset(ancestor), tomlPathExpression(relative)+" = "+value+"\n")
+		p.recordTouched(targetPath)
+		return
+	}
+	if p.hasRootEntriesWithPrefix(tablePath) {
+		p.addInsert(p.rootInsertionOffset(), tomlPathExpression(targetPath)+" = "+value+"\n")
+		p.recordTouched(targetPath)
+		return
+	}
+	line := tomlKeyString(key) + " = " + value + "\n"
+	for index := range p.appendTables {
+		if tomlPathsEqual(p.appendTables[index].path, tablePath) {
+			p.appendTables[index].lines = append(p.appendTables[index].lines, line)
+			p.recordTouched(targetPath)
+			return
+		}
+	}
+	p.appendTables = append(p.appendTables, tomlAppendTable{
+		path:  copyStringSlice(tablePath),
+		lines: []string{line},
+	})
+	p.recordTouched(targetPath)
+}
+
+func (p *tomlPatcher) removeEmptyHeaderTable(tablePath []string) {
+	table := p.doc.byPath[tomlPathKey(tablePath)]
+	if table == nil || table.Array {
+		return
+	}
+	for _, entry := range p.tableSectionEntries(table) {
+		if !p.removed[entry] {
+			return
+		}
+	}
+	for _, other := range p.doc.tables {
+		if len(other.Path) > len(tablePath) && tomlPathHasPrefix(other.Path, tablePath) {
+			return
+		}
+	}
+	p.edits = append(p.edits, tomlEdit{start: table.HeaderStart, end: table.HeaderEnd, replacement: ""})
+}
+
+// addInlineEntriesDelete is used by verifyNonManaged; it records the logical
+// Authorization path removed from an inline http_headers table.
+func appendUniquePath(paths [][]string, path []string) [][]string {
+	for _, existing := range paths {
+		if tomlPathsEqual(existing, path) {
+			return paths
+		}
+	}
+	return append(paths, copyStringSlice(path))
+}
+
+func (p *tomlPatcher) sanitizeCodexMCPHeaders(tablePath []string, config map[string]any, server string) {
+	headerPath := append(copyStringSlice(tablePath), "http_headers")
+	inlineFound := false
+	for _, entry := range p.entriesWithPath(headerPath) {
+		if entry.ValueKind != tomlEntryInlineTable {
+			continue
+		}
+		inlineFound = true
+		remaining, present := mcpHeadersFromConfig(config, server)
+		if !present {
+			continue
+		}
+		if len(remaining) == 0 {
+			p.removeEntry(entry)
+			p.touched = appendUniquePath(p.touched, append(copyStringSlice(headerPath), "Authorization"))
+			continue
+		}
+		if p.replaceValue(entry, formatInlineHeaders(remaining)) {
+			// The inline table only changed by removing managed Authorization;
+			// compare non-managed headers by ignoring that path in both copies.
+			p.touched = appendUniquePath(p.touched, append(copyStringSlice(headerPath), "Authorization"))
+		}
+	}
+	if inlineFound {
+		return
+	}
+	removedAuthorization := false
+	for _, entry := range p.doc.entries {
+		if len(entry.Path) != len(headerPath)+1 || !tomlPathHasPrefix(entry.Path, headerPath) {
+			continue
+		}
+		if !equalFoldASCII(entry.Path[len(headerPath)], "Authorization") {
+			continue
+		}
+		if p.removeEntry(entry) {
+			removedAuthorization = true
+		}
+	}
+	if removedAuthorization {
+		p.removeEmptyHeaderTable(headerPath)
+	}
+}
+
+func (p *tomlPatcher) apply() (string, bool, error) {
+	if len(p.appendTables) > 0 {
+		var appended strings.Builder
+		text := p.doc.text
+		if text != "" && !strings.HasSuffix(text, "\n") {
+			appended.WriteString("\n")
+		}
+		if text != "" && !strings.HasSuffix(text, "\n\n") {
+			appended.WriteString("\n")
+		}
+		for index, table := range p.appendTables {
+			if index > 0 {
+				appended.WriteString("\n")
+			}
+			appended.WriteString("[" + tomlPathExpression(table.path) + "]\n")
+			for _, line := range table.lines {
+				appended.WriteString(line)
+			}
+		}
+		p.addInsert(len(text), appended.String())
+	}
+	for offset, lines := range p.inserts {
+		p.edits = append(p.edits, tomlEdit{start: offset, end: offset, replacement: strings.Join(lines, "")})
+	}
+	if len(p.edits) == 0 {
+		return p.doc.text, false, nil
+	}
+	edits := append([]tomlEdit(nil), p.edits...)
+	sort.Slice(edits, func(i, j int) bool {
+		if edits[i].start != edits[j].start {
+			return edits[i].start < edits[j].start
+		}
+		return edits[i].end < edits[j].end
+	})
+	for index := 1; index < len(edits); index++ {
+		if edits[index].start < edits[index-1].end {
+			return "", false, errors.New("overlapping TOML edits")
+		}
+	}
+	sort.Slice(edits, func(i, j int) bool {
+		if edits[i].start != edits[j].start {
+			return edits[i].start > edits[j].start
+		}
+		return edits[i].end > edits[j].end
+	})
+	result := p.doc.text
+	for _, edit := range edits {
+		if edit.start < 0 || edit.end > len(result) || edit.start > edit.end {
+			return "", false, fmt.Errorf("invalid TOML edit range [%d,%d)", edit.start, edit.end)
+		}
+		result = result[:edit.start] + edit.replacement + result[edit.end:]
+	}
+	return result, true, nil
+}
+
+func deleteConfigPath(root map[string]any, path []string) {
+	if len(path) == 0 {
+		return
+	}
+	current := root
+	for index, part := range path {
+		if index == len(path)-1 {
+			delete(current, part)
+			return
+		}
+		next, ok := current[part]
+		if !ok {
+			return
+		}
+		nextMap, ok := next.(map[string]any)
+		if !ok {
+			return
+		}
+		current = nextMap
+	}
+}
+
+func removeEmptyConfigMaps(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, item := range typed {
+			cleaned := removeEmptyConfigMaps(item)
+			if child, ok := cleaned.(map[string]any); ok && len(child) == 0 {
+				delete(typed, key)
+				continue
+			}
+			typed[key] = cleaned
+		}
+		return typed
+	case []any:
+		for index, item := range typed {
+			typed[index] = removeEmptyConfigMaps(item)
+		}
+		return typed
+	default:
+		return value
+	}
+}
+
+func (p *tomlPatcher) verifyNonManaged(rendered map[string]any) error {
+	original := deepCopyMap(p.original)
+	renderedCopy := deepCopyMap(rendered)
+	for _, path := range p.touched {
+		deleteConfigPath(original, path)
+		deleteConfigPath(renderedCopy, path)
+	}
+	originalClean := removeEmptyConfigMaps(original)
+	renderedClean := removeEmptyConfigMaps(renderedCopy)
+	if !reflect.DeepEqual(originalClean, renderedClean) {
+		return errors.New("non-managed TOML fields changed")
+	}
+	return nil
+}
