@@ -53,7 +53,12 @@ check() { # check <description> <command...>
     if "$@"; then pass "$label"; else fail "$label"; fi
 }
 
-mode_is() { [ -f "$1" ] && [ "$(stat -c %a "$1")" = "$2" ]; }
+mode_is() {
+    local mode=""
+    [ -f "$1" ] || return 1
+    mode="$(stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null || true)"
+    [ "$mode" = "$2" ]
+}
 count_eq() { [ -f "$2" ] && [ "$(grep -c -- "$1" "$2" 2>/dev/null || true)" -eq "$3" ]; }
 log_has() { grep -q -- "$1" "${2:-$STUB_TOOLS/cli.log}" 2>/dev/null; }
 log_lacks() { ! grep -q -- "$1" "${2:-$STUB_TOOLS/cli.log}" 2>/dev/null; }
