@@ -148,23 +148,49 @@ func sanitizeVersion(raw []byte) string {
 	return cleaned
 }
 
+const versionTokenPattern = `\d+\.\d+\.\d+(?:[-+][0-9A-Za-z][0-9A-Za-z.]*)?`
+
 var (
 	ansiEscapePattern        = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	versionLinePattern       = regexp.MustCompile(`^(?:(?:[A-Za-z][A-Za-z0-9_.-]*)(?:\s+version)?\s+)?v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z][0-9A-Za-z.]*)?)(?:\s.*)?$`)
+	bareVersionLinePattern   = regexp.MustCompile(`^v?(` + versionTokenPattern + `)(?:\s+\(.*\))?$`)
 	versionDiagnosticPattern = regexp.MustCompile(`(?i)\b(?:warnings?|warn|errors?|err|notice|info|debug|trace|fatal|critical|deprecated|deprecation)\b`)
+	cliVersionAliases        = map[string][]string{
+		"multica": {"multica"},
+		"claude":  {"claude"},
+		"codex":   {"codex", "codex-cli"},
+		"dsh":     {"dsh"},
+	}
 )
 
+func versionPrefixLinePattern(aliases []string) *regexp.Regexp {
+	var quoted []string
+	for _, alias := range aliases {
+		alias = strings.TrimSpace(alias)
+		if alias != "" {
+			quoted = append(quoted, regexp.QuoteMeta(alias))
+		}
+	}
+	if len(quoted) == 0 {
+		return nil
+	}
+	return regexp.MustCompile(`(?i)^(?:` + strings.Join(quoted, "|") + `)\s+(?:version\s+)?v?(` + versionTokenPattern + `)(?:\s.*)?$`)
+}
+
 // parseVersion extracts only a semantic version token from probe output. Lines
-// carrying diagnostic words are skipped, a line beginning with the tool name
-// wins over a generic version line elsewhere, and unrecognized output yields an
-// empty string so callers show 未知.
+// carrying diagnostic words are skipped and a line beginning with the canonical
+// tool name wins. The fallback accepts only a bare version line (optionally
+// followed by a parenthetical note) or a line beginning with one of the tool's
+// hardcoded aliases; other "name + version" lines are ignored. Unrecognized
+// output yields an empty string so callers show 未知.
 func parseVersion(name string, raw string) string {
 	cleaned := ansiEscapePattern.ReplaceAllString(raw, "")
 	var toolLinePattern *regexp.Regexp
+	var aliasLinePattern *regexp.Regexp
 	if name = strings.TrimSpace(name); name != "" {
-		toolLinePattern = regexp.MustCompile(`(?i)^` + regexp.QuoteMeta(name) + `\s+(?:version\s+)?v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z][0-9A-Za-z.]*)?)(?:\s.*)?$`)
+		toolLinePattern = versionPrefixLinePattern([]string{name})
+		aliasLinePattern = versionPrefixLinePattern(cliVersionAliases[strings.ToLower(name)])
 	}
-	genericVersion := ""
+	fallbackVersion := ""
 	for _, line := range strings.Split(cleaned, "\n") {
 		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 		if line == "" {
@@ -188,13 +214,17 @@ func parseVersion(name string, raw string) string {
 				return match[1]
 			}
 		}
-		if genericVersion == "" {
-			if match := versionLinePattern.FindStringSubmatch(line); match != nil {
-				genericVersion = match[1]
+		if fallbackVersion == "" {
+			if match := bareVersionLinePattern.FindStringSubmatch(line); match != nil {
+				fallbackVersion = match[1]
+			} else if aliasLinePattern != nil {
+				if match := aliasLinePattern.FindStringSubmatch(line); match != nil {
+					fallbackVersion = match[1]
+				}
 			}
 		}
 	}
-	return genericVersion
+	return fallbackVersion
 }
 
 func probeCLI(cfg Config, name string) CLIInfo {

@@ -154,16 +154,17 @@ func TestProbeCLIVersionSanitizationAndPanic(t *testing.T) {
 		wantAvail  bool
 		wantVer    string
 	}{
-		{"normal", nil, "codex 0.9.0\n", nil, false, false, "可用", true, "0.9.0"},
-		{"version keyword", nil, "multica version 0.0.0-stub\n", nil, false, false, "可用", true, "0.0.0-stub"},
-		{"suffix parentheses", nil, "gh version 2.107.0 (web test stub)\n", nil, false, false, "可用", true, "2.107.0"},
+		{"normal", nil, "claude 0.9.0\n", nil, false, false, "可用", true, "0.9.0"},
+		{"version keyword", nil, "claude version 0.0.0-stub\n", nil, false, false, "可用", true, "0.0.0-stub"},
+		{"suffix parentheses", nil, "claude 2.107.0 (web test stub)\n", nil, false, false, "可用", true, "2.107.0"},
 		{"bare semver", nil, "v1.2.3\n", nil, false, false, "可用", true, "1.2.3"},
 		{"ansi color stripped", nil, "claude \x1b[31m1.2.3\x1b[0m\nsecond line", nil, false, false, "可用", true, "1.2.3"},
 		{"diagnostic first line then version", nil, "SYNTHETIC_SECRET_MARKER_7f3a\nclaude 1.2.4\n", nil, false, false, "可用", true, "1.2.4"},
 		{"diagnostic version token before real line", nil, "warning 9.9.9 (update check failed)\nclaude 1.2.4\n", nil, false, false, "可用", true, "1.2.4"},
 		{"diagnostic version-like line only", nil, "notice: update 9.9.9 available\n", nil, false, false, "可用", true, "未知"},
-		{"tool name line preferred over earlier generic", nil, "gh version 2.107.0 (web test stub)\nclaude 9.8.7\n", nil, false, false, "可用", true, "9.8.7"},
+		{"tool name line preferred over earlier bare version", nil, "9.9.9 (other component)\nclaude 9.8.7\n", nil, false, false, "可用", true, "9.8.7"},
 		{"tool name line with diagnostic word skipped", nil, "error: claude 9.9.9\nclaude 1.2.5\n", nil, false, false, "可用", true, "1.2.5"},
+		{"other component version line ignored", nil, "gh version 2.107.0 (web test stub)\n", nil, false, false, "可用", true, "未知"},
 		{"unrecognized diagnostic only", nil, "SYNTHETIC_SECRET_MARKER_7f3a\n", nil, false, false, "可用", true, "未知"},
 		{"empty output", nil, "  \n", nil, false, false, "可用", true, "未知"},
 		{"lookup failure", errors.New("missing"), "", nil, false, false, "未找到", false, "未知"},
@@ -221,10 +222,41 @@ func TestProbeCLIVersionSanitizationAndPanic(t *testing.T) {
 		{"warning: claude 9.9.9\n", ""},
 		{"warning 9.9.9\n", ""},
 		{"other 0.0.1\nclaude 2.0.0\n", "2.0.0"},
+		{"9.9.9 (bare)\nclaude 2.0.0\n", "2.0.0"},
+		{"node v20.11.1\n", ""},
+		{"gh version 2.107.0 (web test stub)\n", ""},
 	} {
 		if got := parseVersion("claude", tc.raw); got != tc.want {
 			t.Errorf("parseVersion(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
+	}
+}
+
+func TestParseVersionRealCLIOutputsAndFallbackRules(t *testing.T) {
+	cases := []struct {
+		name string
+		tool string
+		raw  string
+		want string
+	}{
+		{"multica real output", "multica", "multica 0.17.1 (commit: bfdc2dcd8, built: 2026-12-21T09:54:58Z)\ngo: go1.27.5, os/arch: linux/amd64\n", "0.17.1"},
+		{"multica go line alone is ignored", "multica", "go: go1.27.5, os/arch: linux/amd64\n", ""},
+		{"claude real output", "claude", "2.1.355 (Claude Code)\n", "2.1.355"},
+		{"codex real output via alias", "codex", "codex-cli 0.179.0\n", "0.179.0"},
+		{"dsh real output bare", "dsh", "0.3.0-rc.4\n", "0.3.0-rc.4"},
+		{"codex canonical name", "codex", "codex 0.179.0\n", "0.179.0"},
+		{"codex alias is not global", "claude", "codex-cli 0.179.0\n", ""},
+		{"other component version only", "claude", "node v20.11.1\n", ""},
+		{"bare with parentheses and later tool line", "claude", "2.1.355 (Claude Code)\nclaude 9.9.9\n", "9.9.9"},
+		{"diagnostic bare version skipped", "claude", "warning 9.9.9\n2.1.355 (Claude Code)\n", "2.1.355"},
+		{"bare suffix must be parenthetical", "claude", "2.1.355 extra\n", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseVersion(tc.tool, tc.raw); got != tc.want {
+				t.Fatalf("parseVersion(%q, %q) = %q, want %q", tc.tool, tc.raw, got, tc.want)
+			}
+		})
 	}
 }
 
