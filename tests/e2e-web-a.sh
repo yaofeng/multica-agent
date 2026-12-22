@@ -25,7 +25,9 @@
 #   is limited to the temporary test tree.
 #
 # Scenarios:
-#   - Non-Web `docker compose config` has no ports, secrets or ./data/web.
+#   - Non-Web `docker compose config --format json` has no ports, secrets, Web
+#     env or Web mount source/target pairs; a deliberately added Web mount is
+#     rejected by the resolved-config validator.
 #   - First start: empty directories (ignoring optional multica_pat), Compose
 #     web-init service fills credentials, certificate and state key; state.json
 #     v1 and serve start afterwards.
@@ -131,6 +133,88 @@ fi
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/multica-e2e-web-a.XXXXXX")"
 chmod 0755 "$TMP"
 : > "$TMP/empty.env"
+cat > "$TMP/check-nonweb-compose.py" <<'PYCHECK'
+import json
+import os
+import sys
+
+config_path, project_dir, home_dir, workspace_dir = sys.argv[1:5]
+
+
+def bad(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+try:
+    with open(config_path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception as exc:
+    bad("non-Web compose config is not valid JSON: " + str(exc))
+
+services = data.get("services") if isinstance(data, dict) else None
+if not isinstance(services, dict) or set(services) != {"runtime"}:
+    bad("non-Web compose must define only the runtime service: " + repr(sorted(services) if isinstance(services, dict) else services))
+runtime = services["runtime"]
+if not isinstance(runtime, dict):
+    bad("runtime service is not an object")
+if runtime.get("ports"):
+    bad("non-Web compose must not publish ports")
+if data.get("secrets") or runtime.get("secrets"):
+    bad("non-Web compose must not declare secrets")
+environment = runtime.get("environment") or {}
+if isinstance(environment, dict):
+    env_names = set(environment)
+elif isinstance(environment, list):
+    env_names = {str(item).split("=", 1)[0] for item in environment}
+else:
+    env_names = set()
+if any(name.startswith("MULTICA_WEB_") for name in env_names):
+    bad("non-Web compose must not contain Web mode variables")
+
+volumes = runtime.get("volumes")
+if not isinstance(volumes, list):
+    bad("non-Web runtime volumes are missing")
+
+def norm(path):
+    return os.path.normpath(os.path.abspath(path))
+
+expected = {
+    "/workspace": norm(workspace_dir),
+    "/home/ubuntu/.multica": norm(os.path.join(project_dir, "data", "multica")),
+    "/home/ubuntu/.claude": norm(os.path.join(home_dir, ".claude")),
+    "/home/ubuntu/.codex": norm(os.path.join(home_dir, ".codex")),
+    "/home/ubuntu/.dsh": norm(os.path.join(home_dir, ".dsh")),
+}
+forbidden_sources = {
+    norm(os.path.join(project_dir, "data", "web")),
+    norm(os.path.join(project_dir, "data", "web-host")),
+    norm(os.path.join(project_dir, "secrets", "web")),
+    norm(os.path.join(project_dir, "secrets", "web-tls")),
+}
+forbidden_targets = {
+    "/var/lib/multica-web", "/run/secrets", "/run/web-tls",
+    "/host-web", "/host-secrets", "/host-tls", "/host-state",
+}
+seen = {}
+for volume in volumes:
+    if not isinstance(volume, dict):
+        bad("volume entry is not an object: " + repr(volume))
+    source = volume.get("source")
+    target = volume.get("target")
+    if not isinstance(source, str) or not isinstance(target, str):
+        bad("volume entry lacks source or target: " + repr(volume))
+    resolved_source = norm(source)
+    if resolved_source in forbidden_sources or target in forbidden_targets:
+        bad("non-Web compose mounts a Web path: source=%s target=%s" % (resolved_source, target))
+    if target in seen:
+        bad("duplicate mount target in non-Web compose: " + target)
+    seen[target] = resolved_source
+
+if seen != expected:
+    bad("non-Web mount source/target pairs differ from the expected non-Web layout: " + repr(sorted(seen.items())))
+print("ok")
+PYCHECK
 
 RUN_ID="$(date +%Y%m%d%H%M%S)-$$"
 PROJECT="multica-e2e-web-a-$RUN_ID"
@@ -206,6 +290,16 @@ assert_contains() {
 assert_not_contains() {
     local desc="$1" needle="$2" file="$3"
     if [ -f "$file" ] && [ -r "$file" ] && ! grep -Fq -- "$needle" "$file"; then pass "$desc"; else fail "$desc" "unexpected: $needle in $file"; fi
+}
+
+failure_detail() {
+    # Print only the assertion location and a sanitized diagnostic summary;
+    # never echo raw init/container logs into the acceptance output.
+    local logfile="$1" line="$2" size="missing"
+    if [ -f "$logfile" ]; then
+        size="$(wc -c < "$logfile" 2>/dev/null | tr -d ' ')"
+    fi
+    printf 'assertion at %s:%s; diagnostic log withheld (%s, %s bytes)' "$(basename "$0")" "$line" "$logfile" "$size"
 }
 
 
@@ -342,10 +436,19 @@ if not raw:
     print("ERROR:secret-empty")
     raise SystemExit(0)
 candidates = [raw]
+compact_candidates = []
 if b"$" in raw:
     hash_part = raw.rsplit(b"$", 1)[-1]
     if hash_part:
         candidates.append(hash_part)
+        compact_candidates.append(hash_part)
+lines = [line.strip() for line in raw.splitlines()]
+pem_body = b"".join(line for line in lines if line and not line.startswith(b"-----"))
+compact_raw = b"".join(raw.split())
+if compact_raw:
+    compact_candidates.append(compact_raw)
+if len(pem_body) >= 16:
+    compact_candidates.append(pem_body)
 for path in sys.argv[2:]:
     try:
         data = open(path, "rb").read()
@@ -353,6 +456,10 @@ for path in sys.argv[2:]:
         print("ERROR:read:" + path)
         raise SystemExit(0)
     if any(candidate in data for candidate in candidates):
+        print("bad")
+        raise SystemExit(0)
+    compact_data = b"".join(data.split())
+    if any(candidate in compact_data for candidate in compact_candidates):
         print("bad")
         raise SystemExit(0)
 print("ok")
@@ -521,7 +628,8 @@ for secret_path in sys.argv[2:]:
     try:
         secret = open(secret_path, "rb").read().strip()
     except OSError:
-        continue
+        print("ERROR:secret-read")
+        sys.exit(0)
     if secret and secret in raw:
         ok = False
 print("ok" if ok else "bad")
@@ -789,11 +897,20 @@ wait_log_contains() {
 }
 
 capture_logs() {
-    local label="$1"
+    local label="$1" tmp="$TMP/.capture-logs.tmp" rc=0
+    compose_cmd logs --no-color runtime >"$tmp" 2>&1 || rc=$?
     {
         printf '\n===== logs: %s =====\n' "$label"
-        compose_cmd logs --no-color runtime 2>&1 || true
+        if [ -f "$tmp" ]; then
+            cat "$tmp"
+        fi
     } >>"$TMP/all-container-logs.txt"
+    rm -f "$tmp"
+    if [ "$rc" -ne 0 ]; then
+        fail "container logs captured ($label)" "$(failure_detail "$TMP/all-container-logs.txt" "$LINENO")"
+        return 1
+    fi
+    return 0
 }
 
 compose_cmd() {
@@ -1033,40 +1150,84 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Evidence self-controls: missing logs and synthetic multiline PEM must be
+# caught by the leak detector, and log capture failure must be explicit.
+# ---------------------------------------------------------------------------
+SCOPE="evidence-controls"
+synthetic_pem="-----BEGIN PRIVATE KEY-----
+U1lOVEhFVElDLVBFTS1MSU5FLUE=
+U1lOVEhFVElDLVBFTS1MSU5FLUI=
+-----END PRIVATE KEY-----"
+if printf '%s\n' "$synthetic_pem" | fixture_write_file "moved/control-secret.pem" "600"; then
+    pass "synthetic multiline PEM fixture written"
+else
+    fail "synthetic multiline PEM fixture written"
+fi
+if printf 'U1lOVEhFVElDLVBFTS1MSU5FLUE= U1lOVEhFVElDLVBFTS1MSU5FLUI=\n' | fixture_write_file "moved/control-flattened.log" "600"; then
+    pass "synthetic flattened PEM log fixture written"
+else
+    fail "synthetic flattened PEM log fixture written"
+fi
+assert_eq "leak detector catches a flattened synthetic multiline PEM" "bad" \
+    "$(fixture_secret_absent_from_files "moved/control-secret.pem" "moved/control-flattened.log")"
+missing_log_result="$(fixture_secret_absent_from_files "moved/control-secret.pem" "moved/missing-control.log")"
+case "$missing_log_result" in
+    ERROR:read:*) pass "missing log file produces an explicit read error" ;;
+    *) fail "missing log file produces an explicit read error" "got: $missing_log_result" ;;
+esac
+capture_control="$TMP/capture-failure-control.out"
+capture_rc=0
+( SCOPE="evidence-controls"; compose_cmd() { return 7; }; capture_logs "capture-failure-control" >"$capture_control" 2>&1 ) || capture_rc=$?
+if [ "$capture_rc" -ne 0 ] && grep -Fq "container logs captured (capture-failure-control)" "$capture_control"; then
+    pass "log capture failure is reported as FAIL"
+else
+    fail "log capture failure is reported as FAIL" "rc=$capture_rc output=$(head -c 200 "$capture_control" 2>/dev/null)"
+fi
+fixture_remove "moved/control-secret.pem" >/dev/null 2>&1 || true
+fixture_remove "moved/control-flattened.log" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
 # Non-Web Compose configuration must stay completely Web-free
 # ---------------------------------------------------------------------------
 SCOPE="non-web-compose"
 nonweb_project_dir="$TMP/nonweb-project"
 mkdir -p "$nonweb_project_dir" "$TMP/nonweb-home" "$TMP/nonweb-workspace"
-nonweb_config="$TMP/nonweb-compose-config.yml"
-if env -u MULTICA_WEB_MODE -u MULTICA_WEB_PORT HOME="$TMP/nonweb-home" \
-    WORKSPACE_DIR="$TMP/nonweb-workspace" COMPOSE_PROJECT_NAME="multica-e2e-web-nonweb-$RUN_ID" \
-    docker compose --project-directory "$nonweb_project_dir" --env-file "$TMP/empty.env" \
-    -p "multica-e2e-web-nonweb-$RUN_ID" -f "$COMPOSE_FILE" config \
+nonweb_config="$TMP/nonweb-compose-config.json"
+nonweb_env=(env -u MULTICA_WEB_MODE -u MULTICA_WEB_PORT HOME="$TMP/nonweb-home" \
+    WORKSPACE_DIR="$TMP/nonweb-workspace" COMPOSE_PROJECT_NAME="multica-e2e-web-nonweb-$RUN_ID")
+if "${nonweb_env[@]}" docker compose --project-directory "$nonweb_project_dir" --env-file "$TMP/empty.env" \
+    -p "multica-e2e-web-nonweb-$RUN_ID" -f "$COMPOSE_FILE" config --format json \
     >"$nonweb_config" 2>"$TMP/nonweb-compose.err"; then
-    pass "docker compose config renders the non-Web product compose"
+    pass "docker compose config renders the non-Web product compose as resolved JSON"
 else
-    fail "docker compose config renders the non-Web product compose" "$(cat "$TMP/nonweb-compose.err" 2>/dev/null)"
+    fail "docker compose config renders the non-Web product compose as resolved JSON" "$(failure_detail "$TMP/nonweb-compose.err" "$LINENO")"
 fi
-if grep -Eq '^[[:space:]]*ports:' "$nonweb_config"; then
-    fail "non-Web compose config has no ports"
+if python3 "$TMP/check-nonweb-compose.py" "$nonweb_config" "$nonweb_project_dir" "$TMP/nonweb-home" "$TMP/nonweb-workspace" >"$TMP/nonweb-check.out" 2>"$TMP/nonweb-check.err"; then
+    pass "non-Web resolved config matches expected mount sources/targets and has no Web ports, secrets or paths"
 else
-    pass "non-Web compose config has no ports"
+    fail "non-Web resolved config matches expected mount sources/targets and has no Web ports, secrets or paths" "$(tr '\n' ' ' < "$TMP/nonweb-check.err" 2>/dev/null | cut -c 1-300)"
 fi
-if grep -Eq '^[[:space:]]*secrets:' "$nonweb_config"; then
-    fail "non-Web compose config has no secrets"
+cat > "$TMP/nonweb-bad-override.yml" <<'YAML'
+services:
+  runtime:
+    volumes:
+      - type: bind
+        source: ./data/web
+        target: /var/lib/multica-web
+        bind:
+          create_host_path: false
+YAML
+nonweb_bad_config="$TMP/nonweb-bad-compose-config.json"
+if "${nonweb_env[@]}" docker compose --project-directory "$nonweb_project_dir" --env-file "$TMP/empty.env" \
+    -p "multica-e2e-web-nonweb-$RUN_ID" -f "$COMPOSE_FILE" -f "$TMP/nonweb-bad-override.yml" config --format json \
+    >"$nonweb_bad_config" 2>"$TMP/nonweb-bad.err"; then
+    if python3 "$TMP/check-nonweb-compose.py" "$nonweb_bad_config" "$nonweb_project_dir" "$TMP/nonweb-home" "$TMP/nonweb-workspace" >/dev/null 2>"$TMP/nonweb-bad-check.err"; then
+        fail "non-Web mount validator rejects a deliberately added Web mount"
+    else
+        pass "non-Web mount validator rejects a deliberately added Web mount"
+    fi
 else
-    pass "non-Web compose config has no secrets"
-fi
-if grep -Fq './data/web' "$nonweb_config"; then
-    fail "non-Web compose config has no ./data/web"
-else
-    pass "non-Web compose config has no ./data/web"
-fi
-if grep -Fq 'MULTICA_WEB_MODE' "$nonweb_config"; then
-    fail "non-Web compose config has no Web mode variables"
-else
-    pass "non-Web compose config has no Web mode variables"
+    fail "non-Web mount validator rejects a deliberately added Web mount" "$(failure_detail "$TMP/nonweb-bad.err" "$LINENO")"
 fi
 if grep -Eq '^[[:space:]]*-[[:space:]]*"?127\.0\.0\.1:' "$ROOT/docker-compose.web.yml"; then
     pass "Web overlay publishes only to 127.0.0.1"
@@ -1102,7 +1263,7 @@ init_log="$TMP/init.log"
 if run_web_init "$init_log"; then
     pass "Compose web-init service succeeds on empty directories"
 else
-    fail "Compose web-init service succeeds on empty directories" "$(tail -n 20 "$init_log" 2>/dev/null)"
+    fail "Compose web-init service succeeds on empty directories" "$(failure_detail "$init_log" "$LINENO")"
 fi
 assert_meta "admin-password.txt" "data/web-host/admin-password.txt" "1000:1000" "600"
 assert_meta "admin.crt" "secrets/web-tls/admin.crt" "1000:1000" "600"
@@ -1134,7 +1295,7 @@ assert_eq "web-init output does not print the password" "ok" "$(password_absent_
 if compose_cmd up -d --no-build >"$TMP/up.log" 2>&1; then
     pass "docker compose up starts the Web runtime"
 else
-    fail "docker compose up starts the Web runtime" "$(tail -n 20 "$TMP/up.log" 2>/dev/null)"
+    fail "docker compose up starts the Web runtime" "$(failure_detail "$TMP/up.log" "$LINENO")"
 fi
 if wait_http_ready; then pass "HTTPS admin endpoint becomes ready"; else fail "HTTPS admin endpoint becomes ready"; fi
 CID="$(compose_cmd ps -q runtime 2>/dev/null | head -n1)"
@@ -1258,7 +1419,7 @@ if grep -qi '^set-cookie: __Host-multica_session=' "$TMP/limited.headers"; then 
 # 429 by recreating the service instead of relying on a shortened test window.
 compose_cmd up -d --no-build --force-recreate >"$TMP/rate-limit-reset.up.log" 2>&1 \
     && pass "service recreate resets the in-memory login rate limit" \
-    || fail "service recreate resets the in-memory login rate limit" "$(tail -n 20 "$TMP/rate-limit-reset.up.log" 2>/dev/null)"
+    || fail "service recreate resets the in-memory login rate limit" "$(failure_detail "$TMP/rate-limit-reset.up.log" "$LINENO")"
 if wait_http_ready; then pass "admin endpoint is ready after rate-limit reset"; else fail "admin endpoint is ready after rate-limit reset"; fi
 web_curl -D "$TMP/pre-rate-reset.headers" -c "$TMP/jar1.txt" -o "$TMP/pre-rate-reset.html" "$URL/" >/dev/null 2>&1
 PRE_CSRF="$(extract_csrf_input "$TMP/pre-rate-reset.html")"
@@ -1420,7 +1581,7 @@ assert_eq "second login before recreate returns 303" "303" "$(cat "$TMP/login2.c
 capture_logs "before recreate"
 compose_cmd up -d --no-build --force-recreate >"$TMP/recreate.log" 2>&1 \
     && pass "docker compose force-recreate succeeds" \
-    || fail "docker compose force-recreate succeeds" "$(tail -n 20 "$TMP/recreate.log" 2>/dev/null)"
+    || fail "docker compose force-recreate succeeds" "$(failure_detail "$TMP/recreate.log" "$LINENO")"
 if wait_http_ready; then pass "admin endpoint is ready after recreate"; else fail "admin endpoint is ready after recreate"; fi
 CID="$(compose_cmd ps -q runtime 2>/dev/null | head -n1)"
 assert_eq "certificate is preserved across recreate" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
@@ -1545,7 +1706,7 @@ STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
 capture_logs "before moving digest"
 compose_cmd up -d --no-build --force-recreate >"$TMP/move-digest.up.log" 2>&1 \
     && pass "compose starts with digest source moved" \
-    || fail "compose starts with digest source moved" "$(tail -n 20 "$TMP/move-digest.up.log" 2>/dev/null)"
+    || fail "compose starts with digest source moved" "$(failure_detail "$TMP/move-digest.up.log" "$LINENO")"
 if wait_log_contains "admin listener disabled"; then pass "moved digest logs admin listener disabled"; else fail "moved digest logs admin listener disabled"; fi
 sleep 1
 CID="$(compose_cmd ps -q runtime 2>/dev/null | head -n1)"
@@ -1557,7 +1718,7 @@ capture_logs "moved digest"
 if run_web_init "$TMP/init-fill-digest.log"; then
     pass "explicit web-init fills the missing digest from the existing password"
 else
-    fail "explicit web-init fills the missing digest from the existing password" "$(tail -n 20 "$TMP/init-fill-digest.log" 2>/dev/null)"
+    fail "explicit web-init fills the missing digest from the existing password" "$(failure_detail "$TMP/init-fill-digest.log" "$LINENO")"
 fi
 assert_meta "regenerated digest" "secrets/web/web_admin_digest" "1000:1000" "600"
 assert_eq "web-init generated a new digest while preserving the password" "ok" "$(fixture_files_differ "moved/web_admin_digest" "project/secrets/web/web_admin_digest")"
@@ -1584,7 +1745,7 @@ DIGEST_MTIME="$(container_mtime_ns "secrets/web/web_admin_digest")"
 if fixture_remove "moved/web_admin_digest"; then :; fi
 compose_cmd up -d --no-build --force-recreate >"$TMP/after-digest.up.log" 2>&1 \
     && pass "compose restarts after digest is regenerated" \
-    || fail "compose restarts after digest is regenerated" "$(tail -n 20 "$TMP/after-digest.up.log" 2>/dev/null)"
+    || fail "compose restarts after digest is regenerated" "$(failure_detail "$TMP/after-digest.up.log" "$LINENO")"
 if wait_http_ready; then pass "admin endpoint is ready after digest recovery"; else fail "admin endpoint is ready after digest recovery"; fi
 login_as_admin "digest-recovered"
 capture_logs "digest recovered"
@@ -1601,7 +1762,7 @@ assert_eq "secrets/web-tls contains only admin.key while cert is moved" "admin.k
 capture_logs "before moving cert"
 compose_cmd up -d --no-build --force-recreate >"$TMP/move-cert.up.log" 2>&1 \
     && pass "compose starts with certificate source moved" \
-    || fail "compose starts with certificate source moved" "$(tail -n 20 "$TMP/move-cert.up.log" 2>/dev/null)"
+    || fail "compose starts with certificate source moved" "$(failure_detail "$TMP/move-cert.up.log" "$LINENO")"
 if wait_log_contains "admin listener disabled"; then pass "moved certificate logs admin listener disabled"; else fail "moved certificate logs admin listener disabled"; fi
 sleep 1
 CID="$(compose_cmd ps -q runtime 2>/dev/null | head -n1)"
@@ -1626,7 +1787,7 @@ assert_true "certificate source can be moved back" fixture_move "moved/admin.crt
 assert_eq "restored certificate bytes match original" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
 compose_cmd up -d --no-build --force-recreate >"$TMP/after-cert.up.log" 2>&1 \
     && pass "compose restarts after certificate is restored" \
-    || fail "compose restarts after certificate is restored" "$(tail -n 20 "$TMP/after-cert.up.log" 2>/dev/null)"
+    || fail "compose restarts after certificate is restored" "$(failure_detail "$TMP/after-cert.up.log" "$LINENO")"
 if wait_http_ready; then pass "admin endpoint is ready after certificate recovery"; else fail "admin endpoint is ready after certificate recovery"; fi
 login_as_admin "cert-recovered"
 capture_logs "certificate recovered"
@@ -1679,7 +1840,7 @@ if grep -Fqi 'restore the original admin password from backup' "$TMP/init-digest
     && grep -Fq -- '--rotate-admin-password' "$TMP/init-digest-only-refused.log"; then
     pass "digest-only refusal guides restoring the original password or explicit rotation"
 else
-    fail "digest-only refusal guides restoring the original password or explicit rotation" "$(tail -n 20 "$TMP/init-digest-only-refused.log" 2>/dev/null)"
+    fail "digest-only refusal guides restoring the original password or explicit rotation" "$(failure_detail "$TMP/init-digest-only-refused.log" "$LINENO")"
 fi
 assert_eq "digest-only refusal does not recreate the password file" "" "$(container_ls "data/web-host")"
 assert_eq "digest-only refusal leaves digest bytes unchanged" "$DIGEST_SHA" "$(container_sha "secrets/web/web_admin_digest")"
@@ -1696,7 +1857,7 @@ capture_logs "digest-only refused"
 if run_web_init_rotate "$TMP/init-digest-only-rotate.log"; then
     pass "explicit web-init rotation recovers a digest-only deployment"
 else
-    fail "explicit web-init rotation recovers a digest-only deployment" "$(tail -n 20 "$TMP/init-digest-only-rotate.log" 2>/dev/null)"
+    fail "explicit web-init rotation recovers a digest-only deployment" "$(failure_detail "$TMP/init-digest-only-rotate.log" "$LINENO")"
 fi
 if grep -Fqi 'still verifies the old password' "$TMP/init-digest-only-rotate.log" \
     && grep -Fqi 'new password is not active yet' "$TMP/init-digest-only-rotate.log" \
@@ -1707,7 +1868,7 @@ if grep -Fqi 'still verifies the old password' "$TMP/init-digest-only-rotate.log
     && grep -Fqi 'run web-init --rotate-admin-password again' "$TMP/init-digest-only-rotate.log"; then
     pass "rotation output explains activation timing, concrete restart command and interrupted-write recovery"
 else
-    fail "rotation output explains activation timing, concrete restart command and interrupted-write recovery" "$(tail -n 20 "$TMP/init-digest-only-rotate.log" 2>/dev/null)"
+    fail "rotation output explains activation timing, concrete restart command and interrupted-write recovery" "$(failure_detail "$TMP/init-digest-only-rotate.log" "$LINENO")"
 fi
 assert_meta "rotated admin-password.txt" "data/web-host/admin-password.txt" "1000:1000" "600"
 assert_meta "rotated web_admin_digest" "secrets/web/web_admin_digest" "1000:1000" "600"
@@ -1739,7 +1900,7 @@ assert_eq "rotation output does not print the master key" "ok" "$(fixture_secret
 assert_eq "rotation output does not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "init-digest-only-rotate.log")"
 compose_cmd up -d --no-build --force-recreate >"$TMP/after-digest-only.up.log" 2>&1 \
     && pass "compose restarts after digest-only rotation" \
-    || fail "compose restarts after digest-only rotation" "$(tail -n 20 "$TMP/after-digest-only.up.log" 2>/dev/null)"
+    || fail "compose restarts after digest-only rotation" "$(failure_detail "$TMP/after-digest-only.up.log" "$LINENO")"
 if wait_http_ready; then pass "admin endpoint is ready after digest-only rotation"; else fail "admin endpoint is ready after digest-only rotation"; fi
 web_curl -b "$TMP/digest-only-before.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/digest-only-old-session.code"
 assert_eq "session created before rotation is invalid after restart" "401" "$(cat "$TMP/digest-only-old-session.code")"
@@ -1806,7 +1967,7 @@ if grep -Fqi 'do not match' "$TMP/init-mismatch-refused.log" \
     && grep -Fq -- '--rotate-admin-password' "$TMP/init-mismatch-refused.log"; then
     pass "mismatch refusal reports the mismatch and explicit rotation path"
 else
-    fail "mismatch refusal reports the mismatch and explicit rotation path" "$(tail -n 20 "$TMP/init-mismatch-refused.log" 2>/dev/null)"
+    fail "mismatch refusal reports the mismatch and explicit rotation path" "$(failure_detail "$TMP/init-mismatch-refused.log" "$LINENO")"
 fi
 assert_eq "mismatch refusal leaves password bytes unchanged" "$PASSWORD_SHA" "$(container_sha "data/web-host/admin-password.txt")"
 assert_eq "mismatch refusal leaves password mtime unchanged" "$PASSWORD_MTIME" "$(container_mtime_ns "data/web-host/admin-password.txt")"
@@ -1829,7 +1990,7 @@ fi
 if run_web_init_rotate "$TMP/init-mismatch-rotate.log"; then
     pass "explicit web-init rotation recovers a mismatched password/digest pair"
 else
-    fail "explicit web-init rotation recovers a mismatched password/digest pair" "$(tail -n 20 "$TMP/init-mismatch-rotate.log" 2>/dev/null)"
+    fail "explicit web-init rotation recovers a mismatched password/digest pair" "$(failure_detail "$TMP/init-mismatch-rotate.log" "$LINENO")"
 fi
 assert_meta "mismatch-rotated admin-password.txt" "data/web-host/admin-password.txt" "1000:1000" "600"
 assert_meta "mismatch-rotated web_admin_digest" "secrets/web/web_admin_digest" "1000:1000" "600"
@@ -1859,7 +2020,7 @@ assert_eq "mismatch rotation output does not print the master key" "ok" "$(fixtu
 assert_eq "mismatch rotation output does not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "init-mismatch-rotate.log")"
 compose_cmd up -d --no-build --force-recreate >"$TMP/after-mismatch.up.log" 2>&1 \
     && pass "compose restarts after mismatch rotation" \
-    || fail "compose restarts after mismatch rotation" "$(tail -n 20 "$TMP/after-mismatch.up.log" 2>/dev/null)"
+    || fail "compose restarts after mismatch rotation" "$(failure_detail "$TMP/after-mismatch.up.log" "$LINENO")"
 if wait_http_ready; then pass "admin endpoint is ready after mismatch rotation"; else fail "admin endpoint is ready after mismatch rotation"; fi
 web_curl -b "$TMP/mismatch-live-old.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/mismatch-old-session.code"
 assert_eq "mismatch session created before rotation is invalid after restart" "401" "$(cat "$TMP/mismatch-old-session.code")"
@@ -1925,7 +2086,7 @@ if grep -Fqi 'initialized deployment' "$TMP/init-missing-both-refused.log" \
     && grep -Fq -- '--rotate-admin-password' "$TMP/init-missing-both-refused.log"; then
     pass "both-missing refusal identifies an initialized deployment and guides restore or rotation"
 else
-    fail "both-missing refusal identifies an initialized deployment and guides restore or rotation" "$(tail -n 20 "$TMP/init-missing-both-refused.log" 2>/dev/null)"
+    fail "both-missing refusal identifies an initialized deployment and guides restore or rotation" "$(failure_detail "$TMP/init-missing-both-refused.log" "$LINENO")"
 fi
 assert_eq "both-missing refusal does not recreate the password file" "" "$(container_ls "data/web-host")"
 assert_eq "both-missing refusal does not recreate the digest" "web_master" "$(container_ls "secrets/web")"
@@ -1941,7 +2102,7 @@ capture_logs "both-missing refused"
 if run_web_init_rotate "$TMP/init-missing-both-rotate.log"; then
     pass "explicit web-init rotation recovers when password and digest are both missing"
 else
-    fail "explicit web-init rotation recovers when password and digest are both missing" "$(tail -n 20 "$TMP/init-missing-both-rotate.log" 2>/dev/null)"
+    fail "explicit web-init rotation recovers when password and digest are both missing" "$(failure_detail "$TMP/init-missing-both-rotate.log" "$LINENO")"
 fi
 assert_meta "both-missing rotated admin-password.txt" "data/web-host/admin-password.txt" "1000:1000" "600"
 assert_meta "both-missing rotated web_admin_digest" "secrets/web/web_admin_digest" "1000:1000" "600"
@@ -1971,7 +2132,7 @@ assert_eq "both-missing rotation output does not print the master key" "ok" "$(f
 assert_eq "both-missing rotation output does not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "init-missing-both-rotate.log")"
 compose_cmd up -d --no-build --force-recreate >"$TMP/after-missing-both.up.log" 2>&1 \
     && pass "compose restarts after both-missing rotation" \
-    || fail "compose restarts after both-missing rotation" "$(tail -n 20 "$TMP/after-missing-both.up.log" 2>/dev/null)"
+    || fail "compose restarts after both-missing rotation" "$(failure_detail "$TMP/after-missing-both.up.log" "$LINENO")"
 if wait_http_ready; then pass "admin endpoint is ready after both-missing rotation"; else fail "admin endpoint is ready after both-missing rotation"; fi
 web_curl -b "$TMP/both-live-old.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/missing-both-old-session.code"
 assert_eq "both-missing session created before rotation is invalid after restart" "401" "$(cat "$TMP/missing-both-old-session.code")"
@@ -2008,7 +2169,7 @@ assert_eq "secrets/web contains only the digest while master is moved" "web_admi
 capture_logs "before moving master"
 compose_cmd up -d --no-build --force-recreate >"$TMP/move-master.up.log" 2>&1 \
     && pass "compose starts with master key source moved" \
-    || fail "compose starts with master key source moved" "$(tail -n 20 "$TMP/move-master.up.log" 2>/dev/null)"
+    || fail "compose starts with master key source moved" "$(failure_detail "$TMP/move-master.up.log" "$LINENO")"
 if wait_http_ready; then pass "admin page still serves with master key source moved"; else fail "admin page still serves with master key source moved"; fi
 if wait_log_contains "state store read-only"; then pass "moved master logs state store read-only"; else fail "moved master logs state store read-only"; fi
 assert_eq "state snapshot bytes unchanged with moved master" "$STATE_SHA" "$(container_sha "data/web/state.json")"
@@ -2032,7 +2193,7 @@ assert_true "master key source can be moved back" fixture_move "moved/web_master
 assert_eq "restored master key bytes match original" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
 compose_cmd up -d --no-build --force-recreate >"$TMP/after-master.up.log" 2>&1 \
     && pass "compose restarts after master key is restored" \
-    || fail "compose restarts after master key is restored" "$(tail -n 20 "$TMP/after-master.up.log" 2>/dev/null)"
+    || fail "compose restarts after master key is restored" "$(failure_detail "$TMP/after-master.up.log" "$LINENO")"
 if wait_http_ready; then pass "admin endpoint is ready after master recovery"; else fail "admin endpoint is ready after master recovery"; fi
 login_as_admin "master-recovered"
 fetch_overview_as "master-recovered"
