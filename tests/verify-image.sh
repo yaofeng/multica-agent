@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 #
 # Verify the built image in an isolated container: no host paths are mounted.
-# A fixed fixture HOME (fake keys) is copied in with `docker cp`, then
-# /usr/local/bin/render-config runs twice inside the container.
+# A fixed fixture HOME (fake keys) is copied in with `docker cp`, then the
+# renderer (/usr/local/bin/render-config, the compatibility entry for
+# `runtime-manager render-config`) runs twice inside the container. The Go
+# verification helper is exported from the Dockerfile's verify-helper stage and
+# copied into the container; it is not part of the runtime image.
 #
 # Usage:
 #   tests/verify-image.sh                  # build the image, then verify
@@ -52,6 +55,10 @@ if [ "$NO_BUILD" = 0 ]; then
         || fail "offline assets missing; run ./scripts/prepare.sh first"
     [ -n "$(find "$ROOT/offline/debs" -maxdepth 1 -name '*.deb' -print -quit 2>/dev/null)" ] \
         || fail "offline .deb files missing; run ./scripts/prepare.sh first"
+    [ -f "$ROOT/offline/go/go1.27.5.linux-amd64.tar.gz" ] \
+        || fail "offline Go toolchain missing; run ./scripts/prepare.sh first"
+    [ -f "$ROOT/offline/vendor/modules.txt" ] \
+        || fail "offline Go vendor tree missing; run ./scripts/prepare.sh first"
     echo "==> Building $IMAGE"
     docker build -t "$IMAGE" "$ROOT" || fail "docker build failed"
 else
@@ -72,6 +79,28 @@ docker run -d --name "$NAME" --entrypoint /bin/sleep "$IMAGE" 3600 >/dev/null \
     || fail "could not start $IMAGE"
 mounts="$(docker inspect -f '{{len .Mounts}}' "$NAME" 2>/dev/null || echo '?')"
 [ "$mounts" = "0" ] || fail "verification container unexpectedly has $mounts mount(s)"
+if docker exec "$NAME" test -e /magpie-verify 2>/dev/null; then
+    fail "verification helper leaked into the runtime image"
+fi
+
+echo "==> Exporting the verification helper from the build stage"
+[ -f "$ROOT/offline/go/go1.27.5.linux-amd64.tar.gz" ] \
+    || fail "offline Go toolchain missing; run ./scripts/prepare.sh first"
+[ -f "$ROOT/offline/vendor/modules.txt" ] \
+    || fail "offline Go vendor tree missing; run ./scripts/prepare.sh first"
+HELPER_DIR="$TMP/helper"
+mkdir -p "$HELPER_DIR"
+docker build --target verify-helper --output "type=local,dest=$HELPER_DIR" "$ROOT" \
+    || fail "could not build/export the verify helper"
+[ -x "$HELPER_DIR/magpie-verify" ] \
+    || fail "verification helper was not exported by the build stage"
+
+docker exec "$NAME" mkdir -p /tmp/magpie-verify \
+    || fail "could not prepare the container work directory"
+docker cp "$HELPER_DIR/magpie-verify" "$NAME:/tmp/magpie-verify/magpie-verify" \
+    || fail "could not copy the verification helper"
+docker exec -u root "$NAME" chown -R ubuntu:ubuntu /tmp/magpie-verify \
+    || fail "could not give the runtime user ownership of the helper"
 
 if [ "$REFRESH_MODELS" = 1 ]; then
     echo "==> Regenerating the Codex catalog fixture from the image's codex"
@@ -81,43 +110,9 @@ if [ "$REFRESH_MODELS" = 1 ]; then
             "$NAME" sh -c 'mkdir -p "$CODEX_HOME" && codex debug models > "$HOME/catalog.json"'; then
         fail "could not dump the image's built-in Codex catalog"
     fi
-    if ! docker exec -i -u ubuntu "$NAME" python3 - \
+    if ! docker exec -u ubuntu "$NAME" /tmp/magpie-verify/magpie-verify refresh-models \
             /tmp/magpie-catalog-gen/catalog.json \
-            /tmp/magpie-catalog-gen/models.json <<'PY'
-import copy
-import json
-import sys
-
-source = json.load(open(sys.argv[1], encoding="utf-8"))
-
-
-def trim(value):
-    if isinstance(value, str):
-        return value if len(value) <= 120 else "Fixture text (not used by tests)."
-    if isinstance(value, list):
-        return [trim(item) for item in value]
-    if isinstance(value, dict):
-        return {key: trim(item) for key, item in value.items()}
-    return value
-
-
-template = trim(source["models"][0])
-user = copy.deepcopy(template)
-user.update(
-    slug="user/custom-model",
-    display_name="User Custom",
-    priority=max(model.get("priority", 0) for model in source["models"]) + 1,
-)
-with open(sys.argv[2], "w", encoding="utf-8") as handle:
-    json.dump(
-        {"models": [template, user]},
-        handle,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-print(f"refreshed {sys.argv[2]}")
-PY
-    then
+            /tmp/magpie-catalog-gen/models.json; then
         fail "could not trim the image's Codex catalog"
     fi
     docker cp "$NAME:/tmp/magpie-catalog-gen/models.json" \
@@ -132,10 +127,10 @@ docker cp "$FIXTURE_HOME/." "$NAME:/tmp/magpie-verify/home/" \
     || fail "could not copy the fixture HOME"
 docker cp "$ROOT/tests/fixtures/models.json" "$NAME:/tmp/magpie-verify/v1-models.json" \
     || fail "could not copy the fake /v1/models response"
-docker cp "$ROOT/tests/verify-image-check.py" "$NAME:/tmp/magpie-verify/check.py" \
-    || fail "could not copy the check script"
 docker exec -u root "$NAME" chown -R ubuntu:ubuntu /tmp/magpie-verify \
     || fail "could not give the runtime user ownership of the fixture"
+docker exec -u ubuntu "$NAME" test -x /usr/local/bin/runtime-manager \
+    || fail "runtime-manager binary missing from the image"
 
 echo "==> Running in-container checks"
 if docker exec -u ubuntu \
@@ -145,7 +140,8 @@ if docker exec -u ubuntu \
         -e MAGPIE_API_KEY="$FAKE_KEY" \
         -e MAGPIE_DEFAULT_MODEL="$DEFAULT_MODEL" \
         -e MAGPIE_MODELS_FIXTURE=/tmp/magpie-verify/v1-models.json \
-        "$NAME" python3 /tmp/magpie-verify/check.py; then
+        -e RENDER_CONFIG=/usr/local/bin/render-config \
+        "$NAME" /tmp/magpie-verify/magpie-verify check; then
     echo "PASS: isolated image verification succeeded"
 else
     fail "isolated image verification failed"

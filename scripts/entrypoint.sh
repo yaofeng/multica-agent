@@ -146,7 +146,7 @@ cmd="${1:-daemon}"
 # failed render must never keep the container from starting.
 if [ -n "${MAGPIE_BASE_URL:-}" ]; then
     log "Rendering Magpie model and MCP configuration"
-    if ! /usr/local/bin/render-config; then
+    if ! /usr/local/bin/runtime-manager render-config; then
         warn "Magpie configuration rendering failed; continuing with the existing configuration."
     fi
 fi

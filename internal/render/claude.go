@@ -1,0 +1,90 @@
+package render
+
+import (
+	"path/filepath"
+)
+
+func (r *Renderer) renderClaude() (bool, error) {
+	settingsPath := filepath.Join(r.cfg.Home, ".claude", "settings.json")
+	settings, ok := r.loadJSON(settingsPath)
+	if !ok {
+		return false, nil
+	}
+	var environment *Map
+	if value, exists := settings.Get("env"); exists && value != nil {
+		envMap, ok := value.(*Map)
+		if !ok {
+			r.warnf("%s: env is not an object; leaving it untouched", settingsPath)
+			return false, nil
+		}
+		environment = envMap
+	} else {
+		environment = NewMap()
+		settings.Set("env", environment)
+	}
+	environment.Set("ANTHROPIC_BASE_URL", r.cfg.BaseURL)
+	if r.cfg.APIKey != "" {
+		environment.Set("ANTHROPIC_AUTH_TOKEN", r.cfg.APIKey)
+	}
+	if r.cfg.DefaultModel != "" {
+		for _, alias := range ClaudeAliases {
+			environment.Set(alias, r.cfg.DefaultModel)
+		}
+	}
+
+	// Validate both Claude files before writing either one. A corrupt
+	// ~/.claude.json must not leave a half-rendered settings.json behind.
+	userConfigPath := filepath.Join(r.cfg.Home, ".claude.json")
+	userConfig, ok := r.loadJSON(userConfigPath)
+	if !ok {
+		return false, nil
+	}
+	var servers *Map
+	if value, exists := userConfig.Get("mcpServers"); exists && value != nil {
+		serversMap, ok := value.(*Map)
+		if !ok {
+			r.warnf("%s: mcpServers is not an object; leaving it untouched", userConfigPath)
+			return false, nil
+		}
+		servers = serversMap
+	} else {
+		servers = NewMap()
+		userConfig.Set("mcpServers", servers)
+	}
+	for _, server := range MCPServers {
+		entry := NewMap()
+		if value, exists := servers.Get(server.Name); exists {
+			if existing, ok := value.(*Map); ok {
+				entry = existing.Clone()
+			}
+		}
+		entry.Set("type", "http")
+		entry.Set("url", r.cfg.BaseURL+server.Path)
+		var headers *Map
+		if value, exists := entry.Get("headers"); exists {
+			if headersMap, ok := value.(*Map); ok {
+				headers = headersMap.Clone()
+			}
+		}
+		if r.cfg.APIKey != "" {
+			if headers == nil {
+				headers = NewMap()
+			}
+			setAuthorizationHeader(headers, "Bearer "+r.cfg.APIKey)
+		} else if headers != nil {
+			headers.DeleteFold("Authorization")
+		}
+		if headers != nil {
+			if headers.Len() == 0 {
+				entry.Delete("headers")
+			} else {
+				entry.Set("headers", headers)
+			}
+		}
+		servers.Set(server.Name, entry)
+	}
+
+	changed := r.writeIfChanged(settingsPath, dumpJSON(settings), 0o600)
+	userChanged := r.writeIfChanged(userConfigPath, dumpJSON(userConfig), 0o600)
+	return changed || userChanged, nil
+}

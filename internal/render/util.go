@@ -1,0 +1,289 @@
+package render
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// writeIfChanged atomically writes text unless the target already has exactly
+// that content. Existing file modes are preserved; new files use newMode.
+func (r *Renderer) writeIfChanged(path, text string, newMode os.FileMode) bool {
+	old, err := os.ReadFile(path)
+	oldExists := true
+	if err != nil {
+		if os.IsNotExist(err) {
+			oldExists = false
+		} else {
+			r.warnf("cannot read %s: %v", path, err)
+			return false
+		}
+	}
+	if oldExists && string(old) == text {
+		return false
+	}
+	mode := newMode
+	if oldExists {
+		if info, statErr := os.Stat(path); statErr == nil {
+			mode = info.Mode().Perm()
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		r.warnf("cannot write %s: %v", path, err)
+		return false
+	}
+	tmp := filepath.Join(filepath.Dir(path), fmt.Sprintf(".%s.tmp.%d", filepath.Base(path), os.Getpid()))
+	if err := os.WriteFile(tmp, []byte(text), mode); err != nil {
+		r.warnf("cannot write %s: %v", path, err)
+		_ = os.Remove(tmp)
+		return false
+	}
+	if err := os.Chmod(tmp, mode); err != nil {
+		r.warnf("cannot write %s: %v", path, err)
+		_ = os.Remove(tmp)
+		return false
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		r.warnf("cannot write %s: %v", path, err)
+		_ = os.Remove(tmp)
+		return false
+	}
+	return true
+}
+
+func parseJSONOrdered(data []byte) (any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	value, err := decodeJSONValue(decoder)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("extra data")
+		}
+		return nil, err
+	}
+	return value, nil
+}
+
+func decodeJSONValue(decoder *json.Decoder) (any, error) {
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, isDelim := token.(json.Delim)
+	if !isDelim {
+		return token, nil
+	}
+	switch delim {
+	case '{':
+		out := NewMap()
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return nil, fmt.Errorf("invalid object key")
+			}
+			value, err := decodeJSONValue(decoder)
+			if err != nil {
+				return nil, err
+			}
+			out.Set(key, value)
+		}
+		if _, err := decoder.Token(); err != nil {
+			return nil, err
+		}
+		return out, nil
+	case '[':
+		out := make([]any, 0)
+		for decoder.More() {
+			value, err := decodeJSONValue(decoder)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, value)
+		}
+		if _, err := decoder.Token(); err != nil {
+			return nil, err
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("unexpected delimiter %q", delim)
+	}
+}
+
+// loadJSON reads a JSON object. It returns (nil, false) when the file exists
+// but cannot be parsed or is not an object, so callers leave it untouched.
+func (r *Renderer) loadJSON(path string) (*Map, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return NewMap(), true
+		}
+		r.warnf("cannot read %s: %v", path, err)
+		return nil, false
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return NewMap(), true
+	}
+	value, err := parseJSONOrdered(raw)
+	if err != nil {
+		r.warnf("cannot parse %s: %v", path, err)
+		return nil, false
+	}
+	object, ok := value.(*Map)
+	if !ok {
+		r.warnf("%s is not a JSON object; leaving it untouched", path)
+		return nil, false
+	}
+	return object, true
+}
+
+func encodeJSONString(text string) string {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(text)
+	return strings.TrimSuffix(buffer.String(), "\n")
+}
+
+func writeJSONValue(buffer *bytes.Buffer, value any, pretty bool, depth int) {
+	switch typed := value.(type) {
+	case *Map:
+		if typed == nil || typed.Len() == 0 {
+			buffer.WriteString("{}")
+			return
+		}
+		if !pretty {
+			buffer.WriteByte('{')
+			for index, key := range typed.keys {
+				if index > 0 {
+					buffer.WriteByte(',')
+				}
+				buffer.WriteString(encodeJSONString(key))
+				buffer.WriteByte(':')
+				writeJSONValue(buffer, typed.vals[key], false, 0)
+			}
+			buffer.WriteByte('}')
+			return
+		}
+		buffer.WriteString("{\n")
+		for index, key := range typed.keys {
+			buffer.WriteString(strings.Repeat("  ", depth+1))
+			buffer.WriteString(encodeJSONString(key))
+			buffer.WriteString(": ")
+			writeJSONValue(buffer, typed.vals[key], true, depth+1)
+			if index < len(typed.keys)-1 {
+				buffer.WriteByte(',')
+			}
+			buffer.WriteByte('\n')
+		}
+		buffer.WriteString(strings.Repeat("  ", depth))
+		buffer.WriteByte('}')
+	case map[string]any:
+		ordered := NewMap()
+		// Only used for constructed values; sort is not required for fixture
+		// data because parsed JSON always arrives as *Map.
+		for key, item := range typed {
+			ordered.Set(key, item)
+		}
+		writeJSONValue(buffer, ordered, pretty, depth)
+	case []any:
+		if len(typed) == 0 {
+			buffer.WriteString("[]")
+			return
+		}
+		if !pretty {
+			buffer.WriteByte('[')
+			for index, item := range typed {
+				if index > 0 {
+					buffer.WriteByte(',')
+				}
+				writeJSONValue(buffer, item, false, 0)
+			}
+			buffer.WriteByte(']')
+			return
+		}
+		buffer.WriteString("[\n")
+		for index, item := range typed {
+			buffer.WriteString(strings.Repeat("  ", depth+1))
+			writeJSONValue(buffer, item, true, depth+1)
+			if index < len(typed)-1 {
+				buffer.WriteByte(',')
+			}
+			buffer.WriteByte('\n')
+		}
+		buffer.WriteString(strings.Repeat("  ", depth))
+		buffer.WriteByte(']')
+	case []string:
+		items := make([]any, len(typed))
+		for index, item := range typed {
+			items[index] = item
+		}
+		writeJSONValue(buffer, items, pretty, depth)
+	case string:
+		buffer.WriteString(encodeJSONString(typed))
+	case json.Number:
+		buffer.WriteString(string(typed))
+	case bool:
+		if typed {
+			buffer.WriteString("true")
+		} else {
+			buffer.WriteString("false")
+		}
+	case int:
+		buffer.WriteString(fmt.Sprintf("%d", typed))
+	case int64:
+		buffer.WriteString(fmt.Sprintf("%d", typed))
+	case float64:
+		buffer.WriteString(fmt.Sprintf("%v", typed))
+	case nil:
+		buffer.WriteString("null")
+	default:
+		buffer.WriteString(encodeJSONString(fmt.Sprintf("%v", typed)))
+	}
+}
+
+func formatJSON(value any, pretty bool) string {
+	var buffer bytes.Buffer
+	writeJSONValue(&buffer, value, pretty, 0)
+	return buffer.String()
+}
+
+func dumpJSON(data *Map) string {
+	return formatJSON(data, true) + "\n"
+}
+
+func splitLines(text string) []string {
+	if text == "" {
+		return nil
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	for index, line := range lines {
+		lines[index] = strings.TrimSuffix(line, "\r")
+	}
+	return lines
+}
+
+func joinLines(lines []string) string {
+	return strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"
+}
+
+func replaceLineRange(lines []string, start, end int, block []string) []string {
+	out := make([]string, 0, len(lines)-(end-start)+len(block))
+	out = append(out, lines[:start]...)
+	out = append(out, block...)
+	out = append(out, lines[end:]...)
+	return out
+}

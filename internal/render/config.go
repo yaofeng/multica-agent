@@ -1,0 +1,164 @@
+// Package render renders Magpie model and MCP configuration for DSH, Codex and
+// Claude Code. It replaces scripts/render-config.py with the same idempotent,
+// non-fatal contract: only entries owned by Magpie are added or updated;
+// everything the user configured themselves is preserved.
+package render
+
+import (
+	"crypto/tls"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	Provider      = "magpie"
+	APIKeyEnv     = "MAGPIE_API_KEY"
+	WebSearch     = "magpie-web-search"
+	ImageGen      = "magpie-image-gen"
+	Vision        = "magpie-vision"
+	Hub           = "magpie-hub"
+	WebSearchPath = "/mcp/magpie/web-search"
+	ImageGenPath  = "/mcp/magpie/image"
+	VisionPath    = "/mcp/magpie/vision"
+	HubPath       = "/mcp/magpie/hub"
+	httpTimeout   = 10 * time.Second
+	maxFetchBytes = 8 << 20
+)
+
+type MCPServer struct {
+	Name string
+	Path string
+}
+
+var MCPServers = []MCPServer{
+	{WebSearch, WebSearchPath},
+	{ImageGen, ImageGenPath},
+	{Vision, VisionPath},
+	{Hub, HubPath},
+}
+
+var ClaudeAliases = []string{
+	"ANTHROPIC_MODEL",
+	"ANTHROPIC_DEFAULT_OPUS_MODEL",
+	"ANTHROPIC_DEFAULT_SONNET_MODEL",
+	"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+	"ANTHROPIC_DEFAULT_FABLE_MODEL",
+}
+
+// Config holds the renderer inputs. LoadConfig builds it from the process
+// environment; tests construct it with an isolated HOME and httptest server.
+type Config struct {
+	BaseURL      string
+	APIKey       string
+	DefaultModel string
+	Home         string
+	DshHome      string
+	CodexHome    string
+	Stdout       io.Writer
+	Stderr       io.Writer
+	HTTPClient   *http.Client
+	CodexPath    string
+	Env          []string
+}
+
+func envValue(name string) string {
+	return strings.TrimSpace(os.Getenv(name))
+}
+
+func newHTTPClient() *http.Client {
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	var clone *http.Transport
+	if ok {
+		clone = transport.Clone()
+	} else {
+		clone = &http.Transport{}
+	}
+	// The renderer only talks to the configured Magpie gateway: ignore
+	// environment proxies, do not follow redirects, and enforce TLS >= 1.2.
+	clone.Proxy = nil
+	clone.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	return &http.Client{
+		Timeout:   httpTimeout,
+		Transport: clone,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// LoadConfig reads the same MAGPIE_* and HOME/DSH_HOME/CODEX_HOME variables as
+// the previous Python renderer.
+func LoadConfig() Config {
+	base := strings.TrimRight(envValue("MAGPIE_BASE_URL"), "/")
+	// Accept a base URL that already ends in /v1 as well as the gateway root.
+	base = strings.TrimSuffix(base, "/v1")
+
+	home := envValue("HOME")
+	if home == "" {
+		if resolved, err := os.UserHomeDir(); err == nil {
+			home = resolved
+		}
+	}
+	dshHome := envValue("DSH_HOME")
+	if dshHome == "" {
+		dshHome = filepath.Join(home, ".dsh")
+	}
+	codexHome := envValue("CODEX_HOME")
+	if codexHome == "" {
+		codexHome = filepath.Join(home, ".codex")
+	}
+	codexPath, _ := exec.LookPath("codex")
+
+	return Config{
+		BaseURL:      base,
+		APIKey:       envValue("MAGPIE_API_KEY"),
+		DefaultModel: envValue("MAGPIE_DEFAULT_MODEL"),
+		Home:         home,
+		DshHome:      dshHome,
+		CodexHome:    codexHome,
+		Stdout:       os.Stdout,
+		Stderr:       os.Stderr,
+		HTTPClient:   newHTTPClient(),
+		CodexPath:    codexPath,
+		Env:          os.Environ(),
+	}
+}
+
+func (c Config) homePath(parts ...string) string {
+	all := append([]string{c.Home}, parts...)
+	return filepath.Join(all...)
+}
+
+type Renderer struct {
+	cfg     Config
+	fetched []Model
+}
+
+func NewRenderer(cfg Config) *Renderer {
+	if cfg.Stdout == nil {
+		cfg.Stdout = io.Discard
+	}
+	if cfg.Stderr == nil {
+		cfg.Stderr = io.Discard
+	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = newHTTPClient()
+	}
+	if cfg.Env == nil {
+		cfg.Env = os.Environ()
+	}
+	return &Renderer{cfg: cfg}
+}
+
+func (r *Renderer) logf(format string, args ...any) {
+	_, _ = io.WriteString(r.cfg.Stdout, "[magpie] "+sprintf(format, args...)+"\n")
+}
+
+func (r *Renderer) warnf(format string, args ...any) {
+	_, _ = io.WriteString(r.cfg.Stderr, "[magpie] warning: "+sprintf(format, args...)+"\n")
+}

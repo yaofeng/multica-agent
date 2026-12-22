@@ -14,6 +14,8 @@ ROOT="$PWD"
 OFFLINE="$ROOT/offline"
 
 NODE_VERSION="${NODE_VERSION:-v24.24.0}"
+GO_VERSION="${GO_VERSION:-1.27.5}"
+GO_SHA256="${GO_SHA256:-174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91}"
 MULTICA_VERSION="${MULTICA_VERSION:-}"      # empty = resolve the latest release
 GH_VERSION="${GH_VERSION:-2.107.0}"         # GitHub CLI release to bundle
 NPM_PACKAGES=(
@@ -36,7 +38,7 @@ die()  { printf '\033[1;31m ✗\033[0m %s\n' "$*" >&2; exit 1; }
 
 command -v docker >/dev/null || die "docker not found"
 docker compose version >/dev/null || die "docker compose not found"
-mkdir -p "$OFFLINE/debs" "$OFFLINE/bin"
+mkdir -p "$OFFLINE/debs" "$OFFLINE/bin" "$OFFLINE/go"
 
 # ---------------------------------------------------------------------------
 # 1. Base image (the only pull; build afterwards is fully offline)
@@ -68,6 +70,92 @@ if [ ! -f "$NODE_TARBALL" ] || [ "$FORCE" = 1 ]; then
     ok "Node tarball verified"
 else
     ok "Node tarball already present"
+fi
+
+# ---------------------------------------------------------------------------
+# 2a. Go toolchain (linux-amd64). The tarball is verified on every run, even
+#     when reused from the cache; Dockerfile extracts it only in the build stage.
+# ---------------------------------------------------------------------------
+GO_TARBALL="$OFFLINE/go/go${GO_VERSION}.linux-amd64.tar.gz"
+if [ ! -f "$GO_TARBALL" ] || [ "$FORCE" = 1 ]; then
+    info "Downloading Go ${GO_VERSION} for linux-amd64"
+    tmp="$(mktemp)"
+    downloaded=0
+    for url in \
+        "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+        "https://mirrors.aliyun.com/golang/go${GO_VERSION}.linux-amd64.tar.gz"; do
+        if curl -fL --retry 3 -o "$tmp" "$url"; then
+            downloaded=1
+            break
+        fi
+    done
+    if [ "$downloaded" != 1 ]; then
+        rm -f "$tmp"
+        die "Could not download Go ${GO_VERSION}"
+    fi
+    mv "$tmp" "$GO_TARBALL"
+fi
+GO_ACTUAL="$(sha256sum "$GO_TARBALL" | awk '{print $1}')"
+if [ "$GO_ACTUAL" != "$GO_SHA256" ]; then
+    die "Go tarball checksum mismatch (expected ${GO_SHA256}, got ${GO_ACTUAL}); rerun with --force to redownload"
+fi
+ok "Go ${GO_VERSION} tarball verified"
+
+# ---------------------------------------------------------------------------
+# 2b. Vendor tree for the Go binaries. A throwaway Ubuntu 24.04 container
+#     unpacks the toolchain outside the source tree, mounts the system CA and
+#     the repository read-only, and writes only offline/vendor. Regenerated
+#     when go.mod, go.sum or any Go source changes; --force always regenerates.
+# ---------------------------------------------------------------------------
+VENDOR_DIR="$OFFLINE/vendor"
+VENDOR_STAMP="$OFFLINE/.vendor.sha256"
+go_source_hash() {
+    (
+        cd "$ROOT"
+        printf '%s\n' "$GO_VERSION"
+        find . -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) \
+            -not -path './offline/*' -not -path './.git/*' -print \
+            | LC_ALL=C sort | xargs sha256sum
+    ) | sha256sum | awk '{print $1}'
+}
+VENDOR_HASH="$(go_source_hash)"
+if [ "$FORCE" = 1 ] || [ ! -f "$VENDOR_DIR/modules.txt" ] \
+        || [ "$(cat "$VENDOR_STAMP" 2>/dev/null || true)" != "$VENDOR_HASH" ]; then
+    info "Preparing Go module vendor tree"
+    rm -rf "$VENDOR_DIR"
+    mkdir -p "$VENDOR_DIR"
+    docker run --rm --network host \
+        -u "$(id -u):$(id -g)" \
+        -e HOME=/tmp/home \
+        -e GOTOOLCHAIN=local \
+        -e GOPROXY="${GOPROXY:-https://proxy.golang.org|https://goproxy.cn|direct}" \
+        -e GOSUMDB="${GOSUMDB:-sum.golang.google.cn}" \
+        -v /etc/ssl/certs:/etc/ssl/certs:ro \
+        -v "$ROOT:/src:ro" \
+        -v "$GO_TARBALL:/tmp/go.tar.gz:ro" \
+        -v "$VENDOR_DIR:/offline/vendor" \
+        ubuntu:24.04 bash -c '
+            set -euo pipefail
+            mkdir -p /tmp/home /tmp/goroot /tmp/gopath /tmp/gomodcache /tmp/gocache
+            tar -xzf /tmp/go.tar.gz -C /tmp/goroot --strip-components=1
+            export PATH=/tmp/goroot/bin:$PATH
+            export HOME=/tmp/home GOPATH=/tmp/gopath GOMODCACHE=/tmp/gomodcache GOCACHE=/tmp/gocache
+            if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+                export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+            elif [ -f /etc/ssl/certs/cert.pem ]; then
+                export SSL_CERT_FILE=/etc/ssl/certs/cert.pem
+            fi
+            cd /src
+            go version
+            go mod download
+            go mod verify
+            go mod vendor -o /offline/vendor
+        '
+    [ -f "$VENDOR_DIR/modules.txt" ] || die "go mod vendor did not produce modules.txt"
+    printf '%s\n' "$VENDOR_HASH" > "$VENDOR_STAMP"
+    ok "Go vendor tree ready ($(du -sh "$VENDOR_DIR" | cut -f1))"
+else
+    ok "Go vendor tree already present"
 fi
 
 # ---------------------------------------------------------------------------
@@ -166,7 +254,7 @@ fi
 # ---------------------------------------------------------------------------
 DEB_COUNT="$(find "$OFFLINE/debs" -maxdepth 1 -name '*.deb' | wc -l)"
 # Re-download when packages.txt changed: a stale set would silently omit a new
-# package (e.g. python3-yaml) from the image.
+# package (or keep a removed one) from the image.
 PKG_STAMP="$OFFLINE/debs/.packages.sha256"
 PKG_HASH="$(sha256sum "$ROOT/scripts/packages.txt" | awk '{print $1}')"
 if [ "$DEB_COUNT" -lt 100 ] || [ "$FORCE" = 1 ] || [ "$(cat "$PKG_STAMP" 2>/dev/null || true)" != "$PKG_HASH" ]; then

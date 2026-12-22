@@ -5,14 +5,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-if [ ! -x offline/bin/multica ] || ! compgen -G "offline/gh/gh_*.deb" >/dev/null || [ ! -d offline/npm-global ] || [ ! -d offline/debs ]; then
+if [ ! -x offline/bin/multica ] || ! compgen -G "offline/gh/gh_*.deb" >/dev/null \
+    || [ ! -d offline/npm-global ] || [ ! -d offline/debs ] \
+    || [ ! -f offline/go/go1.27.5.linux-amd64.tar.gz ] \
+    || [ ! -f offline/vendor/modules.txt ]; then
     echo "Offline assets missing — run ./scripts/prepare.sh first." >&2
-    exit 1
-fi
-
-# render-config.py needs PyYAML; older offline sets predate that dependency.
-if ! ls offline/debs/python3-yaml_*.deb >/dev/null 2>&1; then
-    echo "Offline assets are outdated (python3-yaml missing) — run ./scripts/prepare.sh first." >&2
     exit 1
 fi
 

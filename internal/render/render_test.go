@@ -1,0 +1,1194 @@
+package render
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	toml "github.com/pelletier/go-toml/v2"
+)
+
+const (
+	testKey     = "test-key"
+	testDefault = "group/deepseek-v4.1-flash"
+)
+
+var (
+	testRoot        string
+	testFixtures    string
+	testModelsJSON  []byte
+	testServer      *httptest.Server
+	testServerMu    sync.Mutex
+	testSeen        [][2]string
+	codexTemplate   *Map
+	codexTemplateOK bool
+)
+
+func TestMain(m *testing.M) {
+	_, file, _, _ := runtime.Caller(0)
+	testRoot = filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	testFixtures = filepath.Join(testRoot, "tests", "fixtures")
+	var err error
+	testModelsJSON, err = os.ReadFile(filepath.Join(testFixtures, "models.json"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "read models fixture:", err)
+		os.Exit(1)
+	}
+	testServer = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		testServerMu.Lock()
+		testSeen = append(testSeen, [2]string{request.URL.Path, request.Header.Get("Authorization")})
+		testServerMu.Unlock()
+		if request.URL.Path != "/v1/models" {
+			writer.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if request.Header.Get("Authorization") != "Bearer "+testKey {
+			writer.WriteHeader(http.StatusUnauthorized)
+			_, _ = writer.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write(testModelsJSON)
+	}))
+	codexTemplate = readCodexTemplate()
+	codexTemplateOK = codexTemplate != nil
+	code := m.Run()
+	testServer.Close()
+	os.Exit(code)
+}
+
+func readCodexTemplate() *Map {
+	executable, err := exec.LookPath("codex")
+	if err != nil || executable == "" {
+		return nil
+	}
+	tmp, err := os.MkdirTemp("", "magpie-codex-template.")
+	if err != nil {
+		return nil
+	}
+	defer os.RemoveAll(tmp)
+	codexHome := filepath.Join(tmp, ".codex")
+	if err := os.MkdirAll(codexHome, 0o755); err != nil {
+		return nil
+	}
+	env := buildTestEnv(map[string]string{"HOME": tmp, "CODEX_HOME": codexHome})
+	ctx, cancel := contextWithTimeout(60 * time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, executable, "debug", "models")
+	command.Env = env
+	var stdout bytes.Buffer
+	command.Stdout = &stdout
+	if err := command.Run(); err != nil {
+		return nil
+	}
+	value, err := parseJSONOrdered(stdout.Bytes())
+	if err != nil {
+		return nil
+	}
+	document, ok := value.(*Map)
+	if !ok {
+		return nil
+	}
+	modelsValue, ok := document.Get("models")
+	if !ok {
+		return nil
+	}
+	models, ok := modelsValue.([]any)
+	if !ok || len(models) == 0 {
+		return nil
+	}
+	template, ok := models[0].(*Map)
+	if !ok {
+		return nil
+	}
+	return template.Clone()
+}
+
+func contextWithTimeout(duration time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), duration)
+}
+
+func buildTestEnv(overrides map[string]string) []string {
+	out := make([]string, 0, len(os.Environ())+len(overrides))
+	for _, entry := range os.Environ() {
+		name := entry
+		if index := strings.IndexByte(entry, '='); index >= 0 {
+			name = entry[:index]
+		}
+		if _, replaced := overrides[name]; replaced {
+			continue
+		}
+		out = append(out, entry)
+	}
+	keys := make([]string, 0, len(overrides))
+	for key := range overrides {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		out = append(out, key+"="+overrides[key])
+	}
+	return out
+}
+
+func clearSeen() {
+	testServerMu.Lock()
+	testSeen = nil
+	testServerMu.Unlock()
+}
+
+func seenRequests() [][2]string {
+	testServerMu.Lock()
+	defer testServerMu.Unlock()
+	out := make([][2]string, len(testSeen))
+	copy(out, testSeen)
+	return out
+}
+
+func copyTree(t *testing.T, source, destination string) {
+	t.Helper()
+	err := filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		relative, err := filepath.Rel(source, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(destination, relative)
+		if entry.IsDir() {
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			return os.MkdirAll(target, info.Mode().Perm())
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(target, raw, info.Mode().Perm())
+	})
+	if err != nil {
+		t.Fatalf("copy fixture: %v", err)
+	}
+}
+
+type snapshotEntry struct {
+	hash  [32]byte
+	mtime int64
+}
+
+func takeSnapshot(t *testing.T, root string) map[string]snapshotEntry {
+	t.Helper()
+	out := make(map[string]snapshotEntry)
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		out[filepath.ToSlash(relative)] = snapshotEntry{hash: sha256.Sum256(raw), mtime: info.ModTime().UnixNano()}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	return out
+}
+
+func setupTest(t *testing.T) string {
+	t.Helper()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	copyTree(t, filepath.Join(testFixtures, "home"), home)
+	catalogPath := filepath.Join(home, ".codex", "models.json")
+	if codexTemplateOK {
+		template := codexTemplate.Clone()
+		user := codexTemplate.Clone()
+		user.Set("slug", "user/current")
+		user.Set("display_name", "User Current")
+		defaultEntry := codexTemplate.Clone()
+		defaultEntry.Set("slug", testDefault)
+		defaultEntry.Set("display_name", "DeepSeek V4.1 Flash")
+		catalog := NewMap()
+		catalog.Set("models", []any{template, user, defaultEntry})
+		if err := os.WriteFile(catalogPath, []byte(formatJSON(catalog, false)), 0o644); err != nil {
+			t.Fatalf("write codex template catalog: %v", err)
+		}
+	} else {
+		_ = os.Remove(catalogPath)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("DSH_HOME", filepath.Join(home, ".dsh"))
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	t.Setenv("MAGPIE_BASE_URL", "")
+	t.Setenv("MAGPIE_API_KEY", testKey)
+	t.Setenv("MAGPIE_DEFAULT_MODEL", testDefault)
+	clearSeen()
+	return home
+}
+
+func renderConfig(t *testing.T, base string) (string, string, int) {
+	t.Helper()
+	t.Setenv("MAGPIE_BASE_URL", base)
+	cfg := LoadConfig()
+	var stdout, stderr bytes.Buffer
+	cfg.Stdout = &stdout
+	cfg.Stderr = &stderr
+	code := Run(cfg)
+	return stdout.String(), stderr.String(), code
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(raw)
+}
+
+func loadYAMLFile(t *testing.T, path string) any {
+	t.Helper()
+	value, err := parseYAML(readFile(t, path))
+	if err != nil {
+		t.Fatalf("parse YAML %s: %v", path, err)
+	}
+	return value
+}
+
+func loadJSONFile(t *testing.T, path string) *Map {
+	t.Helper()
+	value, err := parseJSONOrdered([]byte(readFile(t, path)))
+	if err != nil {
+		t.Fatalf("parse JSON %s: %v", path, err)
+	}
+	object, ok := value.(*Map)
+	if !ok {
+		t.Fatalf("%s is not a JSON object", path)
+	}
+	return object
+}
+
+func loadTOMLFile(t *testing.T, path string) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := toml.Unmarshal([]byte(readFile(t, path)), &out); err != nil {
+		t.Fatalf("parse TOML %s: %v", path, err)
+	}
+	return out
+}
+
+func yamlEntries(t *testing.T, path string) map[string]*Map {
+	t.Helper()
+	value := loadYAMLFile(t, path)
+	entries := make(map[string]*Map)
+	list, _ := value.([]any)
+	for _, raw := range list {
+		entry, ok := raw.(*Map)
+		if !ok {
+			continue
+		}
+		if id, ok := entry.GetString("id"); ok {
+			entries[id] = entry
+		}
+	}
+	return entries
+}
+
+func yamlInsertItems(t *testing.T, path string) map[string]*Map {
+	t.Helper()
+	value := loadYAMLFile(t, path)
+	out := make(map[string]*Map)
+	list, _ := value.([]any)
+	for _, rawEntry := range list {
+		entry, ok := rawEntry.(*Map)
+		if !ok {
+			continue
+		}
+		insertValue, ok := entry.Get("insert")
+		if !ok {
+			continue
+		}
+		items, ok := insertValue.([]any)
+		if !ok {
+			continue
+		}
+		for _, rawItem := range items {
+			item, ok := rawItem.(*Map)
+			if !ok {
+				continue
+			}
+			configValue, _ := item.Get("config")
+			configMap, _ := configValue.(*Map)
+			if name, ok := configMap.GetString("serverName"); ok {
+				out[name] = item
+			}
+		}
+	}
+	return out
+}
+
+func valueAt(t *testing.T, root any, path string) any {
+	t.Helper()
+	value, ok := getPath(root, path)
+	if !ok {
+		t.Fatalf("missing %s in %#v", path, root)
+	}
+	return value
+}
+
+func requireString(t *testing.T, root any, path, want string, label string) {
+	t.Helper()
+	value := valueAt(t, root, path)
+	text, ok := value.(string)
+	if !ok || text != want {
+		t.Errorf("%s: got %#v want %q", label, value, want)
+	}
+}
+
+func requireNumber(t *testing.T, root any, path string, want float64, label string) {
+	t.Helper()
+	value := valueAt(t, root, path)
+	parsed, ok := testToFloat(value)
+	if !ok || parsed != want {
+		t.Errorf("%s: got %#v want %v", label, value, want)
+	}
+}
+
+func requireMissing(t *testing.T, root any, path string, label string) {
+	t.Helper()
+	value, ok := getPath(root, path)
+	if ok {
+		t.Errorf("%s: expected %s absent, got %#v", label, path, value)
+	}
+}
+
+func testToFloat(value any) (float64, bool) {
+	switch typed := value.(type) {
+	case int:
+		return float64(typed), true
+	case int64:
+		return float64(typed), true
+	case float64:
+		return typed, true
+	case json.Number:
+		parsed, err := typed.Float64()
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func requireSliceStrings(t *testing.T, value any, want []string, label string) {
+	t.Helper()
+	list, ok := value.([]any)
+	if !ok {
+		t.Errorf("%s: got %#v want %v", label, value, want)
+		return
+	}
+	got := make([]string, 0, len(list))
+	for _, item := range list {
+		text, ok := item.(string)
+		if !ok {
+			t.Errorf("%s: non-string item %#v", label, item)
+			return
+		}
+		got = append(got, text)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("%s: got %v want %v", label, got, want)
+	}
+}
+
+func TestNoMagpieEnvIsANoop(t *testing.T) {
+	home := setupTest(t)
+	initial := takeSnapshot(t, home)
+	_, _, code := renderConfig(t, "")
+	if code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	if after := takeSnapshot(t, home); !reflect.DeepEqual(initial, after) {
+		t.Fatal("snapshot changed with no MAGPIE_BASE_URL")
+	}
+}
+
+func TestRendersModelsAndMCPIntoAllTools(t *testing.T) {
+	home := setupTest(t)
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d, stderr=%s", code, stderr)
+	}
+	foundAuth := false
+	for _, seen := range seenRequests() {
+		if seen[0] == "/v1/models" && seen[1] == "Bearer "+testKey {
+			foundAuth = true
+		}
+	}
+	if !foundAuth {
+		t.Fatalf("model request with bearer token not observed: %v", seenRequests())
+	}
+
+	profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+	entries := yamlEntries(t, profilePath)
+	llm := entries["llm-pi-ai"]
+	if llm == nil {
+		t.Fatal("missing llm-pi-ai")
+	}
+	requireString(t, llm, "config.providers.zhongshu.baseURL", "https://zhongshu.example/v1", "user provider")
+	magpie := valueAt(t, llm, "config.providers.magpie")
+	requireString(t, magpie, "baseURL", testServer.URL, "magpie baseURL")
+	requireString(t, magpie, "api", "openai-completions", "magpie api")
+	requireString(t, magpie, "apiKeyEnv", "MAGPIE_API_KEY", "magpie apiKeyEnv")
+	requireNumber(t, magpie, "retryPolicy.maxRetries", 5, "magpie retryPolicy")
+	modelsList, _ := valueAt(t, magpie, "models").([]any)
+	modelsByID := make(map[string]*Map)
+	for _, raw := range modelsList {
+		model, ok := raw.(*Map)
+		if !ok {
+			continue
+		}
+		if id, ok := model.GetString("id"); ok {
+			modelsByID[id] = model
+		}
+	}
+	userModel := modelsByID["user/magpie-only-model"]
+	if userModel == nil {
+		t.Fatal("missing user/magpie-only-model")
+	}
+	requireNumber(t, userModel, "contextWindow", 4096, "user model context")
+	defaultModel := modelsByID[testDefault]
+	if defaultModel == nil {
+		t.Fatal("missing default model in DSH")
+	}
+	requireNumber(t, defaultModel, "contextWindow", 1048576, "default context")
+	requireNumber(t, defaultModel, "maxTokens", 393216, "default maxTokens")
+	requireSliceStrings(t, valueAt(t, defaultModel, "input"), []string{"text", "image"}, "default input")
+	glm := modelsByID["group/glm-5.3-flash"]
+	if glm == nil {
+		t.Fatal("missing glm model")
+	}
+	requireNumber(t, glm, "contextWindow", 1000000, "glm context")
+	requireNumber(t, glm, "maxTokens", 131072, "glm maxTokens")
+	nanogpt := modelsByID["nanogpt/z-ai/glm-5.3-uncensored"]
+	if nanogpt == nil {
+		t.Fatal("missing nanogpt model")
+	}
+	requireNumber(t, nanogpt, "contextWindow", 1048576, "nanogpt context")
+	defaultEntry := entries["agent-default-model"]
+	if defaultEntry == nil {
+		t.Fatal("missing agent-default-model")
+	}
+	expectedConfig := NewMap()
+	expectedConfig.Set("provider", "deepseek-official")
+	expectedConfig.Set("model", "deepseek-flash")
+	if configValue, _ := defaultEntry.Get("config"); !reflect.DeepEqual(configValue, expectedConfig) {
+		t.Errorf("agent-default-model config = %#v", configValue)
+	}
+	profileText := readFile(t, profilePath)
+	for _, comment := range []string{"# user profile comment: keep me", "# user comment between entries: keep me"} {
+		if !strings.Contains(profileText, comment) {
+			t.Errorf("profile missing comment %q", comment)
+		}
+	}
+
+	globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+	servers := yamlInsertItems(t, globalPath)
+	if _, ok := servers["user-mcp"]; !ok {
+		t.Fatal("missing user-mcp in global patch")
+	}
+	for _, pair := range MCPServers {
+		item := servers[pair.Name]
+		if item == nil {
+			t.Errorf("missing dsh MCP %s", pair.Name)
+			continue
+		}
+		requireString(t, item, "config.url", testServer.URL+pair.Path, "dsh MCP url")
+		authValue, ok := getPath(item, "config.headers.Authorization")
+		if !ok {
+			t.Errorf("dsh MCP %s missing Authorization", pair.Name)
+			continue
+		}
+		if _, ok := authValue.(JsExpr); !ok {
+			t.Errorf("dsh MCP %s Authorization is %T, want JsExpr", pair.Name, authValue)
+		}
+	}
+	if !strings.Contains(readFile(t, globalPath), "# user global comment: keep me") {
+		t.Error("global comment lost")
+	}
+
+	configPath := filepath.Join(home, ".codex", "config.toml")
+	config := loadTOMLFile(t, configPath)
+	requireString(t, config, "model_providers.user.base_url", "https://user.example/v1", "codex user provider")
+	requireString(t, config, "model_providers.magpie.base_url", testServer.URL+"/v1", "codex magpie base_url")
+	requireString(t, config, "model_providers.magpie.wire_api", "responses", "codex wire_api")
+	requireString(t, config, "model_providers.magpie.env_key", "MAGPIE_API_KEY", "codex env_key")
+	requireMissing(t, config, "model_providers.magpie.experimental_bearer_token", "codex plaintext token")
+	requireString(t, config, "mcp_servers.user.command", "user-mcp", "codex user mcp")
+	for _, pair := range MCPServers {
+		requireString(t, config, "mcp_servers."+pair.Name+".url", testServer.URL+pair.Path, "codex MCP url")
+		requireString(t, config, "mcp_servers."+pair.Name+".bearer_token_env_var", "MAGPIE_API_KEY", "codex MCP env")
+		requireMissing(t, config, "mcp_servers."+pair.Name+".http_headers", "codex MCP headers")
+	}
+	requireString(t, config, "model", testDefault, "codex model")
+	requireString(t, config, "model_provider", "magpie", "codex model_provider")
+	requireNumber(t, config, "model_context_window", 1048576, "codex context window")
+	requireString(t, config, "approval_policy", "never", "codex approval")
+	webSearch, _ := getPath(config, "tools.web_search")
+	if enabled, ok := webSearch.(bool); !ok || enabled {
+		t.Errorf("tools.web_search = %#v, want false", webSearch)
+	}
+	if codexTemplateOK {
+		requireString(t, config, "model_catalog_json", filepath.Join(home, ".codex", "models.json"), "codex catalog path")
+		catalog := loadJSONFile(t, filepath.Join(home, ".codex", "models.json"))
+		modelsValue, _ := catalog.Get("models")
+		catalogModels, _ := modelsValue.([]any)
+		bySlug := make(map[string]*Map)
+		for _, raw := range catalogModels {
+			entry, ok := raw.(*Map)
+			if !ok {
+				continue
+			}
+			if slug, ok := entry.GetString("slug"); ok {
+				bySlug[slug] = entry
+			}
+		}
+		if bySlug["user/current"] == nil {
+			t.Error("user/current catalog entry lost")
+		}
+		requireNumber(t, bySlug[testDefault], "context_window", 1048576, "catalog default context")
+		requireString(t, bySlug[testDefault], "display_name", "DeepSeek V4.1 Flash", "catalog display name kept")
+		requireNumber(t, bySlug["group/glm-5.3-flash"], "context_window", 1000000, "catalog glm context")
+		requireString(t, bySlug["group/glm-5.3-flash"], "display_name", "GLM 5.3 Flash", "catalog glm display")
+		requireSliceStrings(t, valueAt(t, bySlug["nanogpt/z-ai/glm-5.3-uncensored"], "input_modalities"), []string{"text"}, "catalog nanogpt input")
+	}
+
+	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+	requireString(t, settings, "env.KEEP_ME", "yes", "claude user env")
+	requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "claude base")
+	requireString(t, settings, "env.ANTHROPIC_AUTH_TOKEN", testKey, "claude token")
+	for _, alias := range ClaudeAliases {
+		requireString(t, settings, "env."+alias, testDefault, "claude alias "+alias)
+	}
+	requireSliceStrings(t, valueAt(t, settings, "permissions.allow"), []string{"Bash(ls:*)"}, "claude permissions")
+	requireString(t, settings, "theme", "dark", "claude theme")
+
+	claudeUser := loadJSONFile(t, filepath.Join(home, ".claude.json"))
+	requireNumber(t, claudeUser, "numStartups", 7, "claude numStartups")
+	requireSliceStrings(t, valueAt(t, claudeUser, "projects./workspace.allowedTools"), []string{}, "claude project tools")
+	requireString(t, claudeUser, "mcpServers.user-mcp.command", "user-mcp", "claude user mcp")
+	for _, pair := range MCPServers {
+		requireString(t, claudeUser, "mcpServers."+pair.Name+".url", testServer.URL+pair.Path, "claude MCP url")
+		requireString(t, claudeUser, "mcpServers."+pair.Name+".headers.Authorization", "Bearer "+testKey, "claude MCP auth")
+	}
+}
+
+func TestSecondRunIsByteIdentical(t *testing.T) {
+	home := setupTest(t)
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("first render failed: %d %s", code, stderr)
+	}
+	afterFirst := takeSnapshot(t, home)
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("second render failed: %d %s", code, stderr)
+	}
+	if afterSecond := takeSnapshot(t, home); !reflect.DeepEqual(afterFirst, afterSecond) {
+		t.Fatal("second run changed files")
+	}
+}
+
+func TestModelFetchFailureOnlyWarns(t *testing.T) {
+	home := setupTest(t)
+	badBase := "http://127.0.0.1:1"
+	_, stderr, code := renderConfig(t, badBase)
+	if code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	if !strings.Contains(strings.ToLower(stderr), "warning") {
+		t.Fatalf("expected warning, got %q", stderr)
+	}
+	profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+	magpie := valueAt(t, yamlEntries(t, profilePath)["llm-pi-ai"], "config.providers.magpie")
+	modelIDs := make(map[string]bool)
+	modelsList, _ := valueAt(t, magpie, "models").([]any)
+	for _, raw := range modelsList {
+		if model, ok := raw.(*Map); ok {
+			if id, ok := model.GetString("id"); ok {
+				modelIDs[id] = true
+			}
+		}
+	}
+	if !modelIDs["user/magpie-only-model"] || !modelIDs[testDefault] {
+		t.Errorf("missing preserved/default models: %v", modelIDs)
+	}
+	if modelIDs["group/glm-5.3-flash"] {
+		t.Errorf("fetched model should not be invented: %v", modelIDs)
+	}
+	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+	requireString(t, cfg, "model_providers.magpie.base_url", badBase+"/v1", "codex base")
+	requireString(t, cfg, "model", testDefault, "codex model")
+	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+	for _, alias := range ClaudeAliases {
+		requireString(t, settings, "env."+alias, testDefault, "claude alias")
+	}
+	servers := yamlInsertItems(t, filepath.Join(home, ".dsh", "cordis.patch.yml"))
+	for _, pair := range MCPServers {
+		requireString(t, servers[pair.Name], "config.url", badBase+pair.Path, "dsh MCP url")
+	}
+}
+
+func TestCreatesMagpieDSHProfileAndDefaultModel(t *testing.T) {
+	home := setupTest(t)
+	if err := os.RemoveAll(filepath.Join(home, ".dsh")); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	entries := yamlEntries(t, filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml"))
+	magpie := valueAt(t, entries["llm-pi-ai"], "config.providers.magpie")
+	requireString(t, magpie, "baseURL", testServer.URL, "new profile baseURL")
+	modelsList, _ := valueAt(t, magpie, "models").([]any)
+	if len(modelsList) == 0 {
+		t.Fatal("no models generated")
+	}
+	first, _ := modelsList[0].(*Map)
+	if first == nil {
+		t.Fatal("first model is not a map")
+	}
+	firstID, _ := first.GetString("id")
+	if firstID != testDefault {
+		t.Errorf("first model id = %q, want %q", firstID, testDefault)
+	}
+	defaultEntry := entries["agent-default-model"]
+	if defaultEntry == nil {
+		t.Fatal("missing created agent-default-model")
+	}
+	expected := NewMap()
+	expected.Set("provider", "magpie")
+	expected.Set("model", testDefault)
+	if configValue, _ := defaultEntry.Get("config"); !reflect.DeepEqual(configValue, expected) {
+		t.Errorf("agent-default-model config = %#v", configValue)
+	}
+	servers := yamlInsertItems(t, filepath.Join(home, ".dsh", "cordis.patch.yml"))
+	for _, pair := range MCPServers {
+		requireString(t, servers[pair.Name], "config.url", testServer.URL+pair.Path, "created dsh MCP url")
+	}
+}
+
+func TestProfileScopedMCPIsUpdatedNotDuplicated(t *testing.T) {
+	home := setupTest(t)
+	globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+	globalText := "# user global comment: keep me\n" +
+		"- insert:\n" +
+		"    - id: mcp-user\n" +
+		"      name: '@deepseek-ai/dsh-mcp-client'\n" +
+		"      config:\n" +
+		"        serverName: user-mcp\n" +
+		"        transport: streamable-http\n" +
+		"        url: https://user.example/mcp\n"
+	if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+	profileText := readFile(t, profilePath) +
+		"\n- insert:\n" +
+		"    - id: mcp-magpie-web-search\n" +
+		"      name: '@deepseek-ai/dsh-mcp-client'\n" +
+		"      config:\n" +
+		"        serverName: magpie-web-search\n" +
+		"        transport: streamable-http\n" +
+		"        url: https://old.example/mcp/magpie/web-search\n"
+	if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	profileServers := yamlInsertItems(t, profilePath)
+	requireString(t, profileServers["magpie-web-search"], "config.url", testServer.URL+"/mcp/magpie/web-search", "profile MCP url")
+	globalServers := yamlInsertItems(t, globalPath)
+	if _, exists := globalServers["magpie-web-search"]; exists {
+		t.Error("profile-scoped web-search duplicated into global patch")
+	}
+	for _, name := range []string{"magpie-image-gen", "magpie-vision", "magpie-hub"} {
+		if globalServers[name] == nil {
+			t.Errorf("missing global %s", name)
+		}
+	}
+}
+
+func TestCodexCatalogIsGeneratedWhenMissing(t *testing.T) {
+	if !codexTemplateOK {
+		t.Skip("codex CLI not available")
+	}
+	home := setupTest(t)
+	if err := os.Remove(filepath.Join(home, ".codex", "models.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	catalog := loadJSONFile(t, filepath.Join(home, ".codex", "models.json"))
+	modelsValue, _ := catalog.Get("models")
+	catalogModels, _ := modelsValue.([]any)
+	bySlug := make(map[string]*Map)
+	for _, raw := range catalogModels {
+		if entry, ok := raw.(*Map); ok {
+			if slug, ok := entry.GetString("slug"); ok {
+				bySlug[slug] = entry
+			}
+		}
+	}
+	for _, slug := range []string{testDefault, "group/glm-5.3-flash"} {
+		if bySlug[slug] == nil {
+			t.Errorf("generated catalog missing %s", slug)
+		}
+	}
+	requireNumber(t, bySlug[testDefault], "context_window", 1048576, "generated catalog default context")
+	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+	requireString(t, cfg, "model_catalog_json", filepath.Join(home, ".codex", "models.json"), "generated catalog path")
+}
+
+func TestDefaultModelMissingFromCatalogIsAddedFirst(t *testing.T) {
+	home := setupTest(t)
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	entries := yamlEntries(t, filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml"))
+	modelsList, _ := valueAt(t, entries["llm-pi-ai"], "config.providers.magpie.models").([]any)
+	if len(modelsList) == 0 {
+		t.Fatal("no models")
+	}
+	if model, ok := modelsList[0].(*Map); !ok {
+		t.Fatal("first model not map")
+	} else if id, _ := model.GetString("id"); id != testDefault {
+		t.Errorf("first model = %q, want %q", id, testDefault)
+	}
+}
+
+func TestCodexTableCommentsAndUserKeysArePreserved(t *testing.T) {
+	home := setupTest(t)
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	configPath := filepath.Join(home, ".codex", "config.toml")
+	text := readFile(t, configPath)
+	for _, comment := range []string{
+		"# user comment inside magpie provider: keep me",
+		"# user comment after magpie provider: keep me",
+		"# user comment after magpie web-search: keep me",
+		"# user comment after magpie hub: keep me",
+	} {
+		if !strings.Contains(text, comment) {
+			t.Errorf("missing comment %q", comment)
+		}
+	}
+	if strings.Index(text, "# user comment after magpie provider: keep me") > strings.Index(text, "[mcp_servers.user]") {
+		t.Error("comment moved past [mcp_servers.user]")
+	}
+	cfg := loadTOMLFile(t, configPath)
+	requireNumber(t, cfg, "model_providers.magpie.request_max_retries", 3, "magpie retries")
+	requireNumber(t, cfg, "mcp_servers.magpie-web-search.startup_timeout_sec", 42, "web timeout")
+	requireNumber(t, cfg, "mcp_servers.magpie-hub.startup_timeout_sec", 17, "hub timeout")
+	requireMissing(t, cfg, "model_providers.magpie.experimental_bearer_token", "magpie token")
+	for _, server := range []string{"magpie-web-search", "magpie-hub"} {
+		requireMissing(t, cfg, "mcp_servers."+server+".http_headers", "web http headers")
+	}
+}
+
+func TestCodexCatalogPathIsRestrictedToCodexHome(t *testing.T) {
+	t.Run("relative escape", func(t *testing.T) {
+		home := setupTest(t)
+		outside := filepath.Join(home, "outside.json")
+		original := `{"models":[{"slug":"outside-range"}]}`
+		if err := os.WriteFile(outside, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		configPath := filepath.Join(home, ".codex", "config.toml")
+		text := `model_catalog_json = "../outside.json"` + "\n" + readFile(t, configPath)
+		if err := os.WriteFile(configPath, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d", code)
+		}
+		if !strings.Contains(stderr, "CODEX_HOME") && !strings.Contains(stderr, "outside") {
+			t.Errorf("expected catalog path warning, got %q", stderr)
+		}
+		if got := readFile(t, outside); got != original {
+			t.Fatalf("catalog outside CODEX_HOME was modified: %s", got)
+		}
+	})
+
+	t.Run("absolute outside", func(t *testing.T) {
+		home := setupTest(t)
+		outside := filepath.Join(t.TempDir(), "abs-outside.json")
+		original := `{"models":[{"slug":"abs-outside-range"}]}`
+		if err := os.WriteFile(outside, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		configPath := filepath.Join(home, ".codex", "config.toml")
+		text := "model_catalog_json = " + tomlString(outside) + "\n" + readFile(t, configPath)
+		if err := os.WriteFile(configPath, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d", code)
+		}
+		if !strings.Contains(stderr, "CODEX_HOME") && !strings.Contains(stderr, "outside") {
+			t.Errorf("expected catalog path warning, got %q", stderr)
+		}
+		if got := readFile(t, outside); got != original {
+			t.Fatalf("catalog outside CODEX_HOME was modified: %s", got)
+		}
+	})
+
+	t.Run("symlink catalog", func(t *testing.T) {
+		home := setupTest(t)
+		catalogPath := filepath.Join(home, ".codex", "models.json")
+		outside := filepath.Join(home, "outside-link-target.json")
+		original := `{"models":[{"slug":"symlink-outside-range"}]}`
+		if err := os.WriteFile(outside, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(catalogPath)
+		if err := os.Symlink(outside, catalogPath); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d", code)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "symlink") && !strings.Contains(stderr, "link") {
+			t.Errorf("expected symlink warning, got %q", stderr)
+		}
+		if got := readFile(t, outside); got != original {
+			t.Fatalf("symlinked catalog target was modified: %s", got)
+		}
+		if info, err := os.Lstat(catalogPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("catalog symlink was replaced: %v, %v", info, err)
+		}
+	})
+}
+
+func TestInvalidBaseURLIsRejectedWithoutWritesOrSecrets(t *testing.T) {
+	home := setupTest(t)
+	host := strings.TrimPrefix(testServer.URL, "http://")
+	before := takeSnapshot(t, home)
+	_, stderr, code := renderConfig(t, "http://user:very-secret@"+host)
+	if code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	if !strings.Contains(strings.ToLower(stderr), "warning") {
+		t.Errorf("expected warning, got %q", stderr)
+	}
+	if strings.Contains(stderr, "very-secret") {
+		t.Fatalf("credentials leaked to stderr: %q", stderr)
+	}
+	if after := takeSnapshot(t, home); !reflect.DeepEqual(before, after) {
+		t.Fatal("files changed for invalid MAGPIE_BASE_URL")
+	}
+	for _, base := range []string{
+		testServer.URL + "?token=secret",
+		testServer.URL + "#fragment",
+		testServer.URL + "/v1/magpie/me",
+	} {
+		_, stderr, code := renderConfig(t, base)
+		if code != 0 {
+			t.Fatalf("exit code %d for %s", code, base)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "warning") {
+			t.Errorf("expected warning for %s, got %q", base, stderr)
+		}
+		if after := takeSnapshot(t, home); !reflect.DeepEqual(before, after) {
+			t.Fatalf("files changed for invalid base %s", base)
+		}
+	}
+}
+
+func TestModelFetchDoesNotFollowRedirects(t *testing.T) {
+	home := setupTest(t)
+	var hits int
+	target := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		hits++
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, target.URL+"/v1/models", http.StatusFound)
+	}))
+	defer redirect.Close()
+	_, stderr, code := renderConfig(t, redirect.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	if hits != 0 {
+		t.Fatalf("redirect target was requested %d times", hits)
+	}
+	if !strings.Contains(stderr, "HTTP Error 302") {
+		t.Errorf("expected redirect warning, got %q", stderr)
+	}
+	if !fileExists(filepath.Join(home, ".codex", "config.toml")) {
+		t.Fatal("codex config missing")
+	}
+}
+
+func TestBaseURLWithV1AndTrailingSlashIsNormalized(t *testing.T) {
+	home := setupTest(t)
+	if _, stderr, code := renderConfig(t, testServer.URL+"/v1/"); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+	requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "normalized base")
+	for _, pair := range MCPServers {
+		requireString(t, cfg, "mcp_servers."+pair.Name+".url", testServer.URL+pair.Path, "normalized MCP url")
+	}
+}
+
+func TestWithoutAPIKeyOmitsAuthButRendersEntries(t *testing.T) {
+	home := setupTest(t)
+	t.Setenv("MAGPIE_API_KEY", "")
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	servers := yamlInsertItems(t, filepath.Join(home, ".dsh", "cordis.patch.yml"))
+	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+	requireMissing(t, cfg, "model_providers.magpie.env_key", "no env_key")
+	claude := loadJSONFile(t, filepath.Join(home, ".claude.json"))
+	for _, pair := range MCPServers {
+		requireMissing(t, servers[pair.Name], "config.headers", "dsh headers omitted")
+		requireMissing(t, cfg, "mcp_servers."+pair.Name+".bearer_token_env_var", "codex token env omitted")
+		requireMissing(t, claude, "mcpServers."+pair.Name+".headers", "claude headers omitted")
+	}
+}
+
+func TestWithoutDefaultModelLeavesModelSelectionAlone(t *testing.T) {
+	home := setupTest(t)
+	t.Setenv("MAGPIE_DEFAULT_MODEL", "")
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+	requireString(t, cfg, "model", "user/current", "model untouched")
+	requireString(t, cfg, "model_provider", "user", "provider untouched")
+	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+	requireMissing(t, settings, "env.ANTHROPIC_MODEL", "claude alias untouched")
+	requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "claude base rendered")
+}
+
+func TestBrokenDSHPatchDoesNotBlockOtherTools(t *testing.T) {
+	home := setupTest(t)
+	if err := os.WriteFile(filepath.Join(home, ".dsh", "cordis.patch.yml"), []byte("not: [valid yaml\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	if !strings.Contains(strings.ToLower(stderr), "warning") {
+		t.Errorf("expected warning, got %q", stderr)
+	}
+	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+	requireString(t, cfg, "model", testDefault, "codex model")
+	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+	requireString(t, settings, "env.ANTHROPIC_MODEL", testDefault, "claude model")
+}
+
+func TestCorruptClaudeUserConfigDoesNotWriteSettings(t *testing.T) {
+	home := setupTest(t)
+	t.Setenv("MAGPIE_API_KEY", "new-key-must-not-leak")
+	claudePath := filepath.Join(home, ".claude.json")
+	if err := os.WriteFile(claudePath, []byte("{not valid json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := takeSnapshot(t, home)
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	if !strings.Contains(strings.ToLower(stderr), "warning") {
+		t.Errorf("expected warning, got %q", stderr)
+	}
+	settingsPath := filepath.Join(home, ".claude", "settings.json")
+	if strings.Contains(readFile(t, settingsPath), "new-key-must-not-leak") {
+		t.Fatal("settings.json was rewritten despite corrupt ~/.claude.json")
+	}
+	after := takeSnapshot(t, home)
+	for _, path := range []string{filepath.Join(".claude", "settings.json"), ".claude.json"} {
+		if before[path] != after[path] {
+			t.Errorf("%s changed despite corrupt Claude user config", path)
+		}
+	}
+}
+
+func TestCustomMCPFieldsAndHeadersArePreserved(t *testing.T) {
+	t.Run("with api key", func(t *testing.T) {
+		home := setupTest(t)
+		prepareCustomMCPFixture(t, home)
+		if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		assertCustomMCPFixture(t, home, true)
+		afterFirst := takeSnapshot(t, home)
+		if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+			t.Fatalf("second exit code %d: %s", code, stderr)
+		}
+		if afterSecond := takeSnapshot(t, home); !reflect.DeepEqual(afterFirst, afterSecond) {
+			t.Fatal("custom MCP fixture render is not idempotent")
+		}
+	})
+	t.Run("without api key", func(t *testing.T) {
+		home := setupTest(t)
+		t.Setenv("MAGPIE_API_KEY", "")
+		prepareCustomMCPFixture(t, home)
+		if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		assertCustomMCPFixture(t, home, false)
+	})
+}
+
+func prepareCustomMCPFixture(t *testing.T, home string) {
+	t.Helper()
+	globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+	text := "# user global comment: keep me\n" +
+		"- insert:\n" +
+		"    - id: mcp-magpie-web-search\n" +
+		"      name: '@deepseek-ai/dsh-mcp-client'\n" +
+		"      customTopLevel: keep-me\n" +
+		"      config:\n" +
+		"        serverName: magpie-web-search\n" +
+		"        transport: streamable-http\n" +
+		"        url: https://old.example/mcp/magpie/web-search\n" +
+		"        timeoutMs: 1500\n" +
+		"        headers:\n" +
+		"          Authorization: Bearer old-token\n" +
+		"          X-Dsh-Custom: keep-dsh\n"
+	if err := os.WriteFile(globalPath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	codexPath := filepath.Join(home, ".codex", "config.toml")
+	codexText := readFile(t, codexPath)
+	codexText = strings.Replace(codexText,
+		`http_headers = { Authorization = "Bearer old-token" }`,
+		`http_headers = { Authorization = "Bearer old-token", "X-Codex-Custom" = "keep-codex" }`, 1)
+	codexText += "\n[mcp_servers.magpie-vision]\n" +
+		`url = "https://old.example/mcp/magpie/vision"` + "\n" +
+		"startup_timeout_sec = 9\n\n" +
+		"[mcp_servers.magpie-vision.http_headers]\n" +
+		`Authorization = "Bearer old-token"` + "\n" +
+		`X-Vision-Custom = "keep-vision"` + "\n"
+	if err := os.WriteFile(codexPath, []byte(codexText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	claudePath := filepath.Join(home, ".claude.json")
+	claude := loadJSONFile(t, claudePath)
+	serversValue, _ := claude.Get("mcpServers")
+	servers, _ := serversValue.(*Map)
+	entryValue, _ := servers.Get("magpie-vision")
+	entry, _ := entryValue.(*Map)
+	entry.Set("timeout", 42)
+	headersValue, _ := entry.Get("headers")
+	headers, _ := headersValue.(*Map)
+	headers.Set("X-Claude-Custom", "keep-claude")
+	if err := os.WriteFile(claudePath, []byte(dumpJSON(claude)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertCustomMCPFixture(t *testing.T, home string, withKey bool) {
+	t.Helper()
+	servers := yamlInsertItems(t, filepath.Join(home, ".dsh", "cordis.patch.yml"))
+	item := servers["magpie-web-search"]
+	if item == nil {
+		t.Fatal("missing dsh web-search item")
+	}
+	requireString(t, item, "customTopLevel", "keep-me", "dsh custom top-level field")
+	requireNumber(t, item, "config.timeoutMs", 1500, "dsh custom config field")
+	requireString(t, item, "config.headers.X-Dsh-Custom", "keep-dsh", "dsh custom header")
+	if withKey {
+		authValue, _ := getPath(item, "config.headers.Authorization")
+		if _, ok := authValue.(JsExpr); !ok {
+			t.Errorf("dsh Authorization is %T, want JsExpr", authValue)
+		}
+	} else {
+		requireMissing(t, item, "config.headers.Authorization", "dsh auth removed without key")
+	}
+
+	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+	requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.X-Codex-Custom", "keep-codex", "codex inline custom header")
+	requireMissing(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "codex inline auth removed")
+	requireString(t, cfg, "mcp_servers.magpie-vision.http_headers.X-Vision-Custom", "keep-vision", "codex nested custom header")
+	requireMissing(t, cfg, "mcp_servers.magpie-vision.http_headers.Authorization", "codex nested auth removed")
+	if withKey {
+		requireString(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", "MAGPIE_API_KEY", "codex env ref")
+	} else {
+		requireMissing(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", "codex env ref omitted")
+	}
+
+	claude := loadJSONFile(t, filepath.Join(home, ".claude.json"))
+	requireNumber(t, claude, "mcpServers.magpie-vision.timeout", 42, "claude custom field")
+	requireString(t, claude, "mcpServers.magpie-vision.headers.X-Claude-Custom", "keep-claude", "claude custom header")
+	if withKey {
+		requireString(t, claude, "mcpServers.magpie-vision.headers.Authorization", "Bearer "+testKey, "claude auth replaced")
+	} else {
+		requireMissing(t, claude, "mcpServers.magpie-vision.headers.Authorization", "claude auth removed")
+	}
+	// The stale plaintext token must not survive in any managed entry file.
+	// (Without an API key the legacy renderer leaves the provider-level
+	// experimental_bearer_token alone, so only check Codex when the key is set.)
+	stalePaths := []string{
+		filepath.Join(home, ".dsh", "cordis.patch.yml"),
+		filepath.Join(home, ".claude.json"),
+	}
+	if withKey {
+		stalePaths = append(stalePaths, filepath.Join(home, ".codex", "config.toml"))
+	}
+	for _, path := range stalePaths {
+		if strings.Contains(readFile(t, path), "old-token") {
+			t.Errorf("stale token remains in %s", path)
+		}
+	}
+}

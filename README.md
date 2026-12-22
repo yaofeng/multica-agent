@@ -14,16 +14,20 @@ Multica runtime。首次启动时完成 Multica 登录。
 .
 ├── .github/workflows/
 │   └── docker-publish.yml  # 打 vX.Y.Z tag 后自动构建并推送 Docker Hub
-├── Dockerfile              # 离线构建：本地 .deb（含 gh）+ node + npm CLIs + multica 二进制
+├── Dockerfile              # 两阶段离线构建：Go 工具链编译 runtime-manager，运行镜像只带二进制
 ├── docker-compose.yml      # GPU、/workspace 挂载、宿主 CLI 配置挂载
 ├── .env.example            # 复制为 .env 后填 token
 ├── start.sh                # 构建 -> 首次登录 -> 启动 -> 跟随日志
+├── cmd/
+│   ├── runtime-manager/    # 单一二进制：render-config 子命令（serve 在后续里程碑加入）
+│   └── magpie-verify/      # 镜像验证辅助程序，仅由测试导出，不进入运行镜像
+├── internal/
+│   └── render/             # Magpie 模型/MCP 渲染与配置合并逻辑（Go）
 ├── scripts/
-│   ├── prepare.sh          # 在宿主机下载全部离线素材
+│   ├── prepare.sh          # 在宿主机下载全部离线素材并生成 Go vendor
 │   ├── packages.txt        # 需要安装的 Ubuntu 包
-│   ├── render-config.py    # 启动时把 Magpie 模型/MCP 渲染进三个工具
 │   └── entrypoint.sh       # 登录 / workspace 选择 / 前台 daemon
-├── tests/                  # render-config 的固定夹具与测试（不进入镜像）
+├── tests/                  # 固定夹具与 Shell/镜像验证脚本（Go 单测在 internal/render）
 ├── offline/                # prepare.sh 下载的素材（已在 .gitignore 中）
 └── data/multica/           # 容器内 ~/.multica 的持久化目录
 ```
@@ -57,6 +61,8 @@ Multica runtime。首次启动时完成 Multica 登录。
 | Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64` |
 | GitHub CLI | `offline/gh/gh_*.deb` | 官方 release Debian 包，构建时由 apt 本地安装；默认 2.107.0（`GH_VERSION` 可改） |
 | DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
+| Go 工具链 1.27.5 | `offline/go/go1.27.5.linux-amd64.tar.gz` | 官方 linux-amd64 tarball，prepare 时校验固定 SHA-256（复用缓存也校验） |
+| Go vendor | `offline/vendor/` | 在临时 `ubuntu:24.04` 容器里按 go.mod/go.sum 执行 `go mod download && go mod verify && go mod vendor`；依赖或 Go 源码变化会自动重建 |
 
 ### 2. 配置 token
 
@@ -152,6 +158,7 @@ docker compose exec runtime nvidia-smi
 | `dsh` | `@deepseek-ai/dsh` |
 | `pnpm` | 供 DSH 安装 Multica runtime profile 使用 |
 | `gh` | GitHub CLI（prepare 时下载的官方 .deb，构建时本地安装） |
+| `runtime-manager` | Go 渲染器（`render-config` 子命令）；兼容入口 `/usr/local/bin/render-config` |
 | 常用工具 | git/git-lfs、curl、jq、ripgrep、python3、build-essential、tmux、bubblewrap 等 |
 
 检查：
@@ -242,8 +249,8 @@ Claude Code 与 Codex 不依赖这个 profile，即使 DSH 暂未装好，它们
 
 ## Magpie 模型与 MCP 集成
 
-设置 `MAGPIE_BASE_URL` 后，每次容器启动都会由 `scripts/render-config.py`
-（镜像内为 `/usr/local/bin/render-config`）把 Magpie 的模型目录和四个 MCP
+设置 `MAGPIE_BASE_URL` 后，每次容器启动都会由 `/usr/local/bin/runtime-manager render-config`
+（兼容入口 `/usr/local/bin/render-config`）把 Magpie 的模型目录和四个 MCP
 工具渲染进三个工具。渲染发生在 daemon 启动之前，幂等且非致命：没有设置
 `MAGPIE_BASE_URL` 时完全跳过；模型列表拉取失败只打印警告，不会阻止启动。
 
@@ -256,7 +263,7 @@ MAGPIE_API_KEY=sk-magpie-...
 MAGPIE_DEFAULT_MODEL=group/deepseek-v4.1-flash
 ```
 
-`MAGPIE_DEFAULT_MODEL` 是三个工具默认选中的模型：脚本会把它写进 DSH 的
+`MAGPIE_DEFAULT_MODEL` 是三个工具默认选中的模型：渲染器会把它写进 DSH 的
 `agent-default-model`、Codex 的 `model`/`model_provider`，以及 Claude Code 的
 `ANTHROPIC_*` 别名。
 
@@ -278,6 +285,8 @@ MAGPIE_DEFAULT_MODEL=group/deepseek-v4.1-flash
 - 拉取模型列表失败时只告警；provider / MCP / Claude 别名仍按 env 渲染，
   `MAGPIE_DEFAULT_MODEL` 仍可用。
 - 所有写文件都是临时文件 + 原子替换；任一工具渲染失败只会打印警告，容器继续启动。
+- `MAGPIE_BASE_URL` 拒绝 userinfo、query、fragment、歧义路径和 `/me` 端点；
+  Codex 的 `model_catalog_json` 必须位于 `CODEX_HOME` 内，并拒绝符号链接。
 
 ### Claude Code 与另外两个工具的差异
 
@@ -307,7 +316,7 @@ Claude Code 的 user-scope MCP 配置在 `~/.claude.json`，这个文件目前**
 
 ### 首次启动与 DSH profile
 
-首次启动时 `~/.dsh/profiles/multica` 还不存在，脚本会先写入
+首次启动时 `~/.dsh/profiles/multica` 还不存在，渲染器会先写入
 `cordis.patch.yml`；随后 daemon 自动执行 `dsh plugin --profile multica add ...`
 时，DSH 只初始化 `package.json` 等文件，不会覆盖已有的 patch。已在临时
 `DSH_HOME` 中验证：安装后用 `dsh --profile multica --dump-config` 能看到渲染
@@ -322,7 +331,7 @@ library（`multica skill ...` / 按 agent 绑定）管理，容器启动不会�
 ### 测试
 
 ```bash
-python3 tests/test_render_config.py -v
+go test ./...   # 需要 Go 1.27.5
 
 # entrypoint 的 GH_TOKEN -> ~/.config/gh/hosts.yml：隔离 HOME + stub gh，无需网络
 tests/test-entrypoint-gh-auth.sh
@@ -331,8 +340,9 @@ tests/test-entrypoint-gh-auth.sh
 tests/test-entrypoint-gh-auth.sh --live
 ```
 
-测试使用临时 `HOME` 和固定夹具，不会读写宿主真实的 `~/.claude`、`~/.codex`、
-`~/.dsh`。
+Go 测试使用临时 `HOME`、`httptest` 模拟网关和固定夹具，不会读写宿主真实的
+`~/.claude`、`~/.codex`、`~/.dsh`。缺少本地 `codex` CLI 时，依赖
+`codex debug models` 的两个用例会跳过或只校验其余断言。
 
 镜像级隔离验证（在**宿主机**上执行，容器不挂载任何宿主路径；已有镜像用
 `--no-build`，镜像内 Codex 版本变化后用 `--refresh-models` 重生成夹具目录）：
@@ -341,8 +351,13 @@ tests/test-entrypoint-gh-auth.sh --live
 tests/verify-image.sh
 ```
 
-> 新增了 `python3-yaml` 依赖：升级后请重新执行 `./scripts/prepare.sh`
-> （`packages.txt` 变化会自动触发 `.deb` 重新下载），再 `docker compose build`。
+`verify-image.sh` 会从 Dockerfile 的 `verify-helper` 构建阶段导出 Go 验证辅助程序
+并复制进隔离容器（不进入运行镜像）；`--refresh-models` 的裁剪逻辑也在该辅助程序
+里实现，不再需要 Python。
+
+> 修改 Go 依赖（`go.mod`/`go.sum`）或 Go 源码后，请重新执行
+> `./scripts/prepare.sh` 以重建 `offline/vendor/`（脚本会自动检测变化）；
+> `packages.txt` 变化会自动触发 `.deb` 重新下载。之后重新 `docker compose build`。
 
 ## 常用命令
 
