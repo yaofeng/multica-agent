@@ -115,6 +115,40 @@ type RuntimeModePending struct {
 	Cleanup           *RuntimePendingCleanup `json:"cleanup,omitempty"`
 }
 
+func runtimePendingCorrupt(format string, args ...any) error {
+	return fmt.Errorf("%w: pending %s", ErrRuntimeMarkerCorrupt, fmt.Sprintf(format, args...))
+}
+
+var pendingSnapshotRecordSchema = markerJSONSchema{
+	"target": markerJSONSchema{
+		"scheme": nil, "host": nil, "port": nil, "path_prefix": nil,
+	},
+	"profile":            nil,
+	"default_model":      nil,
+	"credential_field":   nil,
+	"credential_version": nil,
+	"recorded_at":        nil,
+}
+
+var pendingJSONSchema = markerJSONSchema{
+	"version":           nil,
+	"service":           nil,
+	"baseline_revision": nil,
+	"target_revision":   nil,
+	"mode":              nil,
+	"snapshot": markerJSONSchema{
+		"mode":      nil,
+		"saved":     pendingSnapshotRecordSchema,
+		"effective": pendingSnapshotRecordSchema,
+	},
+	"delete_credentials": nil,
+	"cleanup": markerJSONSchema{
+		"profile":      nil,
+		"token_digest": nil,
+		"requested_at": nil,
+	},
+}
+
 func (p RuntimeModePending) Validate() error {
 	if p.Version != RuntimeModePendingVersion {
 		return fmt.Errorf("%w: pending version %d unsupported", ErrRuntimeMarkerCorrupt, p.Version)
@@ -131,25 +165,59 @@ func (p RuntimeModePending) Validate() error {
 	if err := validatePendingSnapshot(p); err != nil {
 		return err
 	}
+	if p.Service == ServiceMagpie {
+		if p.DeleteCredentials || p.Cleanup != nil {
+			return fmt.Errorf("%w: pending magpie cannot delete credentials or clean profiles", ErrRuntimeMarkerCorrupt)
+		}
+		if p.Snapshot.Saved != nil || p.Snapshot.Effective != nil {
+			return fmt.Errorf("%w: pending magpie snapshot cannot contain multica records", ErrRuntimeMarkerCorrupt)
+		}
+	}
+	if p.Mode == ConnectionModeTakeover && p.DeleteCredentials {
+		return fmt.Errorf("%w: takeover pending cannot delete credentials", ErrRuntimeMarkerCorrupt)
+	}
+	if p.DeleteCredentials && (p.Service != ServiceMultica || p.Mode == ConnectionModeTakeover) {
+		return fmt.Errorf("%w: delete credentials is only valid for disabling or restoring inherited multica", ErrRuntimeMarkerCorrupt)
+	}
 	if p.Cleanup != nil {
 		if err := p.Cleanup.Validate(); err != nil {
 			return err
+		}
+		if p.Service != ServiceMultica || p.Mode != ConnectionModeDisabled || !p.DeleteCredentials {
+			return fmt.Errorf("%w: cleanup requires disabling multica with credential deletion", ErrRuntimeMarkerCorrupt)
+		}
+		for _, record := range []*ConnectionRecord{p.Snapshot.Saved, p.Snapshot.Effective} {
+			if record != nil && record.Profile != "" && record.Profile != p.Cleanup.Profile {
+				return fmt.Errorf("%w: cleanup profile %q does not match snapshot profile %q", ErrRuntimeMarkerCorrupt, p.Cleanup.Profile, record.Profile)
+			}
 		}
 	}
 	return nil
 }
 
-// ParseRuntimeModePending strictly parses mode.pending.
+// ParseRuntimeModePending strictly parses mode.pending. Duplicate keys,
+// case-folded aliases, unknown fields and impossible transaction combinations
+// are corrupt so a block-level recovery never applies an ambiguous journal.
 func ParseRuntimeModePending(data []byte) (RuntimeModePending, error) {
+	shapeDecoder := json.NewDecoder(bytes.NewReader(data))
+	if err := validateJSONObjectShape(shapeDecoder, pendingJSONSchema, "pending", runtimePendingCorrupt); err != nil {
+		return RuntimeModePending{}, err
+	}
+	if _, err := shapeDecoder.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return RuntimeModePending{}, runtimePendingCorrupt("unexpected trailing JSON value")
+		}
+		return RuntimeModePending{}, runtimePendingCorrupt("parse trailing data: %v", err)
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	var pending RuntimeModePending
 	if err := decoder.Decode(&pending); err != nil {
-		return RuntimeModePending{}, fmt.Errorf("%w: pending parse: %v", ErrRuntimeMarkerCorrupt, err)
+		return RuntimeModePending{}, runtimePendingCorrupt("parse: %v", err)
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); err != io.EOF {
-		return RuntimeModePending{}, fmt.Errorf("%w: pending trailing data", ErrRuntimeMarkerCorrupt)
+		return RuntimeModePending{}, runtimePendingCorrupt("trailing data")
 	}
 	if err := pending.Validate(); err != nil {
 		return RuntimeModePending{}, err
@@ -283,9 +351,11 @@ func RemoveRuntimeProfileCleanup(path string) error {
 }
 
 // WriteTakeoverMarkerForService atomically writes takeover.json for one
-// service while preserving the other service's existing mode. The profile is
-// only established when no marker exists; changing a marker's profile requires
-// manual recovery through Web.
+// service while preserving the other service's existing mode. In inherited
+// Multica mode the requested profile wins and taking over establishes that
+// profile in the marker while keeping Magpie's mode; a marker whose Multica
+// side is already takeover or disabled rejects a different requested profile
+// for manual recovery.
 func WriteTakeoverMarkerForService(path string, existing TakeoverMarker, exists bool, profile, service, mode string) (TakeoverMarker, error) {
 	if err := validateRuntimeService(service); err != nil {
 		return TakeoverMarker{}, err
@@ -293,17 +363,29 @@ func WriteTakeoverMarkerForService(path string, existing TakeoverMarker, exists 
 	if !validRuntimeMode(mode) {
 		return TakeoverMarker{}, fmt.Errorf("invalid runtime mode %q", mode)
 	}
+	requested := NormalizeRuntimeProfile(profile)
 	var marker TakeoverMarker
 	if exists {
 		if err := existing.Validate(); err != nil {
 			return TakeoverMarker{}, err
 		}
-		if existing.Profile != NormalizeRuntimeProfile(profile) {
-			return TakeoverMarker{}, fmt.Errorf("%w: marker profile %q does not match requested profile %q", ErrRuntimeStateMismatch, existing.Profile, NormalizeRuntimeProfile(profile))
+		existingMode, modeErr := existing.ModeFor(service)
+		if modeErr != nil {
+			return TakeoverMarker{}, modeErr
+		}
+		// Only a Multica marker that is already takeover or disabled claims
+		// ownership by profile. While Multica is inherited the legacy entry
+		// keeps the requested profile; Magpie mode updates preserve the
+		// marker's existing profile.
+		if service == ServiceMultica && existingMode != RuntimeModeInherited && existing.Profile != requested {
+			return TakeoverMarker{}, fmt.Errorf("%w: marker profile %q does not match requested profile %q", ErrRuntimeStateMismatch, existing.Profile, requested)
 		}
 		marker = existing
+		if service == ServiceMultica && existingMode == RuntimeModeInherited && mode != RuntimeModeInherited && marker.Profile != requested {
+			marker.Profile = requested
+		}
 	} else {
-		marker = NewTakeoverMarker(NormalizeRuntimeProfile(profile))
+		marker = NewTakeoverMarker(requested)
 	}
 	if service == ServiceMultica {
 		marker.Services.Multica.Mode = mode

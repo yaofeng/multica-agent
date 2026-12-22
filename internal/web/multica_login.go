@@ -108,7 +108,7 @@ func sanitizedLoginEnvironment(cfg Config, home string) []string {
 		"MULTICA_WORKSPACE_ID": true,
 	})
 	filtered = filterEnvironment(filtered, map[string]bool{"HOME": true, "MULTICA_SERVER_URL": true})
-	filtered = append(filtered, "HOME="+home)
+	filtered = append(filtered, "HOME="+home, "MULTICA_DEBUG=1")
 	return filtered
 }
 
@@ -241,13 +241,9 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 		info := classifyCLIError(err, stderr.buf.Bytes(), context.DeadlineExceeded, false)
 		return &info
 	}
-	if rejectClass := proxy.RejectClass(); rejectClass != "" {
-		info := failureForClass(rejectClass)
-		if rejectClass == FailureNetwork {
-			info.Reason = "目标域名解析或连接失败，已由登录出口代理拒绝。"
-		} else {
-			info.Reason = "登录子进程尝试连接未经核准的目标，已被出口代理拒绝。"
-		}
+	if proxy.RejectClass() != "" {
+		info := failureForClass(FailureTargetNotApproved)
+		info.Reason = "登录子进程尝试连接未经核准的目标、其他端口或明文地址，已被出口代理拒绝。"
 		return &info
 	}
 	if err != nil || ctxErr != nil {
@@ -276,42 +272,131 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 			return connectionChangedFailure()
 		}
 	}
+	stateBefore, stateErr := c.store.Snapshot()
+	if stateErr != nil {
+		info := FailureInfo{Class: FailureUnknown, Reason: "状态存储不可用，未写入 profile。", NextStep: "请检查状态存储后重试。"}
+		return &info
+	}
+	profilePath, pathErr := profileConfigPath(c.cfg.Home, profile)
+	if pathErr != nil {
+		info := failureForClass(FailureWriteVerification)
+		info.Reason = "profile 名称无效，未写入 profile。"
+		return &info
+	}
+	originalProfile, snapErr := snapshotProfileFile(profilePath)
+	if snapErr != nil {
+		info := failureForClass(FailureWriteVerification)
+		info.Reason = "无法读取真实 profile 配置，未写入 profile。"
+		return &info
+	}
 	// Merge only login fields from the readback into the real profile,
 	// preserving unrelated fields and the real file permissions.
 	if err := mergeLoginFields(c.cfg.Home, profile, isolatedCfg, target); err != nil {
 		info := failureForClass(FailureWriteVerification)
-		info.Reason = "无法安全更新真实 profile 配置。"
+		info.Reason = "无法安全更新真实 profile 配置，未写入 profile。"
 		return &info
 	}
 	realCfg, realErr := readProfileConfig(c.cfg.Home, profile)
 	if realErr != nil || !realCfg.HasLogin() || !tokenMatches(realCfg.Token, pat) {
+		rollbackErr := restoreProfileFile(profilePath, originalProfile)
 		info := failureForClass(FailureWriteVerification)
-		info.Reason = "真实 profile 回读校验失败。"
+		if rollbackErr == nil {
+			info.Reason = "已写入 profile 但回读校验失败，已恢复原 profile，未提交。"
+		} else {
+			info.Reason = "已写入 profile 但回读校验失败，且无法恢复原 profile，请人工核对。"
+		}
 		return &info
 	}
-	if guard != nil {
-		if gerr := guard(); gerr != nil {
-			return connectionChangedFailure()
-		}
-	}
 	now := c.cfg.Now().UTC().Format(time.RFC3339Nano)
+	var updateErr error
 	if mode == ConnectionModeTakeover {
-		if err := c.store.Update(func(state *State) error {
+		savedBefore := copyConnectionRecord(stateBefore.Connections.Multica.Saved)
+		updateErr = c.store.UpdateWithKeyIfRevision(stateBefore.Revision, func(_ []byte, state *State) error {
 			saved := state.Connections.Multica.Saved
-			if saved == nil {
-				return errors.New("saved connection missing")
+			if saved == nil || savedBefore == nil || saved.Target != savedBefore.Target ||
+				saved.CredentialField != savedBefore.CredentialField ||
+				saved.CredentialVersion != savedBefore.CredentialVersion {
+				return ErrConnectionChanged
 			}
 			effective := copyConnectionRecord(saved)
 			effective.RecordedAt = now
 			state.Connections.Multica.Effective = effective
+			state.LastLogin = &ResultSummary{
+				At: now, Status: "成功", Detail: fmt.Sprintf("登录成功 · profile %s 已更新", profile),
+				CredentialVersion: saved.CredentialVersion,
+			}
+			return nil
+		})
+	} else {
+		updateErr = c.store.UpdateWithKeyIfRevision(stateBefore.Revision, func(_ []byte, state *State) error {
 			state.LastLogin = &ResultSummary{At: now, Status: "成功", Detail: fmt.Sprintf("登录成功 · profile %s 已更新", profile)}
 			return nil
-		}); err != nil {
-			info := FailureInfo{Class: FailureUnknown, Reason: "登录成功但状态保存失败。", NextStep: "请检查状态存储后重试。"}
-			return &info
+		})
+	}
+	if updateErr != nil {
+		rollbackErr := restoreProfileFile(profilePath, originalProfile)
+		if errors.Is(updateErr, ErrRevisionChanged) || errors.Is(updateErr, ErrConnectionChanged) {
+			info := connectionChangedFailure()
+			if rollbackErr == nil {
+				info.NextStep = "已恢复原 profile，未提交；" + info.NextStep
+			} else {
+				info.NextStep = "无法恢复原 profile，请人工核对；" + info.NextStep
+			}
+			return info
 		}
-	} else {
-		_ = c.store.PutLastLogin(&ResultSummary{At: now, Status: "成功", Detail: fmt.Sprintf("登录成功 · profile %s 已更新", profile)})
+		info := FailureInfo{Class: FailureUnknown, NextStep: "请检查状态存储后重试。"}
+		if rollbackErr == nil {
+			info.Reason = "profile 已写入但状态未提交，已恢复原 profile，未提交。"
+		} else {
+			info.Reason = "profile 已写入但状态未提交，且无法恢复原 profile，请人工核对。"
+		}
+		return &info
+	}
+	return nil
+}
+
+type profileFileSnapshot struct {
+	exists  bool
+	raw     []byte
+	mode    os.FileMode
+	modTime time.Time
+}
+
+// snapshotProfileFile records the exact real-profile bytes and permissions so
+// a later state-commit failure can restore the file rather than leaving a
+// partial login write behind.
+func snapshotProfileFile(path string) (profileFileSnapshot, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return profileFileSnapshot{}, nil
+		}
+		return profileFileSnapshot{}, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return profileFileSnapshot{}, errors.New("profile config is not a regular file")
+	}
+	raw, err := readLimitedFile(path, maximumStateBytes)
+	if err != nil {
+		return profileFileSnapshot{}, err
+	}
+	return profileFileSnapshot{exists: true, raw: raw, mode: info.Mode().Perm(), modTime: info.ModTime()}, nil
+}
+
+func restoreProfileFile(path string, snapshot profileFileSnapshot) error {
+	if !snapshot.exists {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if err := writePrivateFileAtomicMode(path, snapshot.raw, snapshot.mode); err != nil {
+		return err
+	}
+	if !snapshot.modTime.IsZero() {
+		if err := os.Chtimes(path, snapshot.modTime, snapshot.modTime); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -323,12 +408,12 @@ var loginFieldMergeAllowlist = map[string]bool{
 	"token": true, "server_url": true,
 }
 
+// The verified 0.17.1 profile has exactly server_url, workspace_id and token.
+// workspace_id is observed but intentionally never merged: it may be an
+// auto-selected workspace from the isolated login and must not survive across
+// logins; default workspace selection happens only in step 2.
 var loginFieldKnownNotMerged = map[string]bool{
-	"user": true, "user_id": true, "username": true, "email": true, "name": true,
-	"workspace": true, "workspace_id": true, "workspaces": true,
-	"daemon": true, "daemon_id": true, "device": true, "device_name": true,
-	"runtime": true, "runtime_id": true, "profile": true,
-	"created_at": true, "updated_at": true,
+	"workspace_id": true,
 }
 
 func verifyReadbackFields(isolated ProfileConfig, target CredentialTarget) error {
@@ -380,6 +465,10 @@ func mergeLoginFields(home, profile string, isolated ProfileConfig, target Crede
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return statErr
 	}
+	// Old workspace_id must not survive a new login: the CLI auto-selects a
+	// workspace in the isolated HOME when multiple are available, and that
+	// value is never merged. Step 2 may later write the chosen workspace back.
+	delete(fields, "workspace_id")
 	// Only allowlisted login fields are copied from the isolated readback.
 	for field, raw := range isolated.Raw {
 		if loginFieldMergeAllowlist[field] {
@@ -431,16 +520,19 @@ func workspaceCLIEnv(cfg Config, mode string, target CredentialTarget) []string 
 	if base == nil {
 		base = os.Environ()
 	}
-	if mode != ConnectionModeTakeover {
-		return append([]string(nil), base...)
+	// Workspace commands always carry CLI debug markers for classification,
+	// replacing any inherited value.
+	filtered := filterEnvironment(base, map[string]bool{"MULTICA_DEBUG": true})
+	if mode == ConnectionModeTakeover {
+		filtered = filterEnvironment(filtered, map[string]bool{
+			"MULTICA_TOKEN": true, "MULTICA_TOKEN_FILE": true, "MULTICA_SERVER_URL": true,
+			"MULTICA_WORKSPACE_ID": true,
+		})
+		if target.Scheme == "https" {
+			filtered = append(filtered, "MULTICA_SERVER_URL="+target.String())
+		}
 	}
-	filtered := filterEnvironment(base, map[string]bool{
-		"MULTICA_TOKEN": true, "MULTICA_TOKEN_FILE": true, "MULTICA_SERVER_URL": true,
-		"MULTICA_WORKSPACE_ID": true,
-	})
-	if target.Scheme == "https" {
-		filtered = append(filtered, "MULTICA_SERVER_URL="+target.String())
-	}
+	filtered = append(filtered, "MULTICA_DEBUG=1")
 	return filtered
 }
 
@@ -606,10 +698,9 @@ func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard 
 				return r, false
 			}
 		}
-		if switchErr := c.switchWorkspaceCLI(mode, target, option.Value); switchErr != nil {
-			c.setWorkspaceState(workspaceState{Options: options, Specified: specified, Message: "工作区切换失败，请重试。"})
-			info := FailureInfo{Class: FailureUnknown, Reason: "工作区切换失败。", NextStep: "请重试选择工作区。"}
-			return workspaceQueryResult{Failure: &info, Message: "工作区切换失败"}, false
+		if failure := c.switchWorkspaceCLI(mode, target, option.Value); failure != nil {
+			c.setWorkspaceState(workspaceState{Options: options, Specified: specified, Queried: true, Message: failure.Reason})
+			return workspaceQueryResult{Failure: failure, Message: failure.Reason}, false
 		}
 		if guard != nil {
 			if gerr := guard(); gerr != nil {
@@ -668,10 +759,11 @@ func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard 
 	return result
 }
 
-func (c *RuntimeController) switchWorkspaceCLI(mode string, target CredentialTarget, value string) error {
+func (c *RuntimeController) switchWorkspaceCLI(mode string, target CredentialTarget, value string) *FailureInfo {
 	path, err := multicaCLIPath(c.cfg)
 	if err != nil {
-		return err
+		info := failureForClass(FailureCLI)
+		return &info
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.WorkspaceTimeout)
 	defer cancel()
@@ -688,8 +780,14 @@ func (c *RuntimeController) switchWorkspaceCLI(mode string, target CredentialTar
 		}
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
-	if err := cmd.Run(); err != nil || ctx.Err() != nil {
-		return errors.New("workspace switch failed")
+	runErr := cmd.Run()
+	var ctxErr error
+	if ctx.Err() != nil {
+		ctxErr = ctx.Err()
+	}
+	if runErr != nil || ctxErr != nil {
+		info := classifyCLIError(runErr, errOut.buf.Bytes(), ctxErr, false)
+		return &info
 	}
 	return nil
 }
@@ -760,9 +858,8 @@ func (c *RuntimeController) changeWorkspace(newValue string) error {
 		}
 		target = inheritedTarget
 	}
-	if err := c.switchWorkspaceCLI(mode, target, newValue); err != nil {
-		info := failureForClass(FailureUnknown)
-		return fmt.Errorf("%s", info.Reason)
+	if failure := c.switchWorkspaceCLI(mode, target, newValue); failure != nil {
+		return fmt.Errorf("%s：%s", failure.Class, failure.Reason)
 	}
 	if err := c.store.UpdateWithKeyIfRevision(snapshot.Revision, func(_ []byte, st *State) error {
 		st.Runtime.DefaultWorkspace = newValue

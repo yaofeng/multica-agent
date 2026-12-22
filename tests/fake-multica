@@ -1,7 +1,21 @@
 #!/usr/bin/env bash
 # Synthetic Multica CLI used only by tests (never copied into the image).
-# It logs no token values, speaks the configured HTTP(S)_PROXY through a real
-# CONNECT tunnel for login, and writes a minimal isolated profile.
+# It logs no token values or response bodies, speaks the configured
+# HTTP(S)_PROXY through a real CONNECT tunnel for login, follows synthetic
+# 302 redirects after a real CONNECT, and writes a minimal isolated profile.
+#
+# Supported env hooks:
+#   FAKE_LOGIN_FAIL / FAKE_LOGIN_MODE: 401|403 (exit 3), 500|invalid-json
+#     (exit 1), tls|cert (exit 2 + kind=network_tls), refused / offline
+#     (exit 2), hang (never exits on its own).
+#   FAKE_LOGIN_REDIRECT / FAKE_REDIRECT: other-host|other-port|http, or one
+#     of those values read from FAKE_LOGIN_MODE_FILE for a single invocation.
+#   FAKE_WORKSPACE_LIST: JSON array returned by `workspace list` (default []).
+#   FAKE_WORKSPACE_UNAUTH=1: workspace commands report not authenticated.
+#   FAKE_LOGIN_WORKSPACE_ID: workspace_id written by login (default
+#     ws-synthetic; set empty to omit it).
+#   FAKE_DAEMON_EXIT=1, FAKE_DAEMON_RUNNING.
+# Failures and redirects never write or modify the profile.
 set -u
 
 log() {
@@ -17,35 +31,28 @@ fi
 
 profile="main"
 sub=""
-value=""
 rest=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --profile)
             profile="${2:-main}"
             shift 2
-            continue
             ;;
         daemon|workspace|login)
             if [ -z "$sub" ]; then
                 sub="$1"
+            else
+                rest+=("$1")
             fi
             shift
-            continue
             ;;
         *)
-            if [ -n "$sub" ] && [ -z "$value" ] && [ "$1" != "--output" ] && [ "$1" != "json" ] && [ "$1" != "start" ] && [ "$1" != "--foreground" ] && [ "$1" != "--no-auto-update" ] && [ "$1" != "--workspaces-root" ] && [ "$1" != "--workspaces-dir" ] && [ "$1" != "--device-name" ] && [ "$1" != "--token" ]; then
-                value="$1"
-            fi
             rest+=("$1")
             shift
             ;;
     esac
 done
 
-case "${FAKE_MULTICA_LOG:-}" in
-    "") : ;;
-esac
 debug="${MULTICA_DEBUG:+yes}"
 debug="${debug:-no}"
 proxy="${HTTPS_PROXY:-${HTTP_PROXY:-}}"
@@ -55,12 +62,97 @@ token_env="no"
 [ -n "${MULTICA_TOKEN_FILE:-}" ] && token_env=yes
 log "sub=${sub} proxy=$([ -n "$proxy" ] && echo yes || echo no) debug=$debug workspace_id=$ws_id token_env=$token_env server=${MULTICA_SERVER_URL:-} args=$(printf '%s ' "${rest[@]:-}")"
 
+profile_file="$HOME/.multica/profiles/$profile/config.json"
+
+profile_has_token() {
+    python3 - "$profile_file" <<'PY'
+import json
+import sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+    token = data.get("token")
+    sys.exit(0 if isinstance(token, str) and token else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+login_mode="${FAKE_LOGIN_FAIL:-${FAKE_LOGIN_MODE:-}}"
+redirect="${FAKE_LOGIN_REDIRECT:-${FAKE_REDIRECT:-}}"
+if [ -n "${FAKE_LOGIN_MODE_FILE:-}" ] && [ -r "${FAKE_LOGIN_MODE_FILE:-}" ]; then
+    file_mode="$(tr -d '\r\n' <"$FAKE_LOGIN_MODE_FILE")"
+    case "$file_mode" in
+        "")
+            ;;
+        other-host|other_host|redirect-other-host|redirect_other_host|other-port|other_port|same-host-other-port|redirect-other-port|redirect_other_port|http|same-host-http|redirect-http|redirect_http)
+            redirect="$file_mode"
+            ;;
+        *)
+            login_mode="$file_mode"
+            ;;
+    esac
+fi
+
 if [ "$sub" = "login" ]; then
     pat="$(cat)"
     [ -n "$pat" ] || exit 2
     [ -n "$proxy" ] || exit 2
     target="${MULTICA_SERVER_URL:-}"
     [ -n "$target" ] || exit 2
+
+    case "$login_mode" in
+        401|status-401|status_401)
+            printf '%s\n' 'Could not sign in with that token — make sure it is valid and not expired, then run `multica login --token <token>` again.' >&2
+            printf '%s\n' '[debug] http: GET /api/me status=401 body={"error":"stub unauthorized"}' >&2
+            exit 3
+            ;;
+        403|status-403|status_403)
+            printf '%s\n' 'Could not sign in with that token — make sure it is valid and not expired, then run `multica login --token <token>` again.' >&2
+            printf '%s\n' '[debug] http: GET /api/me status=403 body={"error":"stub forbidden"}' >&2
+            exit 3
+            ;;
+        500|status-500|status_500)
+            printf '%s\n' 'Could not sign in with that token — make sure it is valid and not expired, then run `multica login --token <token>` again.' >&2
+            printf '%s\n' '[debug] http: GET /api/me status=500 body={"error":"stub server error body-must-not-leak"}' >&2
+            exit 1
+            ;;
+        invalid-json|invalid_json|invalidjson)
+            printf '%s\n' 'Could not sign in with that token — make sure it is valid and not expired, then run `multica login --token <token>` again.' >&2
+            printf '%s\n' "[debug] me: invalid character 'n' looking for beginning of object key string" >&2
+            exit 1
+            ;;
+        tls|cert|certificate|network_tls|network-tls)
+            printf '%s\n' 'Could not establish a secure connection to the Multica server (TLS/certificate error). Check your system clock and CA certificates.' >&2
+            printf '%s\n' '[debug] network: op="GET /api/me" kind=network_tls cause="tls: failed to verify certificate: x509: certificate signed by unknown authority"' >&2
+            exit 2
+            ;;
+        refused|network_refused|network-refused)
+            printf '%s\n' 'Could not connect to the Multica server. Make sure the server address is correct and reachable.' >&2
+            printf '%s\n' '[debug] network: op="GET /api/me" kind=network_refused cause="dial tcp: connection refused"' >&2
+            exit 2
+            ;;
+        offline|network_offline|network-offline)
+            printf '%s\n' 'Could not reach the Multica server. Check your network connection.' >&2
+            printf '%s\n' '[debug] network: op="GET /api/me" kind=network_offline cause="network is unreachable"' >&2
+            exit 2
+            ;;
+        hang)
+            # No CLI-side timeout: the Web Go timer must kill the whole group.
+            while :; do sleep 1; done
+            ;;
+        [0-9][0-9][0-9])
+            printf '%s\n' 'Could not sign in with that token — make sure it is valid and not expired, then run `multica login --token <token>` again.' >&2
+            printf '%s\n' "[debug] http: GET /api/me status=${login_mode} body={\"error\":\"synthetic body must not leak\"}" >&2
+            case "$login_mode" in
+                401|403) exit 3 ;;
+                *) exit 1 ;;
+            esac
+            ;;
+    esac
+
+    # Real CONNECT through the Web egress proxy. The proxy resolves and dials
+    # the approved target; the synthetic CLI does not speak TLS.
     python3 - "$proxy" "$target" <<'PY'
 import socket
 import sys
@@ -91,13 +183,74 @@ except Exception:
 PY
     rc=$?
     [ "$rc" = 0 ] || exit "$rc"
+
+    if [ -n "$redirect" ]; then
+        # After the real CONNECT, emulate the CLI following a 302 from the
+        # server. The Web proxy must reject the redirected host/port/plaintext.
+        python3 - "$proxy" "$target" "$redirect" "$pat" <<'PY'
+import socket
+import sys
+import urllib.parse
+
+proxy = urllib.parse.urlparse(sys.argv[1])
+target = urllib.parse.urlparse(sys.argv[2])
+mode = sys.argv[3]
+pat = sys.argv[4]
+host = target.hostname or ""
+port = target.port or (443 if target.scheme == "https" else 80)
+if mode in ("other-host", "other_host", "redirect-other-host", "redirect_other_host"):
+    rscheme, rhost, rport = "https", "other.example", port
+elif mode in ("other-port", "other_port", "same-host-other-port", "redirect-other-port", "redirect_other_port"):
+    rscheme, rhost = "https", host
+    rport = port + 1 if port < 65535 else 444
+elif mode in ("http", "same-host-http", "redirect-http", "redirect_http"):
+    rscheme, rhost, rport = "http", host, port
+else:
+    sys.exit(2)
+
+try:
+    sock = socket.create_connection((proxy.hostname, proxy.port or 80), timeout=5)
+    sock.settimeout(5)
+    if rscheme == "https":
+        req = ("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n" % (rhost, rport, rhost, rport)).encode()
+        sock.sendall(req)
+    else:
+        # A plaintext redirect is sent to the HTTP proxy, which rejects
+        # non-CONNECT requests without forwarding anything.
+        req = ("GET http://%s:%d/api/me HTTP/1.1\r\nHost: %s:%d\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n" % (rhost, rport, rhost, rport, pat)).encode()
+        sock.sendall(req)
+    line = b""
+    while not line.endswith(b"\n"):
+        chunk = sock.recv(1)
+        if not chunk:
+            break
+        line += chunk
+    sock.close()
+except Exception:
+    pass
+# Redirect following is never allowed to complete and never writes a profile.
+sys.exit(2)
+PY
+        exit 2
+    fi
+
+    if [ "$debug" = "yes" ]; then
+        # Success debug output resembles the real CLI and includes response
+        # bodies; the Web implementation must discard all raw output.
+        printf '%s\n' '[debug] http: GET /api/me status=200 body={"id":"synthetic","email":"synthetic@example.invalid"}' >&2
+        printf '%s\n' '[debug] http: GET /api/workspaces status=200 body=[{"id":"ws-synthetic","slug":"synthetic"}]' >&2
+    fi
+
     mkdir -p "$HOME/.multica/profiles/$profile" || exit 2
-    python3 - "$HOME/.multica/profiles/$profile/config.json" "$pat" "${MULTICA_SERVER_URL:-}" <<'PY'
+    login_ws="${FAKE_LOGIN_WORKSPACE_ID-ws-synthetic}"
+    python3 - "$profile_file" "$pat" "$target" "$login_ws" <<'PY'
 import json
 import os
 import sys
-path, pat, server = sys.argv[1], sys.argv[2], sys.argv[3]
-data = {"token": pat, "server_url": server, "user": "synthetic-user"}
+path, pat, server, workspace = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+data = {"server_url": server, "token": pat}
+if workspace != "":
+    data["workspace_id"] = workspace
 tmp = path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as fh:
     json.dump(data, fh)
@@ -108,7 +261,16 @@ PY
 fi
 
 if [ "$sub" = "workspace" ]; then
-    if [ "${rest[0]:-}" = "list" ]; then
+    action="${rest[0]:-}"
+    if [ "${FAKE_WORKSPACE_UNAUTH:-0}" = 1 ]; then
+        echo "not authenticated: run 'multica login' first" >&2
+        exit 1
+    fi
+    if ! profile_has_token && [ -z "${MULTICA_TOKEN:-}" ]; then
+        echo "not authenticated: run 'multica login' first" >&2
+        exit 1
+    fi
+    if [ "$action" = "list" ]; then
         if [ "${FAKE_WORKSPACE_FAIL:-0}" = 1 ]; then
             echo "No server configured. Run 'multica setup' first." >&2
             exit 1
@@ -116,13 +278,39 @@ if [ "$sub" = "workspace" ]; then
         if [ -n "${FAKE_WORKSPACE_LIST:-}" ]; then
             printf '%s\n' "$FAKE_WORKSPACE_LIST"
         else
-            printf '%s\n' '{"workspaces":[]}'
+            printf '%s\n' '[]'
         fi
         exit 0
     fi
-    if [ "${rest[0]:-}" = "switch" ]; then
+    if [ "$action" = "switch" ]; then
         [ "${FAKE_WORKSPACE_FAIL:-0}" = 1 ] && exit 1
-        log "workspace_switch=${rest[1]:-}"
+        target_ws="${rest[1]:-}"
+        if [ -z "$target_ws" ]; then
+            echo "workspace switch requires a workspace" >&2
+            exit 2
+        fi
+        python3 - "$profile_file" "$target_ws" <<'PY'
+import json
+import os
+import sys
+path, value = sys.argv[1], sys.argv[2]
+try:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        data = {}
+except Exception:
+    sys.exit(1)
+data["workspace_id"] = value
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(data, fh)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+        rc=$?
+        [ "$rc" = 0 ] || exit "$rc"
+        log "workspace_switch=${target_ws}"
         exit 0
     fi
     exit 2
@@ -144,6 +332,10 @@ if [ "$sub" = "daemon" ]; then
         status)
             if [ -f "${FAKE_DAEMON_RUNNING:-/tmp/fake-multica.running}" ]; then
                 echo '{"status":"running","profile":"main","known_profiles":["main"],"extra_ignored":"x"}'
+                exit 0
+            fi
+            if profile_has_token || [ -n "${MULTICA_TOKEN:-}" ]; then
+                echo '{"status":"stopped"}'
                 exit 0
             fi
             echo '{"known_profiles":[],"profile":"main","status":"unknown_profile"}'

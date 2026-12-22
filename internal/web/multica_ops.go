@@ -316,7 +316,13 @@ func (m *OperationManager) recordLoginFailure(failure *FailureInfo) {
 		return
 	}
 	now := m.now().UTC().Format(time.RFC3339Nano)
-	_ = m.controller.store.PutLastLogin(&ResultSummary{At: now, Status: "失败", Detail: failure.Class})
+	version := int64(0)
+	if snapshot, err := m.controller.store.Snapshot(); err == nil {
+		if saved := snapshot.Connections.Multica.Saved; saved != nil {
+			version = saved.CredentialVersion
+		}
+	}
+	_ = m.controller.store.PutLastLogin(&ResultSummary{At: now, Status: "失败", Detail: failure.Class, CredentialVersion: version})
 }
 
 func isConnectionChanged(info *FailureInfo) bool {

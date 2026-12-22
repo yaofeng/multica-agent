@@ -47,6 +47,17 @@ func ensurePrivateDir(dir string) error {
 // writePrivateFileAtomic writes data to a temporary file in the target
 // directory, syncs it, then renames it over path. Existing files get mode 0600.
 func writePrivateFileAtomic(path string, data []byte) error {
+	return writePrivateFileAtomicMode(path, data, 0o600)
+}
+
+// writePrivateFileAtomicMode creates the temporary file with the final
+// permission bits before publishing it by rename. There is no post-rename
+// chmod window: either the complete file is published with the requested mode
+// or the existing target is left untouched.
+func writePrivateFileAtomicMode(path string, data []byte, mode os.FileMode) error {
+	if mode&^os.ModePerm != 0 {
+		return fmt.Errorf("invalid atomic file mode %v", mode)
+	}
 	dir := filepath.Dir(path)
 	if err := ensurePrivateDir(dir); err != nil {
 		return err
@@ -70,7 +81,7 @@ func writePrivateFileAtomic(path string, data []byte) error {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 	}
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
 		cleanup()
 		return err
 	}

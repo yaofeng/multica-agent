@@ -84,18 +84,38 @@ type OverviewMultica struct {
 	Notice           *OverviewNotice `json:"notice,omitempty"`
 }
 
+// currentLastLoginFailure only surfaces a login failure recorded for the
+// credential version currently saved in Web. Historical failures from an older
+// version must not mask the new connection's 待登录 state.
+func currentLastLoginFailure(view MulticaPageView) *ResultSummary {
+	if view.LastLogin == nil || view.LastLogin.Status != "失败" {
+		return nil
+	}
+	if view.Saved.Configured {
+		if view.LastLogin.CredentialVersion <= 0 || view.LastLogin.CredentialVersion != view.Saved.CredentialVersion {
+			return nil
+		}
+		return view.LastLogin
+	}
+	if view.LastLogin.CredentialVersion != 0 {
+		return nil
+	}
+	return view.LastLogin
+}
+
 func overviewNoticeFor(view MulticaPageView) *OverviewNotice {
+	failure := currentLastLoginFailure(view)
 	switch {
 	case view.Status.State == MulticaStateRecovery:
 		return &OverviewNotice{Priority: "需人工恢复", Message: view.Status.Reason, Action: "查看恢复步骤", Href: "/multica"}
 	case view.Status.State == MulticaStateDisabled:
 		return &OverviewNotice{Priority: "已停用", Message: "Multica 已在 Web 管理台停用。", Action: "查看 Multica", Href: "/multica"}
-	case view.Status.State == MulticaStateDaemonError || (view.LastLogin != nil && view.LastLogin.Status == "失败"):
+	case view.Status.State == MulticaStateDaemonError || failure != nil:
 		message := "daemon 未在运行。"
 		if view.Status.Failure != nil {
 			message = view.Status.Failure.Class + " · " + view.Status.Failure.Reason
-		} else if view.LastLogin != nil && view.LastLogin.Status == "失败" {
-			message = "最近一次登录失败（" + view.LastLogin.Detail + "）。"
+		} else if failure != nil {
+			message = "最近一次登录失败（" + failure.Detail + "）。"
 		}
 		return &OverviewNotice{Priority: "登录或 daemon 异常", Message: message, Action: "查看并重试", Href: "/multica"}
 	case view.Status.State == MulticaStateNeedLogin:

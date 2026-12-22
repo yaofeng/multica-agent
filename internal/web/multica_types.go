@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -205,6 +208,7 @@ func ValidateMulticaTarget(cfg Config, raw string) (CredentialTarget, error) {
 const (
 	FailureCredentialRejected = "凭据被拒"
 	FailureForbidden          = "无权限"
+	FailureServerError        = "服务端错误"
 	FailureNetwork            = "网络不可达或证书错误"
 	FailureCLI                = "CLI 缺失或版本未验证"
 	FailureTimeout            = "超时"
@@ -225,6 +229,8 @@ func failureForClass(class string) FailureInfo {
 		return FailureInfo{Class: class, Reason: "服务拒绝了这组凭据。", NextStep: "请核对并更换 PAT 后重试。"}
 	case FailureForbidden:
 		return FailureInfo{Class: class, Reason: "当前账号没有执行此操作的权限。", NextStep: "请检查账号授权或工作区访问权限。"}
+	case FailureServerError:
+		return FailureInfo{Class: class, Reason: "目标服务返回了服务端错误或无效响应。", NextStep: "请稍后重试。"}
 	case FailureNetwork:
 		return FailureInfo{Class: class, Reason: "无法连接目标服务，或证书校验失败。", NextStep: "请核对服务根地址、网络与证书后重试。"}
 	case FailureCLI:
@@ -242,8 +248,38 @@ func failureForClass(class string) FailureInfo {
 
 func lowerASCII(s string) string { return strings.ToLower(s) }
 
-// classifyCLIError maps a command error and its raw in-memory output to one
-// of the six allowed local classes. Callers must never log or persist raw.
+var (
+	// The CLI's raw debug output may contain response bodies; only these two
+	// markers are extracted and everything else is discarded in memory.
+	debugHTTPStatusPattern  = regexp.MustCompile(`(?m)\[debug\]\s+http:\s+\S+\s+\S+\s+status=([0-9]{3})\b`)
+	debugNetworkKindPattern = regexp.MustCompile(`(?m)\[debug\]\s+network:.*\bkind=(network_tls|network_refused|network_offline)\b`)
+)
+
+func cliExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	text := err.Error()
+	if idx := strings.LastIndex(text, "exit status "); idx >= 0 {
+		rest := strings.TrimSpace(text[idx+len("exit status "):])
+		fields := strings.Fields(rest)
+		if len(fields) > 0 {
+			if code, convErr := strconv.Atoi(fields[0]); convErr == nil {
+				return code
+			}
+		}
+	}
+	return -1
+}
+
+// classifyCLIError maps a command error and its raw in-memory output to a
+// fixed local failure classification. It extracts only the CLI debug markers
+// and a few fixed local sentences; raw output (which can contain server
+// response bodies) is never returned, logged or persisted.
 func classifyCLIError(err error, stderr []byte, ctxErr error, cliUnavailable bool) FailureInfo {
 	if errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		return failureForClass(FailureTimeout)
@@ -254,31 +290,50 @@ func classifyCLIError(err error, stderr []byte, ctxErr error, cliUnavailable boo
 	if err == nil {
 		return failureForClass(FailureUnknown)
 	}
-	text := lowerASCII(string(stderr) + "\n" + err.Error())
-	switch {
-	case strings.Contains(text, "context deadline exceeded") || strings.Contains(text, "timeout") || strings.Contains(text, "timed out"):
-		return failureForClass(FailureTimeout)
-	case strings.Contains(text, "401") || strings.Contains(text, "unauthorized") ||
-		strings.Contains(text, "invalid token") || strings.Contains(text, "token rejected") ||
-		strings.Contains(text, "bad credentials") || strings.Contains(text, "authentication failed"):
-		return failureForClass(FailureCredentialRejected)
-	case strings.Contains(text, "403") || strings.Contains(text, "forbidden") ||
-		strings.Contains(text, "permission denied") || strings.Contains(text, "not allowed") ||
-		strings.Contains(text, "not authorized"):
-		return failureForClass(FailureForbidden)
-	case strings.Contains(text, "no such host") || strings.Contains(text, "connection refused") ||
-		strings.Contains(text, "network is unreachable") || strings.Contains(text, "network unreachable") ||
-		strings.Contains(text, "x509") || strings.Contains(text, "tls") || strings.Contains(text, "certificate") ||
-		strings.Contains(text, "server misbehaving") || strings.Contains(text, "connection reset") ||
-		strings.Contains(text, "eof"):
-		return failureForClass(FailureNetwork)
-	case strings.Contains(text, "executable file not found") || strings.Contains(text, "no such file or directory") ||
-		strings.Contains(text, "not found") || strings.Contains(text, "version not verified") ||
-		strings.Contains(text, "unsupported cli version"):
-		return failureForClass(FailureCLI)
-	default:
-		return failureForClass(FailureUnknown)
+	if match := debugHTTPStatusPattern.FindSubmatch(stderr); len(match) == 2 {
+		status, convErr := strconv.Atoi(string(match[1]))
+		if convErr == nil {
+			switch {
+			case status == 401:
+				return failureForClass(FailureCredentialRejected)
+			case status == 403:
+				return failureForClass(FailureForbidden)
+			case status >= 500 && status <= 599:
+				return failureForClass(FailureServerError)
+			case status >= 200 && status <= 299:
+				// The CLI only reports an error after a 2xx response when the
+				// response body could not be parsed as JSON.
+				return failureForClass(FailureServerError)
+			}
+		}
 	}
+	if debugNetworkKindPattern.Match(stderr) {
+		return failureForClass(FailureNetwork)
+	}
+	text := lowerASCII(string(stderr))
+	switch {
+	case strings.Contains(text, "not authenticated: run 'multica login' first"):
+		return failureForClass(FailureCredentialRejected)
+	}
+	switch cliExitCode(err) {
+	case 3:
+		return failureForClass(FailureCredentialRejected)
+	case 1:
+		return failureForClass(FailureServerError)
+	case 2:
+		switch {
+		case strings.Contains(text, "could not establish a secure connection") ||
+			strings.Contains(text, "tls/certificate error"):
+			return failureForClass(FailureNetwork)
+		case strings.Contains(text, "could not connect to the multica server") ||
+			strings.Contains(text, "could not reach the multica server"):
+			return failureForClass(FailureNetwork)
+		}
+	}
+	if strings.Contains(text, "executable file not found") || strings.Contains(text, "no such file or directory") {
+		return failureForClass(FailureCLI)
+	}
+	return failureForClass(FailureUnknown)
 }
 
 // ProfileConfig is the minimal real-profile view. The token is only used in

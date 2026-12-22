@@ -168,21 +168,68 @@ func (c *RuntimeController) recoveryErr() error {
 	return c.recovery
 }
 
-// recoverPendingBeforeStart reconciles a Multica pending transaction before
+// preflightBeforeStart reads pending, marker and cleanup state before
 // Store.Start records the new startup timestamp and bumps the state revision.
-// Pending revisions compare logical connection-state revisions; bumping first
-// would make a baseline crash look already committed (or a committed crash
-// match neither revision).
-func (c *RuntimeController) recoverPendingBeforeStart() error {
+// A pending transaction for another service and a pending transaction without a
+// snapshot enter manual recovery without advancing the shared revision. A
+// Multica pending transaction is reconciled (forward-filled) first. Marker
+// profile ownership only applies while Multica is takeover or disabled.
+func (c *RuntimeController) preflightBeforeStart() error {
 	paths := RuntimeContractForHome(c.cfg.Home)
 	pending, exists, err := LoadRuntimeModePending(paths.Pending)
 	if err != nil {
 		return err
 	}
-	if !exists || pending.Service != ServiceMultica {
-		return nil
+	if exists {
+		if pending.Service != ServiceMultica {
+			return fmt.Errorf("%w: pending belongs to %s", ErrRuntimeTransitionPending, pending.Service)
+		}
+		stateExists := false
+		if _, statErr := os.Stat(c.cfg.StateFile); statErr == nil {
+			stateExists = true
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+		if !stateExists {
+			return fmt.Errorf("%w: pending exists without state snapshot", ErrRuntimeTransitionPending)
+		}
+		if err := c.reconcilePendingLocked(pending); err != nil {
+			return err
+		}
 	}
-	return c.reconcilePendingLocked(pending)
+	marker, markerExists, err := LoadTakeoverMarker(paths.Marker)
+	if err != nil {
+		return err
+	}
+	markerMode := ConnectionModeInherited
+	if markerExists {
+		markerMode, err = RuntimeServiceMode(marker, markerExists, ServiceMultica)
+		if err != nil {
+			return err
+		}
+		if markerMode != ConnectionModeInherited && marker.Profile != NormalizeRuntimeProfile(c.cfg.Profile) {
+			return fmt.Errorf("%w: marker profile does not match requested profile", ErrRuntimeStateMismatch)
+		}
+	}
+	if _, statErr := os.Stat(c.cfg.StateFile); errors.Is(statErr, os.ErrNotExist) {
+		if markerMode != ConnectionModeInherited {
+			return fmt.Errorf("%w: marker mode %s without state snapshot", ErrRuntimeStateMismatch, markerMode)
+		}
+	} else if statErr != nil {
+		return statErr
+	} else if snapshot, snapErr := c.store.preflightSnapshot(); snapErr == nil {
+		stateMode := snapshot.Connections.Multica.Mode
+		if stateMode == "" {
+			stateMode = ConnectionModeInherited
+		}
+		if markerMode != stateMode {
+			return fmt.Errorf("%w: marker mode %s state mode %s", ErrRuntimeStateMismatch, markerMode, stateMode)
+		}
+	}
+	if _, _, err := LoadRuntimeProfileCleanup(paths.Cleanup); err != nil {
+		return err
+	}
+	return nil
 }
 
 // initializeRuntime reconciles pending transactions and checks marker/state
@@ -224,13 +271,16 @@ func (c *RuntimeController) initializeRuntime(stateErr error) {
 		c.setRecovery(err)
 		return
 	}
-	if markerExists && marker.Profile != NormalizeRuntimeProfile(c.cfg.Profile) {
-		c.setRecovery(fmt.Errorf("%w: marker profile does not match fixed profile", ErrRuntimeStateMismatch))
-		return
-	}
 	markerMode, err := RuntimeServiceMode(marker, markerExists, ServiceMultica)
 	if err != nil {
 		c.setRecovery(err)
+		return
+	}
+	// Multica inherited uses the requested profile regardless of the marker's
+	// profile (which may have been established for Magpie). Only ownership by
+	// Multica takeover/disabled rejects a different requested profile.
+	if markerExists && markerMode != ConnectionModeInherited && marker.Profile != NormalizeRuntimeProfile(c.cfg.Profile) {
+		c.setRecovery(fmt.Errorf("%w: marker profile does not match fixed profile", ErrRuntimeStateMismatch))
 		return
 	}
 	snapshot, err := c.store.Snapshot()
@@ -320,6 +370,9 @@ func (c *RuntimeController) finishCommittedPending(pending RuntimeModePending) e
 // already committed and only marker/cleanup remainder is finished.
 func (c *RuntimeController) reconcilePendingLocked(pending RuntimeModePending) error {
 	paths := RuntimeContractForHome(c.cfg.Home)
+	if pending.Cleanup != nil && pending.Cleanup.Profile != NormalizeRuntimeProfile(c.cfg.Profile) {
+		return fmt.Errorf("%w: pending cleanup profile does not match runtime profile", ErrRuntimeMarkerCorrupt)
+	}
 	snapshot, err := c.store.Snapshot()
 	if err != nil {
 		return err
@@ -335,9 +388,6 @@ func (c *RuntimeController) reconcilePendingLocked(pending RuntimeModePending) e
 		marker, exists, markerErr := LoadTakeoverMarker(paths.Marker)
 		if markerErr != nil {
 			return markerErr
-		}
-		if exists && marker.Profile != NormalizeRuntimeProfile(c.cfg.Profile) {
-			return fmt.Errorf("%w: marker profile does not match fixed profile", ErrRuntimeStateMismatch)
 		}
 		if _, err := WriteTakeoverMarkerForService(paths.Marker, marker, exists, c.cfg.Profile, pending.Service, pending.Mode); err != nil {
 			return err
@@ -358,6 +408,10 @@ func (c *RuntimeController) reconcilePendingLocked(pending RuntimeModePending) e
 		if markerMode != pending.Mode {
 			return fmt.Errorf("%w: committed pending marker mode %s does not match target %s", ErrRuntimeStateMismatch, markerMode, pending.Mode)
 		}
+		if pending.Service == ServiceMultica && exists && markerMode != ConnectionModeInherited &&
+			marker.Profile != NormalizeRuntimeProfile(c.cfg.Profile) {
+			return fmt.Errorf("%w: marker profile does not match requested profile", ErrRuntimeStateMismatch)
+		}
 		current := stateConnectionForService(&snapshot, pending.Service)
 		if !serviceConnectionEqual(current, pending.Snapshot) {
 			return fmt.Errorf("%w: committed pending snapshot does not match state", ErrRuntimeStateMismatch)
@@ -368,14 +422,11 @@ func (c *RuntimeController) reconcilePendingLocked(pending RuntimeModePending) e
 	}
 }
 
-// commitPendingLocked writes pending, updates the marker only when the mode
-// changed, commits the target snapshot with an absolute revision guard, and
-// removes pending only after the state commit succeeds.
-func (c *RuntimeController) commitPendingLocked(pending RuntimeModePending, markerChanged bool) error {
+// forwardCommitPendingLocked advances an already-written pending transaction
+// idempotently. A retry after a partial commit recognizes the target revision
+// and marker mode instead of applying the state mutation twice.
+func (c *RuntimeController) forwardCommitPendingLocked(pending RuntimeModePending, markerChanged bool) error {
 	paths := RuntimeContractForHome(c.cfg.Home)
-	if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
-		return err
-	}
 	if markerChanged {
 		existing, exists, err := LoadTakeoverMarker(paths.Marker)
 		if err != nil {
@@ -385,8 +436,22 @@ func (c *RuntimeController) commitPendingLocked(pending RuntimeModePending, mark
 			return err
 		}
 	}
-	if err := c.applyPendingState(pending, pending.BaselineRevision); err != nil {
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
 		return err
+	}
+	switch snapshot.Revision {
+	case pending.BaselineRevision:
+		if err := c.applyPendingState(pending, pending.BaselineRevision); err != nil {
+			return err
+		}
+	case pending.TargetRevision:
+		current := stateConnectionForService(&snapshot, pending.Service)
+		if !serviceConnectionEqual(current, pending.Snapshot) {
+			return fmt.Errorf("%w: committed pending snapshot does not match state", ErrRuntimeStateMismatch)
+		}
+	default:
+		return fmt.Errorf("%w: pending revision %d matches neither baseline %d nor target %d", ErrRuntimeStateMismatch, snapshot.Revision, pending.BaselineRevision, pending.TargetRevision)
 	}
 	if pending.Cleanup != nil {
 		if err := WriteRuntimeProfileCleanup(paths.Cleanup, pendingCleanupRecord(pending.Cleanup)); err != nil {
@@ -398,6 +463,32 @@ func (c *RuntimeController) commitPendingLocked(pending RuntimeModePending, mark
 	}
 	if pending.Cleanup != nil {
 		_ = c.runProfileCleanup(pendingCleanupRecord(pending.Cleanup))
+	}
+	return nil
+}
+
+// commitPendingLocked writes pending, updates the marker only when the mode
+// changed, commits the target snapshot with an absolute revision guard, and
+// removes pending only after the state commit succeeds. If a forward step
+// fails, it is retried once while the write lock is held; a second failure
+// leaves the journal in place and switches this process to read-only recovery
+// so no later write can overwrite the pending transaction.
+func (c *RuntimeController) commitPendingLocked(pending RuntimeModePending, markerChanged bool) error {
+	paths := RuntimeContractForHome(c.cfg.Home)
+	if _, exists, err := LoadRuntimeModePending(paths.Pending); err != nil {
+		return err
+	} else if exists {
+		return ErrRuntimeTransitionPending
+	}
+	if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+		return err
+	}
+	if err := c.forwardCommitPendingLocked(pending, markerChanged); err != nil {
+		if retryErr := c.forwardCommitPendingLocked(pending, markerChanged); retryErr != nil {
+			wrapped := fmt.Errorf("%w: %v", ErrRuntimeTransitionPending, retryErr)
+			c.setRecovery(wrapped)
+			return wrapped
+		}
 	}
 	return nil
 }
@@ -636,7 +727,7 @@ func (c *RuntimeController) clearPreview() (ClearPreview, error) {
 	preview := ClearPreview{
 		Profiles:          []string{NormalizeRuntimeProfile(c.cfg.Profile)},
 		ProfileLogin:      profileCfg.HasLogin(),
-		ProfileMatchesWeb: c.profileMatchesSaved(snapshot, profileCfg),
+		ProfileMatchesWeb: c.profileMatchingRecord(snapshot, profileCfg) != nil,
 		DaemonRunning:     c.daemon.Running(),
 		ExternalCopies:    "其他位置（环境变量、其他文件或主机副本）的凭据不会被本机清除；本地清除不会吊销远端 token。",
 	}
@@ -663,8 +754,18 @@ func (c *RuntimeController) connectionRecordMatchesProfile(record *ConnectionRec
 	return tokenMatches(profileCfg.Token, string(pat))
 }
 
-func (c *RuntimeController) profileMatchesSaved(snapshot State, profileCfg ProfileConfig) bool {
-	return c.connectionRecordMatchesProfile(snapshot.Connections.Multica.Saved, profileCfg)
+// profileMatchingRecord returns the actual Web credential version represented
+// by the current profile content: the current Effective record is preferred,
+// and Saved covers a crash where the profile was written before Effective.
+// Cleanup may therefore proceed for a profile matching either current version.
+func (c *RuntimeController) profileMatchingRecord(snapshot State, profileCfg ProfileConfig) *ConnectionRecord {
+	if c.connectionRecordMatchesProfile(snapshot.Connections.Multica.Effective, profileCfg) {
+		return copyConnectionRecord(snapshot.Connections.Multica.Effective)
+	}
+	if c.connectionRecordMatchesProfile(snapshot.Connections.Multica.Saved, profileCfg) {
+		return copyConnectionRecord(snapshot.Connections.Multica.Saved)
+	}
+	return nil
 }
 
 // effectiveRecord derives the effective login from the actual profile content,
@@ -715,16 +816,16 @@ func (c *RuntimeController) clearCredentialsLocked(removeProfileLogin bool) erro
 	profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
 	var cleanup *RuntimePendingCleanup
 	if removeProfileLogin {
-		if !c.profileMatchesSaved(snapshot, profileCfg) {
-			return errors.New("profile 登录与 Web 下发版本不一致，未删除 profile 登录。")
+		record := c.profileMatchingRecord(snapshot, profileCfg)
+		if record == nil {
+			return errors.New("profile 登录与 Web 下发或当前生效版本不一致，未删除 profile 登录。")
 		}
-		pat, credErr := c.store.GetCredential(snapshot.Connections.Multica.Saved.CredentialField, ServiceMultica,
-			snapshot.Connections.Multica.Saved.Target, snapshot.Connections.Multica.Saved.CredentialVersion)
+		pat, credErr := c.store.GetCredential(record.CredentialField, ServiceMultica, record.Target, record.CredentialVersion)
 		if credErr != nil {
-			return errors.New("无法核对 Web 下发版本，未执行清除。")
+			return errors.New("无法核对 Web 下发或当前生效版本，未执行清除。")
 		}
 		cleanup = &RuntimePendingCleanup{
-			Profile: profile, TokenDigest: profileCleanupDigest(string(pat), snapshot.Connections.Multica.Saved.Target),
+			Profile: profile, TokenDigest: profileCleanupDigest(string(pat), record.Target),
 			RequestedAt: c.cfg.Now().UTC().Format(time.RFC3339Nano),
 		}
 	}
@@ -751,25 +852,28 @@ func (c *RuntimeController) clearCredentialsLocked(removeProfileLogin bool) erro
 }
 
 func (c *RuntimeController) runProfileCleanup(record RuntimeProfileCleanup) error {
-	path, err := profileConfigPath(c.cfg.Home, record.Profile)
-	if err != nil {
+	if _, err := profileConfigPath(c.cfg.Home, record.Profile); err != nil {
 		return err
-	}
-	if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
-		return RemoveRuntimeProfileCleanup(RuntimeContractForHome(c.cfg.Home).Cleanup)
 	}
 	profileCfg, err := readProfileConfig(c.cfg.Home, record.Profile)
 	if err != nil {
 		return err
 	}
-	if !profileCfg.HasLogin() {
+	if !profileCfg.Exists || !profileCfg.HasLogin() {
 		return RemoveRuntimeProfileCleanup(RuntimeContractForHome(c.cfg.Home).Cleanup)
 	}
 	target, parseErr := ParseCredentialTarget(profileCfg.ServerURL)
 	if parseErr != nil || profileCleanupDigest(profileCfg.Token, target) != record.TokenDigest {
 		return errors.New("profile 登录已变化，与 Web 下发版本不一致，未删除 profile 登录；可人工核对后重试。")
 	}
-	if err := removeProfileLoginFields(path); err != nil {
+	// Derive the cleaned bytes and publish them from the exact raw bytes that
+	// were just verified against the digest, so a concurrent edit cannot be
+	// overwritten after verification.
+	updated, err := removeProfileLoginFieldsRaw(profileCfg.RawBytes)
+	if err != nil {
+		return err
+	}
+	if err := writePrivateFileAtomicMode(profileCfg.Path, updated, profileCfg.Mode); err != nil {
 		return err
 	}
 	after, afterErr := readProfileConfig(c.cfg.Home, record.Profile)
@@ -796,32 +900,16 @@ func (c *RuntimeController) retryProfileCleanup() error {
 	return c.runProfileCleanup(record)
 }
 
-// removeProfileLoginFields removes only login fields, keeping other profile
-// fields and file permissions intact.
-func removeProfileLoginFields(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return errors.New("profile config is not a regular file")
-	}
-	raw, err := readLimitedFile(path, maximumStateBytes)
-	if err != nil {
-		return err
-	}
+// removeProfileLoginFieldsRaw removes only the two CLI login fields, keeping
+// user-owned fields such as name/email/theme and the file permissions intact.
+func removeProfileLoginFieldsRaw(raw []byte) ([]byte, error) {
 	fields, err := parseJSONObject(raw)
 	if err != nil {
-		return errors.New("profile config is invalid")
+		return nil, errors.New("profile config is invalid")
 	}
-	for _, key := range []string{"token", "server_url", "user_id", "user", "email", "username", "name"} {
-		delete(fields, key)
-	}
-	updated, err := marshalJSONObject(fields)
-	if err != nil {
-		return err
-	}
-	return writePrivateFileAtomicMode(path, updated, info.Mode().Perm())
+	delete(fields, "token")
+	delete(fields, "server_url")
+	return marshalJSONObject(fields)
 }
 
 // pageView computes the five-state status and all card data. No CLI is run and
@@ -1045,9 +1133,35 @@ func (c *RuntimeController) fillStatus(view *MulticaPageView, snapshot State, pr
 		view.Status.NextStep = "不会登录或启动 daemon；可在确认后恢复外部配置。"
 		return
 	}
+	if mode == ConnectionModeTakeover {
+		saved := snapshot.Connections.Multica.Saved
+		effective := c.effectiveRecord(snapshot, profileCfg)
+		// A newly saved connection is not effective until a new login
+		// completes. Report 待登录 even while an old login and its daemon are
+		// still active, instead of claiming 运行中 or daemon 异常.
+		if saved == nil || effective == nil ||
+			saved.CredentialVersion != effective.CredentialVersion || saved.Target != effective.Target {
+			view.Status.State = MulticaStateNeedLogin
+			view.Status.Label = "待登录"
+			switch {
+			case effective != nil && view.Daemon.Running:
+				view.Status.Reason = "已保存的连接与当前生效的旧登录不一致；旧登录仍然生效，daemon 仍在使用旧登录运行。请完成登录使已保存连接生效。"
+			case effective != nil:
+				view.Status.Reason = "已保存的连接与当前生效的旧登录不一致；旧登录仍然生效，daemon 未在运行。请完成登录使已保存连接生效。"
+			case saved == nil:
+				view.Status.Reason = "尚未保存连接。请保存连接并执行登录。"
+			case view.Daemon.Running:
+				view.Status.Reason = "已保存的连接尚无生效登录；daemon 仍在使用旧登录运行。请完成登录使已保存连接生效。"
+			default:
+				view.Status.Reason = "已保存的连接尚无生效登录。请完成登录使已保存连接生效。"
+			}
+			view.Status.NextStep = "请执行登录，使已保存连接生效。"
+			return
+		}
+	}
 	current := c.loginFingerprint(snapshot, profileCfg, mode)
 	if c.daemon.Running() {
-		if view.Daemon.StartedFor != "" && current != "" && view.Daemon.StartedFor != current {
+		if c.daemon.StartedForMismatch(current) {
 			view.Status.State = MulticaStateRestart
 			view.Status.Label = "待重启"
 			view.Status.Reason = "登录已更新，daemon 仍在使用旧登录运行。"
@@ -1146,13 +1260,6 @@ func marshalJSONObject(fields map[string]json.RawMessage) ([]byte, error) {
 		return nil, err
 	}
 	return append(raw, '\n'), nil
-}
-
-func writePrivateFileAtomicMode(path string, data []byte, mode os.FileMode) error {
-	if err := writePrivateFileAtomic(path, data); err != nil {
-		return err
-	}
-	return os.Chmod(path, mode)
 }
 
 func filepathCleanJoin(base string, parts ...string) string {

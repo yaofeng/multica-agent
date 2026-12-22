@@ -15,6 +15,7 @@ IMAGE="${IMAGE:-multica-runtime:latest}"
 NO_BUILD="${NO_BUILD:-0}"
 NAME="multica-web-b-e2e-$$"
 FAKE_PAT="pat-e2e-synthetic-only-0123456789"
+FAKE_PAT2="pat-e2e-synthetic-newonly-9876543210"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "PASS: $*"; }
@@ -44,7 +45,7 @@ trap cleanup EXIT
 
 docker run -d --name "$NAME" --entrypoint /bin/sleep "$IMAGE" 3600 >/dev/null || fail "start container"
 docker cp "$ROOT/tests/fake-multica" "$NAME:/tmp/fake-multica" || fail "copy fake-multica"
-docker exec -u ubuntu sh -c '
+docker exec -u ubuntu "$NAME" sh -c '
     set -e
     mkdir -p /tmp/e2e/host /tmp/e2e/secrets /tmp/e2e/tls /tmp/e2e/data /tmp/e2e/home
     chmod 700 /tmp/e2e/host /tmp/e2e/secrets /tmp/e2e/tls /tmp/e2e/data /tmp/e2e/home
@@ -56,7 +57,7 @@ docker exec -u ubuntu sh -c '
         --state-dir /tmp/e2e/data >/tmp/e2e/init.log 2>&1
 ' || fail "web-init inside container"
 
-TARGET_IP="$(docker exec -u ubuntu sh -c 'hostname -i | awk "{print \$1}"' | tr -d '[:space:]')"
+TARGET_IP="$(docker exec -u ubuntu "$NAME" sh -c 'hostname -i | awk "{print \$1}"' | tr -d '[:space:]')"
 [ -n "$TARGET_IP" ] || fail "container has no non-loopback address"
 case "$TARGET_IP" in
     127.*|::1) fail "container address is loopback; egress proxy test needs a non-loopback target" ;;
@@ -66,7 +67,7 @@ TARGET="https://${TARGET_IP}:19443/"
 # Synthetic non-TLS TCP target on the container's non-loopback address. The
 # egress proxy only validates and tunnels TCP CONNECT; the fake CLI does not
 # speak TLS, so no real certificate or credential is needed.
-docker exec -d -u ubuntu python3 -c '
+docker exec -d -u ubuntu "$NAME" python3 -c '
 import socket, sys, threading
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -86,7 +87,7 @@ while True:
 ' "$TARGET_IP" 19443 || fail "start fake target listener"
 sleep 0.3
 
-docker exec -d -u ubuntu env \
+docker exec -d -u ubuntu "$NAME" env \
     HOME=/tmp/e2e/home \
     MULTICA_WEB_DATA_DIR=/tmp/e2e/data \
     MULTICA_WEB_LISTEN=127.0.0.1:18443 \
@@ -96,7 +97,8 @@ docker exec -d -u ubuntu env \
     MULTICA_WEB_MASTER_KEY_FILE=/tmp/e2e/secrets/web_master \
     MULTICA_CLI_PATH=/tmp/fake-multica \
     FAKE_MULTICA_LOG=/tmp/e2e/cli.log \
-    FAKE_WORKSPACE_LIST='{"workspaces":[]}' \
+    FAKE_LOGIN_MODE_FILE=/tmp/e2e/fake-login-mode \
+    FAKE_WORKSPACE_LIST='[]' \
     MULTICA_WEB_ALLOWED_TARGETS="$TARGET" \
     MULTICA_DEBUG=1 \
     MULTICA_WORKSPACE_ID=should-be-stripped \
@@ -106,7 +108,7 @@ docker exec -d -u ubuntu env \
 
 ready=0
 for i in $(seq 1 30); do
-    if docker exec -u ubuntu sh -c 'curl -sk --max-time 2 https://127.0.0.1:18443/ >/dev/null 2>&1'; then
+    if docker exec -u ubuntu "$NAME" sh -c 'curl -sk --max-time 2 https://127.0.0.1:18443/ >/dev/null 2>&1'; then
         ready=1
         break
     fi
@@ -114,7 +116,7 @@ for i in $(seq 1 30); do
 done
 [ "$ready" = 1 ] || fail "admin listener did not start"
 
-if ! docker exec -i -u ubuntu env TARGET="$TARGET" FAKE_PAT="$FAKE_PAT" python3 - <<'PY'
+if ! docker exec -i -u ubuntu "$NAME" env TARGET="$TARGET" FAKE_PAT="$FAKE_PAT" FAKE_PAT2="$FAKE_PAT2" python3 - <<'PY'
 import base64
 import json
 import os
@@ -130,6 +132,7 @@ BASE = "https://127.0.0.1:18443"
 CTX = ssl._create_unverified_context()
 target = os.environ["TARGET"]
 pat = os.environ["FAKE_PAT"]
+pat2 = os.environ["FAKE_PAT2"]
 
 class Client:
     def __init__(self):
@@ -212,9 +215,50 @@ profile_path = "/tmp/e2e/home/.multica/profiles/main/config.json"
 with open(profile_path, encoding="utf-8") as fh:
     profile = json.load(fh)
 assert profile.get("token") == pat and profile.get("server_url") == target
+assert set(profile.keys()) == {"server_url", "token"}, profile
 code, page = api("GET", "/api/multica", None)
 assert code == 200 and page["effective"]["active"] and page["status"]["state"] == "running", page["status"]
 assert page["daemon"]["running"], page["daemon"]
+
+# A redirect followed by the CLI after a real CONNECT must be rejected by the
+# egress proxy, must not commit a login, and must leave profile bytes unchanged.
+profile_before = open(profile_path, "rb").read()
+profile_stat_before = os.stat(profile_path)
+open("/tmp/e2e/fake-login-mode", "w", encoding="utf-8").write("other-port\n")
+code, confirm = api("POST", "/api/multica/login/confirm", {"interrupt_daemon": False, "only_step1": False})
+assert code == 200, confirm
+code, started = api("POST", "/api/multica/login", {"confirm_token": confirm["confirm_token"], "interrupt_daemon": False, "only_step1": False})
+assert code == 202, (code, started)
+failed = None
+for _ in range(80):
+    code, op = api("GET", "/api/multica/operations/" + urllib.parse.quote(started["operation_id"]), None)
+    assert code == 200, op
+    if op.get("status") in ("success", "failed", "conflict"):
+        failed = op
+        break
+    time.sleep(0.1)
+os.remove("/tmp/e2e/fake-login-mode")
+assert failed and failed.get("status") == "failed", failed
+step1 = failed["steps"][0]
+assert step1["status"] == "failed" and step1["failure"]["class"] == "目标未获核准", step1
+assert "synthetic body" not in json.dumps(failed) and "other.example" not in json.dumps(failed), failed
+assert open(profile_path, "rb").read() == profile_before, "profile changed on rejected redirect"
+profile_stat_after = os.stat(profile_path)
+assert profile_stat_after.st_mode == profile_stat_before.st_mode and profile_stat_after.st_mtime_ns == profile_stat_before.st_mtime_ns
+code, page = api("GET", "/api/multica", None)
+assert code == 200 and page["daemon"]["running"], page["daemon"]
+
+# Saving a new PAT while the daemon still runs the old login must report
+# 待登录, and explain that the old login/daemon remain active.
+code, page = api("POST", "/api/multica/connection/save", {"target": target, "pat": pat2})
+assert code == 200, (code, page)
+code, page = api("GET", "/api/multica", None)
+assert code == 200, page
+assert page["status"]["state"] == "need_login" and page["status"]["label"] == "待登录", page["status"]
+assert "旧登录" in page["status"].get("reason", "") and "daemon" in page["status"].get("reason", ""), page["status"]
+assert page["daemon"]["running"], page["daemon"]
+assert page["effective"]["active"] and page["saved"]["credential_version"] != page["effective"]["credential_version"], (page["effective"], page["saved"])
+assert open(profile_path, "rb").read() == profile_before, "save wrote profile"
 
 # Address change requires PAT re-entry; blank PAT must not send the old token.
 code, page = api("POST", "/api/multica/connection/save", {"target": target + "other", "pat": ""})
@@ -247,26 +291,37 @@ then
 fi
 
 # Old entry is blocked while the Web process holds runtime.lock.
-if docker exec -u ubuntu env HOME=/tmp/e2e/home \
+if docker exec -u ubuntu "$NAME" env HOME=/tmp/e2e/home \
         /usr/local/bin/runtime-manager runtime-gate --service multica --profile main --blocked-exit-code 1 -- /bin/sh -c 'exit 0' >/dev/null 2>&1; then
     fail "old entry gate allowed a command while Web held runtime.lock"
 fi
 pass "old entry blocked by runtime.lock held by Web"
 
-# Fake CLI logs must show the proxy was used and forbidden env did not leak.
-if docker exec -u ubuntu env FAKE_PAT="$FAKE_PAT" sh -c '
-    grep -q "sub=login proxy=yes debug=no workspace_id=no token_env=no" /tmp/e2e/cli.log &&
+# Fake CLI logs must show the proxy was used, login/workspace/status carry
+# debug=yes while the daemon child has debug=no, forbidden env did not leak,
+# and no raw response body or PAT reached logs.
+if docker exec -u ubuntu "$NAME" env FAKE_PAT="$FAKE_PAT" FAKE_PAT2="$FAKE_PAT2" sh -c '
+    grep -q "sub=login proxy=yes debug=yes workspace_id=no token_env=no" /tmp/e2e/cli.log &&
+    grep -q "sub=workspace .*debug=yes workspace_id=no token_env=no" /tmp/e2e/cli.log &&
+    grep -q "sub=daemon .*debug=yes .*args=status --output json" /tmp/e2e/cli.log &&
+    grep -q "sub=daemon .*debug=no .*args=start --foreground" /tmp/e2e/cli.log &&
+    ! grep -Eq "sub=(login|workspace) .*debug=no" /tmp/e2e/cli.log &&
+    ! grep -Eq "sub=daemon .*debug=no .*args=status" /tmp/e2e/cli.log &&
+    ! grep -Eq "sub=daemon .*debug=yes .*args=start" /tmp/e2e/cli.log &&
     ! grep -q "forbidden_daemon_action" /tmp/e2e/cli.log &&
-    ! grep -q "$FAKE_PAT" /tmp/e2e/cli.log /tmp/e2e/serve.log
+    ! grep -q "body=" /tmp/e2e/cli.log /tmp/e2e/serve.log &&
+    ! grep -q "$FAKE_PAT" /tmp/e2e/cli.log /tmp/e2e/serve.log &&
+    ! grep -q "$FAKE_PAT2" /tmp/e2e/cli.log /tmp/e2e/serve.log
 '; then
-    pass "fake CLI used proxy, stripped debug/workspace/token env, and no PAT in logs"
+    pass "fake CLI used proxy, debug markers aligned by command, and no body/PAT in logs"
 else
     fail "fake CLI log assertions failed"
 fi
 
-if docker exec -u ubuntu env FAKE_PAT="$FAKE_PAT" sh -c '
+if docker exec -u ubuntu "$NAME" env FAKE_PAT="$FAKE_PAT" FAKE_PAT2="$FAKE_PAT2" sh -c '
     test "$(stat -c %a /tmp/e2e/home/.multica/profiles/main/config.json)" = 600 &&
-    ! grep -rq "$FAKE_PAT" /tmp/e2e/serve.log /tmp/e2e/cli.log
+    ! grep -rq "$FAKE_PAT" /tmp/e2e/serve.log /tmp/e2e/cli.log &&
+    ! grep -rq "$FAKE_PAT2" /tmp/e2e/serve.log /tmp/e2e/cli.log
 '; then
     pass "profile mode and log secrecy checks"
 else

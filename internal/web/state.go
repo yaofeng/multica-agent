@@ -272,9 +272,10 @@ type SyncState struct {
 }
 
 type ResultSummary struct {
-	At     string `json:"at"`
-	Status string `json:"status"`
-	Detail string `json:"detail,omitempty"`
+	At                string `json:"at"`
+	Status            string `json:"status"`
+	Detail            string `json:"detail,omitempty"`
+	CredentialVersion int64  `json:"credential_version,omitempty"`
 }
 
 type RuntimeState struct {
@@ -304,6 +305,9 @@ type Store struct {
 	keyFile string
 	now     func() time.Time
 	mu      sync.Mutex
+	// beforeWriteState is an optional test seam invoked immediately before a
+	// snapshot write; returning an error aborts without touching state.json.
+	beforeWriteState func(*State) error
 }
 
 func NewStore(path, keyFile string, now func() time.Time) *Store {
@@ -576,6 +580,11 @@ func (s *Store) writeStateLocked(state *State) error {
 	if err != nil {
 		return ErrStateCorrupt
 	}
+	if s.beforeWriteState != nil {
+		if err := s.beforeWriteState(state); err != nil {
+			return err
+		}
+	}
 	raw = append(raw, '\n')
 	if err := writePrivateFileAtomic(s.path, raw); err != nil {
 		return fmt.Errorf("%w: write", ErrStateUnavailable)
@@ -637,8 +646,20 @@ func copyState(state *State) State {
 }
 
 func (s *Store) Snapshot() (State, error) {
+	return s.snapshotWithMode(false)
+}
+
+// preflightSnapshot reads a verifiable snapshot without blocking on the state
+// lock. Startup uses it only to compare marker and state modes before Start
+// records a new startup revision; lock contention is left to Start's normal
+// read-only degradation path.
+func (s *Store) preflightSnapshot() (State, error) {
+	return s.snapshotWithMode(true)
+}
+
+func (s *Store) snapshotWithMode(nonBlocking bool) (State, error) {
 	var snapshot State
-	err := s.withLocked(func(key []byte) error {
+	err := s.withLockedMode(func(key []byte) error {
 		state, err := s.readStateLocked(key)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -648,7 +669,7 @@ func (s *Store) Snapshot() (State, error) {
 		}
 		snapshot = copyState(state)
 		return nil
-	})
+	}, nonBlocking)
 	if err != nil {
 		return State{}, err
 	}

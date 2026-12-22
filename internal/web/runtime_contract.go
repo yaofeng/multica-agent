@@ -232,55 +232,59 @@ var takeoverMarkerSchema = markerJSONSchema{
 	},
 }
 
-// validateMarkerJSONShape walks the token stream before decoding into the
+// validateJSONObjectShape walks the token stream before decoding into a
 // struct. encoding/json otherwise accepts duplicate keys (last one wins) and
-// case-folded field aliases; takeover.json requires fixed spelling and unique
-// keys at every level.
-func validateMarkerJSONShape(decoder *json.Decoder, schema markerJSONSchema, path string) error {
+// case-folded field aliases; runtime contract files require fixed spelling and
+// unique keys at every level.
+func validateJSONObjectShape(decoder *json.Decoder, schema markerJSONSchema, path string, corrupt func(string, ...any) error) error {
 	token, err := decoder.Token()
 	if err != nil {
-		return runtimeMarkerCorrupt("parse: %v", err)
+		return corrupt("parse: %v", err)
 	}
 	if schema == nil {
 		if _, isDelim := token.(json.Delim); isDelim {
-			return runtimeMarkerCorrupt("parse: %s must be a scalar value", path)
+			return corrupt("parse: %s must be a scalar value", path)
 		}
 		return nil
 	}
 	delim, ok := token.(json.Delim)
 	if !ok || delim != '{' {
-		return runtimeMarkerCorrupt("parse: %s must be a JSON object", path)
+		return corrupt("parse: %s must be a JSON object", path)
 	}
 	seen := map[string]bool{}
 	for decoder.More() {
 		keyToken, err := decoder.Token()
 		if err != nil {
-			return runtimeMarkerCorrupt("parse: %v", err)
+			return corrupt("parse: %v", err)
 		}
 		key, ok := keyToken.(string)
 		if !ok {
-			return runtimeMarkerCorrupt("parse: %s object key is not a string", path)
+			return corrupt("parse: %s object key is not a string", path)
 		}
 		if seen[key] {
-			return runtimeMarkerCorrupt("duplicate field %s.%s", path, key)
+			return corrupt("duplicate field %s.%s", path, key)
 		}
 		seen[key] = true
 		fieldSchema, known := schema[key]
 		if !known {
-			return runtimeMarkerCorrupt("unknown field %s.%s (fixed spelling required)", path, key)
+			return corrupt("unknown field %s.%s (fixed spelling required)", path, key)
 		}
-		if err := validateMarkerJSONShape(decoder, fieldSchema, path+"."+key); err != nil {
+		if err := validateJSONObjectShape(decoder, fieldSchema, path+"."+key, corrupt); err != nil {
 			return err
 		}
 	}
 	endToken, err := decoder.Token()
 	if err != nil {
-		return runtimeMarkerCorrupt("parse: %v", err)
+		return corrupt("parse: %v", err)
 	}
 	if endDelim, ok := endToken.(json.Delim); !ok || endDelim != '}' {
-		return runtimeMarkerCorrupt("parse: %s object is not closed", path)
+		return corrupt("parse: %s object is not closed", path)
 	}
 	return nil
+}
+
+func validateMarkerJSONShape(decoder *json.Decoder, schema markerJSONSchema, path string) error {
+	return validateJSONObjectShape(decoder, schema, path, runtimeMarkerCorrupt)
 }
 
 // ParseTakeoverMarker strictly parses and validates takeover.json bytes.

@@ -19,6 +19,13 @@ import (
 // resolves the target itself, verifies its address policy, and tunnels to the
 // resolved address. The child cannot send the PAT to any other host or plain
 // HTTP destination through it.
+//
+// Known residual: the Multica CLI follows redirects with the Authorization
+// token on the same host, so this proxy enforces exact host+port equality and
+// rejects plaintext HTTP (the CLI's same-host redirects can therefore not be
+// followed through the proxy). A redirect to loopback may bypass the proxy
+// entirely, but the CLI does not attach the token to loopback targets, and
+// loopback targets are rejected before any login starts.
 type loginEgressProxy struct {
 	cfg      Config
 	target   CredentialTarget

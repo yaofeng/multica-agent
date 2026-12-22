@@ -152,13 +152,7 @@ func newRuntimeCore(cfg Config) (*Store, *RuntimeController, error) {
 	runtime := newRuntimeController(cfg, store, lock, lockErr)
 	var stateErr error
 	if lockErr == nil {
-		var preErr error
-		if _, statErr := os.Stat(cfg.StateFile); statErr == nil {
-			preErr = runtime.recoverPendingBeforeStart()
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			preErr = statErr
-		}
-		if preErr != nil {
+		if preErr := runtime.preflightBeforeStart(); preErr != nil {
 			runtime.setRecovery(preErr)
 		} else if err := store.Start(); err != nil {
 			stateErr = err

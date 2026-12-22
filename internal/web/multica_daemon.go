@@ -30,7 +30,6 @@ type DaemonStatusView struct {
 	StartedAt     string       `json:"started_at,omitempty"`
 	QueriedAt     string       `json:"queried_at,omitempty"`
 	Failure       *FailureInfo `json:"failure,omitempty"`
-	StartedFor    string       `json:"started_for,omitempty"`
 }
 
 // DaemonRunner owns at most one daemon child started by this Go process.
@@ -85,6 +84,9 @@ func daemonEnvironment(cfg Config, mode string, target CredentialTarget) []strin
 	if env == nil {
 		env = os.Environ()
 	}
+	// The long-running daemon child must never receive CLI debug output;
+	// short-lived daemon status queries add MULTICA_DEBUG=1 explicitly.
+	env = filterEnvironment(env, map[string]bool{"MULTICA_DEBUG": true})
 	if mode == ConnectionModeTakeover || mode == ConnectionModeDisabled {
 		env = filterEnvironment(env, map[string]bool{
 			"MULTICA_TOKEN":        true,
@@ -122,16 +124,17 @@ func (d *DaemonRunner) Instance() uint64 {
 
 func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor string) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.cmd != nil {
 		select {
 		case <-d.done:
 			d.cmd = nil
 		default:
+			d.mu.Unlock()
 			return errors.New("daemon 已在运行。")
 		}
 	}
 	if mode == ConnectionModeDisabled {
+		d.mu.Unlock()
 		return errors.New("Multica 已停用，不能启动 daemon。")
 	}
 	path, err := d.commandPath()
@@ -142,7 +145,9 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 		d.lastExit = failure.Reason
 		d.lastFailure = &failure
 		d.pendingErr = errors.New(failure.Reason)
-		return d.pendingErr
+		err := d.pendingErr
+		d.mu.Unlock()
+		return err
 	}
 	d.contextMode = mode
 	d.contextTarget = target
@@ -166,9 +171,12 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 		failure.NextStep = "请检查 CLI 后单独重试启动 daemon。"
 		d.lastFailure = &failure
 		d.pendingErr = errors.New("daemon 启动失败，请重试。")
-		return d.pendingErr
+		err := d.pendingErr
+		d.mu.Unlock()
+		return err
 	}
 	done := make(chan struct{})
+	exited := make(chan struct{})
 	d.cmd = cmd
 	d.pid = cmd.Process.Pid
 	d.done = done
@@ -182,11 +190,12 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	d.instance++
 	grace := d.cfg.DaemonStartGrace
 	pid := cmd.Process.Pid
-	go func(cmd *exec.Cmd, done chan struct{}, pid int) {
+	go func(cmd *exec.Cmd, done chan struct{}, exited chan struct{}, pid int) {
 		err := cmd.Wait()
-		// Clear the entire process group before recording exit or closing
-		// done, so a restart can never overlap a lingering grandchild from
-		// the previous daemon generation.
+		// Signal the start grace window first, then clear the entire process
+		// group before recording exit or closing done, so a restart can never
+		// overlap a lingering grandchild from the previous daemon generation.
+		close(exited)
 		cleanupProcessGroup(pid)
 		d.mu.Lock()
 		if d.cmd == cmd {
@@ -207,11 +216,20 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 		}
 		d.mu.Unlock()
 		close(done)
-	}(cmd, done, pid)
+	}(cmd, done, exited, pid)
+	d.mu.Unlock()
 	if grace > 0 {
 		select {
-		case <-done:
-			// The child exited within the start grace window.
+		case <-exited:
+			// The child exited within the start grace window. Wait for the
+			// cleanup/bookkeeping goroutine so status and process-group state
+			// are final before Start returns an error.
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+			d.mu.Lock()
+			defer d.mu.Unlock()
 			if d.pendingErr != nil {
 				return d.pendingErr
 			}
@@ -326,6 +344,16 @@ func sanitizeStatusText(raw string) string {
 	return out
 }
 
+// StartedForMismatch compares the credential-derived fingerprint recorded
+// when the current daemon child started with the latest one. The fingerprint
+// stays in memory on the server and is never serialized to a page or log.
+func (d *DaemonRunner) StartedForMismatch(current string) bool {
+	d.mu.Lock()
+	startedFor := d.startedFor
+	d.mu.Unlock()
+	return startedFor != "" && current != "" && startedFor != current
+}
+
 // StatusView returns liveness plus a sanitized `daemon status --output json`
 // summary. Only an explicit allowlist of scalar fields is extracted.
 func (d *DaemonRunner) StatusView() DaemonStatusView {
@@ -334,7 +362,6 @@ func (d *DaemonRunner) StatusView() DaemonStatusView {
 	started := d.startedAt
 	lastExit := d.lastExit
 	lastStarted := d.lastStarted
-	startedFor := d.startedFor
 	contextMode := d.contextMode
 	contextTarget := d.contextTarget
 	var lastFailure *FailureInfo
@@ -351,13 +378,12 @@ func (d *DaemonRunner) StatusView() DaemonStatusView {
 		}
 	}
 	view := DaemonStatusView{
-		Running:    running,
-		Owned:      running,
-		LastExit:   lastExit,
-		StartedAt:  lastStarted,
-		QueriedAt:  d.cfg.Now().UTC().Format(time.RFC3339Nano),
-		Failure:    lastFailure,
-		StartedFor: startedFor,
+		Running:   running,
+		Owned:     running,
+		LastExit:  lastExit,
+		StartedAt: lastStarted,
+		QueriedAt: d.cfg.Now().UTC().Format(time.RFC3339Nano),
+		Failure:   lastFailure,
 	}
 	if running {
 		view.State = "running"
@@ -394,6 +420,22 @@ func (d *DaemonRunner) StatusView() DaemonStatusView {
 	return view
 }
 
+// normalizeDaemonStatus maps only verified daemon status tokens to a fixed
+// output vocabulary. Unknown free text (including leaked markers or bodies)
+// is never echoed to the page or logs.
+func normalizeDaemonStatus(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "running":
+		return "running"
+	case "stopped", "not_running":
+		return "stopped"
+	case "unknown_profile":
+		return "unknown_profile"
+	default:
+		return ""
+	}
+}
+
 type sanitizedDaemonStatus struct {
 	Status     string
 	Version    string
@@ -409,7 +451,7 @@ func (d *DaemonRunner) queryStatus(mode string, target CredentialTarget) (saniti
 	ctx, cancel := context.WithTimeout(context.Background(), d.cfg.StatusTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "--profile", NormalizeRuntimeProfile(d.cfg.Profile), "daemon", "status", "--output", "json")
-	cmd.Env = daemonEnvironment(d.cfg, mode, target)
+	cmd.Env = append(daemonEnvironment(d.cfg, mode, target), "MULTICA_DEBUG=1")
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = nil
@@ -429,22 +471,31 @@ func (d *DaemonRunner) queryStatus(mode string, target CredentialTarget) (saniti
 	}
 	result := sanitizedDaemonStatus{}
 	if raw, ok := fields["status"]; ok {
-		_ = json.Unmarshal(raw, &result.Status)
+		var statusText string
+		if json.Unmarshal(raw, &statusText) == nil {
+			result.Status = normalizeDaemonStatus(statusText)
+		}
 	}
 	if result.Status == "" {
 		if raw, ok := fields["state"]; ok {
 			var stateText string
 			if json.Unmarshal(raw, &stateText) == nil {
-				result.Status = stateText
+				result.Status = normalizeDaemonStatus(stateText)
 			}
 		}
 	}
 	if raw, ok := fields["version"]; ok {
-		_ = json.Unmarshal(raw, &result.Version)
+		var versionText string
+		if json.Unmarshal(raw, &versionText) == nil {
+			result.Version = parseVersion("multica", versionText)
+		}
 	}
 	for _, key := range []string{"device_name", "device"} {
 		if raw, ok := fields[key]; ok && result.Device == "" {
-			_ = json.Unmarshal(raw, &result.Device)
+			var deviceText string
+			if json.Unmarshal(raw, &deviceText) == nil && deviceText == d.cfg.DeviceName {
+				result.Device = deviceText
+			}
 		}
 	}
 	for _, key := range []string{"workspaces"} {
@@ -458,9 +509,6 @@ func (d *DaemonRunner) queryStatus(mode string, target CredentialTarget) (saniti
 	if raw, ok := fields["workspace_count"]; ok && result.Workspaces == 0 {
 		_ = json.Unmarshal(raw, &result.Workspaces)
 	}
-	result.Status = sanitizeStatusText(result.Status)
-	result.Version = sanitizeStatusText(result.Version)
-	result.Device = sanitizeStatusText(result.Device)
 	if result.Workspaces < 0 || result.Workspaces > 100000 {
 		result.Workspaces = 0
 	}

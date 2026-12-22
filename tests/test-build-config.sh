@@ -222,6 +222,9 @@ grep -Fq -- '--rotate-admin-password' "$E2E_WEB" || fail "e2e-web-a.sh must exer
 [ -x "$ROOT/tests/e2e-web-b.sh" ] || fail "tests/e2e-web-b.sh must be executable"
 grep -Fq 'tests/fake-multica' "$ROOT/tests/e2e-web-b.sh" || fail "e2e-web-b.sh must use tests/fake-multica"
 grep -Fq 'CONNECT' "$ROOT/tests/fake-multica" || fail "fake-multica login must use a real CONNECT tunnel"
+grep -Fq 'kind=network_tls' "$ROOT/tests/fake-multica" || fail "fake-multica must cover the cert-error debug marker"
+grep -Fq 'other-port' "$ROOT/tests/e2e-web-b.sh" || fail "e2e-web-b.sh must cover a proxy-rejected redirect"
+grep -Fq 'need_login' "$ROOT/tests/e2e-web-b.sh" || fail "e2e-web-b.sh must cover saved/effective mismatch login state"
 if grep -Eq '^[[:space:]]*(COPY|ADD)[[:space:]].*(tests/|fake-multica)' "$ROOT/Dockerfile"; then
     fail "Dockerfile must not copy tests or fake-multica into the image"
 fi
@@ -229,7 +232,8 @@ grep -Fq 'MULTICA_CLI_VERSION' "$VERIFY" || fail "verify-image.sh must report/ch
 grep -Fq '0.17.1' "$VERIFY" || fail "verify-image.sh must lock the verified Multica CLI version list"
 grep -Fq 'MULTICA_TOKEN_FILE' "$README" || fail "README must document MULTICA_TOKEN_FILE override"
 grep -Fq 'MULTICA_WORKSPACE_ID' "$README" || fail "README must document takeover environment stripping"
-grep -Fq 'MULTICA_DEBUG' "$README" || fail "README must document login subprocess debug stripping"
+grep -Fq 'MULTICA_DEBUG=1' "$README" || fail "README must document CLI debug marker environment"
+grep -Fq '服务端错误' "$README" || fail "README must document the server error failure class"
 grep -Fq 'mode.pending' "$README" || fail "README must document pending transaction recovery"
 grep -Fq '出口代理' "$README" || fail "README must document the login egress proxy"
 grep -Fq '目标未获核准' "$README" || fail "README must document the target-not-approved class"

@@ -526,11 +526,24 @@ func TestPendingStrictValidationRejectsUnknownFieldsAndBadRevisions(t *testing.T
 	if _, err := ParseRuntimeModePending([]byte(valid)); err != nil {
 		t.Fatalf("valid v2 pending rejected: %v", err)
 	}
+	validCleanup := `"cleanup":{"profile":"main","token_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
 	for _, raw := range []string{
 		`{"version":1,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"}}`,
 		`{"version":2,"service":"multica","baseline_revision":2,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"}}`,
 		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"},"extra":1}`,
 		`{"version":2,"service":"sync","baseline_revision":1,"target_revision":2,"mode":"disabled","snapshot":{"mode":"disabled"}}`,
+		// Duplicate keys and case aliases at top and nested levels.
+		`{"version":2,"service":"multica","service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"}}`,
+		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover","mode":"takeover"}}`,
+		`{"Version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"}}`,
+		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"Mode":"takeover"}}`,
+		// Impossible combinations: takeover cannot delete credentials, cleanup requires disabled + delete, Magpie has no credentials.
+		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"},"delete_credentials":true}`,
+		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"},` + validCleanup + `}`,
+		`{"version":2,"service":"magpie","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"},"delete_credentials":true}`,
+		`{"version":2,"service":"magpie","baseline_revision":1,"target_revision":2,"mode":"disabled","snapshot":{"mode":"disabled"},"delete_credentials":true,` + validCleanup + `}`,
+		`{"version":2,"service":"magpie","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover","saved":{"target":{"scheme":"https","host":"example.test","port":443,"path_prefix":"/"},"profile":"main","credential_field":"pat","credential_version":1}}}`,
+		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"disabled","snapshot":{"mode":"disabled","saved":{"target":{"scheme":"https","host":"example.test","port":443,"path_prefix":"/"},"profile":"other","credential_field":"pat","credential_version":1}},"delete_credentials":true,` + validCleanup + `}`,
 	} {
 		if _, err := ParseRuntimeModePending([]byte(raw)); err == nil {
 			t.Errorf("pending accepted invalid shape: %s", raw)
@@ -903,7 +916,7 @@ func TestFakeMulticaHelper(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		os.Exit(2)
 	}
-	raw, _ := json.Marshal(map[string]any{"token": patText, "server_url": serverURL, "user": "synthetic"})
+	raw, _ := json.Marshal(map[string]any{"server_url": serverURL, "workspace_id": "ws-helper", "token": patText})
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), raw, 0o600); err != nil {
 		os.Exit(2)
 	}
@@ -943,6 +956,7 @@ func fakeMulticaWrapper(t *testing.T, env *testEnv, mode string) (logPath string
 		t.Fatal(err)
 	}
 	env.cfg.MulticaCLI = script
+	env.cfg.ServerURL = ""
 	env.cfg.AllowedTargets = []string{target.String()}
 	env.cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"93.184.216.34"}, nil }
 	env.cfg.DialProxy = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -966,7 +980,7 @@ func originalProfile(t *testing.T, env *testEnv, target CredentialTarget) (strin
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	raw := []byte(fmt.Sprintf(`{"token":"old-pat","server_url":%q,"theme":"dark"}`, target.String()))
+	raw := []byte(fmt.Sprintf(`{"token":"old-pat","server_url":%q,"workspace_id":"old-workspace","theme":"dark"}`, target.String()))
 	if err := os.WriteFile(path, raw, 0o640); err != nil {
 		t.Fatal(err)
 	}
@@ -1003,6 +1017,9 @@ func TestLoginExecTunnelsOnlyThroughProxyAndNeverLeaksPAT(t *testing.T) {
 	if !strings.Contains(string(profileRaw), `"token":"pat-new"`) || !strings.Contains(string(profileRaw), `"theme":"dark"`) {
 		t.Fatalf("profile merge wrong: %s", profileRaw)
 	}
+	if strings.Contains(string(profileRaw), "workspace_id") || strings.Contains(string(profileRaw), "old-workspace") {
+		t.Fatalf("old or isolated workspace_id survived merge: %s", profileRaw)
+	}
 	info, _ := os.Stat(profilePath)
 	if info.Mode().Perm() != 0o640 {
 		t.Fatalf("profile mode changed: %o", info.Mode().Perm())
@@ -1023,11 +1040,13 @@ func TestLoginExecRejectsIgnoredProxyOtherTargetAndResolutionFailureWithoutTouch
 	}{
 		{name: "ignored proxy", mode: "ignore", want: FailureCLI},
 		{name: "other target", mode: "other", want: FailureTargetNotApproved},
-		{name: "proxy resolution failure", mode: "badresolve", want: FailureNetwork, mutate: func(cfg *Config) {
+		{name: "proxy resolution failure", mode: "badresolve", want: FailureTargetNotApproved, mutate: func(cfg *Config) {
 			calls := 0
 			cfg.ResolveHostIP = func(string) ([]string, error) {
 				calls++
-				if calls == 1 {
+				// ValidateMulticaTarget and the pre-CLI check resolve first;
+				// the proxy's own resolution is the third call.
+				if calls <= 2 {
 					return []string{"93.184.216.34"}, nil
 				}
 				return nil, errors.New("synthetic dns failure")
@@ -1219,11 +1238,11 @@ func TestDaemonStartUsesEffectiveTargetAndCleansGrandchildBeforeRestart(t *testi
 	cfg.Environ = func() []string {
 		return []string{"PATH=/usr/bin:/bin", "MULTICA_TOKEN=leak", "MULTICA_TOKEN_FILE=/leak", "MULTICA_SERVER_URL=https://inherited.example"}
 	}
-	cfg.DaemonStartGrace = 200 * time.Millisecond
+	cfg.DaemonStartGrace = 2 * time.Second
 	runner := NewDaemonRunner(cfg)
 	target, _ := ParseCredentialTarget("https://effective.example")
-	if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
-		t.Fatalf("Start: %v", err)
+	if err := runner.Start(ConnectionModeTakeover, target, "fp"); err == nil {
+		t.Fatal("Start succeeded for a daemon that exited immediately")
 	}
 	defer runner.Stop(time.Second)
 	// The short-lived daemon script exits immediately; wait for its cleanup and
@@ -1392,24 +1411,256 @@ func TestLoopbackTargetsRejectedEvenWhenAllowlisted(t *testing.T) {
 	}
 }
 
-func TestLoginEnvironmentStripsDebugAndWorkspaceOverride(t *testing.T) {
+func TestLoginEnvironmentForcesDebugForLoginAndWorkspaceButNotDaemon(t *testing.T) {
 	env := newTestEnv(t)
 	cfg := env.cfg.withDefaults()
 	cfg.Environ = func() []string {
-		return []string{"PATH=/bin", "MULTICA_DEBUG=1", "MULTICA_TOKEN=secret", "MULTICA_TOKEN_FILE=/x", "MULTICA_SERVER_URL=https://evil", "MULTICA_WORKSPACE_ID=ws-override", "HOME=/root"}
+		return []string{"PATH=/bin", "MULTICA_DEBUG=0", "MULTICA_TOKEN=secret", "MULTICA_TOKEN_FILE=/x", "MULTICA_SERVER_URL=https://evil", "MULTICA_WORKSPACE_ID=ws-override", "HOME=/root"}
+	}
+	countDebug := func(entries []string) int {
+		n := 0
+		for _, entry := range entries {
+			if strings.HasPrefix(entry, "MULTICA_DEBUG=") {
+				n++
+				if entry != "MULTICA_DEBUG=1" {
+					t.Fatalf("unexpected debug entry: %q", entry)
+				}
+			}
+		}
+		return n
 	}
 	loginEnv := sanitizedLoginEnvironment(cfg, "/tmp/isolated")
 	joined := strings.Join(loginEnv, "\n")
-	if strings.Contains(joined, "MULTICA_DEBUG") || strings.Contains(joined, "MULTICA_TOKEN") || strings.Contains(joined, "MULTICA_SERVER_URL") || strings.Contains(joined, "MULTICA_WORKSPACE_ID") {
+	if strings.Contains(joined, "MULTICA_TOKEN") || strings.Contains(joined, "MULTICA_SERVER_URL") || strings.Contains(joined, "MULTICA_WORKSPACE_ID") {
 		t.Fatalf("login env retained forbidden variables: %v", loginEnv)
 	}
-	ws := workspaceCLIEnv(cfg, ConnectionModeTakeover, CredentialTarget{Scheme: "https", Host: "example.test", Port: 443, PathPrefix: "/"})
-	if strings.Contains(strings.Join(ws, "\n"), "MULTICA_WORKSPACE_ID") {
-		t.Fatalf("takeover workspace env retained MULTICA_WORKSPACE_ID: %v", ws)
+	if countDebug(loginEnv) != 1 {
+		t.Fatalf("login env must contain exactly one MULTICA_DEBUG=1: %v", loginEnv)
 	}
-	daemon := daemonEnvironment(cfg, ConnectionModeTakeover, CredentialTarget{Scheme: "https", Host: "example.test", Port: 443, PathPrefix: "/"})
-	if strings.Contains(strings.Join(daemon, "\n"), "MULTICA_WORKSPACE_ID") {
-		t.Fatalf("takeover daemon env retained MULTICA_WORKSPACE_ID: %v", daemon)
+	target := CredentialTarget{Scheme: "https", Host: "example.test", Port: 443, PathPrefix: "/"}
+	for _, mode := range []string{ConnectionModeTakeover, ConnectionModeInherited} {
+		ws := workspaceCLIEnv(cfg, mode, target)
+		wsJoined := strings.Join(ws, "\n")
+		if countDebug(ws) != 1 {
+			t.Fatalf("%s workspace env must contain exactly one MULTICA_DEBUG=1: %v", mode, ws)
+		}
+		if mode == ConnectionModeTakeover {
+			if strings.Contains(wsJoined, "MULTICA_WORKSPACE_ID") || strings.Contains(wsJoined, "MULTICA_TOKEN=secret") {
+				t.Fatalf("%s workspace env retained forbidden variables: %v", mode, ws)
+			}
+		} else if !strings.Contains(wsJoined, "MULTICA_SERVER_URL=https://evil") {
+			t.Fatalf("inherited workspace env changed: %v", ws)
+		}
+	}
+	for _, mode := range []string{ConnectionModeTakeover, ConnectionModeInherited, ConnectionModeDisabled} {
+		daemon := daemonEnvironment(cfg, mode, target)
+		if strings.Contains(strings.Join(daemon, "\n"), "MULTICA_DEBUG") {
+			t.Fatalf("%s daemon env retained MULTICA_DEBUG: %v", mode, daemon)
+		}
+		if countDebug(daemon) != 0 {
+			t.Fatalf("%s daemon env has debug: %v", mode, daemon)
+		}
+		if mode == ConnectionModeTakeover && strings.Contains(strings.Join(daemon, "\n"), "MULTICA_WORKSPACE_ID") {
+			t.Fatalf("%s daemon env retained MULTICA_WORKSPACE_ID: %v", mode, daemon)
+		}
+	}
+}
+
+func TestClassifyCLIErrorExtractsOnlyDebugMarkersAndFallsBack(t *testing.T) {
+	deadline := context.DeadlineExceeded
+	cases := []struct {
+		name     string
+		err      error
+		stderr   string
+		ctxErr   error
+		noCLI    bool
+		want     string
+		nextStep string
+	}{
+		{name: "401 marker", err: errors.New("exit status 3"), stderr: "[debug] http: GET /api/me status=401 body=SECRET-BODY", want: FailureCredentialRejected},
+		{name: "403 marker", err: errors.New("exit status 3"), stderr: "[debug] http: GET /api/me status=403 body=SECRET-BODY", want: FailureForbidden},
+		{name: "500 marker", err: errors.New("exit status 1"), stderr: "[debug] http: GET /api/me status=500 body=SECRET-BODY", want: FailureServerError, nextStep: "请稍后重试。"},
+		{name: "2xx invalid json marker", err: errors.New("exit status 1"), stderr: "[debug] http: GET /api/me status=200 body=not-json", want: FailureServerError, nextStep: "请稍后重试。"},
+		{name: "network tls marker", err: errors.New("exit status 2"), stderr: "[debug] network: op=\"GET /api/me\" kind=network_tls cause=SECRET-BODY", want: FailureNetwork},
+		{name: "network refused marker", err: errors.New("exit status 2"), stderr: "[debug] network: op=\"GET /api/me\" kind=network_refused cause=SECRET-BODY", want: FailureNetwork},
+		{name: "network offline marker", err: errors.New("exit status 2"), stderr: "[debug] network: op=\"GET /api/me\" kind=network_offline cause=SECRET-BODY", want: FailureNetwork},
+		{name: "exit 3 fallback", err: errors.New("exit status 3"), stderr: "Could not sign in", want: FailureCredentialRejected},
+		{name: "exit 1 invalid json fallback", err: errors.New("exit status 1"), stderr: "[debug] me: invalid character 'n'", want: FailureServerError, nextStep: "请稍后重试。"},
+		{name: "exit 2 tls sentence", err: errors.New("exit status 2"), stderr: "Could not establish a secure connection to the Multica server (TLS/certificate error). Check your system clock and CA certificates.", want: FailureNetwork},
+		{name: "exit 2 connect sentence", err: errors.New("exit status 2"), stderr: "Could not connect to the Multica server. Make sure the server address is correct and reachable.", want: FailureNetwork},
+		{name: "exit 2 reach sentence", err: errors.New("exit status 2"), stderr: "Could not reach the Multica server. Check your network connection.", want: FailureNetwork},
+		{name: "not authenticated overrides exit 1", err: errors.New("exit status 1"), stderr: "not authenticated: run 'multica login' first", want: FailureCredentialRejected},
+		{name: "timer timeout overrides marker", err: errors.New("signal: killed"), stderr: "[debug] http: GET /api/me status=500", ctxErr: deadline, want: FailureTimeout},
+		{name: "cli unavailable", err: errors.New("boom"), noCLI: true, want: FailureCLI},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := classifyCLIError(tc.err, []byte(tc.stderr), tc.ctxErr, tc.noCLI)
+			if info.Class != tc.want {
+				t.Fatalf("class = %q, want %q (info=%+v)", info.Class, tc.want, info)
+			}
+			if tc.nextStep != "" && info.NextStep != tc.nextStep {
+				t.Fatalf("next step = %q, want %q", info.NextStep, tc.nextStep)
+			}
+			raw, _ := json.Marshal(info)
+			if strings.Contains(string(raw), "SECRET-BODY") || strings.Contains(string(raw), "invalid character") {
+				t.Fatalf("raw CLI output leaked into failure info: %s", raw)
+			}
+		})
+	}
+}
+
+func TestMergeAllowlistOnlyAcceptsWorkspaceIDAndStripsOldWorkspaceID(t *testing.T) {
+	env := newTestEnv(t)
+	target, err := ParseCredentialTarget("https://example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	validRaw := map[string]json.RawMessage{
+		"server_url":   json.RawMessage(`"https://example.test"`),
+		"token":        json.RawMessage(`"pat-new"`),
+		"workspace_id": json.RawMessage(`"ws-auto-selected"`),
+	}
+	isolated := ProfileConfig{Token: "pat-new", ServerURL: "https://example.test", Raw: validRaw}
+	if err := verifyReadbackFields(isolated, target); err != nil {
+		t.Fatalf("verified 3-key profile rejected: %v", err)
+	}
+	for _, unknown := range []string{"user", "user_id", "email", "theme"} {
+		badRaw := map[string]json.RawMessage{
+			"server_url": json.RawMessage(`"https://example.test"`),
+			"token":      json.RawMessage(`"pat-new"`),
+		}
+		badRaw[unknown] = json.RawMessage(`"x"`)
+		if err := verifyReadbackFields(ProfileConfig{Raw: badRaw}, target); err == nil {
+			t.Fatalf("unknown profile field %q was accepted", unknown)
+		}
+	}
+	path, _ := profileConfigPath(env.cfg.Home, "main")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := []byte(`{"token":"old","server_url":"https://example.test","workspace_id":"old-ws","theme":"dark"}`)
+	if err := os.WriteFile(path, old, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := mergeLoginFields(env.cfg.Home, "main", isolated, target); err != nil {
+		t.Fatalf("mergeLoginFields: %v", err)
+	}
+	raw, _ := os.ReadFile(path)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["workspace_id"]; ok {
+		t.Fatalf("workspace_id survived merge: %s", raw)
+	}
+	if string(fields["token"]) != `"pat-new"` || string(fields["server_url"]) != `"https://example.test"` || string(fields["theme"]) != `"dark"` {
+		t.Fatalf("merged profile wrong: %s", raw)
+	}
+	info, _ := os.Stat(path)
+	if info.Mode().Perm() != 0o640 {
+		t.Fatalf("mode changed: %o", info.Mode().Perm())
+	}
+}
+
+func TestSavedAndEffectiveMismatchReportsNeedLoginWithOldLoginAndDaemonInfo(t *testing.T) {
+	env := newTestEnv(t)
+	script := filepath.Join(env.dir, "daemon-script")
+	body := "#!/bin/sh\n" +
+		"if [ \"$3\" = \"daemon\" ] && [ \"$4\" = \"status\" ]; then echo '{\"status\":\"running\"}'; exit 0; fi\n" +
+		"if [ \"$3\" = \"daemon\" ] && [ \"$4\" = \"start\" ]; then exec sleep 30; fi\n" +
+		"exit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env.cfg.MulticaCLI = script
+	env.cfg.RunCommand = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("multica 0.17.1\n"), nil
+	}
+	env.cfg.DaemonStartGrace = 300 * time.Millisecond
+	srv, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	target, _ := ParseCredentialTarget("https://example.test")
+	saveTestConnection(t, srv, target.String(), "pat-old")
+	profile := NormalizeRuntimeProfile(env.cfg.Profile)
+	profilePath, _ := profileConfigPath(env.cfg.Home, profile)
+	_ = os.MkdirAll(filepath.Dir(profilePath), 0o700)
+	if err := os.WriteFile(profilePath, []byte(fmt.Sprintf(`{"token":"pat-old","server_url":%q}`, target.String())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.runtime.store.Update(func(st *State) error {
+		st.Connections.Multica.Effective = copyConnectionRecord(st.Connections.Multica.Saved)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.runtime.startDaemonOwned(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	view := srv.runtime.pageView()
+	if view.Status.State != MulticaStateRunning {
+		t.Fatalf("precondition status = %+v", view.Status)
+	}
+	if err := srv.runtime.saveConnection(SaveConnectionInput{Target: target.String(), PAT: "pat-new"}); err != nil {
+		t.Fatal(err)
+	}
+	view = srv.runtime.pageView()
+	if view.Status.State != MulticaStateNeedLogin || view.Status.Label != "待登录" {
+		t.Fatalf("saved/effective mismatch while daemon running status = %+v", view.Status)
+	}
+	if !strings.Contains(view.Status.Reason, "旧登录仍然生效") || !strings.Contains(view.Status.Reason, "daemon 仍在使用旧登录运行") {
+		t.Fatalf("mismatch reason lacks old login/daemon detail: %q", view.Status.Reason)
+	}
+	if !view.Daemon.Running {
+		t.Fatal("precondition: daemon should still be running old login")
+	}
+	if notice := overviewNoticeFor(view); notice == nil || notice.Priority != "待登录" {
+		t.Fatalf("overview notice = %+v, want 待登录", notice)
+	}
+	if err := srv.runtime.stopDaemonOwned(); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.runtime.saveConnection(SaveConnectionInput{Target: target.String(), PAT: "pat-new-2"}); err != nil {
+		t.Fatal(err)
+	}
+	view = srv.runtime.pageView()
+	if view.Status.State != MulticaStateNeedLogin || view.Status.Label != "待登录" {
+		t.Fatalf("saved/effective mismatch without daemon status = %+v", view.Status)
+	}
+	if !strings.Contains(view.Status.Reason, "旧登录仍然生效") || !strings.Contains(view.Status.Reason, "daemon 未在运行") {
+		t.Fatalf("mismatch reason lacks old login/daemon detail: %q", view.Status.Reason)
+	}
+}
+
+func TestDaemonStartImmediateExitReturnsErrorBeforeGraceWindow(t *testing.T) {
+	env := newTestEnv(t)
+	script := filepath.Join(env.dir, "fake-multica")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := env.cfg.withDefaults()
+	cfg.MulticaCLI = script
+	cfg.DaemonStartGrace = 5 * time.Second
+	runner := NewDaemonRunner(cfg)
+	target, _ := ParseCredentialTarget("https://effective.example")
+	started := time.Now()
+	err := runner.Start(ConnectionModeTakeover, target, "fp")
+	elapsed := time.Since(started)
+	if err == nil {
+		t.Fatal("Start returned success for an immediate daemon exit")
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("Start waited for grace window instead of detecting exit: %v", elapsed)
+	}
+	if runner.Running() {
+		t.Fatal("runner still reports running after immediate exit")
+	}
+	status := runner.StatusView()
+	if status.LastExit == "" || status.Failure == nil {
+		t.Fatalf("immediate exit not recorded as failure: %+v", status)
 	}
 }
 
@@ -1430,6 +1681,691 @@ func TestDaemonStatusParsesUnknownProfileExitOneAndIgnoresUnknownKeys(t *testing
 	if strings.Contains(summary.Status, "secret_extra") || strings.Contains(summary.Version, "secret_extra") {
 		t.Fatalf("unknown response key leaked: %+v", summary)
 	}
+}
+
+func TestPendingForwardFailureLeavesJournalAndSwitchesReadOnlyUntilRestart(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	saveTestConnection(t, srv, "https://example.test", "pat-before")
+	paths := RuntimeContractForHome(env.cfg.Home)
+	stateBefore, err := os.ReadFile(env.cfg.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerBefore, err := os.ReadFile(paths.Marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := srv.runtime.store
+	calls := 0
+	store.beforeWriteState = func(*State) error {
+		calls++
+		return errors.New("synthetic state write failure")
+	}
+	err = srv.runtime.restoreExternal()
+	if err == nil || !errors.Is(err, ErrRuntimeTransitionPending) {
+		t.Fatalf("restoreExternal error = %v, want transition pending", err)
+	}
+	if calls != 2 {
+		t.Fatalf("forward commit calls = %d, want initial + one retry", calls)
+	}
+	if store.beforeWriteState = nil; srv.runtime.recoveryErr() == nil || !errors.Is(srv.runtime.recoveryErr(), ErrRuntimeTransitionPending) {
+		t.Fatalf("recovery error = %v", srv.runtime.recoveryErr())
+	}
+	pendingRawBefore, err := os.ReadFile(paths.Pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, exists, loadErr := LoadRuntimeModePending(paths.Pending)
+	if loadErr != nil || !exists || pending.Mode != ConnectionModeInherited || !pending.DeleteCredentials {
+		t.Fatalf("pending after failure exists=%v loadErr=%v pending=%+v", exists, loadErr, pending)
+	}
+	stateAfter, err := os.ReadFile(env.cfg.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(stateBefore, stateAfter) {
+		t.Fatal("state bytes changed after failed pending forward commit")
+	}
+	snapshotAfter, err := store.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerAfter, err := os.ReadFile(paths.Marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(markerBefore, markerAfter) {
+		t.Fatal("marker was not advanced before the state write failure")
+	}
+	marker, markerExists, markerErr := LoadTakeoverMarker(paths.Marker)
+	if markerErr != nil || !markerExists {
+		t.Fatalf("marker load err=%v exists=%v", markerErr, markerExists)
+	}
+	markerMode, _ := marker.ModeFor(ServiceMultica)
+	if markerMode != ConnectionModeInherited {
+		t.Fatalf("marker mode = %q, want inherited", markerMode)
+	}
+	// Later writes are rejected and must not overwrite the pending journal.
+	saveErr := srv.runtime.saveConnection(SaveConnectionInput{Target: "https://example.test", PAT: "pat-next"})
+	if saveErr == nil || runtimeBlockedMessage(saveErr, nil) != "模式切换尚未完成" {
+		t.Fatalf("save while pending failed = %v (msg %q)", saveErr, runtimeBlockedMessage(saveErr, nil))
+	}
+	pendingRawAfter, err := os.ReadFile(paths.Pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(pendingRawBefore, pendingRawAfter) {
+		t.Fatal("later save overwrote the pending journal")
+	}
+	// Restart reconciles the baseline pending transaction and removes it.
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	if restarted.runtime.recoveryErr() != nil {
+		t.Fatalf("restart recovery = %v", restarted.runtime.recoveryErr())
+	}
+	if _, exists, loadErr := LoadRuntimeModePending(paths.Pending); loadErr != nil || exists {
+		t.Fatalf("pending after restart exists=%v err=%v", exists, loadErr)
+	}
+	final, err := restarted.runtime.store.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Revision <= snapshotAfter.Revision {
+		t.Fatalf("restart did not advance state revision: before=%d after=%d", snapshotAfter.Revision, final.Revision)
+	}
+	if final.Connections.Multica.Mode != ConnectionModeInherited || final.Connections.Multica.Saved != nil || final.Connections.Multica.Effective != nil {
+		t.Fatalf("reconciled multica state = %+v", final.Connections.Multica)
+	}
+	if count := countMulticaPATCredentials(final); count != 0 {
+		t.Fatalf("reconciled state retained %d multica PAT credentials", count)
+	}
+}
+
+func TestPendingForwardCommitRetriesOnceWithinLock(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	saveTestConnection(t, srv, "https://example.test", "pat-retry")
+	store := srv.runtime.store
+	calls := 0
+	store.beforeWriteState = func(*State) error {
+		calls++
+		if calls == 1 {
+			return errors.New("synthetic first state write failure")
+		}
+		return nil
+	}
+	if err := srv.runtime.restoreExternal(); err != nil {
+		t.Fatalf("restoreExternal with one retryable failure = %v", err)
+	}
+	if calls != 2 || srv.runtime.recoveryErr() != nil {
+		t.Fatalf("calls=%d recovery=%v", calls, srv.runtime.recoveryErr())
+	}
+	paths := RuntimeContractForHome(env.cfg.Home)
+	if _, exists, err := LoadRuntimeModePending(paths.Pending); err != nil || exists {
+		t.Fatalf("pending remained exists=%v err=%v", exists, err)
+	}
+	snapshot, _ := store.Snapshot()
+	if snapshot.Connections.Multica.Mode != ConnectionModeInherited || snapshot.Connections.Multica.Saved != nil {
+		t.Fatalf("state = %+v", snapshot.Connections.Multica)
+	}
+}
+
+func TestStartupPreflightPendingCasesDoNotAdvanceSnapshot(t *testing.T) {
+	t.Run("missing snapshot with pending", func(t *testing.T) {
+		env := newTestEnv(t)
+		paths := RuntimeContractForHome(env.cfg.Home)
+		if err := os.MkdirAll(filepath.Dir(paths.Pending), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pending := RuntimeModePending{
+			Version: 2, Service: ServiceMultica, BaselineRevision: 1, TargetRevision: 2,
+			Mode: ConnectionModeTakeover, Snapshot: ServiceConnectionState{Mode: ConnectionModeTakeover},
+		}
+		if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+			t.Fatal(err)
+		}
+		pendingBefore, _ := os.ReadFile(paths.Pending)
+		srv, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(srv.Close)
+		if !errors.Is(srv.runtime.recoveryErr(), ErrRuntimeTransitionPending) {
+			t.Fatalf("recovery = %v", srv.runtime.recoveryErr())
+		}
+		if _, statErr := os.Stat(env.cfg.StateFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("state file was created: %v", statErr)
+		}
+		pendingAfter, _ := os.ReadFile(paths.Pending)
+		if !bytes.Equal(pendingBefore, pendingAfter) {
+			t.Fatal("pending changed during rejected startup")
+		}
+		if _, exists, loadErr := LoadTakeoverMarker(paths.Marker); loadErr != nil || exists {
+			t.Fatalf("marker created exists=%v err=%v", exists, loadErr)
+		}
+		view := srv.runtime.pageView()
+		if view.Status.State != MulticaStateRecovery || view.Status.Label != "需人工恢复" {
+			t.Fatalf("status = %+v", view.Status)
+		}
+	})
+	t.Run("other service pending", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		paths := RuntimeContractForHome(env.cfg.Home)
+		before, err := srv.runtime.store.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+		srv.Close()
+		pending := RuntimeModePending{
+			Version: 2, Service: ServiceMagpie, BaselineRevision: before.Revision, TargetRevision: before.Revision + 1,
+			Mode: ConnectionModeTakeover, Snapshot: ServiceConnectionState{Mode: ConnectionModeTakeover},
+		}
+		if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+			t.Fatal(err)
+		}
+		pendingBefore, _ := os.ReadFile(paths.Pending)
+		restarted, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(restarted.Close)
+		if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeTransitionPending) {
+			t.Fatalf("recovery = %v", restarted.runtime.recoveryErr())
+		}
+		stateAfter, _ := os.ReadFile(env.cfg.StateFile)
+		if !bytes.Equal(stateBefore, stateAfter) {
+			t.Fatal("other-service pending startup changed state bytes")
+		}
+		after, _ := NewStore(env.cfg.StateFile, env.cfg.MasterKeyFile, env.cfg.Now).Snapshot()
+		if after.Revision != before.Revision {
+			t.Fatalf("revision advanced from %d to %d", before.Revision, after.Revision)
+		}
+		pendingAfter, _ := os.ReadFile(paths.Pending)
+		if !bytes.Equal(pendingBefore, pendingAfter) {
+			t.Fatal("other-service pending file changed")
+		}
+		if _, exists, loadErr := LoadTakeoverMarker(paths.Marker); loadErr != nil || exists {
+			t.Fatalf("marker written exists=%v err=%v", exists, loadErr)
+		}
+	})
+}
+
+func TestRecoveryNegativeCasesLeaveMarkerStateProfileAndPendingUntouched(t *testing.T) {
+	t.Run("invalid raw pending duplicates", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		saveTestConnection(t, srv, "https://example.test", "pat-marker-state")
+		paths := RuntimeContractForHome(env.cfg.Home)
+		profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+		if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		profileBefore := []byte(`{"token":"pat-marker-state","server_url":"https://example.test","theme":"dark"}`)
+		if err := os.WriteFile(profilePath, profileBefore, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+		markerBefore, _ := os.ReadFile(paths.Marker)
+		srv.Close()
+		invalid := []byte(`{"version":2,"service":"multica","service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"}}`)
+		if err := os.WriteFile(paths.Pending, invalid, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		restarted, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(restarted.Close)
+		if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeMarkerCorrupt) {
+			t.Fatalf("recovery = %v", restarted.runtime.recoveryErr())
+		}
+		assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+		assertFileBytesEqual(t, paths.Marker, markerBefore)
+		assertFileBytesEqual(t, profilePath, profileBefore)
+		assertFileBytesEqual(t, paths.Pending, invalid)
+	})
+	t.Run("pending cleanup profile mismatch", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		saveTestConnection(t, srv, "https://example.test", "pat-cleanup-profile")
+		paths := RuntimeContractForHome(env.cfg.Home)
+		profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+		if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		profileBefore := []byte(`{"token":"pat-cleanup-profile","server_url":"https://example.test"}`)
+		if err := os.WriteFile(profilePath, profileBefore, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, _ := srv.runtime.store.Snapshot()
+		stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+		markerBefore, _ := os.ReadFile(paths.Marker)
+		srv.Close()
+		pending := RuntimeModePending{
+			Version: 2, Service: ServiceMultica, BaselineRevision: snapshot.Revision, TargetRevision: snapshot.Revision + 1,
+			Mode: ConnectionModeDisabled, Snapshot: ServiceConnectionState{Mode: ConnectionModeDisabled},
+			DeleteCredentials: true,
+			Cleanup: &RuntimePendingCleanup{
+				Profile: "other", TokenDigest: strings.Repeat("a", 64),
+				RequestedAt: "2026-12-23T08:30:00Z",
+			},
+		}
+		if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+			t.Fatal(err)
+		}
+		pendingBefore, _ := os.ReadFile(paths.Pending)
+		restarted, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(restarted.Close)
+		if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeMarkerCorrupt) {
+			t.Fatalf("recovery = %v", restarted.runtime.recoveryErr())
+		}
+		assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+		assertFileBytesEqual(t, paths.Marker, markerBefore)
+		assertFileBytesEqual(t, profilePath, profileBefore)
+		assertFileBytesEqual(t, paths.Pending, pendingBefore)
+	})
+	t.Run("marker ownership profile mismatch", func(t *testing.T) {
+		env := newTestEnv(t)
+		env.cfg.Profile = "work"
+		paths := RuntimeContractForHome(env.cfg.Home)
+		store := NewStore(env.cfg.StateFile, env.cfg.MasterKeyFile, env.cfg.Now)
+		if err := store.Start(); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, _ := store.Snapshot()
+		if _, err := WriteTakeoverMarkerForService(paths.Marker, TakeoverMarker{}, false, "main", ServiceMultica, RuntimeModeDisabled); err != nil {
+			t.Fatal(err)
+		}
+		pending := RuntimeModePending{
+			Version: 2, Service: ServiceMultica, BaselineRevision: snapshot.Revision, TargetRevision: snapshot.Revision + 1,
+			Mode: ConnectionModeDisabled, Snapshot: ServiceConnectionState{Mode: ConnectionModeDisabled},
+			DeleteCredentials: true,
+		}
+		if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+			t.Fatal(err)
+		}
+		stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+		markerBefore, _ := os.ReadFile(paths.Marker)
+		pendingBefore, _ := os.ReadFile(paths.Pending)
+		srv, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(srv.Close)
+		if !errors.Is(srv.runtime.recoveryErr(), ErrRuntimeStateMismatch) {
+			t.Fatalf("recovery = %v", srv.runtime.recoveryErr())
+		}
+		assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+		assertFileBytesEqual(t, paths.Marker, markerBefore)
+		assertFileBytesEqual(t, paths.Pending, pendingBefore)
+		workProfile, _ := profileConfigPath(env.cfg.Home, "work")
+		if _, statErr := os.Stat(workProfile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("work profile was touched: %v", statErr)
+		}
+	})
+}
+
+func TestInheritedMulticaIgnoresMarkerProfileAndPreservesMagpieMode(t *testing.T) {
+	srv, env := startBEnv(t, func(env *testEnv) {
+		env.cfg.Profile = "work"
+		paths := RuntimeContractForHome(env.cfg.Home)
+		if _, err := WriteTakeoverMarkerForService(paths.Marker, TakeoverMarker{}, false, "main", ServiceMagpie, RuntimeModeTakeover); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if srv.runtime.recoveryErr() != nil {
+		t.Fatalf("startup recovery = %v", srv.runtime.recoveryErr())
+	}
+	view := srv.runtime.pageView()
+	if view.Profile != "work" || view.Status.Mode != ConnectionModeInherited {
+		t.Fatalf("initial view profile=%q mode=%q", view.Profile, view.Status.Mode)
+	}
+	saveTestConnection(t, srv, "https://example.test", "pat-work")
+	paths := RuntimeContractForHome(env.cfg.Home)
+	marker, exists, err := LoadTakeoverMarker(paths.Marker)
+	if err != nil || !exists {
+		t.Fatalf("marker load exists=%v err=%v", exists, err)
+	}
+	if marker.Profile != "work" {
+		t.Fatalf("marker profile = %q, want work", marker.Profile)
+	}
+	multicaMode, _ := marker.ModeFor(ServiceMultica)
+	magpieMode, _ := marker.ModeFor(ServiceMagpie)
+	if multicaMode != ConnectionModeTakeover || magpieMode != ConnectionModeTakeover {
+		t.Fatalf("marker modes multica=%q magpie=%q", multicaMode, magpieMode)
+	}
+	snapshot, _ := srv.runtime.store.Snapshot()
+	if snapshot.Connections.Multica.Saved == nil || snapshot.Connections.Multica.Saved.Profile != "work" {
+		t.Fatalf("saved = %+v", snapshot.Connections.Multica.Saved)
+	}
+}
+
+func TestClearUsesActualEffectiveVersionAndPreservesUserProfileFields(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	targetURL := "https://example.test"
+	saveTestConnection(t, srv, targetURL, "pat-a")
+	if err := srv.runtime.store.Update(func(st *State) error {
+		st.Connections.Multica.Effective = copyConnectionRecord(st.Connections.Multica.Saved)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	saveTestConnection(t, srv, targetURL, "pat-b")
+	profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+	if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	profileRaw := fmt.Sprintf(`{"token":"pat-a","server_url":%q,"user_id":"u1","user":"alice","email":"a@example.test","username":"alice","name":"Alice","theme":"dark","workspace_id":"w1"}`, targetURL)
+	if err := os.WriteFile(profilePath, []byte(profileRaw), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := srv.runtime.clearPreview()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !preview.ProfileMatchesWeb {
+		t.Fatalf("clear preview should match effective version A: %+v", preview)
+	}
+	if err := srv.runtime.clearCredentials(true); err != nil {
+		t.Fatalf("clearCredentials: %v", err)
+	}
+	raw, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("profile after cleanup invalid: %v raw=%s", err, raw)
+	}
+	if _, ok := fields["token"]; ok {
+		t.Fatalf("token survived cleanup: %s", raw)
+	}
+	if _, ok := fields["server_url"]; ok {
+		t.Fatalf("server_url survived cleanup: %s", raw)
+	}
+	for key, want := range map[string]string{
+		"user_id": "u1", "user": "alice", "email": "a@example.test",
+		"username": "alice", "name": "Alice", "theme": "dark", "workspace_id": "w1",
+	} {
+		if got, _ := fields[key].(string); got != want {
+			t.Fatalf("profile field %s = %v, want %q; raw=%s", key, fields[key], want, raw)
+		}
+	}
+	info, _ := os.Stat(profilePath)
+	if info.Mode().Perm() != 0o640 {
+		t.Fatalf("profile mode changed to %o", info.Mode().Perm())
+	}
+	snapshot, _ := srv.runtime.store.Snapshot()
+	if snapshot.Connections.Multica.Mode != ConnectionModeDisabled {
+		t.Fatalf("mode after clear = %q", snapshot.Connections.Multica.Mode)
+	}
+	if count := countMulticaPATCredentials(snapshot); count != 0 {
+		t.Fatalf("credentials after clear = %d", count)
+	}
+}
+
+func TestMergeLoginFieldsPrePublishErrorLeavesProfileUntouched(t *testing.T) {
+	env := newTestEnv(t)
+	profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+	if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	original := []byte(`{"theme":"dark","user":"alice"}`)
+	if err := os.WriteFile(profilePath, original, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	infoBefore, _ := os.Stat(profilePath)
+	rawURL, _ := json.Marshal("https://example.test")
+	isolated := ProfileConfig{Raw: map[string]json.RawMessage{"server_url": rawURL}}
+	target, _ := ParseCredentialTarget("https://example.test")
+	if err := mergeLoginFields(env.cfg.Home, "main", isolated, target); err == nil {
+		t.Fatal("merge without token succeeded")
+	}
+	assertFileBytesEqual(t, profilePath, original)
+	infoAfter, _ := os.Stat(profilePath)
+	if infoAfter.Mode().Perm() != 0o640 || !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
+		t.Fatalf("profile metadata changed: mode=%o before=%v after=%v", infoAfter.Mode().Perm(), infoBefore.ModTime(), infoAfter.ModTime())
+	}
+}
+
+func TestLoginExecRestoresProfileWhenStateCommitFails(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+	defer stop()
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	saveTestConnection(t, restarted, target.String(), "pat-saved")
+	profilePath, before := originalProfile(t, env, target)
+	infoBefore, _ := os.Stat(profilePath)
+	store := restarted.runtime.store
+	store.beforeWriteState = func(*State) error { return errors.New("synthetic state commit failure") }
+	failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-attempt", "", "main", nil)
+	store.beforeWriteState = nil
+	if failure == nil || failure.Class != FailureUnknown || !strings.Contains(failure.Reason, "已恢复原 profile") {
+		t.Fatalf("login failure = %+v", failure)
+	}
+	assertFileBytesEqual(t, profilePath, before)
+	infoAfter, _ := os.Stat(profilePath)
+	if infoAfter.Mode().Perm() != 0o640 {
+		t.Fatalf("profile mode = %o, want 640", infoAfter.Mode().Perm())
+	}
+	if !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
+		t.Fatal("profile mtime changed despite rollback")
+	}
+	snapshot, _ := restarted.runtime.store.Snapshot()
+	if snapshot.Connections.Multica.Effective != nil {
+		t.Fatalf("effective written despite state failure: %+v", snapshot.Connections.Multica.Effective)
+	}
+	if snapshot.LastLogin != nil {
+		t.Fatalf("last login changed despite state failure: %+v", snapshot.LastLogin)
+	}
+}
+
+func TestCLIFailureBodyMarkersNeverReachFailuresPageJSONOrStreams(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	const bodyMarker = "synthetic-login-body-marker"
+	const patMarker = "pat-login-marker"
+	const stdoutMarker = "synthetic-login-stdout-marker"
+	script := filepath.Join(env.dir, "fake-multica")
+	writeFakeMultica(t, script, `cat >/dev/null
+echo '[debug] http: POST https://example.test/v1/status status=401 body={"credential":"`+bodyMarker+`","token":"`+patMarker+`"}' >&2
+echo '`+stdoutMarker+`'
+exit 3`)
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	target, _ := ParseCredentialTarget("https://example.test")
+	failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, patMarker, "", "main", nil)
+	if failure == nil || failure.Class != FailureCredentialRejected {
+		t.Fatalf("failure = %+v, want %q", failure, FailureCredentialRejected)
+	}
+	failureJSON, _ := json.Marshal(failure)
+	for _, marker := range []string{bodyMarker, patMarker, stdoutMarker} {
+		if strings.Contains(string(failureJSON), marker) {
+			t.Fatalf("failure leaked marker %q: %s", marker, failureJSON)
+		}
+	}
+	pageJSON, _ := json.Marshal(restarted.runtime.pageView())
+	for _, marker := range []string{bodyMarker, patMarker, stdoutMarker} {
+		if strings.Contains(string(pageJSON), marker) {
+			t.Fatalf("page JSON leaked login marker %q: %s", marker, pageJSON)
+		}
+	}
+	if strings.Contains(env.stdout.String()+env.stderr.String(), bodyMarker) ||
+		strings.Contains(env.stdout.String()+env.stderr.String(), patMarker) {
+		t.Fatalf("server streams leaked CLI output: stdout=%q stderr=%q", env.stdout.String(), env.stderr.String())
+	}
+}
+
+func TestWorkspaceSwitchFailureReturnsSanitizedClassWithoutBodyMarkers(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	const bodyMarker = "synthetic-workspace-body-marker"
+	const stdoutMarker = "synthetic-workspace-stdout-marker"
+	script := filepath.Join(env.dir, "fake-multica")
+	writeFakeMultica(t, script, `echo '[debug] http: POST https://example.test/v1/workspaces/switch status=403 body={"marker":"`+bodyMarker+`"}' >&2
+echo '`+stdoutMarker+`'
+exit 3`)
+	target, _ := ParseCredentialTarget("https://example.test")
+	failure := srv.runtime.switchWorkspaceCLI(ConnectionModeTakeover, target, "ws-one")
+	if failure == nil || failure.Class != FailureForbidden {
+		t.Fatalf("failure = %+v", failure)
+	}
+	failureJSON, _ := json.Marshal(failure)
+	for _, marker := range []string{bodyMarker, stdoutMarker} {
+		if strings.Contains(string(failureJSON), marker) {
+			t.Fatalf("workspace failure leaked marker %q: %s", marker, failureJSON)
+		}
+	}
+	pageJSON, _ := json.Marshal(srv.runtime.pageView())
+	for _, marker := range []string{bodyMarker, stdoutMarker} {
+		if strings.Contains(string(pageJSON), marker) {
+			t.Fatalf("page JSON leaked workspace marker %q: %s", marker, pageJSON)
+		}
+	}
+	combined := env.stdout.String() + env.stderr.String()
+	if strings.Contains(combined, bodyMarker) || strings.Contains(combined, stdoutMarker) {
+		t.Fatalf("server streams leaked workspace CLI output: %q", combined)
+	}
+}
+
+func TestPageJSONNeverExposesStartedForOrCredentialMarkersInInheritedAndTakeover(t *testing.T) {
+	t.Run("inherited", func(t *testing.T) {
+		const tokenMarker = "pat-inherited-synthetic-marker"
+		srv, env := startBEnv(t, func(env *testEnv) {
+			env.cfg.Environ = func() []string {
+				return []string{"PATH=/usr/bin:/bin", "MULTICA_TOKEN=" + tokenMarker}
+			}
+		})
+		profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+		if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(profilePath, []byte(`{"token":"`+tokenMarker+`","server_url":"https://example.test","theme":"dark"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		payload, _ := json.Marshal(srv.runtime.pageView())
+		if strings.Contains(string(payload), tokenMarker) || strings.Contains(string(payload), "started_for") {
+			t.Fatalf("inherited page JSON leaked sensitive marker: %s", payload)
+		}
+	})
+	t.Run("takeover", func(t *testing.T) {
+		const tokenMarker = "pat-takeover-synthetic-marker"
+		srv, _ := startBEnv(t, nil)
+		saveTestConnection(t, srv, "https://example.test", tokenMarker)
+		payload, _ := json.Marshal(srv.runtime.pageView())
+		if strings.Contains(string(payload), tokenMarker) || strings.Contains(string(payload), "started_for") {
+			t.Fatalf("takeover page JSON leaked sensitive marker: %s", payload)
+		}
+	})
+}
+
+func TestDaemonStatusDropsArbitraryFreeTextAndExtraValues(t *testing.T) {
+	env := newTestEnv(t)
+	script := filepath.Join(env.dir, "fake-multica")
+	body := "#!/bin/sh\n" +
+		"echo '{\"status\":\"running synthetic-status-marker\",\"state\":\"stopped synthetic-state-marker\",\"version\":\"synthetic-version-marker\",\"device_name\":\"dev-test synthetic-device-marker\",\"secret_extra\":\"synthetic-extra-marker\",\"workspaces\":-5}'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := env.cfg.withDefaults()
+	cfg.MulticaCLI = script
+	runner := NewDaemonRunner(cfg)
+	summary, ok := runner.queryStatus(ConnectionModeTakeover, CredentialTarget{})
+	if !ok {
+		t.Fatal("queryStatus failed")
+	}
+	payload, _ := json.Marshal(summary)
+	for _, marker := range []string{"synthetic-status-marker", "synthetic-state-marker", "synthetic-version-marker", "synthetic-device-marker", "synthetic-extra-marker"} {
+		if strings.Contains(string(payload), marker) {
+			t.Fatalf("queryStatus leaked arbitrary marker %q: %s", marker, payload)
+		}
+	}
+	if summary.Status != "" || summary.Version != "" || summary.Device != "" || summary.Workspaces != 0 {
+		t.Fatalf("unexpected sanitized summary: %+v", summary)
+	}
+	if streams := env.stdout.String() + env.stderr.String(); strings.Contains(streams, "synthetic-") {
+		t.Fatalf("daemon status probe leaked output to server streams: %q", streams)
+	}
+	validBody := "#!/bin/sh\necho '{\"status\":\"stopped\",\"version\":\"multica 0.17.1\",\"device_name\":\"dev-test\",\"workspace_count\":2}'\n"
+	if err := os.WriteFile(script, []byte(validBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	valid, ok := runner.queryStatus(ConnectionModeInherited, CredentialTarget{})
+	if !ok || valid.Status != "stopped" || valid.Version != "0.17.1" || valid.Device != "dev-test" || valid.Workspaces != 2 {
+		t.Fatalf("valid sanitized summary = %+v ok=%v", valid, ok)
+	}
+}
+
+func TestOverviewLoginFailureNoticeScopedToCurrentSavedCredentialVersion(t *testing.T) {
+	srv, _ := startBEnv(t, nil)
+	saveTestConnection(t, srv, "https://example.test", "pat-v1")
+	if err := srv.runtime.store.PutLastLogin(&ResultSummary{
+		At: "2026-12-23T08:30:00Z", Status: "失败", Detail: "旧版本登录失败", CredentialVersion: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	saveTestConnection(t, srv, "https://example.test", "pat-v2")
+	view := srv.runtime.pageView()
+	if view.Saved.CredentialVersion != 2 || view.Status.State != MulticaStateNeedLogin {
+		t.Fatalf("saved=%+v status=%+v", view.Saved, view.Status)
+	}
+	if view.LastLogin == nil || view.LastLogin.CredentialVersion != 1 {
+		t.Fatalf("last login = %+v", view.LastLogin)
+	}
+	if notice := overviewNoticeFor(view); notice == nil || notice.Priority != "待登录" {
+		t.Fatalf("old failure masked new saved pending login: notice=%+v", notice)
+	}
+	if currentLastLoginFailure(view) != nil {
+		t.Fatal("old-version failure was classified as current")
+	}
+	if err := srv.runtime.store.PutLastLogin(&ResultSummary{
+		At: "2026-12-23T08:31:00Z", Status: "失败", Detail: "当前版本登录失败", CredentialVersion: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view = srv.runtime.pageView()
+	if notice := overviewNoticeFor(view); notice == nil || notice.Priority != "登录或 daemon 异常" {
+		t.Fatalf("current-version failure notice = %+v", notice)
+	}
+	if currentLastLoginFailure(MulticaPageView{LastLogin: &ResultSummary{Status: "失败", CredentialVersion: 1}}) != nil {
+		t.Fatal("failure without saved connection but with nonzero version should be ignored")
+	}
+	if currentLastLoginFailure(MulticaPageView{LastLogin: &ResultSummary{Status: "失败"}}) == nil {
+		t.Fatal("legacy failure without version and without saved connection should apply")
+	}
+}
+
+func assertFileBytesEqual(t *testing.T, path string, want []byte) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("%s changed:\n got %q\nwant %q", path, got, want)
+	}
+}
+
+func countMulticaPATCredentials(state State) int {
+	count := 0
+	for _, envelope := range state.Credentials {
+		if envelope.Service == ServiceMultica && envelope.Field == "pat" {
+			count++
+		}
+	}
+	return count
 }
 
 // Ensure sync package is used when adding concurrent tests later in this file.

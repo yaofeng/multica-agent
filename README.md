@@ -202,20 +202,33 @@ cp .env.example .env
 - 六种入口状态：`待登录`、`运行中`、`待重启`（登录已更新而 daemon 仍在使用旧登录
   运行）、`daemon 异常`（登录与生效记录相符或外部登录可用，但 daemon 未运行/启动
   失败/异常退出，列出失败分类并可单独重试）、`已停用`、`需人工恢复`（标记损坏、
-  pending 无法收敛、锁不可用或状态只读）。锁定被占用时顶部状态行之外再显示「另一个
-  入口持有运行锁」；概览通知优先级为需人工恢复 → 已停用 → 登录或 daemon 异常 → 待
-  登录 → 待重启 → 运行正常。
+  pending 无法收敛、锁不可用或状态只读）。接管态先比较已保存记录（凭据版本 + 目标）
+  与当前实际生效记录：不一致时状态固定为`待登录`（即使旧登录仍生效或 daemon 仍在
+  运行旧登录），reason 说明旧登录是否仍生效、daemon 是否仍在跑旧登录；只有一致才
+  继续判定`待重启`/`运行中`/`daemon 异常`。锁定被占用时顶部状态行之外再显示「另一个
+  入口持有运行锁」；概览通知跟随该状态与既有优先级：需人工恢复 → 已停用 → 登录或
+  daemon 异常 → 待登录 → 待重启 → 运行正常。
 - 模式切换与凭据事务使用严格校验的 `mode.pending`（版本 2）：记录服务、基线修订号、
   目标修订号、完整目标连接快照（只引用已先密封保存的凭据版本，不含明文）以及可选
   cleanup 摘要。写入顺序为 pending → 标记（仅模式变化时；保留另一服务模式）→
   `state.json`（带绝对修订号守卫）→ 删除 pending。启动时在锁内、在 `Store.Start`
   记录启动时间之前先比较当前修订号恢复：等于基线则视为未提交，继续写目标标记/状态并
   完成清理；等于目标则视为已提交，只补齐标记/清理；标记与目标不符、修订号不匹配、
-  解析/校验失败、只读或损坏一律进入需人工恢复，绝不自动回滚。同模式保存（改地址/
-  PAT）不改标记；清除先提交已停用状态，再按 `profile.cleanup` 记录（只保存 PAT 摘要
-  与目标摘要，不含明文）幂等地删除 profile 登录字段，失败时页面如实显示未完成并可
-  重试，profile 已变化则拒绝删除并保留记录。恢复外部配置后页面提示：旧入口要等 Web
-  管理服务停止并释放运行锁后才恢复可用。
+  解析/校验失败、只读或损坏一律进入需人工恢复，绝不自动回滚。启动前发现缺少状态快照
+  但存在 pending，或 pending 属于其他服务时，不推进修订号直接进入需人工恢复。写入
+  pending 后的前向提交若失败，在当前写锁内幂等重试一次；再次失败则保留 pending 并将
+  当前进程切为只读（原因「模式切换尚未完成」），后续任何写入都被拒绝且不会覆盖已有
+  pending，重启后按上述基线/目标规则继续收敛。pending 严格校验拒绝重复键、大小写别名、
+  未知字段与不可能组合（如接管态删除凭据、清理其他 profile、Magpie 删除凭据/清理）；
+  清理只允许已停用且带凭据删除的 Multica 事务。标记归属只在 Multica 为接管或停用态
+  校验固定 profile；Multica 继承态忽略标记中的 profile 并使用当前请求 profile，更新
+  标记保留 Magpie 模式。同模式保存（改地址/PAT）不改标记；清除先提交已停用状态，再按
+  `profile.cleanup` 记录（只保存 PAT 摘要与目标摘要，不含明文）幂等地删除 profile
+  登录字段：仅当当前 profile 登录匹配已保存或当前实际生效版本之一时执行，摘要取自
+  匹配版本，且只删除 `token` 与 `server_url`、保留用户字段与文件权限，写入临时文件
+  在重命名前设定最终权限；失败时页面如实显示未完成并可重试，profile 已变化则拒绝删除
+  并保留记录。恢复外部配置后页面提示：旧入口要等 Web 管理服务停止并释放运行锁后才
+  恢复可用。
 - 继承模式展示 profile 登录、`MULTICA_TOKEN`、第三来源（设置了 `MULTICA_TOKEN_FILE`
   时使用该实际文件，否则 `/run/secrets/multica_pat`）的已配置/未配置与真实文件路径；
   token 值只用于启动自动登录和状态展示，绝不复制到 `state.json`。Web 启动自动登录
@@ -233,26 +246,48 @@ cp .env.example .env
   运行中的 daemon；可选同时删除 profile 登录，仅在它仍与 Web 下发版本一致时允许
   （提交后清理幂等可重试）。
 - 登录固定执行 `multica --profile <p> login --token`（PAT 仅 stdin，隔离 HOME；环境
-  清理继承凭据变量、`MULTICA_SERVER_URL`、`MULTICA_DEBUG`、`MULTICA_WORKSPACE_ID`
-  与全部代理/`NO_PROXY` 变量，设置规范 `MULTICA_SERVER_URL`，有界超时）。登录子进程
-  的 HTTP(S) 出口只经过一个仅存在于登录期间的 `127.0.0.1` 回环 CONNECT 代理：只
-  接受规范目标的精确主机+端口、自行解析并校验地址后按解析地址拨号，其他目标、明文
-  HTTP、解析失败、非公网未核准或回环结果都被拒绝（新增本地分类「目标未获核准」）；
+  清理继承凭据变量、`MULTICA_SERVER_URL`、`MULTICA_WORKSPACE_ID` 与全部代理/
+  `NO_PROXY` 变量，去掉继承的 `MULTICA_DEBUG` 后为登录子进程显式设置
+  `MULTICA_DEBUG=1`，设置规范 `MULTICA_SERVER_URL`，有界超时）。登录子进程的
+  HTTP(S) 出口只经过一个仅存在于登录期间的 `127.0.0.1` 回环 CONNECT 代理：只接受
+  规范目标的精确主机+端口、自行解析并校验地址后按解析地址拨号，其他目标、其他端口、
+  明文 HTTP、解析失败、非公网未核准或回环结果都被拒绝并归本地分类「目标未获核准」；
   解析失败/不允许在启动 CLI 前就拒绝，绝不把 PAT 交给 CLI；CLI 成功但没有经该代理
-  建到规范目标的隧道不提交并归「CLI 缺失或版本未验证」。只合并封闭清单中的登录
-  字段（`token`、`server_url`；其余字段必须在已知不合并清单中，未知字段、服务地址
-  不匹配或回读不符归「写入核对未通过」且原 profile 逐字节/权限不变；CLI 默认不输出
-  debug 细节，分类主要由本地信息决定）。登录结果三步独立报告（登录写 profile、查询
-  工作区、启动 daemon），每步提交前再次核对修订号/模式，变化则标记「连接已变更，需
-  重新确认」、不写回 profile、不启动 daemon；前一步成功会保留。工作区按指定值优先、
-  唯一自动选中、多个可留空、零个显示「已登录，暂无可访问工作区」，指定值不可用时
-  提示并重新选择；手动切换先预览旧/新并确认。确认令牌一次性、绑定会话/动作/载荷/
-  服务端解析模式/当前状态修订号（daemon 操作还绑定当前 daemon 实例）、过期/取消/
-  登出/重启失效；执行时在写互斥锁内复核并消费，修订号或 daemon 实例变化返回 409
-  要求重新确认。接管态工作区与 daemon 命令环境去掉继承凭据变量、`MULTICA_SERVER_URL`
-  与 `MULTICA_WORKSPACE_ID`，并强制 `MULTICA_SERVER_URL` 为生效目标；生效记录从实际
-  profile 的 token 与 server_url 对照已存版本推导（优先 Effective，崩溃后匹配 Saved
-  也识别为生效）。daemon 仅由 Go 持有
+  建到规范目标的隧道不提交并归「CLI 缺失或版本未验证」。代理注释记录了已知残余：
+  CLI 可能在同一主机跟随重定向并携带 token，因此代理要求主机+端口完全相等并拒绝
+  明文；重定向到回环可绕过代理但不携带 token，且回环目标在登录前即被拒绝。失败分类
+  只从捕获的 stderr 提取两种 CLI debug marker（`[debug] http: <METHOD> <path>
+  status=<code>` 与 `[debug] network: … kind=<network_tls|network_refused|
+  network_offline>`），其余原文（可能含服务端响应体）只在内存中匹配后丢弃，绝不进入
+  页面、日志、state 或步骤详情：401 归「凭据被拒」、403 归「无权限」、5xx 或 2xx
+  非法 JSON 归「服务端错误」（下一步「请稍后重试。」）、三种 network kind 归「网络
+  不可达或证书错误」、Go 定时器杀掉归「超时」、出口代理拒绝归「目标未获核准」；无
+  marker 时按退出码 3 → 凭据被拒、1 → 服务端错误、2 且 TLS 句子 → 网络不可达或
+  证书错误、其余两句连接/网络句子 → 网络不可达、stderr 含 `not authenticated: run
+  'multica login' first` → 凭据被拒回退。工作区 list/switch 与 daemon status 查询
+  同样显式带 `MULTICA_DEBUG=1`，长期运行的 daemon start 子进程则去掉 debug。只合并
+  封闭清单中的登录字段（`token`、`server_url`）；经实测的 0.17.1 成功 profile 恰好
+  只有 `server_url`、`workspace_id`、`token` 三个顶层键，已知不合并清单只保留
+  `workspace_id`，其余未知顶层键、服务地址不匹配或回读不符归「写入核对未通过」且原
+  profile 逐字节/权限不变。合并时删除真实 profile 中原有的 `workspace_id` 且不复制
+  隔离登录自动选中的 `workspace_id`，默认工作区只由步骤 2 在指定或唯一工作区时通过
+  `workspace switch` 写回；多个未指定或零个工作区不写回。登录结果三步独立报告（登录
+  写 profile、查询工作区、启动 daemon），每步提交前再次核对修订号/模式，变化则标记
+  「连接已变更，需重新确认」、不写回 profile、不启动 daemon；前一步成功会保留。
+  工作区按指定值优先、唯一自动选中、多个可留空、零个显示「已登录，暂无可访问工作区」，
+  指定值不可用时提示并重新选择；手动切换先预览旧/新并确认。确认令牌一次性、绑定
+  会话/动作/载荷/服务端解析模式/当前状态修订号（daemon 操作还绑定当前 daemon
+  实例）、过期/取消/登出/重启失效；执行时在写互斥锁内复核并消费，修订号或 daemon
+  实例变化返回 409 要求重新确认。接管态工作区与 daemon 命令环境去掉继承凭据变量、
+  `MULTICA_SERVER_URL` 与 `MULTICA_WORKSPACE_ID`，并强制 `MULTICA_SERVER_URL` 为
+  生效目标；生效记录从实际 profile 的 token 与 server_url 对照已存版本推导（优先
+  Effective，崩溃后匹配 Saved 也识别为生效）。登录写回真实 profile 前先保存状态快照与
+  原始 profile 字节/权限/时间：读回或准备阶段失败保证原 profile 未写入；profile 已写入
+  但状态提交失败时恢复原 profile（含权限与修改时间）并明确区分「未写入」与「已写入但
+  状态未提交」。概览的最近登录失败提示仅适用于当前已保存凭据版本，旧版本失败不会遮蔽
+  新保存后的`待登录`。daemon 状态查询只接受白名单字段并归一化状态/版本/设备名，任意
+  自由文本不回显；daemon 内存中的启动时登录指纹只用于服务端比较，绝不出现在页面、
+  日志或 JSON。daemon 仅由 Go 持有
   `daemon start --foreground --no-auto-update --workspaces-root ... --device-name ...`
   子进程，绝不调用 CLI 自带的 `daemon stop`/`daemon restart`；输出直通容器流，状态
   来自子进程存活与对 `daemon status --output json` 白名单字段（`status`、`profile`、
@@ -923,9 +958,18 @@ IMAGE=multica-runtime:ppy56-candidate tests/e2e-web-a.sh
 ```
 
 B 段场景使用 `tests/e2e-web-b.sh`（配合 `tests/fake-multica`；该假 CLI 只存在于测试
-仓库，绝不复制进镜像）。脚本在隔离容器内用桩非回环地址目标运行连接预览/保存、
-经出口代理 CONNECT 隧道的登录、profile 合并、工作区/daemon 步骤、改地址重输 PAT、
-清除不停止 daemon、恢复与旧入口被运行锁阻止，并核对日志不含合成 PAT。
+仓库，绝不复制进镜像）。假 CLI 对齐实测 0.17.1：登录写 `server_url`/`workspace_id`/
+`token` 三键，`workspace switch` 写回 `workspace_id`，`workspace list` 输出数组（零个
+为 `[]`，未登录退出 1 并打印 `not authenticated: run 'multica login' first`），并提供
+401/403（退出 3）、500 与非法 JSON（退出 1）、证书错误（退出 2 且
+`kind=network_tls`）、拒绝连接/离线（退出 2）、无 CLI 超时的挂起，以及真实 CONNECT
+后跟随 302（其他主机、同主机其他端口、同主机 `http://`）等失败/重定向模式；所有
+失败都不写 profile。脚本在隔离容器内用桩非回环地址目标运行连接预览/保存、经出口
+代理 CONNECT 隧道的登录、profile 合并（并断言旧 `workspace_id` 不跨登录保留）、
+工作区/daemon 步骤、运行中 daemon 下保存新 PAT 进入`待登录`、出口代理拒绝重定向且
+profile 字节不变、改地址重输 PAT、清除不停止 daemon、恢复与旧入口被运行锁阻止；
+日志核对 login/workspace/status 带 `debug=yes`、daemon start 带 `debug=no`，且不含
+响应体文本或任何合成 PAT。
 
 `e2e-web-a.sh` 的夹具说明：镜像以 UID 1000 运行，临时目录里的 Web 叶子目录和
 口令备份目录由一次性 root 容器 `chown 1000:1000` 并设为 0700，因此“目录
