@@ -463,6 +463,29 @@ func TestDSHLayoutDecisionRefusals(t *testing.T) {
 			if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
 				t.Fatal(err)
 			}
+			otherDir := filepath.Join(home, ".dsh", "profiles", "other")
+			if err := os.MkdirAll(otherDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(otherDir, "package.json"), []byte(dshEligiblePackageJSON()), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			otherPatch := filepath.Join(otherDir, "cordis.patch.yml")
+			if err := os.WriteFile(otherPatch, []byte(`# other valid profile
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/other-keep
+`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			beforeDSH := takeSnapshot(t, filepath.Join(home, ".dsh"))
 			stderr, code := renderConfigStderr(t, testServer.URL)
 			if code != 0 {
 				t.Fatalf("exit code %d: %s", code, stderr)
@@ -490,11 +513,14 @@ func TestDSHLayoutDecisionRefusals(t *testing.T) {
 					t.Errorf("warning %q missing %q", line, part)
 				}
 			}
+			if afterDSH := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(beforeDSH, afterDSH) {
+				t.Fatal("DSH candidate group changed after structural refusal")
+			}
 			if got := readFile(t, profilePath); got != profileText {
 				t.Fatalf("refused profile was rewritten:\n%s", got)
 			}
 			renderedGlobal := readFile(t, globalPath)
-			if strings.Contains(renderedGlobal, "serverName: magpie-web-search") || strings.Contains(renderedGlobal, "id: mcp-magpie-web-search") {
+			if strings.Contains(renderedGlobal, "serverName: magpie") || strings.Contains(renderedGlobal, "id: mcp-magpie") {
 				t.Fatalf("refused profile MCP item was supplemented into global patch:\n%s", renderedGlobal)
 			}
 			cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
@@ -550,5 +576,383 @@ func TestDSHDuplicateValidationPrecedesCredentialConflict(t *testing.T) {
 	}
 	if got := readFile(t, globalPath); strings.Contains(got, "magpie-web-search") {
 		t.Fatalf("global patch was supplemented for refused profile:\n%s", got)
+	}
+}
+
+func TestDSHRewritePreservesUntouchedBytes(t *testing.T) {
+	t.Run("profile CRLF trailing blank lines", func(t *testing.T) {
+		home := setupTest(t)
+		profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+		profileText := strings.Join([]string{
+			"# top comment",
+			"- id: llm-pi-ai",
+			`  name: "@deepseek-ai/dsh-llm-pi-ai"`,
+			"  config:",
+			"    providers:",
+			"      magpie:",
+			"        apiKeyEnv: OLD_MAGPIE_KEY",
+			"        baseURL: https://old.example",
+			"        api: openai-completions",
+			"        models:",
+			"          - id: user/keep",
+			"- id: agent-default-model",
+			"  config:",
+			"    provider: magpie",
+			"    model: old-default",
+			"- insert:",
+			"    - id: mcp-magpie-web-search",
+			"      name: '@deepseek-ai/dsh-mcp-client'",
+			"      config:",
+			"        serverName: magpie-web-search",
+			"        transport: streamable-http",
+			"        url: https://old.example/mcp/magpie/web-search",
+			"        headers:",
+			"          Authorization: Bearer old-token",
+			"# bottom comment",
+			"",
+			"",
+		}, "\r\n") + "\r\n"
+		if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stderr, code := renderConfigStderr(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		rendered := readFile(t, profilePath)
+		withoutCRLF := strings.ReplaceAll(rendered, "\r\n", "")
+		if strings.ContainsAny(withoutCRLF, "\r\n") {
+			t.Fatalf("CRLF file gained lone LF or CR bytes:\n%q", rendered)
+		}
+		if !strings.HasPrefix(rendered, "# top comment\r\n") {
+			t.Fatalf("prefix bytes changed:\n%q", rendered)
+		}
+		if !strings.HasSuffix(rendered, "# bottom comment\r\n\r\n\r\n") {
+			t.Fatalf("trailing blank lines at EOF changed:\n%q", rendered)
+		}
+		entries := yamlEntries(t, profilePath)
+		requireString(t, entries["llm-pi-ai"], "config.providers.magpie.baseURL", testServer.URL, "provider baseURL")
+		requireString(t, entries["agent-default-model"], "config.model", testDefault, "default model")
+		if !strings.Contains(rendered, testServer.URL+WebSearchPath) || strings.Contains(rendered, "Bearer old-token") {
+			t.Fatalf("managed MCP item was not updated:\n%s", rendered)
+		}
+		afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+		if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+			t.Fatalf("second exit code %d: %s", code, stderr)
+		}
+		if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+			t.Fatal("byte-preserving render is not idempotent")
+		}
+	})
+
+	t.Run("mixed line endings no final newline", func(t *testing.T) {
+		home := setupTest(t)
+		profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+		profileText := "# top LF comment\n" +
+			"- id: llm-pi-ai\n" +
+			"  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n" +
+			"  config:\n" +
+			"    providers:\n" +
+			"      magpie:\n" +
+			"        apiKeyEnv: OLD_MAGPIE_KEY\n" +
+			"        baseURL: https://old.example\n" +
+			"        api: openai-completions\n" +
+			"        models:\n" +
+			"          - id: user/keep\n" +
+			"- id: agent-default-model\n" +
+			"  config:\n" +
+			"    provider: magpie\n" +
+			"    model: " + testDefault + "\n" +
+			"# bottom CRLF line 1\r\n" +
+			"# bottom CRLF line 2\r\n" +
+			"# no newline end"
+		if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stderr, code := renderConfigStderr(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		rendered := readFile(t, profilePath)
+		if !strings.HasPrefix(rendered, "# top LF comment\n") {
+			t.Fatalf("prefix bytes changed:\n%q", rendered)
+		}
+		suffix := "# bottom CRLF line 1\r\n# bottom CRLF line 2\r\n# no newline end"
+		if !strings.HasSuffix(rendered, suffix) {
+			t.Fatalf("suffix bytes or missing final newline changed:\n%q", rendered)
+		}
+		if strings.HasSuffix(rendered, "\n") {
+			t.Fatalf("render added a trailing newline:\n%q", rendered)
+		}
+		entries := yamlEntries(t, profilePath)
+		requireString(t, entries["llm-pi-ai"], "config.providers.magpie.baseURL", testServer.URL, "provider baseURL")
+	})
+
+	t.Run("global MCP trailing blank lines", func(t *testing.T) {
+		home := setupTest(t)
+		globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+		globalText := strings.Join([]string{
+			"# global top",
+			"- insert:",
+			"    - id: mcp-user",
+			"      name: '@deepseek-ai/dsh-mcp-client'",
+			"      config:",
+			"        serverName: user-mcp",
+			"        transport: streamable-http",
+			"        url: https://user.example/mcp",
+			"    - id: mcp-magpie-web-search",
+			"      name: '@deepseek-ai/dsh-mcp-client'",
+			"      config:",
+			"        serverName: magpie-web-search",
+			"        transport: streamable-http",
+			"        url: https://old.example/mcp/magpie/web-search",
+			"- id: user-tail",
+			"  config:",
+			"    keep: yes",
+			"# global tail",
+			"",
+			"",
+		}, "\r\n") + "\r\n"
+		if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stderr, code := renderConfigStderr(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		rendered := readFile(t, globalPath)
+		withoutCRLF := strings.ReplaceAll(rendered, "\r\n", "")
+		if strings.ContainsAny(withoutCRLF, "\r\n") {
+			t.Fatalf("global CRLF file gained lone LF or CR bytes:\n%q", rendered)
+		}
+		tail := "- id: user-tail\r\n  config:\r\n    keep: yes\r\n# global tail\r\n\r\n\r\n"
+		if !strings.HasSuffix(rendered, tail) {
+			t.Fatalf("global trailing bytes changed:\n%q", rendered)
+		}
+		if strings.Contains(rendered, "https://old.example/mcp/magpie/web-search") {
+			t.Fatalf("global MCP item was not updated:\n%s", rendered)
+		}
+		if !strings.Contains(rendered, "serverName: magpie-hub") {
+			t.Fatalf("global missing MCP items were not supplemented:\n%s", rendered)
+		}
+	})
+}
+
+func TestDSHUnifiedPreWriteValidation(t *testing.T) {
+	baseProfile := func(defaultBlock string) string {
+		return `# top comment
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+` + defaultBlock + `- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`
+	}
+	setupOtherAndSnapshot := func(t *testing.T, home string) map[string]snapshotEntry {
+		t.Helper()
+		otherDir := filepath.Join(home, ".dsh", "profiles", "other")
+		if err := os.MkdirAll(otherDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(otherDir, "package.json"), []byte(dshEligiblePackageJSON()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(otherDir, "cordis.patch.yml"), []byte(`- id: llm-pi-ai
+  config:
+    providers:
+      magpie:
+        baseURL: https://old.example
+        models: [{id: user/other}]
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+		globalText := "# global comment\n- insert:\n    - id: mcp-user\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: user-mcp\n        transport: streamable-http\n        url: https://user.example/mcp\n"
+		if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return takeSnapshot(t, filepath.Join(home, ".dsh"))
+	}
+
+	cases := []struct {
+		name         string
+		apiKey       string
+		profileText  string
+		warningParts []string
+		forbidden    []string
+	}{
+		{
+			name:         "default model flow config refused even when value matches",
+			apiKey:       testKey,
+			profileText:  baseProfile("- id: agent-default-model\n  config: {provider: magpie, model: " + testDefault + "}\n"),
+			warningParts: []string{"agent-default-model", "config", "flow", "move", "rerun"},
+		},
+		{
+			name:         "MCP flow internal comment precedes semantic unchanged",
+			apiKey:       "",
+			profileText:  baseProfile("- id: agent-default-model\n  config:\n    provider: magpie\n    model: " + testDefault + "\n"),
+			warningParts: []string{"mcp-magpie-web-search", "config", "comment", "block style", "rerun"},
+		},
+		{
+			name:         "MCP flow internal comment precedes credential conflict",
+			apiKey:       "",
+			profileText:  baseProfile("- id: agent-default-model\n  config:\n    provider: magpie\n    model: " + testDefault + "\n"),
+			warningParts: []string{"mcp-magpie-web-search", "comment", "block style", "rerun"},
+			forbidden:    []string{"DSH MCP item"},
+		},
+		{
+			name:         "duplicate direct llm-pi-ai ownership refused",
+			apiKey:       testKey,
+			profileText:  baseProfile("- id: agent-default-model\n  config:\n    provider: magpie\n    model: old-default\n") + "- id: llm-pi-ai\n  config:\n    providers:\n      magpie:\n        baseURL: https://old.example\n        models:\n          - id: user/dup\n          - id: user/dup\n",
+			warningParts: []string{"llm-pi-ai", "duplicate", "single", "rerun"},
+		},
+		{
+			name:         "duplicate managed MCP ownership refused",
+			apiKey:       testKey,
+			profileText:  baseProfile("- id: agent-default-model\n  config:\n    provider: magpie\n    model: old-default\n")[:0] + duplicateMCPProfile(),
+			warningParts: []string{"mcp-magpie-web-search", "duplicate", "single", "rerun"},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			home := setupTest(t)
+			t.Setenv("MAGPIE_API_KEY", testCase.apiKey)
+			profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+			profileText := testCase.profileText
+			insertIndex := strings.Index(profileText, "- insert:\n")
+			if testCase.name == "MCP flow internal comment precedes semantic unchanged" {
+				profileText = profileText[:insertIndex] + "- insert:\n" +
+					"    - id: mcp-magpie-web-search\n" +
+					"      name: '@deepseek-ai/dsh-mcp-client'\n" +
+					"      config: {serverName: magpie-web-search, # keep inline comment\n" +
+					"        transport: streamable-http, url: " + testServer.URL + WebSearchPath + "}\n"
+			}
+			if testCase.name == "MCP flow internal comment precedes credential conflict" {
+				profileText = strings.Replace(profileText, "baseURL: https://old.example", "baseURL: "+testServer.URL, 1)
+				insertIndex = strings.Index(profileText, "- insert:\n")
+				profileText = profileText[:insertIndex] + "- insert:\n" +
+					"    - id: mcp-magpie-web-search\n" +
+					"      name: '@deepseek-ai/dsh-mcp-client'\n" +
+					"      config: {serverName: magpie-web-search, # keep inline comment\n" +
+					"        transport: streamable-http, url: https://old.example/mcp/magpie/web-search, headers: {X-Api-Key: dsh-old-key}}\n"
+			}
+			if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			before := setupOtherAndSnapshot(t, home)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			line, ok := warningLineContaining(stderr, "refusing")
+			if !ok {
+				t.Fatalf("expected structured refusal warning, got %q", stderr)
+			}
+			for _, part := range testCase.warningParts {
+				if !strings.Contains(strings.ToLower(line), strings.ToLower(part)) {
+					t.Errorf("warning %q missing %q", line, part)
+				}
+			}
+			for _, part := range testCase.forbidden {
+				if strings.Contains(strings.ToLower(stderr), strings.ToLower(part)) {
+					t.Errorf("stderr unexpectedly contains %q: %s", part, stderr)
+				}
+			}
+			if after := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(before, after) {
+				t.Fatal("DSH candidate group changed after unified validation refusal")
+			}
+		})
+	}
+}
+
+func duplicateMCPProfile() string {
+	return `# duplicate managed MCP item
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`
+}
+
+func TestDSHMCPFlowItemInternalCommentRefusedBeforeConflict(t *testing.T) {
+	home := setupTest(t)
+	t.Setenv("MAGPIE_API_KEY", "")
+	profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+	profileText := `# top comment
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: ` + testServer.URL + `
+        api: openai-completions
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: ` + testDefault + `
+- insert:
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, # keep inline comment
+        transport: streamable-http, url: https://old.example/mcp/magpie/web-search, headers: {X-Api-Key: dsh-old-key}}}
+`
+	if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := takeSnapshot(t, filepath.Join(home, ".dsh"))
+	stderr, code := renderConfigStderr(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	line, ok := warningLineContaining(stderr, "refusing")
+	if !ok {
+		t.Fatalf("expected structured refusal warning, got %q", stderr)
+	}
+	for _, part := range []string{"mcp-magpie-web-search", "config", "comment", "block style", "rerun"} {
+		if !strings.Contains(strings.ToLower(line), strings.ToLower(part)) {
+			t.Errorf("warning %q missing %q", line, part)
+		}
+	}
+	if strings.Contains(stderr, "DSH MCP item") {
+		t.Errorf("MCP credential conflict warning ran before flow boundary validation: %s", stderr)
+	}
+	if after := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(before, after) {
+		t.Fatal("DSH candidate group changed after flow MCP item refusal")
 	}
 }

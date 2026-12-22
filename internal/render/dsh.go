@@ -307,10 +307,11 @@ func yamlBlockMapping(node *yaml.Node, label string) (*yaml.Node, error) {
 	return node, nil
 }
 
-func replaceMagpieBlock(lines []string, entry yamlEntrySpan, provider *Map) ([]string, bool, error) {
+func replaceMagpieBlock(doc *dshLineDoc, entry yamlEntrySpan, provider *Map) error {
+	lines := doc.Lines()
 	entryNode, err := yamlBlockMapping(entry.node, "entry")
 	if err != nil {
-		return lines, false, err
+		return err
 	}
 	entryIndent := yamlMappingChildIndent(entryNode, 0)
 	configNode, hasConfig := yamlMappingLookup(entryNode, "config")
@@ -320,18 +321,20 @@ func replaceMagpieBlock(lines []string, entry yamlEntrySpan, provider *Map) ([]s
 			insertAt = entry.start + 1
 		}
 		block := dumpYAMLBlock(orderedMap("config", orderedMap("providers", orderedMap(Provider, provider))), entryIndent)
-		return insertLinesAt(lines, insertAt, block), true, nil
+		doc.Insert(insertAt, block)
+		return nil
 	}
 	configSpan, ok := yamlMappingKeySpan(lines, entryNode, entry.end, "config")
 	if !ok {
-		return lines, false, fmt.Errorf("cannot locate direct config key")
+		return fmt.Errorf("cannot locate direct config key")
 	}
 	if (configNode.Kind == yaml.ScalarNode && yamlScalarIsNull(configNode)) || yamlEmptyFlowMapping(configNode) {
-		return yamlReplaceKeyLineWithBlock(lines, configSpan.keyLine, configSpan.indent, orderedMap("config", orderedMap("providers", orderedMap(Provider, provider)))), true, nil
+		replaceKeyLineWithBlock(doc, configSpan.keyLine, configSpan.indent, orderedMap("config", orderedMap("providers", orderedMap(Provider, provider))))
+		return nil
 	}
 	configNode, err = yamlBlockMapping(configNode, "direct config")
 	if err != nil {
-		return lines, false, err
+		return err
 	}
 	configChildIndent := yamlMappingChildIndent(configNode, configSpan.indent)
 	providersNode, hasProviders := yamlMappingLookup(configNode, "providers")
@@ -341,18 +344,20 @@ func replaceMagpieBlock(lines []string, entry yamlEntrySpan, provider *Map) ([]s
 			insertAt = configSpan.keyLine + 1
 		}
 		block := dumpYAMLBlock(orderedMap("providers", orderedMap(Provider, provider)), configChildIndent)
-		return insertLinesAt(lines, insertAt, block), true, nil
+		doc.Insert(insertAt, block)
+		return nil
 	}
 	providersSpan, ok := yamlMappingKeySpan(lines, configNode, configSpan.endLine, "providers")
 	if !ok {
-		return lines, false, fmt.Errorf("cannot locate direct providers key")
+		return fmt.Errorf("cannot locate direct providers key")
 	}
 	if (providersNode.Kind == yaml.ScalarNode && yamlScalarIsNull(providersNode)) || yamlEmptyFlowMapping(providersNode) {
-		return yamlReplaceKeyLineWithBlock(lines, providersSpan.keyLine, providersSpan.indent, orderedMap("providers", orderedMap(Provider, provider))), true, nil
+		replaceKeyLineWithBlock(doc, providersSpan.keyLine, providersSpan.indent, orderedMap("providers", orderedMap(Provider, provider)))
+		return nil
 	}
 	providersNode, err = yamlBlockMapping(providersNode, "direct providers")
 	if err != nil {
-		return lines, false, err
+		return err
 	}
 	providerChildIndent := yamlMappingChildIndent(providersNode, providersSpan.indent)
 	magpieNode, hasMagpie := yamlMappingLookup(providersNode, Provider)
@@ -362,94 +367,59 @@ func replaceMagpieBlock(lines []string, entry yamlEntrySpan, provider *Map) ([]s
 			insertAt = providersSpan.keyLine + 1
 		}
 		block := dumpYAMLBlock(orderedMap(Provider, provider), providerChildIndent)
-		return insertLinesAt(lines, insertAt, block), true, nil
+		doc.Insert(insertAt, block)
+		return nil
 	}
 	magpieSpan, ok := yamlMappingKeySpan(lines, providersNode, providersSpan.endLine, Provider)
 	if !ok {
-		return lines, false, fmt.Errorf("cannot locate direct %s provider key", Provider)
+		return fmt.Errorf("cannot locate direct %s provider key", Provider)
 	}
 	if (magpieNode.Kind == yaml.ScalarNode && yamlScalarIsNull(magpieNode)) || yamlEmptyFlowMapping(magpieNode) {
-		return yamlReplaceKeyLineWithBlock(lines, magpieSpan.keyLine, magpieSpan.indent, orderedMap(Provider, provider)), true, nil
+		replaceKeyLineWithBlock(doc, magpieSpan.keyLine, magpieSpan.indent, orderedMap(Provider, provider))
+		return nil
 	}
 	if magpieNode.Kind == yaml.MappingNode && magpieNode.Style&yaml.FlowStyle != 0 {
-		if magpieNode.Line-1 != magpieSpan.keyLine {
-			return lines, false, fmt.Errorf("direct %s provider uses a multi-line inline mapping (unsupported layout)", Provider)
-		}
-		return yamlReplaceKeyLineWithBlock(lines, magpieSpan.keyLine, magpieSpan.indent, orderedMap(Provider, provider)), true, nil
+		return fmt.Errorf("direct %s provider uses an inline mapping (unsupported layout)", Provider)
 	}
 	if magpieNode.Kind != yaml.MappingNode {
-		return lines, false, fmt.Errorf("direct %s provider is not a mapping (unsupported layout)", Provider)
+		return fmt.Errorf("direct %s provider is not a mapping (unsupported layout)", Provider)
 	}
 	magpieEnd := blockEnd(lines, magpieSpan.keyLine, providersSpan.endLine, magpieSpan.indent)
-	fieldIndent := yamlMappingChildIndent(magpieNode, magpieSpan.indent)
-	body := append([]string(nil), lines[magpieSpan.keyLine+1:magpieEnd]...)
-	var trailing []string
-	for len(body) > 0 && strings.TrimSpace(body[len(body)-1]) == "" {
-		trailing = append([]string{body[len(body)-1]}, trailing...)
-		body = body[:len(body)-1]
+	bodyStart := magpieSpan.keyLine + 1
+	bodyEnd := magpieEnd
+	for bodyEnd > bodyStart && strings.TrimSpace(lines[bodyEnd-1]) == "" {
+		bodyEnd--
 	}
+	fieldIndent := yamlMappingChildIndent(magpieNode, magpieSpan.indent)
+	body := append([]string(nil), lines[bodyStart:bodyEnd]...)
 	patched, err := patchProviderBody(body, fieldIndent, provider)
 	if err != nil {
-		return lines, false, err
+		return err
 	}
-	patched = append(patched, trailing...)
-	lines = replaceLineRange(lines, magpieSpan.keyLine+1, magpieEnd, patched)
-	return lines, true, nil
+	doc.Replace(bodyStart, bodyEnd, patched)
+	return nil
 }
 
-func (r *Renderer) updateAgentDefault(lines []string, entry yamlEntrySpan, model string) ([]string, bool, error) {
-	if model == "" {
-		return lines, false, nil
+func applyDSHDefaultUpdate(doc *dshLineDoc, plan *dshDefaultPlan, model string) bool {
+	if model == "" || plan == nil || plan.configNode == nil {
+		return false
 	}
-	entryNode, err := yamlBlockMapping(entry.node, "entry")
-	if err != nil {
-		return lines, false, err
-	}
-	configNode, hasConfig := yamlMappingLookup(entryNode, "config")
-	if !hasConfig {
-		return lines, false, nil
-	}
-	configSpan, ok := yamlMappingKeySpan(lines, entryNode, entry.end, "config")
-	if !ok {
-		return lines, false, fmt.Errorf("cannot locate direct config key")
-	}
-	configNode, err = yamlBlockMapping(configNode, "direct config")
-	if err != nil {
-		return lines, false, err
-	}
-	providerNode, hasProvider := yamlMappingLookup(configNode, "provider")
-	if !hasProvider {
-		return lines, false, nil
-	}
-	providerValue, ok := yamlNodeScalarString(providerNode)
-	if !ok || providerValue != Provider {
-		return lines, false, nil
-	}
-	configChildIndent := yamlMappingChildIndent(configNode, configSpan.indent)
-	if modelNode, hasModel := yamlMappingLookup(configNode, "model"); hasModel {
-		if modelNode.Kind != yaml.ScalarNode || modelNode.Style&yaml.FlowStyle != 0 {
-			return lines, false, fmt.Errorf("direct config.model is not a scalar (unsupported layout)")
-		}
-		modelSpan, ok := yamlMappingKeySpan(lines, configNode, configSpan.endLine, "model")
+	lines := doc.Lines()
+	if plan.hasModel {
+		info, ok := parseYAMLLine(lines[plan.modelSpan.keyLine])
 		if !ok {
-			return lines, false, fmt.Errorf("cannot locate direct config.model key")
+			return false
 		}
-		if modelNode.Line-1 != modelSpan.keyLine {
-			return lines, false, fmt.Errorf("direct config.model uses an unsupported layout")
-		}
-		info, ok := parseYAMLLine(lines[modelSpan.keyLine])
-		if !ok {
-			return lines, false, fmt.Errorf("cannot patch direct config.model line")
-		}
-		lines = replaceLineRange(lines, modelSpan.keyLine, modelSpan.keyLine+1, []string{info.render(formatYAMLValue(model))})
-		return lines, true, nil
+		doc.Replace(plan.modelSpan.keyLine, plan.modelSpan.keyLine+1, []string{info.render(formatYAMLValue(model))})
+		return true
 	}
-	insertAt := yamlMappingChildInsertIndex(lines, configNode, configSpan.endLine, configChildIndent)
+	insertAt := yamlMappingChildInsertIndex(lines, plan.configNode, plan.configSpan.endLine, plan.configChildIndent)
 	if insertAt < 0 {
-		insertAt = configSpan.keyLine + 1
+		insertAt = plan.configSpan.keyLine + 1
 	}
-	line := strings.Repeat(" ", configChildIndent) + "model: " + formatYAMLValue(model)
-	return insertLinesAt(lines, insertAt, []string{line}), true, nil
+	line := strings.Repeat(" ", plan.configChildIndent) + "model: " + formatYAMLValue(model)
+	doc.Insert(insertAt, []string{line})
+	return true
 }
 
 func providerMapFromEntry(entry any) *Map {
@@ -527,6 +497,10 @@ func (r *Renderer) isDSHFileRefused(path string) bool {
 	return r.dshRefusedFiles[filepath.Clean(path)]
 }
 
+func (r *Renderer) hasDSHRefusal() bool {
+	return len(r.dshRefusedFiles) > 0
+}
+
 func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (bool, fileTransactionEntry) {
 	exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
 	if pathErr != nil {
@@ -544,19 +518,22 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 	} else if !create {
 		return false, fileTransactionEntry{}
 	}
+	refuse := func(failure *dshLayoutError) (bool, fileTransactionEntry) {
+		r.warnDSHLayoutRefusal(path, failure)
+		return false, fileTransactionEntry{}
+	}
 
 	originalData, parseErr := ensurePatchList(text)
 	if parseErr != nil {
 		if strings.Contains(parseErr.Error(), "duplicate mapping key") {
 			if root, nodeErr := parseYAMLNode(text); nodeErr == nil {
 				if keyPath, line, keyName, ok := findDuplicateYAMLKey(root, ""); ok {
-					r.warnDSHLayoutRefusal(path, &dshLayoutError{
+					return refuse(&dshLayoutError{
 						line:        line,
 						path:        keyPath,
 						reason:      fmt.Sprintf("duplicate mapping key %q", keyName),
 						remediation: "remove or rename the duplicate key and rerun",
 					})
-					return false, fileTransactionEntry{}
 				}
 			}
 		}
@@ -570,153 +547,190 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 		r.markDSHFileRefused(path)
 		return false, fileTransactionEntry{}
 	}
-	lines := splitLines(text)
+	doc := newDSHLineDoc(text)
+	lines := doc.Lines()
 	spans := yamlTopLevelEntries(lines, root)
 	if len(spans) == 0 {
-		lines = dropEmptyFlowList(lines)
+		doc.DropMatchingLines(func(line string) bool { return emptyFlowRe.MatchString(line) })
+		lines = doc.Lines()
 	}
-	providerIndex := -1
-	for spanIndex, span := range spans {
+
+	var providerSpans []yamlEntrySpan
+	var defaultSpans []yamlEntrySpan
+	for _, span := range spans {
 		if span.hasID && span.id == "llm-pi-ai" {
-			providerIndex = spanIndex
+			providerSpans = append(providerSpans, span)
+		}
+		if span.hasID && span.id == "agent-default-model" {
+			defaultSpans = append(defaultSpans, span)
+		}
+	}
+	if len(providerSpans) > 1 {
+		return refuse(&dshLayoutError{
+			line:        providerSpans[1].start + 1,
+			path:        "id=llm-pi-ai",
+			reason:      fmt.Sprintf("duplicate managed entry id %q (%d entries)", "llm-pi-ai", len(providerSpans)),
+			remediation: "keep a single direct llm-pi-ai entry and rerun",
+		})
+	}
+	if manageDefault && len(defaultSpans) > 1 {
+		return refuse(&dshLayoutError{
+			line:        defaultSpans[1].start + 1,
+			path:        "id=agent-default-model",
+			reason:      fmt.Sprintf("duplicate managed entry id %q (%d entries)", "agent-default-model", len(defaultSpans)),
+			remediation: "keep a single direct agent-default-model entry and rerun",
+		})
+	}
+
+	providerIndex := -1
+	providerExists := len(providerSpans) > 0
+	var providerSpan yamlEntrySpan
+	var existingProvider *Map
+	var providerPlan *dshProviderPlan
+	var providerDesired *Map
+	if providerExists {
+		providerSpan = providerSpans[0]
+		providerIndex = providerSpan.index
+		var entry any
+		if providerSpan.index < len(originalData) {
+			entry = originalData[providerSpan.index]
+		}
+		existingProvider = providerMapFromEntry(entry)
+		modelsLine := dshProviderModelsLine(lines, providerSpan)
+		if duplicateID, duplicate := duplicateModelIDInProvider(existingProvider); duplicate {
+			return refuse(&dshLayoutError{
+				line:        modelsLine,
+				path:        "config.providers.magpie.models",
+				reason:      fmt.Sprintf("duplicate model id %q", duplicateID),
+				remediation: "remove or rename one of the duplicate model entries (string models and mapping id share one rule) and rerun",
+			})
+		}
+		providerDesired = r.buildProvider(existingProvider)
+		if duplicateID, duplicate := duplicateModelIDInProvider(providerDesired); duplicate {
+			return refuse(&dshLayoutError{
+				line:        modelsLine,
+				path:        "config.providers.magpie.models",
+				reason:      fmt.Sprintf("duplicate model id %q after merging model metadata", duplicateID),
+				remediation: "fix the duplicate model entries or model list response and rerun",
+			})
+		}
+		plan, layoutErr := locateDSHProviderPlan(lines, providerSpan)
+		if layoutErr != nil {
+			return refuse(layoutErr)
+		}
+		providerPlan = plan
+	} else if create {
+		providerDesired = r.buildProvider(nil)
+	}
+
+	defaultExists := len(defaultSpans) > 0
+	defaultIndex := -1
+	if defaultExists {
+		defaultIndex = defaultSpans[0].index
+	}
+	if manageDefault && r.cfg.DefaultModel != "" && defaultExists {
+		span := defaultSpans[0]
+		var entry any
+		if span.index < len(originalData) {
+			entry = originalData[span.index]
+		}
+		if entryProviderValue(entry) == Provider {
+			if _, layoutErr := locateDSHDefaultPlan(lines, span); layoutErr != nil {
+				return refuse(layoutErr)
+			}
 		}
 	}
 
 	providerUpdated := false
 	providerCreated := false
 	var expectedProvider *Map
-	if providerIndex >= 0 {
-		span := spans[providerIndex]
-		var entry any
-		if span.index < len(originalData) {
-			entry = originalData[span.index]
-		}
-		existing := providerMapFromEntry(entry)
-		modelsLine := dshProviderModelsLine(lines, span)
-		if duplicateID, duplicate := duplicateModelIDInProvider(existing); duplicate {
-			r.warnDSHLayoutRefusal(path, &dshLayoutError{
-				line:        modelsLine,
-				path:        "config.providers.magpie.models",
-				reason:      fmt.Sprintf("duplicate model id %q", duplicateID),
-				remediation: "remove or rename one of the duplicate model entries (string models and mapping id share one rule) and rerun",
-			})
-			return false, fileTransactionEntry{}
-		}
-		provider := r.buildProvider(existing)
-		if duplicateID, duplicate := duplicateModelIDInProvider(provider); duplicate {
-			r.warnDSHLayoutRefusal(path, &dshLayoutError{
-				line:        modelsLine,
-				path:        "config.providers.magpie.models",
-				reason:      fmt.Sprintf("duplicate model id %q after merging model metadata", duplicateID),
-				remediation: "fix the duplicate model entries or model list response and rerun",
-			})
-			return false, fileTransactionEntry{}
-		}
-		plan, layoutErr := locateDSHProviderPlan(lines, span)
-		if layoutErr != nil {
-			r.warnDSHLayoutRefusal(path, layoutErr)
-			return false, fileTransactionEntry{}
-		}
-		providerConflicted := false
-		if !existingBaseMatches(existing, r.cfg.BaseURL) {
-			if keys := dshProviderRetainedCredentialKeys(provider, r.cfg.APIKey != ""); len(keys) > 0 {
-				r.warnCredentialConflict("DSH provider in "+path, "baseURL", keys)
-				providerConflicted = true
+	if providerDesired != nil {
+		if providerExists {
+			providerConflicted := false
+			if !existingBaseMatches(existingProvider, r.cfg.BaseURL) {
+				if keys := dshProviderRetainedCredentialKeys(providerDesired, r.cfg.APIKey != ""); len(keys) > 0 {
+					r.warnCredentialConflict("DSH provider in "+path, "baseURL", keys)
+					providerConflicted = true
+				}
 			}
-		}
-		if !providerConflicted && !dshProviderSemanticEqual(existing, provider) {
-			updated, ok, updateErr := applyDSHProviderUpdate(lines, plan, span, provider)
-			if updateErr != nil {
-				r.warnDSHLayoutRefusal(path, &dshLayoutError{
-					line:        span.start + 1,
-					path:        "config.providers.magpie",
-					reason:      updateErr.Error(),
-					remediation: "write config.providers.magpie as a block mapping on its own line and rerun",
-				})
-				return false, fileTransactionEntry{}
-			}
-			if ok {
-				lines = updated
+			if !providerConflicted && !dshProviderSemanticEqual(existingProvider, providerDesired) {
+				if updateErr := applyDSHProviderUpdate(doc, providerPlan, providerSpan, providerDesired); updateErr != nil {
+					return refuse(&dshLayoutError{
+						line:        providerSpan.start + 1,
+						path:        "config.providers.magpie",
+						reason:      updateErr.Error(),
+						remediation: "write config.providers.magpie as a block mapping on its own line and rerun",
+					})
+				}
 				providerUpdated = true
-				expectedProvider = deepCopyValue(provider).(*Map)
+				expectedProvider = deepCopyValue(providerDesired).(*Map)
 			}
+		} else if create {
+			newLines := dumpYAMLItems([]any{
+				orderedMap(
+					"id", "llm-pi-ai",
+					"name", "@deepseek-ai/dsh-llm-pi-ai",
+					"config", orderedMap("providers", orderedMap(Provider, providerDesired)),
+				),
+			}, 0)
+			doc.AppendSeparatedBlock(newLines)
+			providerUpdated = true
+			providerCreated = true
+			expectedProvider = deepCopyValue(providerDesired).(*Map)
 		}
-	} else if create {
-		provider := r.buildProvider(nil)
-		newLines := dumpYAMLItems([]any{
-			orderedMap(
-				"id", "llm-pi-ai",
-				"name", "@deepseek-ai/dsh-llm-pi-ai",
-				"config", orderedMap("providers", orderedMap(Provider, provider)),
-			),
-		}, 0)
-		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
-			lines = append(lines, "")
-		}
-		lines = append(lines, newLines...)
-		providerUpdated = true
-		providerCreated = true
-		expectedProvider = deepCopyValue(provider).(*Map)
 	}
 
 	defaultUpdated := false
 	defaultCreated := false
-	defaultIndex := -1
 	if manageDefault && r.cfg.DefaultModel != "" {
-		currentText := joinLines(lines)
-		currentData, err := ensurePatchList(currentText)
-		if err != nil {
-			r.warnf("refusing to write invalid YAML to %s: %v; leaving DSH profile unchanged", path, err)
-			r.markDSHFileRefused(path)
-			return false, fileTransactionEntry{}
-		}
-		currentRoot, err := parseYAMLNode(currentText)
-		if err != nil {
-			r.warnf("cannot parse %s: %v", path, err)
-			r.markDSHFileRefused(path)
-			return false, fileTransactionEntry{}
-		}
-		spans := yamlTopLevelEntries(lines, currentRoot)
-		for spanIndex, span := range spans {
-			if span.hasID && span.id == "agent-default-model" {
-				defaultIndex = spanIndex
+		if defaultExists {
+			currentText := doc.Text()
+			currentData, err := ensurePatchList(currentText)
+			if err != nil {
+				r.warnf("refusing to write invalid YAML to %s: %v; leaving DSH profile unchanged", path, err)
+				r.markDSHFileRefused(path)
+				return false, fileTransactionEntry{}
 			}
-		}
-		if defaultIndex >= 0 {
-			span := spans[defaultIndex]
-			var entry any
-			if span.index < len(currentData) {
-				entry = currentData[span.index]
+			currentRoot, err := parseYAMLNode(currentText)
+			if err != nil {
+				r.warnf("cannot parse %s: %v", path, err)
+				r.markDSHFileRefused(path)
+				return false, fileTransactionEntry{}
 			}
-			if entryProviderValue(entry) == Provider {
-				if !entryDefaultModelMatches(entry, r.cfg.DefaultModel) {
-					updated, ok, updateErr := r.updateAgentDefault(lines, span, r.cfg.DefaultModel)
-					if updateErr != nil {
-						r.warnDSHLayoutRefusal(path, &dshLayoutError{
-							line:        span.start + 1,
-							path:        "id=agent-default-model.config.model",
-							reason:      updateErr.Error(),
-							remediation: "write direct config.model as a plain scalar on its own line and rerun",
-						})
-						return false, fileTransactionEntry{}
+			currentSpans := yamlTopLevelEntries(doc.Lines(), currentRoot)
+			var span yamlEntrySpan
+			foundDefault := false
+			for _, candidate := range currentSpans {
+				if candidate.hasID && candidate.id == "agent-default-model" {
+					span = candidate
+					foundDefault = true
+					break
+				}
+			}
+			if foundDefault {
+				var entry any
+				if span.index < len(currentData) {
+					entry = currentData[span.index]
+				}
+				if entryProviderValue(entry) == Provider && !entryDefaultModelMatches(entry, r.cfg.DefaultModel) {
+					plan, layoutErr := locateDSHDefaultPlan(doc.Lines(), span)
+					if layoutErr != nil {
+						return refuse(layoutErr)
 					}
-					if ok {
-						lines = updated
+					if applyDSHDefaultUpdate(doc, plan, r.cfg.DefaultModel) {
 						defaultUpdated = true
 					}
 				}
 			}
 		} else {
-			if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
-				lines = append(lines, "")
-			}
-			lines = append(lines, dumpYAMLItems([]any{
+			newLines := dumpYAMLItems([]any{
 				orderedMap(
 					"id", "agent-default-model",
 					"name", "@deepseek-ai/dsh-agent-default-model",
 					"config", orderedMap("provider", Provider, "model", r.cfg.DefaultModel),
 				),
-			}, 0)...)
+			}, 0)
+			doc.AppendSeparatedBlock(newLines)
 			defaultUpdated = true
 			defaultCreated = true
 		}
@@ -725,7 +739,7 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 	if !providerUpdated && !defaultUpdated {
 		return false, fileTransactionEntry{}
 	}
-	newText := joinLines(lines)
+	newText := doc.Text()
 	if _, err := ensurePatchList(newText); err != nil {
 		r.warnf("refusing to write invalid YAML to %s: %v; leaving DSH profile unchanged", path, err)
 		r.markDSHFileRefused(path)
@@ -745,20 +759,23 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 	return true, fileTransactionEntry{path: path, text: newText, newMode: 0o644}
 }
 
-func applyDSHProviderUpdate(lines []string, plan *dshProviderPlan, entry yamlEntrySpan, provider *Map) ([]string, bool, error) {
+func applyDSHProviderUpdate(doc *dshLineDoc, plan *dshProviderPlan, entry yamlEntrySpan, provider *Map) error {
 	if plan == nil {
-		return lines, false, fmt.Errorf("missing validated provider layout")
+		return fmt.Errorf("missing validated provider layout")
 	}
+	lines := doc.Lines()
 	if !plan.hasConfig {
 		insertAt := yamlMappingChildInsertIndex(lines, plan.entryNode, entry.end, plan.entryIndent)
 		if insertAt < 0 {
 			insertAt = entry.start + 1
 		}
 		block := dumpYAMLBlock(orderedMap("config", orderedMap("providers", orderedMap(Provider, provider))), plan.entryIndent)
-		return insertLinesAt(lines, insertAt, block), true, nil
+		doc.Insert(insertAt, block)
+		return nil
 	}
 	if plan.configEmpty {
-		return yamlReplaceKeyLineWithBlock(lines, plan.configSpan.keyLine, plan.configSpan.indent, orderedMap("config", orderedMap("providers", orderedMap(Provider, provider)))), true, nil
+		replaceKeyLineWithBlock(doc, plan.configSpan.keyLine, plan.configSpan.indent, orderedMap("config", orderedMap("providers", orderedMap(Provider, provider))))
+		return nil
 	}
 	if !plan.hasProviders {
 		insertAt := yamlMappingChildInsertIndex(lines, plan.configNode, plan.configSpan.endLine, plan.configChildIndent)
@@ -766,10 +783,12 @@ func applyDSHProviderUpdate(lines []string, plan *dshProviderPlan, entry yamlEnt
 			insertAt = plan.configSpan.keyLine + 1
 		}
 		block := dumpYAMLBlock(orderedMap("providers", orderedMap(Provider, provider)), plan.configChildIndent)
-		return insertLinesAt(lines, insertAt, block), true, nil
+		doc.Insert(insertAt, block)
+		return nil
 	}
 	if plan.providersEmpty {
-		return yamlReplaceKeyLineWithBlock(lines, plan.providersSpan.keyLine, plan.providersSpan.indent, orderedMap("providers", orderedMap(Provider, provider))), true, nil
+		replaceKeyLineWithBlock(doc, plan.providersSpan.keyLine, plan.providersSpan.indent, orderedMap("providers", orderedMap(Provider, provider)))
+		return nil
 	}
 	if !plan.hasMagpie {
 		insertAt := yamlMappingChildInsertIndex(lines, plan.providersNode, plan.providersSpan.endLine, plan.providersChildIndent)
@@ -777,17 +796,32 @@ func applyDSHProviderUpdate(lines []string, plan *dshProviderPlan, entry yamlEnt
 			insertAt = plan.providersSpan.keyLine + 1
 		}
 		block := dumpYAMLBlock(orderedMap(Provider, provider), plan.providersChildIndent)
-		return insertLinesAt(lines, insertAt, block), true, nil
+		doc.Insert(insertAt, block)
+		return nil
 	}
 	if plan.magpieEmpty {
-		return yamlReplaceKeyLineWithBlock(lines, plan.magpieSpan.keyLine, plan.magpieSpan.indent, orderedMap(Provider, provider)), true, nil
+		replaceKeyLineWithBlock(doc, plan.magpieSpan.keyLine, plan.magpieSpan.indent, orderedMap(Provider, provider))
+		return nil
 	}
 	if plan.magpieFlow {
 		rawTokens := yamlModelRawTokens(plan.magpieNode)
 		block := dumpDSHProviderEntry(plan.magpieSpan.indent, provider, rawTokens, plan.magpieComment)
-		return replaceLineRange(lines, plan.magpieSpan.keyLine, plan.magpieFlowEnd+1, block), true, nil
+		doc.Replace(plan.magpieSpan.keyLine, plan.magpieFlowEnd+1, block)
+		return nil
 	}
-	return replaceMagpieBlock(lines, entry, provider)
+	return replaceMagpieBlock(doc, entry, provider)
+}
+
+func replaceKeyLineWithBlock(doc *dshLineDoc, keyLine, indent int, mapping *Map) {
+	lines := doc.Lines()
+	block := dumpYAMLBlock(mapping, indent)
+	if len(block) == 0 {
+		return
+	}
+	if info, ok := parseYAMLLine(lines[keyLine]); ok && info.comment != "" {
+		block[0] = strings.TrimRight(block[0], " ") + " " + info.comment
+	}
+	doc.Replace(keyLine, keyLine+1, block)
 }
 
 func entryDefaultModelMatches(entry any, model string) bool {
@@ -974,6 +1008,9 @@ func (r *Renderer) renderDSH() (bool, error) {
 		if planned, entry := r.updateProfilePatch(path, create, true); planned {
 			providerPlans[filepath.Clean(path)] = entry
 		}
+		if r.hasDSHRefusal() {
+			return false, nil
+		}
 	}
 
 	globalPatch := filepath.Join(r.cfg.DshHome, "cordis.patch.yml")
@@ -983,6 +1020,9 @@ func (r *Renderer) renderDSH() (bool, error) {
 	} else if globalExists {
 		if planned, entry := r.updateProfilePatch(globalPatch, false, false); planned {
 			providerPlans[filepath.Clean(globalPatch)] = entry
+		}
+		if r.hasDSHRefusal() {
+			return false, nil
 		}
 	}
 
@@ -1047,27 +1087,10 @@ func (r *Renderer) renderDSH() (bool, error) {
 
 	found := make(map[string]bool)
 	prepared := make([]preparedMCPFile, 0, len(patchFiles))
-	anyFailed := false
-	globalRefused := false
 	for _, patch := range patchFiles {
 		cleanPath := filepath.Clean(patch)
 		if r.isDSHFileRefused(cleanPath) {
-			text, readErr := readFileString(cleanPath)
-			if readErr != nil {
-				anyFailed = true
-			} else if _, parseErr := ensurePatchList(text); parseErr != nil {
-				anyFailed = true
-			} else {
-				for _, server := range MCPServers {
-					if dshMCPItemPresent(text, server.Name) {
-						found[server.Name] = true
-					}
-				}
-			}
-			if cleanPath == filepath.Clean(globalPatch) {
-				globalRefused = true
-			}
-			continue
+			return false, nil
 		}
 		exists := false
 		text := ""
@@ -1078,15 +1101,13 @@ func (r *Renderer) renderDSH() (bool, error) {
 			pathExists, pathErr := checkSafePath(r.cfg.DshHome, cleanPath, controlledPathFile)
 			if pathErr != nil {
 				r.warnf("skipping DSH patch %s: %v", cleanPath, pathErr)
-				anyFailed = true
-				continue
+				return false, nil
 			}
 			if pathExists {
 				raw, readErr := readFileString(cleanPath)
 				if readErr != nil {
 					r.warnf("cannot read %s: %v", cleanPath, readErr)
-					anyFailed = true
-					continue
+					return false, nil
 				}
 				text = raw
 				exists = true
@@ -1096,13 +1117,10 @@ func (r *Renderer) renderDSH() (bool, error) {
 		for name := range patchFound {
 			found[name] = true
 		}
-		if file.failed {
-			anyFailed = true
+		if file.failed || r.hasDSHRefusal() {
+			return false, nil
 		}
 		prepared = append(prepared, file)
-	}
-	if anyFailed {
-		return false, nil
 	}
 
 	missing := make([]string, 0)
@@ -1111,19 +1129,27 @@ func (r *Renderer) renderDSH() (bool, error) {
 			missing = append(missing, server.Name)
 		}
 	}
-	if len(missing) > 0 && !globalRefused && len(prepared) > 0 && filepath.Clean(prepared[0].path) == filepath.Clean(globalPatch) {
+	if len(missing) > 0 && len(prepared) > 0 && filepath.Clean(prepared[0].path) == filepath.Clean(globalPatch) {
 		baseText := prepared[0].text
 		if !prepared[0].exists {
 			baseText = defaultDSHGlobalHeader()
 		}
 		newText, err := r.addMissingMCPToText(baseText, missing)
 		if err != nil {
-			r.warnf("cannot add missing DSH MCP servers to %s: %v", globalPatch, err)
+			if layoutErr, ok := err.(*dshLayoutError); ok {
+				r.warnDSHLayoutRefusal(globalPatch, layoutErr)
+			} else {
+				r.warnf("cannot add missing DSH MCP servers to %s: %v", globalPatch, err)
+				r.markDSHFileRefused(globalPatch)
+			}
 			return false, nil
 		}
 		prepared[0].text = newText
 		prepared[0].changed = true
 		prepared[0].exists = true
+	}
+	if r.hasDSHRefusal() {
+		return false, nil
 	}
 
 	final := make(map[string]fileTransactionEntry)
@@ -1468,49 +1494,197 @@ func (r *Renderer) prepareMCPInFile(path string) (map[string]bool, preparedMCPFi
 	return r.prepareMCPInText(path, text, true)
 }
 
+func validateDSHManagedFlowNode(lines []string, node *yaml.Node, path string, fallbackLine int) *dshLayoutError {
+	endLine, _, internalComments, _, flowErr := findDSHFlowMappingEnd(lines, node.Line-1, node.Column-1)
+	if flowErr != nil {
+		return &dshLayoutError{
+			line:        fallbackLine,
+			path:        path,
+			reason:      "flow mapping cannot be delimited safely: " + flowErr.Error(),
+			remediation: "put the flow mapping on one line or rewrite it in block style and rerun",
+		}
+	}
+	if len(internalComments) > 0 {
+		return &dshLayoutError{
+			line:        maxLine(node.Line, fallbackLine),
+			path:        path,
+			reason:      "inline mapping contains comments that cannot be preserved losslessly",
+			remediation: "rewrite the mapping in block style or move comments outside the inline mapping and rerun",
+		}
+	}
+	if endLine < 0 || endLine >= len(lines) {
+		return &dshLayoutError{
+			line:        fallbackLine,
+			path:        path,
+			reason:      "flow mapping boundary is ambiguous",
+			remediation: "put the flow mapping on one line or rewrite it in block style and rerun",
+		}
+	}
+	return nil
+}
+
+type dshMCPItemPlan struct {
+	span       yamlMCPItemSpan
+	serverName string
+	existing   *Map
+	merged     *Map
+	exactEnd   int
+	flow       bool
+}
+
+func (r *Renderer) locateDSHMCPItemPlan(lines []string, span yamlMCPItemSpan, serverName string) (*dshMCPItemPlan, *dshLayoutError) {
+	basePath := "insert[id=mcp-" + serverName + "]"
+	if span.node != nil {
+		if line, foundPath, reason, ok := findDSHAnchorOrAlias(span.node, basePath); ok {
+			return nil, &dshLayoutError{
+				line:        maxLine(line, span.start+1),
+				path:        foundPath,
+				reason:      reason,
+				remediation: "remove anchors, aliases, and merge keys from the managed MCP item and rerun",
+			}
+		}
+	}
+	if span.node == nil || span.node.Kind != yaml.MappingNode {
+		return nil, &dshLayoutError{
+			line:        span.start + 1,
+			path:        basePath,
+			reason:      "managed MCP item is not a YAML mapping",
+			remediation: "write the MCP item as a block mapping and rerun",
+		}
+	}
+	if span.node.Style&yaml.FlowStyle == 0 {
+		if configNode, ok := yamlMappingLookup(span.node, "config"); ok && configNode != nil && configNode.Kind == yaml.MappingNode {
+			if configNode.Style&yaml.FlowStyle != 0 {
+				if layoutErr := validateDSHManagedFlowNode(lines, configNode, basePath+".config", span.start+1); layoutErr != nil {
+					return nil, layoutErr
+				}
+			} else if headersNode, ok := yamlMappingLookup(configNode, "headers"); ok && headersNode != nil && headersNode.Kind == yaml.MappingNode && headersNode.Style&yaml.FlowStyle != 0 {
+				if layoutErr := validateDSHManagedFlowNode(lines, headersNode, basePath+".config.headers", span.start+1); layoutErr != nil {
+					return nil, layoutErr
+				}
+			}
+		}
+	}
+	existing := parseItemBlock(lines, span.start, span.end, span.indent)
+	if existing == nil {
+		return nil, &dshLayoutError{
+			line:        span.start + 1,
+			path:        basePath,
+			reason:      "cannot parse the managed MCP item",
+			remediation: "write the MCP item as a block mapping with direct keys and rerun",
+		}
+	}
+	plan := &dshMCPItemPlan{span: span, serverName: serverName, existing: existing, merged: r.mergeMCPItem(existing, serverName)}
+	if span.node.Style&yaml.FlowStyle != 0 {
+		plan.flow = true
+		endLine, _, internalComments, _, flowErr := findDSHFlowMappingEnd(lines, span.node.Line-1, span.node.Column-1)
+		if flowErr != nil {
+			return nil, &dshLayoutError{
+				line:        span.start + 1,
+				path:        basePath,
+				reason:      "flow MCP item cannot be delimited safely: " + flowErr.Error(),
+				remediation: "put the flow MCP item on one line or rewrite it in block style and rerun",
+			}
+		}
+		if len(internalComments) > 0 {
+			return nil, &dshLayoutError{
+				line:        maxLine(span.node.Line, span.start+1),
+				path:        basePath + ".config",
+				reason:      "inline MCP item contains comments that cannot be preserved losslessly",
+				remediation: "rewrite the MCP item in block style or move comments outside the inline item and rerun",
+			}
+		}
+		if endLine < span.start || endLine >= len(lines) {
+			return nil, &dshLayoutError{
+				line:        span.start + 1,
+				path:        basePath,
+				reason:      "flow MCP item boundary is ambiguous",
+				remediation: "put the flow MCP item on one line or rewrite it in block style and rerun",
+			}
+		}
+		plan.exactEnd = endLine + 1
+	} else {
+		plan.exactEnd = mcpItemExactEnd(lines, span)
+		if plan.exactEnd <= span.start {
+			return nil, &dshLayoutError{
+				line:        span.start + 1,
+				path:        basePath,
+				reason:      "cannot locate the managed MCP item boundary",
+				remediation: "write the MCP item as a standalone block sequence item and rerun",
+			}
+		}
+	}
+	return plan, nil
+}
+
 func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]bool, preparedMCPFile) {
 	found := make(map[string]bool)
 	file := preparedMCPFile{path: path, text: text, exists: exists}
 	if !exists {
 		return found, file
 	}
-	if _, err := ensurePatchList(text); err != nil {
-		r.warnf("cannot parse %s: %v", path, err)
+	fail := func() (map[string]bool, preparedMCPFile) {
+		file.text = text
 		file.failed = true
+		file.exists = true
 		return found, file
+	}
+	if _, err := ensurePatchList(text); err != nil {
+		r.warnDSHLayoutRefusal(path, &dshLayoutError{
+			line:        1,
+			path:        "insert",
+			reason:      fmt.Sprintf("cannot parse YAML: %v", err),
+			remediation: "fix the YAML syntax and rerun",
+		})
+		return fail()
 	}
 	root, err := parseYAMLNode(text)
 	if err != nil {
-		r.warnf("cannot parse %s: %v", path, err)
-		file.failed = true
-		return found, file
+		r.warnDSHLayoutRefusal(path, &dshLayoutError{
+			line:        1,
+			path:        "insert",
+			reason:      fmt.Sprintf("cannot parse YAML: %v", err),
+			remediation: "fix the YAML syntax and rerun",
+		})
+		return fail()
 	}
-	lines := splitLines(text)
+	doc := newDSHLineDoc(text)
+	lines := doc.Lines()
 	spans := yamlMCPItemSpans(lines, root)
-	changed := false
-	failed := false
-	expected := make(map[string]*Map)
-	for spanIndex := len(spans) - 1; spanIndex >= 0; spanIndex-- {
-		span := spans[spanIndex]
+	seen := make(map[string]bool)
+	plans := make([]dshMCPItemPlan, 0, len(spans))
+	for _, span := range spans {
 		serverName := managedMCPServerForSpan(span)
 		if serverName == "" {
 			continue
 		}
+		if seen[serverName] {
+			r.warnDSHLayoutRefusal(path, &dshLayoutError{
+				line:        span.start + 1,
+				path:        "insert[id=mcp-" + serverName + "]",
+				reason:      fmt.Sprintf("duplicate managed MCP item for %q", serverName),
+				remediation: "keep a single managed MCP item for each server in this file and rerun",
+			})
+			return fail()
+		}
+		seen[serverName] = true
+		plan, layoutErr := r.locateDSHMCPItemPlan(lines, span, serverName)
+		if layoutErr != nil {
+			r.warnDSHLayoutRefusal(path, layoutErr)
+			return fail()
+		}
+		plans = append(plans, *plan)
+	}
+
+	changed := false
+	expected := make(map[string]*Map)
+	for planIndex := len(plans) - 1; planIndex >= 0; planIndex-- {
+		plan := plans[planIndex]
+		span := plan.span
+		serverName := plan.serverName
 		found[serverName] = true
-		if span.node != nil {
-			if line, _, reason, anchored := findDSHAnchorOrAlias(span.node, "mcp."+serverName); anchored {
-				r.warnf("cannot parse MCP item %s in %s:%d (%s); leaving it unchanged", serverName, path, maxLine(line, span.start+1), reason)
-				failed = true
-				continue
-			}
-		}
-		existing := parseItemBlock(lines, span.start, span.end, span.indent)
-		if existing == nil {
-			r.warnf("cannot parse MCP item %s in %s; leaving it unchanged", serverName, path)
-			failed = true
-			continue
-		}
-		merged := r.mergeMCPItem(existing, serverName)
+		existing := plan.existing
+		merged := plan.merged
 		if dshMCPAddressChanged(existing, r.cfg.BaseURL+mcpPath(serverName)) {
 			if keys := dshMCPRetainedCredentialKeys(merged, r.cfg.APIKey != ""); len(keys) > 0 {
 				r.warnCredentialConflict("DSH MCP item "+serverName+" in "+path, "url", keys)
@@ -1522,10 +1696,11 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 			expected[serverName] = deepCopyValue(existing).(*Map)
 			continue
 		}
-		patched, itemChanged, supported := patchMCPItemBlock(lines[span.start:span.end], span.indent, existing, merged)
+		currentLines := doc.Lines()
+		patched, itemChanged, supported := patchMCPItemBlock(currentLines[span.start:plan.exactEnd], span.indent, existing, merged)
 		if supported {
 			if itemChanged {
-				lines = replaceLineRange(lines, span.start, span.end, patched)
+				doc.Replace(span.start, plan.exactEnd, patched)
 				changed = true
 				expected[serverName] = deepCopyValue(merged).(*Map)
 			} else {
@@ -1533,74 +1708,43 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 			}
 			continue
 		}
-		if span.node == nil || span.node.Kind != yaml.MappingNode {
-			r.warnf("cannot update MCP item %s in %s (unsupported YAML item layout); leaving it unchanged", serverName, path)
-			failed = true
-			continue
-		}
-		if span.node.Style&yaml.FlowStyle != 0 {
-			endLine, _, internalComments, _, flowErr := findDSHFlowMappingEnd(lines, span.node.Line-1, span.node.Column-1)
-			if flowErr != nil {
-				r.warnf("cannot update MCP item %s in %s (%v); leaving it unchanged", serverName, path, flowErr)
-				failed = true
-				continue
-			}
-			if len(internalComments) > 0 {
-				r.warnf("cannot update MCP item %s in %s (inline MCP comments cannot be preserved losslessly); leaving it unchanged", serverName, path)
-				failed = true
-				continue
-			}
-			if endLine < span.start || endLine >= len(lines) {
-				r.warnf("cannot update MCP item %s in %s (flow item boundary is ambiguous); leaving it unchanged", serverName, path)
-				failed = true
-				continue
-			}
-		}
-		exactEnd := mcpItemExactEnd(lines, span)
-		if exactEnd <= span.start {
-			r.warnf("cannot update MCP item %s in %s (cannot locate item boundary); leaving it unchanged", serverName, path)
-			failed = true
-			continue
-		}
-		itemLines := lines[span.start:exactEnd]
+		itemLines := currentLines[span.start:plan.exactEnd]
 		rendered := dumpYAMLItems([]any{merged}, span.indent)
 		if rendered == nil {
-			r.warnf("cannot update MCP item %s in %s (cannot render block item); leaving it unchanged", serverName, path)
-			failed = true
-			continue
+			r.warnDSHLayoutRefusal(path, &dshLayoutError{
+				line:        span.start + 1,
+				path:        "insert[id=mcp-" + serverName + "]",
+				reason:      "cannot render the managed MCP item as block YAML",
+				remediation: "rewrite the MCP item as a block mapping and rerun",
+			})
+			return fail()
 		}
 		for _, comment := range yamlCommentTokens(strings.Join(itemLines, "\n")) {
 			rendered = append(rendered, strings.Repeat(" ", span.indent)+comment)
 		}
-		lines = replaceLineRange(lines, span.start, exactEnd, rendered)
+		doc.Replace(span.start, plan.exactEnd, rendered)
 		changed = true
 		expected[serverName] = deepCopyValue(merged).(*Map)
-	}
-	if failed {
-		file.text = text
-		file.failed = true
-		file.exists = true
-		return found, file
 	}
 	if !changed {
 		file.text = text
 		file.exists = true
 		return found, file
 	}
-	newText := joinLines(lines)
+	newText := doc.Text()
 	if _, err := ensurePatchList(newText); err != nil {
-		r.warnf("refusing to write invalid YAML to %s: %v; leaving it unchanged", path, err)
-		file.text = text
-		file.failed = true
-		file.exists = true
-		return found, file
+		r.warnDSHLayoutRefusal(path, &dshLayoutError{
+			line:        1,
+			path:        "insert",
+			reason:      fmt.Sprintf("refusing to write invalid YAML: %v", err),
+			remediation: "fix the MCP patch layout and rerun",
+		})
+		return fail()
 	}
 	if err := verifyDSHMCPCandidate(text, newText, expected); err != nil {
 		r.warnf("refusing to write %s: %v; leaving it unchanged", path, err)
-		file.text = text
-		file.failed = true
-		file.exists = true
-		return found, file
+		r.markDSHFileRefused(path)
+		return fail()
 	}
 	file.text = newText
 	file.changed = true
@@ -1624,10 +1768,12 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 	if err != nil {
 		return "", err
 	}
-	lines := splitLines(baseText)
+	doc := newDSHLineDoc(baseText)
+	lines := doc.Lines()
 	spans := yamlTopLevelEntries(lines, root)
 	if len(spans) == 0 {
-		lines = dropEmptyFlowList(lines)
+		doc.DropMatchingLines(func(line string) bool { return emptyFlowRe.MatchString(line) })
+		lines = doc.Lines()
 	}
 	items := make([]any, 0, len(missing))
 	for _, server := range missing {
@@ -1641,23 +1787,30 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 		}
 	}
 	if insertSpanIndex < 0 {
-		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
-			lines = append(lines, "")
-		}
-		lines = append(lines, "- insert:")
-		lines = append(lines, dumpYAMLItems(items, 4)...)
+		block := append([]string{"- insert:"}, dumpYAMLItems(items, 4)...)
+		doc.AppendSeparatedBlock(block)
 	} else {
 		span := spans[insertSpanIndex]
 		insertValue, _ := yamlMappingLookup(span.node, "insert")
 		if insertValue == nil || insertValue.Kind != yaml.SequenceNode {
-			return "", fmt.Errorf("direct insert block is not a YAML list (unsupported layout)")
+			return "", &dshLayoutError{
+				line:        span.start + 1,
+				path:        "insert",
+				reason:      "direct insert block is not a YAML list (unsupported layout)",
+				remediation: "write direct insert as a block YAML list on its own line and rerun",
+			}
 		}
 		if len(insertValue.Content) == 0 {
 			if !insertEmptyRe.MatchString(lines[span.start]) {
-				return "", fmt.Errorf("cannot append to empty insert block (unsupported layout)")
+				return "", &dshLayoutError{
+					line:        span.start + 1,
+					path:        "insert",
+					reason:      "cannot append to empty insert block (unsupported layout)",
+					remediation: "write insert as a block YAML list on its own line and rerun",
+				}
 			}
 			block := append([]string{"- insert:"}, dumpYAMLItems(items, 4)...)
-			lines = replaceLineRange(lines, span.start, span.start+1, block)
+			doc.Replace(span.start, span.start+1, block)
 		} else {
 			firstStart := yamlSequenceItemStartLine(lines, insertValue.Content[0])
 			indent := 4
@@ -1671,10 +1824,10 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 			for insertAt > span.start+1 && strings.TrimSpace(lines[insertAt-1]) == "" {
 				insertAt--
 			}
-			lines = insertLinesAt(lines, insertAt, dumpYAMLItems(items, indent))
+			doc.Insert(insertAt, dumpYAMLItems(items, indent))
 		}
 	}
-	newText := joinLines(lines)
+	newText := doc.Text()
 	if _, err := ensurePatchList(newText); err != nil {
 		return "", fmt.Errorf("refusing to write invalid YAML: %w", err)
 	}

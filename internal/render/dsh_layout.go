@@ -909,6 +909,125 @@ func expectedDSHDefaultModelEntry(entry *Map, model string) *Map {
 	return clone
 }
 
+type dshDefaultPlan struct {
+	entrySpan         yamlEntrySpan
+	configSpan        yamlKeySpan
+	configNode        *yaml.Node
+	configChildIndent int
+	hasModel          bool
+	modelSpan         yamlKeySpan
+}
+
+func locateDSHDefaultPlan(lines []string, entry yamlEntrySpan) (*dshDefaultPlan, *dshLayoutError) {
+	plan := &dshDefaultPlan{entrySpan: entry}
+	if entry.node == nil || entry.node.Kind != yaml.MappingNode || entry.node.Style&yaml.FlowStyle != 0 {
+		return nil, &dshLayoutError{
+			line:        entry.start + 1,
+			path:        "id=agent-default-model",
+			reason:      "managed top-level entry is not a block-style YAML mapping",
+			remediation: "write the agent-default-model entry as a block mapping so it can be updated without rewriting other entries",
+		}
+	}
+	configNode, hasConfig := yamlMappingLookup(entry.node, "config")
+	if !hasConfig {
+		return plan, nil
+	}
+	configSpan, ok := yamlMappingKeySpan(lines, entry.node, entry.end, "config")
+	if !ok {
+		return nil, &dshLayoutError{
+			line:        entry.start + 1,
+			path:        "id=agent-default-model.config",
+			reason:      "cannot locate the direct config key in the managed default-model entry",
+			remediation: "write direct config as a block mapping with the key on its own line and rerun",
+		}
+	}
+	plan.configSpan = configSpan
+	plan.configNode = configNode
+	if configNode.Kind == yaml.AliasNode || configNode.Anchor != "" {
+		if line, foundPath, reason, ok := findDSHAnchorOrAlias(configNode, "id=agent-default-model.config"); ok {
+			return nil, &dshLayoutError{
+				line:        maxLine(line, configSpan.keyLine+1),
+				path:        foundPath,
+				reason:      reason,
+				remediation: "remove anchors and aliases from direct config and write config.model explicitly",
+			}
+		}
+	}
+	if configNode.Kind != yaml.MappingNode {
+		return nil, &dshLayoutError{
+			line:        maxLine(configNode.Line, configSpan.keyLine+1),
+			path:        "id=agent-default-model.config",
+			reason:      "direct config is not a YAML mapping (unsupported layout)",
+			remediation: "write direct config.provider and config.model as a block mapping on separate lines and rerun",
+		}
+	}
+	if configNode.Style&yaml.FlowStyle != 0 {
+		return nil, &dshLayoutError{
+			line:        configSpan.keyLine + 1,
+			path:        "id=agent-default-model.config",
+			reason:      "direct config uses a non-empty flow mapping that cannot be rewritten safely",
+			remediation: "move direct config.provider and config.model onto their own lines in block style and rerun",
+		}
+	}
+	if line, foundPath, reason, ok := findDSHAnchorOrAlias(configNode, "id=agent-default-model.config"); ok {
+		return nil, &dshLayoutError{
+			line:        maxLine(line, configSpan.keyLine+1),
+			path:        foundPath,
+			reason:      reason,
+			remediation: "remove anchors, aliases, and merge keys from direct config and rerun",
+		}
+	}
+	plan.configChildIndent = yamlMappingChildIndent(configNode, configSpan.indent)
+	modelNode, hasModel := yamlMappingLookup(configNode, "model")
+	if !hasModel {
+		return plan, nil
+	}
+	modelSpan, ok := yamlMappingKeySpan(lines, configNode, configSpan.endLine, "model")
+	if !ok {
+		return nil, &dshLayoutError{
+			line:        configSpan.keyLine + 1,
+			path:        "id=agent-default-model.config.model",
+			reason:      "cannot locate the direct config.model key",
+			remediation: "write direct config.model on its own line and rerun",
+		}
+	}
+	if modelNode.Kind != yaml.ScalarNode || modelNode.Style&yaml.FlowStyle != 0 {
+		return nil, &dshLayoutError{
+			line:        maxLine(modelNode.Line, modelSpan.keyLine+1),
+			path:        "id=agent-default-model.config.model",
+			reason:      "direct config.model is not a scalar (unsupported layout)",
+			remediation: "write direct config.model as a plain scalar on its own line and rerun",
+		}
+	}
+	if modelNode.Line-1 != modelSpan.keyLine {
+		return nil, &dshLayoutError{
+			line:        modelSpan.keyLine + 1,
+			path:        "id=agent-default-model.config.model",
+			reason:      "direct config.model uses an unsupported layout",
+			remediation: "write direct config.model as a plain scalar on its own line and rerun",
+		}
+	}
+	if !lineIsOwnMappingKey(lines[modelSpan.keyLine], modelSpan.indent, "model") {
+		return nil, &dshLayoutError{
+			line:        modelSpan.keyLine + 1,
+			path:        "id=agent-default-model.config.model",
+			reason:      "direct config.model shares its line with other content",
+			remediation: "put direct config.model on its own line and rerun",
+		}
+	}
+	if _, ok := parseYAMLLine(lines[modelSpan.keyLine]); !ok {
+		return nil, &dshLayoutError{
+			line:        modelSpan.keyLine + 1,
+			path:        "id=agent-default-model.config.model",
+			reason:      "cannot patch the direct config.model line",
+			remediation: "write direct config.model as a plain scalar on its own line and rerun",
+		}
+	}
+	plan.hasModel = true
+	plan.modelSpan = modelSpan
+	return plan, nil
+}
+
 func setModelScalarUnchanged(existing any, desired string) bool {
 	if existing == nil {
 		return false

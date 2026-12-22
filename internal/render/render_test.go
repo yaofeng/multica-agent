@@ -1941,8 +1941,11 @@ func TestDSHMCPSubblockParseFailureDoesNotOverwrite(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code %d: %s", code, stderr)
 	}
-	if !strings.Contains(strings.ToLower(stderr), "warning") || !strings.Contains(stderr, "magpie-web-search") || !strings.Contains(stderr, "leaving it unchanged") {
-		t.Fatalf("expected warning for unparseable MCP sub-block, got %q", stderr)
+	for _, part := range []string{"warning", "magpie-web-search", "insert[id=mcp-magpie-web-search]", "alias", "remove", "leaving DSH profile unchanged"} {
+		needle := strings.ToLower(part)
+		if !strings.Contains(strings.ToLower(stderr), needle) {
+			t.Fatalf("expected structured refusal warning containing %q for unparseable MCP sub-block, got %q", part, stderr)
+		}
 	}
 	rendered := readFile(t, globalPath)
 	for _, snippet := range []string{
@@ -4819,9 +4822,13 @@ func TestDSHDuplicateModelsWithMCPUpdateRefusesWholeProfile(t *testing.T) {
 			if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
 				t.Fatal(err)
 			}
+			before := takeSnapshot(t, filepath.Join(home, ".dsh"))
 			stderr, code := renderConfigStderr(t, testServer.URL)
 			if code != 0 {
 				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if after := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(before, after) {
+				t.Fatal("DSH candidate group changed after duplicate model refusal")
 			}
 			if got := readFile(t, profilePath); got != profileText {
 				t.Fatalf("profile with duplicate models was modified by provider or MCP stage:\n%s", got)
@@ -4833,8 +4840,8 @@ func TestDSHDuplicateModelsWithMCPUpdateRefusesWholeProfile(t *testing.T) {
 			if _, exists := globalServers["magpie-web-search"]; exists {
 				t.Fatalf("profile-scoped MCP server was duplicated into global patch:\n%s", readFile(t, globalPath))
 			}
-			if globalServers["magpie-hub"] == nil {
-				t.Fatalf("global MCP supplement stopped after refused profile:\n%s", readFile(t, globalPath))
+			if globalServers["magpie-hub"] != nil {
+				t.Fatalf("global MCP supplement ran after refused profile:\n%s", readFile(t, globalPath))
 			}
 			cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
 			requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered after refused profile")
