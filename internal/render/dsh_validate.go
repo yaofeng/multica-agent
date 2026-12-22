@@ -1,7 +1,10 @@
 package render
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -708,6 +711,17 @@ func validateDSHManagedOwnership(lines []string, root *yaml.Node) *dshLayoutErro
 	return fallback
 }
 
+var yamlDecodeErrorLineRe = regexp.MustCompile(`yaml: line ([0-9]+)`)
+
+func dshDocumentSeparatorLine(lines []string) int {
+	for index, rawLine := range lines {
+		if rawLine == "---" || strings.HasPrefix(rawLine, "--- ") || strings.HasPrefix(rawLine, "---\t") {
+			return index + 1
+		}
+	}
+	return 0
+}
+
 func dshMultipleDocumentFailure(text string) *dshLayoutError {
 	if strings.TrimSpace(text) == "" {
 		return nil
@@ -718,10 +732,32 @@ func dshMultipleDocumentFailure(text string) *dshLayoutError {
 		var document yaml.Node
 		err := decoder.Decode(&document)
 		if err != nil {
-			if err.Error() == "EOF" {
+			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil
+			lines := newDSHLineDoc(text).Lines()
+			line := 0
+			path := "$"
+			if count > 0 {
+				path = "[1]"
+				line = dshDocumentSeparatorLine(lines)
+			}
+			if line == 0 {
+				if match := yamlDecodeErrorLineRe.FindStringSubmatch(err.Error()); match != nil {
+					if parsed, parseErr := strconv.Atoi(match[1]); parseErr == nil && parsed > 0 {
+						line = parsed
+					}
+				}
+			}
+			if line == 0 {
+				line = 1
+			}
+			return &dshLayoutError{
+				line:        line,
+				path:        path,
+				reason:      fmt.Sprintf("cannot parse YAML document: %v; patch file must contain a single valid YAML document", err),
+				remediation: "fix the YAML syntax and keep one top-level YAML sequence document, then rerun",
+			}
 		}
 		if document.Kind == 0 {
 			continue
@@ -734,12 +770,9 @@ func dshMultipleDocumentFailure(text string) *dshLayoutError {
 	if count <= 1 {
 		return nil
 	}
-	lines := newDSHLineDoc(text).Lines()
-	line := 1
-	for index, rawLine := range lines {
-		if rawLine == "---" || strings.HasPrefix(rawLine, "--- ") || strings.HasPrefix(rawLine, "---\t") {
-			line = index + 1
-		}
+	line := dshDocumentSeparatorLine(newDSHLineDoc(text).Lines())
+	if line == 0 {
+		line = 1
 	}
 	return &dshLayoutError{
 		line:        line,

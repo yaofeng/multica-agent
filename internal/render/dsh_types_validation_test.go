@@ -1753,3 +1753,23 @@ func TestDSHMCPServerNameFilledWhenOnlyIDMatchesBlockAndFlow(t *testing.T) {
 		})
 	}
 }
+
+func TestDSHMultipleDocumentCorruptSecondRefused(t *testing.T) {
+	profileText := `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+---
+- id: extra
+  config: [unterminated
+`
+	runDSHRefusalCase(t, profileText, "---", []string{
+		"[1]", "cannot parse", "single", "document", "rerun",
+	})
+}
