@@ -133,13 +133,13 @@ sha256_file() {
 
 # Refuse a symlinked cache root or symlinked cache parent before any cleanup or
 # replacement. Every temporary path lives under the exclusive staging root
-# inside offline/, which is checked here as well. Top-level platform links such
-# as /var or /tmp on macOS are allowed; any user-controlled parent component is
-# not.
+# inside offline/, which is checked here as well. Only the documented macOS
+# root-level /var and /tmp platform links are exempt; any other root-level link
+# or user-controlled parent component is not.
 assert_cache_path_safe() {
     local target="$1" cur rest component trimmed
     if [ -L "$ROOT" ]; then
-        die "Refusing to use cache because repository root ${ROOT} is a symbolic link; use a real directory"
+        die "Refusing to use cache because repository root ${ROOT} is a symbolic link; use a real directory, run \`cd -P .\` from the repository path, and rerun"
     fi
     rest="${ROOT#/}"
     cur=""
@@ -160,7 +160,15 @@ assert_cache_path_safe() {
             trimmed="${cur#/}"
             case "$trimmed" in
                 */*)
-                    die "Refusing to use cache because repository parent directory ${cur} is a symbolic link; use a real directory path"
+                    die "Refusing to use cache because repository parent directory ${cur} is a symbolic link; use a real directory path, run \`cd -P .\` from the repository path, and rerun"
+                    ;;
+                var|tmp)
+                    if [ "$(uname -s)" != "Darwin" ]; then
+                        die "Refusing to use cache because repository parent directory ${cur} is a symbolic link; only macOS root-level /var and /tmp platform links are allowed; use a real directory path, run \`cd -P .\` from the repository path, and rerun"
+                    fi
+                    ;;
+                *)
+                    die "Refusing to use cache because repository parent directory ${cur} is a symbolic link; only macOS root-level /var and /tmp platform links are allowed; use a real directory path, run \`cd -P .\` from the repository path, and rerun"
                     ;;
             esac
         fi
@@ -172,7 +180,7 @@ assert_cache_path_safe() {
     cur="$target"
     while true; do
         if [ -L "$cur" ]; then
-            die "Refusing to use cache path ${cur}: symbolic links are not allowed for the cache root or its parent directories; replace it with a real directory"
+            die "Refusing to use cache path ${cur}: symbolic links are not allowed for the cache root, cache path, or its parent directories; replace it with a real directory, run \`cd -P .\` from the repository path, and rerun"
         fi
         [ "$cur" = "$OFFLINE" ] && break
         cur="$(dirname "$cur")"
