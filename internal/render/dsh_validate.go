@@ -531,23 +531,6 @@ func serverHint(owner string) string {
 	return owner
 }
 
-func firstIndirectFailure(node *yaml.Node, basePath, remediation string) *dshLayoutError {
-	line, path, reason, ok := findDSHAnchorOrAlias(node, basePath)
-	if !ok {
-		return nil
-	}
-	fallback := 1
-	if node != nil && node.Line > 0 {
-		fallback = node.Line
-	}
-	return &dshLayoutError{
-		line:        maxLine(line, fallback),
-		path:        path,
-		reason:      reason,
-		remediation: remediation,
-	}
-}
-
 func validateDSHManagedOwnership(lines []string, root *yaml.Node) *dshLayoutError {
 	if root == nil || root.Kind != yaml.SequenceNode {
 		return nil
