@@ -43,6 +43,7 @@ owner_of() {
 REAL_STAT="$(command -v stat)"
 REAL_ID="$(command -v id)"
 REAL_CHMOD="$(command -v chmod)"
+REAL_UNAME="$(command -v uname)"
 STUBS="$TMP/stubs"
 mkdir -p "$STUBS"
 
@@ -53,6 +54,14 @@ case "${1:-}" in
     -g) printf '%s\n' "${STUB_UID:-0}"; exit 0 ;;
 esac
 exec "$REAL_ID" "$@"
+STUB
+cat >"$STUBS/uname" <<'STUB'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-s" ] && [ -n "${STUB_UNAME:-}" ]; then
+    printf '%s\n' "$STUB_UNAME"
+    exit 0
+fi
+exec "$REAL_UNAME" "$@"
 STUB
 cat >"$STUBS/stat" <<'STUB'
 #!/usr/bin/env bash
@@ -94,7 +103,7 @@ if [ "${DOCKER_FAIL_WEB_INIT:-0}" = 1 ]; then
 fi
 exit 0
 STUB
-chmod +x "$STUBS/id" "$STUBS/stat" "$STUBS/chmod" "$STUBS/chown" "$STUBS/docker"
+chmod +x "$STUBS/id" "$STUBS/uname" "$STUBS/stat" "$STUBS/chmod" "$STUBS/chown" "$STUBS/docker"
 
 setup_project() {
     local project="$1"
@@ -123,7 +132,7 @@ run_start() {
     : >"$TMP/docker.log"
     PATH="$STUBS:$PATH" \
         REAL_ID="$REAL_ID" REAL_STAT="$REAL_STAT" REAL_CHMOD="$REAL_CHMOD" \
-        STUB_UID="${START_UID:-0}" \
+        REAL_UNAME="$REAL_UNAME" STUB_UID="${START_UID:-0}" STUB_UNAME="${START_UNAME:-}" \
         STAT_MAP="${3:-}" CHMOD_LOG="$TMP/chmod.log" CHOWN_LOG="$TMP/chown.log" \
         DOCKER_LOG="$TMP/docker.log" DOCKER_FAIL_WEB_INIT="${FAIL_WEB_INIT:-0}" \
         "$project/start.sh" >"$log" 2>&1
@@ -231,6 +240,73 @@ make_web_dirs() {
     local project="$1"
     mkdir -p "$project/secrets" "$project/data/web-host" "$project/secrets/web" "$project/secrets/web-tls" "$project/data/web"
 }
+write_leaf_stat_map() {
+    local project="$1" map="$2" mode="$3" owner="$4" rel
+    : >"$map"
+    for rel in data/web-host secrets/web secrets/web-tls data/web; do
+        printf '%s\t%s\t%s\n' "$project/$rel" "$mode" "$owner" >>"$map"
+    done
+}
+
+printf '== Existing directories owned by current UID 1001 warn only on Linux\n'
+PROJECT_OWN_UID1001="$TMP/project-existing-own-uid1001"
+setup_project "$PROJECT_OWN_UID1001"
+make_web_dirs "$PROJECT_OWN_UID1001"
+write_leaf_stat_map "$PROJECT_OWN_UID1001" "$TMP/stat-map.tsv" 700 "1001:1001"
+rc=0
+START_UID=1001 START_UNAME=Linux run_start "$PROJECT_OWN_UID1001" "$TMP/existing-own-linux.log" "$TMP/stat-map.tsv" || rc=$?
+check "start.sh succeeds with UID 1001 own 0700 dirs on Linux" test "$rc" -eq 0
+check "UID 1001 own 0700 dir warns on Linux that container UID 1000 may not write" grep -Fq "container uid 1000 may not be able to write" "$TMP/existing-own-linux.log"
+check "UID 1001 own 0700 dir Linux warning points to the prepare command" grep -Fq "install -d -o 1000 -g 1000 -m 0700" "$TMP/existing-own-linux.log"
+rc=0
+START_UID=1001 START_UNAME=Darwin run_start "$PROJECT_OWN_UID1001" "$TMP/existing-own-darwin.log" "$TMP/stat-map.tsv" || rc=$?
+check "start.sh succeeds with UID 1001 own 0700 dirs on non-Linux" test "$rc" -eq 0
+check "UID 1001 own 0700 dir does not warn on non-Linux" file_lacks_path "$TMP/existing-own-darwin.log" "WARNING: pre-existing"
+
+printf '== Existing directories with root owner warn under root\n'
+PROJECT_ROOT_OWNER="$TMP/project-existing-root-owner"
+setup_project "$PROJECT_ROOT_OWNER"
+make_web_dirs "$PROJECT_ROOT_OWNER"
+write_leaf_stat_map "$PROJECT_ROOT_OWNER" "$TMP/stat-map.tsv" 700 "0:0"
+rc=0
+START_UID=0 START_UNAME=Linux run_start "$PROJECT_ROOT_OWNER" "$TMP/existing-root-owner.log" "$TMP/stat-map.tsv" || rc=$?
+check "start.sh succeeds with root-owned 0700 dirs under root" test "$rc" -eq 0
+check "root owner 0:0 warning reports the pre-existing owner" grep -Fq "owned by 0:0 (uid:gid)" "$TMP/existing-root-owner.log"
+check "root owner 0:0 warning requires ownership 1000:1000" grep -Fq "owned by 1000:1000" "$TMP/existing-root-owner.log"
+
+printf '== Existing directories with third-party owner warn for non-root users\n'
+PROJECT_THIRD_PARTY="$TMP/project-existing-third-party"
+setup_project "$PROJECT_THIRD_PARTY"
+make_web_dirs "$PROJECT_THIRD_PARTY"
+write_leaf_stat_map "$PROJECT_THIRD_PARTY" "$TMP/stat-map.tsv" 700 "2000:2000"
+rc=0
+START_UID=1001 START_UNAME=Darwin run_start "$PROJECT_THIRD_PARTY" "$TMP/existing-third-party.log" "$TMP/stat-map.tsv" || rc=$?
+check "start.sh succeeds with third-party-owned 0700 dirs" test "$rc" -eq 0
+check "third-party owner warning reports the pre-existing owner" grep -Fq "owned by 2000:2000 (uid:gid)" "$TMP/existing-third-party.log"
+check "third-party owner warning asks the host administrator to prepare ownership" grep -Fq "host administrator prepare it as 1000:1000" "$TMP/existing-third-party.log"
+
+printf '== Existing directories with mode 0755 warn only about mode\n'
+PROJECT_MODE_0755="$TMP/project-existing-mode0755"
+setup_project "$PROJECT_MODE_0755"
+make_web_dirs "$PROJECT_MODE_0755"
+write_leaf_stat_map "$PROJECT_MODE_0755" "$TMP/stat-map.tsv" 755 "1000:1000"
+rc=0
+START_UID=1001 START_UNAME=Darwin run_start "$PROJECT_MODE_0755" "$TMP/existing-mode0755.log" "$TMP/stat-map.tsv" || rc=$?
+check "start.sh succeeds with 0755 1000:1000 dirs" test "$rc" -eq 0
+check "mode 0755 warning reports the mode" grep -Fq "has mode 755" "$TMP/existing-mode0755.log"
+check "mode 0755 warning requires mode 0700" grep -Fq "mode 0700" "$TMP/existing-mode0755.log"
+check "mode 0755 warning does not mention ownership when owner is 1000:1000" file_lacks_path "$TMP/existing-mode0755.log" "owned by"
+check "mode 0755 leaves chmod/chown logs empty" test ! -s "$TMP/chmod.log" -a ! -s "$TMP/chown.log"
+
+printf '== Existing 1000:1000 0700 directories do not warn\n'
+PROJECT_NORMAL="$TMP/project-existing-normal"
+setup_project "$PROJECT_NORMAL"
+make_web_dirs "$PROJECT_NORMAL"
+write_leaf_stat_map "$PROJECT_NORMAL" "$TMP/stat-map.tsv" 700 "1000:1000"
+rc=0
+START_UID=1001 START_UNAME=Linux run_start "$PROJECT_NORMAL" "$TMP/existing-normal.log" "$TMP/stat-map.tsv" || rc=$?
+check "start.sh succeeds with 1000:1000 0700 dirs" test "$rc" -eq 0
+check "1000:1000 0700 dirs produce no pre-existing directory warning" file_lacks_path "$TMP/existing-normal.log" "WARNING: pre-existing"
 
 printf '== Regular multica_pat file is optional and still allows automatic first init\n'
 PROJECT_PAT_FILE="$TMP/project-pat-file"

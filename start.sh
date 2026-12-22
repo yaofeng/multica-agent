@@ -122,8 +122,9 @@ warn_current_user_owned_web_dir() {
 # (failure aborts startup), and under root hand it to image uid 1000. A
 # non-root, non-UID-1000 creator keeps its existing owner and only warns, with
 # mode already set to 0700. Pre-existing directories are never chmodded or
-# chowned, even when start.sh runs as root; mismatches are reported so the host
-# administrator can prepare them explicitly.
+# chowned, even when start.sh runs as root; warnings cover a non-0700 mode and
+# ownership mismatches that matter for container uid 1000 (current-user
+# ownership only warns on Linux hosts).
 ensure_web_host_dir() {
     local dir="$1" mode owner created=0 uid
     if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
@@ -154,10 +155,27 @@ ensure_web_host_dir() {
     fi
     mode="$(dir_mode "$dir")"
     owner="$(dir_owner "$dir")"
-    if [ "$mode" != "700" ] || [ "$owner" != "1000:1000" ]; then
-        echo "WARNING: pre-existing $dir is owned by $owner (uid:gid) and has mode $mode; leaving it unchanged." >&2
-        echo "         Container uid 1000 needs this directory owned by 1000:1000 with mode 0700." >&2
-        echo "         Have the host administrator prepare it (chown 1000:1000 and chmod 700); start.sh never chmods or chowns a pre-existing directory." >&2
+    uid="$(id -u)"
+    if [ "$mode" != "700" ]; then
+        echo "WARNING: pre-existing $dir has mode $mode; leaving it unchanged." >&2
+        echo "         Container uid 1000 needs this directory to have mode 0700; have the host administrator set it with chmod 700." >&2
+    fi
+    if [ "$owner" != "1000:1000" ]; then
+        local owner_uid="${owner%%:*}"
+        if [ "$uid" = "0" ]; then
+            echo "WARNING: pre-existing $dir is owned by $owner (uid:gid); leaving it unchanged." >&2
+            echo "         Container uid 1000 needs this directory owned by 1000:1000; prepare it as root with chown 1000:1000." >&2
+        elif [ "$owner_uid" = "$uid" ]; then
+            if [ "$uid" != "1000" ] && [ "$(uname -s 2>/dev/null || true)" = "Linux" ]; then
+                echo "WARNING: pre-existing $dir is owned by the current user (uid $uid), not container uid 1000; on Linux container uid 1000 may not be able to write it." >&2
+                echo "         Ownership and mode are left unchanged; if container uid 1000 cannot write it on Linux, prepare the Web directories as the host administrator with:" >&2
+                echo "         install -d -o 1000 -g 1000 -m 0700 secrets data/web-host secrets/web secrets/web-tls data/web" >&2
+                echo "         See README.md (Linux UID rules) for details." >&2
+            fi
+        else
+            echo "WARNING: pre-existing $dir is owned by $owner (uid:gid), not by container uid 1000; leaving it unchanged." >&2
+            echo "         Have the host administrator prepare it as 1000:1000 (chown 1000:1000) before container uid 1000 relies on it." >&2
+        fi
     fi
 }
 
