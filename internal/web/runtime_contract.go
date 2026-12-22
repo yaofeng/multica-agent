@@ -211,9 +211,83 @@ func (m TakeoverMarker) ModeFor(service string) (string, error) {
 	}
 }
 
+type markerJSONSchema map[string]markerJSONSchema
+
+var takeoverMarkerSchema = markerJSONSchema{
+	"version": nil,
+	"owner":   nil,
+	"profile": nil,
+	"services": markerJSONSchema{
+		"multica": markerJSONSchema{"mode": nil},
+		"magpie":  markerJSONSchema{"mode": nil},
+	},
+}
+
+// validateMarkerJSONShape walks the token stream before decoding into the
+// struct. encoding/json otherwise accepts duplicate keys (last one wins) and
+// case-folded field aliases; takeover.json requires fixed spelling and unique
+// keys at every level.
+func validateMarkerJSONShape(decoder *json.Decoder, schema markerJSONSchema, path string) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return runtimeMarkerCorrupt("parse: %v", err)
+	}
+	if schema == nil {
+		if _, isDelim := token.(json.Delim); isDelim {
+			return runtimeMarkerCorrupt("parse: %s must be a scalar value", path)
+		}
+		return nil
+	}
+	delim, ok := token.(json.Delim)
+	if !ok || delim != '{' {
+		return runtimeMarkerCorrupt("parse: %s must be a JSON object", path)
+	}
+	seen := map[string]bool{}
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return runtimeMarkerCorrupt("parse: %v", err)
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return runtimeMarkerCorrupt("parse: %s object key is not a string", path)
+		}
+		if seen[key] {
+			return runtimeMarkerCorrupt("duplicate field %s.%s", path, key)
+		}
+		seen[key] = true
+		fieldSchema, known := schema[key]
+		if !known {
+			return runtimeMarkerCorrupt("unknown field %s.%s (fixed spelling required)", path, key)
+		}
+		if err := validateMarkerJSONShape(decoder, fieldSchema, path+"."+key); err != nil {
+			return err
+		}
+	}
+	endToken, err := decoder.Token()
+	if err != nil {
+		return runtimeMarkerCorrupt("parse: %v", err)
+	}
+	if endDelim, ok := endToken.(json.Delim); !ok || endDelim != '}' {
+		return runtimeMarkerCorrupt("parse: %s object is not closed", path)
+	}
+	return nil
+}
+
 // ParseTakeoverMarker strictly parses and validates takeover.json bytes.
-// Unknown fields, missing services and unsupported versions are corrupt.
+// Unknown fields, case-folded aliases, duplicate keys, missing services and
+// unsupported versions are corrupt.
 func ParseTakeoverMarker(data []byte) (TakeoverMarker, error) {
+	shapeDecoder := json.NewDecoder(bytes.NewReader(data))
+	if err := validateMarkerJSONShape(shapeDecoder, takeoverMarkerSchema, "marker"); err != nil {
+		return TakeoverMarker{}, err
+	}
+	if _, err := shapeDecoder.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return TakeoverMarker{}, runtimeMarkerCorrupt("unexpected trailing JSON value")
+		}
+		return TakeoverMarker{}, runtimeMarkerCorrupt("parse trailing data: %v", err)
+	}
 	var marker TakeoverMarker
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()

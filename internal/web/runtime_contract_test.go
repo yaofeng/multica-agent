@@ -132,6 +132,21 @@ func TestParseTakeoverMarkerRejectsCorruptWithManualRecovery(t *testing.T) {
 		"empty profile":              `{"version":2,"owner":"multica-web","profile":"","services":{"multica":{"mode":"inherited"},"magpie":{"mode":"inherited"}}}`,
 		"profile traversal":          `{"version":2,"owner":"multica-web","profile":"../main","services":{"multica":{"mode":"inherited"},"magpie":{"mode":"inherited"}}}`,
 		"trailing JSON value":        valid + "\n{}",
+		"duplicate top version":      `{"version":2,"version":2,"owner":"multica-web","profile":"main","services":{"multica":{"mode":"inherited"},"magpie":{"mode":"inherited"}}}`,
+		"duplicate top owner":        `{"version":2,"owner":"multica-web","owner":"multica-web","profile":"main","services":{"multica":{"mode":"inherited"},"magpie":{"mode":"inherited"}}}`,
+		"duplicate top services":     `{"version":2,"owner":"multica-web","profile":"main","services":{"multica":{"mode":"inherited"},"magpie":{"mode":"inherited"}},"services":{"multica":{"mode":"takeover"},"magpie":{"mode":"inherited"}}}`,
+		"duplicate service key":      `{"version":2,"owner":"multica-web","profile":"main","services":{"multica":{"mode":"inherited"},"multica":{"mode":"takeover"},"magpie":{"mode":"inherited"}}}`,
+		"duplicate magpie key":       `{"version":2,"owner":"multica-web","profile":"main","services":{"multica":{"mode":"inherited"},"magpie":{"mode":"inherited"},"magpie":{"mode":"takeover"}}}`,
+		"duplicate mode":             `{"version":2,"owner":"multica-web","profile":"main","services":{"multica":{"mode":"inherited","mode":"takeover"},"magpie":{"mode":"inherited"}}}`,
+		"duplicate mode magpie":      `{"version":2,"owner":"multica-web","profile":"main","services":{"multica":{"mode":"inherited"},"magpie":{"mode":"inherited","mode":"disabled"}}}`,
+		"case alias version":         `{"Version":2,"owner":"multica-web","profile":"main","services":{"multica":{"mode":"inherited"},"magpie":{"mode":"inherited"}}}`,
+		"case alias owner":           `{"version":2,"Owner":"multica-web","profile":"main","services":{"multica":{"mode":"inherited"},"magpie":{"mode":"inherited"}}}`,
+		"case alias profile":         `{"version":2,"owner":"multica-web","PROFILE":"main","services":{"multica":{"mode":"inherited"},"magpie":{"mode":"inherited"}}}`,
+		"case alias services":        `{"version":2,"owner":"multica-web","profile":"main","Services":{"multica":{"mode":"inherited"},"magpie":{"mode":"inherited"}}}`,
+		"case alias service key":     `{"version":2,"owner":"multica-web","profile":"main","services":{"Multica":{"mode":"inherited"},"magpie":{"mode":"inherited"}}}`,
+		"case alias magpie key":      `{"version":2,"owner":"multica-web","profile":"main","services":{"multica":{"mode":"inherited"},"MAGPIE":{"mode":"inherited"}}}`,
+		"case alias mode":            `{"version":2,"owner":"multica-web","profile":"main","services":{"multica":{"Mode":"inherited"},"magpie":{"mode":"inherited"}}}`,
+		"escaped duplicate field":    `{"version":2,"owner":"multica-web","profile":"main","services":{"multica":{"mode":"inherited"},"magpie":{"mode":"inherited"}},"\u0076ersion":2}`,
 	}
 	for name, input := range cases {
 		t.Run(name, func(t *testing.T) {
