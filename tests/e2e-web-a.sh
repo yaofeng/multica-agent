@@ -17,14 +17,18 @@
 #   owned by 1000:1000 with mode 0600, exactly like production. On a host whose
 #   test user is not 1000, content reads and byte comparisons run in a
 #   disposable same-image container (mounted read-only) instead of the host.
-#   The host only stats parent-visible directory entries. Password retrieval
-#   uses the same container as image user 1000 (no sudo, no permission
-#   widening) and logs in once with the generated password.
+#   The host only stats parent-visible directory entries. A disposable
+#   same-image uid 1000 helper mounts only the deployment's password directory
+#   (or that deployment's backup directory), and its stdout is piped directly
+#   into curl's stdin (`password@-`); the password never enters argv, host
+#   variables, logs or attachments. Read failures are explicit FAILs; cleanup
+#   is limited to the temporary test tree.
 #
 # Scenarios:
 #   - Non-Web `docker compose config` has no ports, secrets or ./data/web.
-#   - First start: empty directories, Compose web-init service fills credentials,
-#     certificate and state key; state.json v1 and serve start afterwards.
+#   - First start: empty directories (ignoring optional multica_pat), Compose
+#     web-init service fills credentials, certificate and state key; state.json
+#     v1 and serve start afterwards.
 #   - Login page / static JS verification states, wrong password, peer-address
 #     rate limit (spoofed forwarding headers ignored), CSRF rotation, cookie
 #     attributes and authenticated overview.
@@ -39,10 +43,18 @@
 #     refuses init), move the master key source out (admin works, overview is
 #     read-only with recovery priority, web-init refuses to re-key, state
 #     bytes+mtime preserved), then restore.
+#   - Credential recovery cases: digest-only with missing password (backup
+#     password still verifies on the live service; plain web-init refuses and
+#     preserves the digest; explicit rotation replaces both; timing before and
+#     after restart), mismatched password/digest (refusal preserves both files,
+#     rotation recovers), both missing on an initialized deployment (plain
+#     web-init refuses automatic re-initialization, rotation recovers), and
+#     preservation of certificate/key/master/state during every rotation.
 #   - Wrong master key, corrupt snapshot and higher-version snapshot keep
 #     state.json byte- and mtime-identical and render sanitized read-only
 #     overview states without inherited/unconfigured fallback.
-#   - Container logs never contain the password, digest or key material.
+#   - Container logs and every web-init log never contain the password, digest,
+#     master key or private key.
 #
 # Usage:
 #   IMAGE=multica-runtime:<tag> tests/e2e-web-a.sh
@@ -135,6 +147,7 @@ DIGEST_FILE="$SECRETS_WEB_DIR/web_admin_digest"
 MASTER_FILE="$SECRETS_WEB_DIR/web_master"
 STATE_FILE="$WEB_DIR/state.json"
 MOVED_DIR="$TMP/moved"
+PASSWORD_BACKUP_DIR="$TMP/password-backup"
 BASE_OVERRIDE="$TMP/compose.override.yml"
 OVERRIDE_FILE="$BASE_OVERRIDE"
 
@@ -209,11 +222,162 @@ container_python() {
     inspect_image python3 -c "$@"
 }
 
-container_cat_file() {
-    local rel="$1" out
-    if ! out="$(timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint /bin/cat \
-        -v "$PROJECT_DIR:/inspect:ro" "$IMAGE" "/inspect/$rel" 2>/dev/null)"; then
-        echo "ERROR:cat:$rel"
+fixture_python() {
+    # Same-image uid 1000 helper with the temporary test tree mounted read-only.
+    timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+        -v "$TMP:/fixture:ro" "$IMAGE" -c "$@"
+}
+
+password_read_stdout() {
+    # Same-image uid 1000 disposable helper mounting only this deployment's
+    # original-password directory read-only. Its stdout is piped directly into
+    # a login client; the host shell never captures or logs the password.
+    local password_dir="$1"
+    timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+        -v "$password_dir:/host-web:ro" "$IMAGE" -c '
+import sys
+try:
+    raw = open("/host-web/admin-password.txt", "rb").read().strip()
+except OSError:
+    sys.exit(1)
+if not raw:
+    sys.exit(1)
+sys.stdout.write(raw.decode("utf-8"))
+' 2>/dev/null
+}
+
+password_format_check() {
+    local password_dir="$1" out
+    if ! out="$(timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+        -v "$password_dir:/host-web:ro" "$IMAGE" -c '
+import base64
+try:
+    raw = open("/host-web/admin-password.txt", "rb").read().strip()
+    decoded = base64.b64decode(raw + b"=" * (-len(raw) % 4), altchars=b"-_", validate=True)
+except Exception:
+    print("bad")
+    raise SystemExit(0)
+print("ok" if len(decoded) == 32 and len(raw) >= 40 else "bad")
+' 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:password-format"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+password_matches_digest_check() {
+    local password_dir="$1" out
+    if ! out="$(timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+        -v "$password_dir:/host-web:ro" -v "$SECRETS_WEB_DIR:/secrets:ro" "$IMAGE" -c '
+import base64
+import hashlib
+try:
+    password = open("/host-web/admin-password.txt", "rb").read().strip()
+    digest = open("/secrets/web_admin_digest", "r", encoding="utf-8").read().strip()
+    algorithm, iterations, salt_b64, hash_b64 = digest.split("$")
+    if algorithm != "pbkdf2-sha256" or not password:
+        raise ValueError
+    salt = base64.b64decode(salt_b64)
+    expected = base64.b64decode(hash_b64)
+    derived = hashlib.pbkdf2_hmac("sha256", password, salt, int(iterations), dklen=32)
+    print("ok" if derived == expected else "bad")
+except Exception:
+    print("ERROR:digest-match")
+' 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:digest-match"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+password_absent_from_files() {
+    local password_dir="$1"; shift
+    local out
+    local -a args=()
+    local rel
+    for rel in "$@"; do args+=("/test-output/$rel"); done
+    if ! out="$(timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+        -v "$password_dir:/host-web:ro" -v "$TMP:/test-output:ro" "$IMAGE" -c '
+import sys
+try:
+    password = open("/host-web/admin-password.txt", "rb").read().strip()
+except OSError:
+    print("ERROR:password-read")
+    raise SystemExit(0)
+if not password:
+    print("ERROR:password-empty")
+    raise SystemExit(0)
+for path in sys.argv[1:]:
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        print("ERROR:read:" + path)
+        raise SystemExit(0)
+    if password in data:
+        print("bad")
+        raise SystemExit(0)
+print("ok")
+' "${args[@]}" 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:password-leak-check"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+fixture_secret_absent_from_files() {
+    local secret_rel="$1"; shift
+    local out
+    local -a args=()
+    local rel
+    for rel in "$@"; do args+=("/fixture/$rel"); done
+    if ! out="$(fixture_python '
+import sys
+try:
+    raw = open("/fixture/" + sys.argv[1], "rb").read().strip()
+except OSError:
+    print("ERROR:secret-read")
+    raise SystemExit(0)
+if not raw:
+    print("ERROR:secret-empty")
+    raise SystemExit(0)
+candidates = [raw]
+if b"$" in raw:
+    hash_part = raw.rsplit(b"$", 1)[-1]
+    if hash_part:
+        candidates.append(hash_part)
+for path in sys.argv[2:]:
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        print("ERROR:read:" + path)
+        raise SystemExit(0)
+    if any(candidate in data for candidate in candidates):
+        print("bad")
+        raise SystemExit(0)
+print("ok")
+' "$secret_rel" "${args[@]}" 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:secret-leak-check"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+fixture_files_differ() {
+    local first="$1" second="$2" out
+    if ! out="$(fixture_python '
+import sys
+try:
+    a = open("/fixture/" + sys.argv[1], "rb").read()
+    b = open("/fixture/" + sys.argv[2], "rb").read()
+except OSError:
+    print("ERROR:read")
+    raise SystemExit(0)
+if not a or not b:
+    print("ERROR:empty")
+    raise SystemExit(0)
+print("ok" if a != b else "same")
+' "$first" "$second" 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:compare"
         return 1
     fi
     printf '%s\n' "$out"
@@ -259,6 +423,22 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
     fi
     if ! printf '%s\n' "$out" | grep -Eq '^[0-9a-f]{64}$'; then
         echo "ERROR:sha:$rel"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+container_nonempty_check() {
+    local rel="$1" out
+    if ! out="$(container_python '
+import os
+import sys
+try:
+    print("ok" if os.path.getsize(sys.argv[1]) > 0 else "empty")
+except OSError:
+    print("ERROR:read")
+' "/inspect/$rel" 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:nonempty:$rel"
         return 1
     fi
     printf '%s\n' "$out"
@@ -345,7 +525,6 @@ for secret_path in sys.argv[2:]:
         ok = False
 print("ok" if ok else "bad")
 ' "/inspect/data/web/state.json" \
-  "/inspect/data/web-host/admin-password.txt" \
   "/inspect/secrets/web/web_master" \
   "/inspect/secrets/web/web_admin_digest" 2>/dev/null)" || [ -z "$out" ]; then
         echo "ERROR:state-check"
@@ -374,13 +553,16 @@ print("ok" if ok else "bad")
 }
 
 digest_does_not_contain_password() {
-    local out
-    if ! out="$(container_python '
-import sys
-password = open(sys.argv[1], "rb").read().strip()
-digest = open(sys.argv[2], "rb").read()
-print("ok" if password and password not in digest else "bad")
-' "/inspect/data/web-host/admin-password.txt" "/inspect/secrets/web/web_admin_digest" 2>/dev/null)" || [ -z "$out" ]; then
+    local password_dir="${1:-$WEB_HOST_DIR}" out
+    if ! out="$(timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+        -v "$password_dir:/host-web:ro" -v "$SECRETS_WEB_DIR:/secrets:ro" "$IMAGE" -c '
+try:
+    password = open("/host-web/admin-password.txt", "rb").read().strip()
+    digest = open("/secrets/web_admin_digest", "rb").read()
+    print("ok" if password and password not in digest else "bad")
+except OSError:
+    print("ERROR:digest-leak-check")
+' 2>/dev/null)" || [ -z "$out" ]; then
         echo "ERROR:digest-leak-check"
         return 1
     fi
@@ -403,7 +585,7 @@ chown 1000:1000 \
   /fixture/project/secrets/web-tls \
   /fixture/home/.multica /fixture/home/.claude \
   /fixture/home/.codex /fixture/home/.dsh \
-  /fixture/workspace /fixture/moved
+  /fixture/workspace /fixture/moved /fixture/password-backup
 chmod 700 \
   /fixture/project/data/multica \
   /fixture/project/data/web \
@@ -412,7 +594,7 @@ chmod 700 \
   /fixture/project/secrets/web-tls \
   /fixture/home/.multica /fixture/home/.claude \
   /fixture/home/.codex /fixture/home/.dsh \
-  /fixture/workspace
+  /fixture/workspace /fixture/password-backup
 chmod 755 /fixture/moved
 ' >/dev/null 2>&1
 }
@@ -435,11 +617,72 @@ fixture_copy() {
         -v "$TMP:/fixture" "$IMAGE" -p "/fixture/$src" "/fixture/$dst" >/dev/null 2>&1
 }
 
+fixture_meta() {
+    local rel="$1" out
+    if ! out="$(fixture_python '
+import os
+import stat
+import sys
+st = os.lstat("/fixture/" + sys.argv[1])
+print("%d:%d %o" % (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)))
+' "$rel" 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:meta:$rel"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
 fixture_write_file() {
     local rel="$1" mode="$2"
     timeout -k 5 30 docker run --rm -i --user 1000:1000 --entrypoint /bin/sh \
         -v "$TMP:/fixture" "$IMAGE" -c 'umask 077; cat > "/fixture/$1" && chmod "$2" "/fixture/$1"' \
         sh "$rel" "$mode" >/dev/null 2>&1
+}
+
+fixture_write_mismatched_digest() {
+    local out
+    if ! out="$(timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+        -v "$TMP:/fixture" "$IMAGE" -c '
+import base64
+import hashlib
+import os
+path = "/fixture/project/secrets/web/web_admin_digest"
+salt = os.urandom(16)
+wrong = base64.urlsafe_b64encode(os.urandom(32))
+iterations = 100000
+derived = hashlib.pbkdf2_hmac("sha256", wrong, salt, iterations, dklen=32)
+text = "pbkdf2-sha256$%d$%s$%s\n" % (
+    iterations,
+    base64.b64encode(salt).decode(),
+    base64.b64encode(derived).decode(),
+)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text)
+os.chmod(path, 0o600)
+print("ok")
+' 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:write-mismatch"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+fixture_write_random_master() {
+    local out
+    if ! out="$(timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+        -v "$TMP:/fixture" "$IMAGE" -c '
+import base64
+import os
+path = "/fixture/project/secrets/web/web_master"
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(base64.b64encode(os.urandom(32)).decode() + "\n")
+os.chmod(path, 0o600)
+print("ok")
+' 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:write-master"
+        return 1
+    fi
+    printf '%s\n' "$out"
 }
 
 fixture_set_state_version() {
@@ -589,6 +832,32 @@ compose_cmd() {
 run_web_init() {
     local log="$1"
     compose_cmd --profile web-init run --rm --no-deps web-init >"$log" 2>&1
+}
+
+run_web_init_rotate() {
+    local log="$1"
+    compose_cmd --profile web-init run --rm --no-deps web-init web-init --rotate-admin-password >"$log" 2>&1
+}
+
+password_login() {
+    # password_login <password-dir> <jar> <csrf> <origin> <headers> <body> <code-file> [curl args...]
+    # Pipes the helper container's stdout directly into curl's stdin via
+    # password@-; the password never appears in argv, host variables or files.
+    local password_dir="$1" jar="$2" csrf="$3" origin="$4" headers="$5" body="$6" codefile="$7"
+    shift 7
+    local -a statuses
+    password_read_stdout "$password_dir" | web_curl -b "$jar" -c "$jar" \
+        -H "Origin: $origin" \
+        --data-urlencode "csrf_token=$csrf" \
+        --data-urlencode "password@-" \
+        -D "$headers" -o "$body" -w '%{http_code}' "$@" "$URL/login" \
+        >"$codefile" 2>"$codefile.err"
+    statuses=("${PIPESTATUS[@]}")
+    if [ "${statuses[0]:-1}" -ne 0 ]; then
+        printf 'ERROR:password-helper\n' >"$codefile"
+        return 1
+    fi
+    return "${statuses[1]:-1}"
 }
 
 write_override() {
@@ -754,7 +1023,8 @@ mkdir -p \
     "$HOME_DIR/.codex" \
     "$HOME_DIR/.dsh" \
     "$WORKSPACE_DIR" \
-    "$MOVED_DIR"
+    "$MOVED_DIR" \
+    "$PASSWORD_BACKUP_DIR"
 chmod 0755 "$TMP" "$PROJECT_DIR" "$PROJECT_DIR/data" "$PROJECT_DIR/secrets"
 write_override "$BASE_OVERRIDE"
 if prepare_fixture_ownership; then
@@ -852,55 +1122,15 @@ assert_eq "certificate contains loopback SANs" "ok" "$(cert_has_loopback_sans "s
 assert_eq "password digest uses PBKDF2-HMAC-SHA256" "ok" "$(digest_format_check)"
 assert_eq "digest file does not contain the password" "ok" "$(digest_does_not_contain_password)"
 
-read_password_via_image() {
-    local out
-    # The same no-sudo/no-permission-widening command documented in README:
-    # mount the host-only 0700 directory read-only and run as image uid 1000.
-    if ! out="$(timeout -k 5 30 docker run --rm --entrypoint /bin/cat \
-        -v "$WEB_HOST_DIR:/host-web:ro" "$IMAGE" /host-web/admin-password.txt 2>/dev/null)"; then
-        echo "ERROR:password-read"
-        return 1
-    fi
-    printf '%s\n' "$out" | tr -d '\r\n'
-    printf '\n'
-}
-
-ADMIN_PASSWORD="$(read_password_via_image)"
-if [ "${ADMIN_PASSWORD#ERROR:}" != "$ADMIN_PASSWORD" ]; then
-    fail "admin password can be read through a same-image container without sudo" "$ADMIN_PASSWORD"
-fi
-if [ -n "$ADMIN_PASSWORD" ] && [ "${#ADMIN_PASSWORD}" -ge 40 ] \
-    && python3 - "$ADMIN_PASSWORD" <<'PY'
-import base64
-import sys
-raw = sys.argv[1].encode()
-try:
-    decoded = base64.urlsafe_b64decode(raw + b"=" * (-len(raw) % 4))
-except Exception:
-    sys.exit(1)
-sys.exit(0 if len(decoded) == 32 else 1)
-PY
-then
-    pass "host password is a random 32-byte value read through an image container"
-else
-    fail "host password is a random 32-byte value read through an image container"
-fi
-MASTER_VALUE="$(container_cat_file "secrets/web/web_master" | tr -d '\r\n')"
-DIGEST_LINE="$(container_cat_file "secrets/web/web_admin_digest" | tr -d '\r\n')"
-DIGEST_HASH="${DIGEST_LINE##*\$}"
-KEY_CONTENT="$(container_cat_file "secrets/web-tls/admin.key" | tr -d '\r\n')"
-if [ -n "$MASTER_VALUE" ] && ! grep -Fq -- "$MASTER_VALUE" "$init_log"; then
-    pass "master key is generated and not printed by web-init"
-else
-    fail "master key is generated and not printed by web-init"
-fi
-if [ -n "$DIGEST_LINE" ] && ! grep -Fq -- "$DIGEST_LINE" "$init_log" \
-    && ! grep -Fq -- "$DIGEST_HASH" "$init_log"; then
-    pass "digest is generated and not printed by web-init"
-else
-    fail "digest is generated and not printed by web-init"
-fi
-assert_not_contains "web-init output does not print the password" "$ADMIN_PASSWORD" "$init_log"
+assert_eq "host password is a random 32-byte value read through an image container" "ok" "$(password_format_check "$WEB_HOST_DIR")"
+assert_eq "admin password digest matches the original password" "ok" "$(password_matches_digest_check "$WEB_HOST_DIR")"
+assert_eq "master key is generated by web-init" "ok" "$(container_nonempty_check "secrets/web/web_master")"
+assert_eq "digest is generated by web-init" "ok" "$(container_nonempty_check "secrets/web/web_admin_digest")"
+assert_eq "private key is generated by web-init" "ok" "$(container_nonempty_check "secrets/web-tls/admin.key")"
+assert_eq "master key is not printed by web-init" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "init.log")"
+assert_eq "digest is not printed by web-init" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "init.log")"
+assert_eq "private key is not printed by web-init" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "init.log")"
+assert_eq "web-init output does not print the password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "init.log")"
 
 if compose_cmd up -d --no-build >"$TMP/up.log" 2>&1; then
     pass "docker compose up starts the Web runtime"
@@ -947,8 +1177,9 @@ assert_contains "login page has a disabled submit for empty input" 'id="login-su
 assert_true "login submit starts disabled" grep -Fq 'id="login-submit" class="primary" type="submit" disabled' "$TMP/login.html"
 assert_contains "login page has an error alert area" 'id="login-error"' "$TMP/login.html"
 assert_contains "login page has a polite verification status area" 'id="login-status"' "$TMP/login.html"
-assert_not_contains "login page does not leak admin password" "$ADMIN_PASSWORD" "$TMP/login.html"
-assert_not_contains "login page does not leak master key" "$MASTER_VALUE" "$TMP/login.html"
+assert_eq "login page does not leak admin password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "login.html")"
+assert_eq "login page does not leak master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "login.html")"
+assert_eq "login page does not leak digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "login.html")"
 assert_not_contains "login page does not leak host name" "multica-docker" "$TMP/login.html"
 assert_not_contains "login page does not leak /workspace" "/workspace" "$TMP/login.html"
 assert_not_contains "login page has no external resources" "https://" "$TMP/login.html"
@@ -987,7 +1218,7 @@ web_curl -D "$TMP/api-unauth.headers" -o "$TMP/api-unauth.json" -w '%{http_code}
 assert_eq "unauthenticated /api/overview returns 401" "401" "$(cat "$TMP/api-unauth.code")"
 assert_contains "unauthenticated API returns a generic error" '"error":"unauthorized"' "$TMP/api-unauth.json"
 assert_not_contains "unauthenticated API does not leak host" "multica-docker" "$TMP/api-unauth.json"
-assert_not_contains "unauthenticated API does not leak password" "$ADMIN_PASSWORD" "$TMP/api-unauth.json"
+assert_eq "unauthenticated API does not leak password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "api-unauth.json")"
 assert_security_headers "unauthenticated API" "$TMP/api-unauth.headers"
 
 # Host validation: reject non-loopback Host, accept loopback with host port.
@@ -1012,13 +1243,10 @@ done
 assert_contains "wrong-password page reports the generic error" "管理凭据不正确" "$TMP/wrong.html"
 assert_not_contains "wrong-password page does not echo the password" "wrong-password-1" "$TMP/wrong.html"
 if grep -qi '^set-cookie: __Host-multica_session=' "$TMP/wrong.headers"; then fail "wrong password does not set a session cookie"; else pass "wrong password does not set a session cookie"; fi
-web_curl -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" \
-    -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+password_login "$WEB_HOST_DIR" "$TMP/jar1.txt" "$PRE_CSRF" "https://127.0.0.1:${WEB_PORT}" \
+    "$TMP/limited.headers" "$TMP/limited.html" "$TMP/limited.code" \
     -H "X-Forwarded-For: 203.0.113.250" \
-    -H "X-Real-IP: 203.0.113.251" \
-    --data-urlencode "csrf_token=${PRE_CSRF}" \
-    --data-urlencode "password=${ADMIN_PASSWORD}" \
-    -D "$TMP/limited.headers" -o "$TMP/limited.html" -w '%{http_code}' "$URL/login" >"$TMP/limited.code"
+    -H "X-Real-IP: 203.0.113.251"
 assert_eq "rate-limited correct login returns 429 despite spoofed forwarding headers" "429" "$(cat "$TMP/limited.code")"
 assert_contains "rate-limited page shows actionable retry text" "秒后重试" "$TMP/limited.html"
 if header_value "$TMP/limited.headers" "Retry-After" | grep -Eq '^[1-9][0-9]*$'; then
@@ -1033,20 +1261,14 @@ SCOPE="login-session"
 # Cross-site login write is rejected even with a valid pre-session token.
 web_curl -c "$TMP/jar-cross.txt" -o "$TMP/cross-pre.html" "$URL/" >/dev/null 2>&1
 CROSS_CSRF="$(extract_csrf_input "$TMP/cross-pre.html")"
-web_curl -b "$TMP/jar-cross.txt" -c "$TMP/jar-cross.txt" \
-    -H "Origin: https://evil.example" \
-    --data-urlencode "csrf_token=${CROSS_CSRF}" \
-    --data-urlencode "password=${ADMIN_PASSWORD}" \
-    -D "$TMP/cross-login.headers" -o "$TMP/cross-login.body" -w '%{http_code}' "$URL/login" >"$TMP/cross-login.code"
+password_login "$WEB_HOST_DIR" "$TMP/jar-cross.txt" "$CROSS_CSRF" "https://evil.example" \
+    "$TMP/cross-login.headers" "$TMP/cross-login.body" "$TMP/cross-login.code"
 assert_eq "cross-origin login POST returns 403" "403" "$(cat "$TMP/cross-login.code")"
 if grep -qi '^set-cookie: __Host-multica_session=' "$TMP/cross-login.headers"; then fail "cross-origin login sets no session cookie"; else pass "cross-origin login sets no session cookie"; fi
 
 # Correct login after the rate-limit window using the container-read password.
-web_curl -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" \
-    -H "Origin: https://127.0.0.1:${WEB_PORT}" \
-    --data-urlencode "csrf_token=${PRE_CSRF}" \
-    --data-urlencode "password=${ADMIN_PASSWORD}" \
-    -D "$TMP/login-ok.headers" -o "$TMP/login-ok.body" -w '%{http_code}' "$URL/login" >"$TMP/login-ok.code"
+password_login "$WEB_HOST_DIR" "$TMP/jar1.txt" "$PRE_CSRF" "https://127.0.0.1:${WEB_PORT}" \
+    "$TMP/login-ok.headers" "$TMP/login-ok.body" "$TMP/login-ok.code"
 assert_eq "correct login returns 303" "303" "$(cat "$TMP/login-ok.code")"
 assert_eq "login redirects to /" "/" "$(header_value "$TMP/login-ok.headers" "Location")"
 SESSION_COOKIE="$(grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | sed -n 's/^[Ss]et-[Cc]ookie: __Host-multica_session=\([^;]*\).*/\1/p' | tr -d '\r')"
@@ -1090,8 +1312,9 @@ assert_contains "overview lists the host name" "multica-docker" "$TMP/overview.h
 assert_contains "overview lists the profile" "main" "$TMP/overview.html"
 assert_contains "overview lists the four CLIs" "命令行工具" "$TMP/overview.html"
 assert_true "overview shows current instance uptime" grep -Eq '运行 [0-9]+ (秒|分|小时|天)' "$TMP/overview.html"
-assert_not_contains "overview does not leak admin password" "$ADMIN_PASSWORD" "$TMP/overview.html"
-assert_not_contains "overview does not leak master key" "$MASTER_VALUE" "$TMP/overview.html"
+assert_eq "overview does not leak admin password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "overview.html")"
+assert_eq "overview does not leak master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "overview.html")"
+assert_eq "overview does not leak digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "overview.html")"
 assert_not_contains "overview has no external resources" "https://" "$TMP/overview.html"
 assert_security_headers "overview" "$TMP/overview.headers"
 SESSION_CSRF="$(extract_csrf_meta "$TMP/overview.html")"
@@ -1108,7 +1331,7 @@ fetch_ready_overview_api() {
 fetch_ready_overview_api "api"
 assert_eq "authenticated /api/overview returns 200" "200" "$(cat "$TMP/api.code")"
 assert_security_headers "authenticated API" "$TMP/api.headers"
-if python3 - "$TMP/api.json" "$ADMIN_PASSWORD" "$MASTER_VALUE" <<'PY'
+if python3 - "$TMP/api.json" <<'PY'
 import json
 import sys
 text = open(sys.argv[1], encoding="utf-8").read()
@@ -1129,21 +1352,18 @@ ok = (
     and len(data.get("clis", [])) == 4
     and names == ["multica", "claude", "codex", "dsh"]
     and all(cli.get("status") for cli in data.get("clis", []))
-    and sys.argv[2] not in text
-    and sys.argv[3] not in text
 )
 sys.exit(0 if ok else 1)
 PY
 then
-    pass "overview JSON has host, state, mounts, four CLIs and no secrets"
+    pass "overview JSON has host, state, mounts and four CLIs"
 else
-    fail "overview JSON has host, state, mounts, four CLIs and no secrets" "$(head -c 500 "$TMP/api.json" 2>/dev/null)"
+    fail "overview JSON has host, state, mounts and four CLIs" "$(head -c 500 "$TMP/api.json" 2>/dev/null)"
 fi
-if grep -Fq -- "$ADMIN_PASSWORD" "$TMP/overview.html" || grep -Fq -- "$DIGEST_LINE" "$TMP/overview.html" || grep -Fq -- "$DIGEST_HASH" "$TMP/overview.html" || grep -Fq -- "$DIGEST_LINE" "$TMP/api.json" || grep -Fq -- "$DIGEST_HASH" "$TMP/api.json"; then
-    fail "password and digest never appear in pages or API"
-else
-    pass "password and digest never appear in pages or API"
-fi
+assert_eq "password never appears in pages or API" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "overview.html" "api.json")"
+assert_eq "digest never appears in pages or API" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "overview.html" "api.json")"
+assert_eq "master key never appears in pages or API" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "overview.html" "api.json")"
+assert_eq "private key never appears in pages or API" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "overview.html" "api.json")"
 
 # Cross-origin writes and logout CSRF.
 SCOPE="origin-csrf-logout"
@@ -1182,10 +1402,8 @@ SCOPE="recreate"
 # Log in again so an in-memory session exists across the recreate.
 web_curl -c "$TMP/jar2.txt" -o "$TMP/pre2.html" "$URL/" >/dev/null 2>&1
 PRE2_CSRF="$(extract_csrf_input "$TMP/pre2.html")"
-web_curl -b "$TMP/jar2.txt" -c "$TMP/jar2.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
-    --data-urlencode "csrf_token=${PRE2_CSRF}" \
-    --data-urlencode "password=${ADMIN_PASSWORD}" \
-    -D "$TMP/login2.headers" -o /dev/null -w '%{http_code}' "$URL/login" >"$TMP/login2.code"
+password_login "$WEB_HOST_DIR" "$TMP/jar2.txt" "$PRE2_CSRF" "https://127.0.0.1:${WEB_PORT}" \
+    "$TMP/login2.headers" /dev/null "$TMP/login2.code"
 assert_eq "second login before recreate returns 303" "303" "$(cat "$TMP/login2.code")"
 capture_logs "before recreate"
 compose_cmd up -d --no-build --force-recreate >"$TMP/recreate.log" 2>&1 \
@@ -1223,24 +1441,29 @@ assert_eq "state snapshot mtime unchanged by second web-init" "$STATE_MTIME" "$(
 # Login still works with the preserved password (and new in-memory session).
 web_curl -c "$TMP/jar3.txt" -o "$TMP/pre3.html" "$URL/" >/dev/null 2>&1
 PRE3_CSRF="$(extract_csrf_input "$TMP/pre3.html")"
-web_curl -b "$TMP/jar3.txt" -c "$TMP/jar3.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
-    --data-urlencode "csrf_token=${PRE3_CSRF}" \
-    --data-urlencode "password=${ADMIN_PASSWORD}" \
-    -o /dev/null -w '%{http_code}' "$URL/login" >"$TMP/login3.code"
+password_login "$WEB_HOST_DIR" "$TMP/jar3.txt" "$PRE3_CSRF" "https://127.0.0.1:${WEB_PORT}" \
+    /dev/null /dev/null "$TMP/login3.code"
 assert_eq "login still works after recreate with preserved password" "303" "$(cat "$TMP/login3.code")"
 capture_logs "after recreate"
 
 # Helpers for the real physical move / read-only scenarios.
 login_as_admin() {
-    local prefix="$1" csrf code
+    local prefix="$1" password_dir="${2:-$WEB_HOST_DIR}" csrf code
     web_curl -c "$TMP/$prefix.jar" -o "$TMP/$prefix.pre.html" "$URL/" >/dev/null 2>&1
     csrf="$(extract_csrf_input "$TMP/$prefix.pre.html")"
-    web_curl -b "$TMP/$prefix.jar" -c "$TMP/$prefix.jar" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
-        --data-urlencode "csrf_token=$csrf" \
-        --data-urlencode "password=${ADMIN_PASSWORD}" \
-        -D "$TMP/$prefix.login.headers" -o "$TMP/$prefix.login.body" -w '%{http_code}' "$URL/login" >"$TMP/$prefix.login.code"
+    password_login "$password_dir" "$TMP/$prefix.jar" "$csrf" "https://127.0.0.1:${WEB_PORT}" \
+        "$TMP/$prefix.login.headers" "$TMP/$prefix.login.body" "$TMP/$prefix.login.code"
     code="$(cat "$TMP/$prefix.login.code")"
     assert_eq "$prefix admin login with password read through image container returns 303" "303" "$code"
+}
+
+attempt_login_with() {
+    local prefix="$1" password_dir="$2" csrf
+    web_curl -c "$TMP/$prefix.jar" -o "$TMP/$prefix.pre.html" "$URL/" >/dev/null 2>&1
+    csrf="$(extract_csrf_input "$TMP/$prefix.pre.html")"
+    password_login "$password_dir" "$TMP/$prefix.jar" "$csrf" "https://127.0.0.1:${WEB_PORT}" \
+        "$TMP/$prefix.login.headers" "$TMP/$prefix.login.body" "$TMP/$prefix.login.code"
+    cat "$TMP/$prefix.login.code" 2>/dev/null || true
 }
 
 fetch_overview_as() {
@@ -1307,8 +1530,6 @@ assert_true "digest source can be physically moved out" fixture_move "project/se
 assert_eq "secrets/web contains only the master key while digest is moved" "web_master" "$(container_ls "secrets/web")"
 STATE_SHA="$(container_sha "data/web/state.json")"
 STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
-OLD_DIGEST_LINE="$DIGEST_LINE"
-OLD_DIGEST_HASH="$DIGEST_HASH"
 capture_logs "before moving digest"
 compose_cmd up -d --no-build --force-recreate >"$TMP/move-digest.up.log" 2>&1 \
     && pass "compose starts with digest source moved" \
@@ -1327,15 +1548,15 @@ else
     fail "explicit web-init fills the missing digest from the existing password" "$(tail -n 20 "$TMP/init-fill-digest.log" 2>/dev/null)"
 fi
 assert_meta "regenerated digest" "secrets/web/web_admin_digest" "1000:1000" "600"
-NEW_DIGEST_LINE="$(container_cat_file "secrets/web/web_admin_digest" | tr -d '\r\n')"
-NEW_DIGEST_HASH="${NEW_DIGEST_LINE##*\$}"
-if [ -n "$NEW_DIGEST_LINE" ] && [ "$NEW_DIGEST_LINE" != "$OLD_DIGEST_LINE" ]; then
-    pass "web-init generated a new digest while preserving the password"
-else
-    fail "web-init generated a new digest while preserving the password"
-fi
+assert_eq "web-init generated a new digest while preserving the password" "ok" "$(fixture_files_differ "moved/web_admin_digest" "project/secrets/web/web_admin_digest")"
 assert_eq "web-init digest format remains PBKDF2-HMAC-SHA256" "ok" "$(digest_format_check)"
 assert_eq "regenerated digest does not contain the password" "ok" "$(digest_does_not_contain_password)"
+assert_eq "admin password still matches the regenerated digest" "ok" "$(password_matches_digest_check "$WEB_HOST_DIR")"
+assert_eq "fill-digest output does not print the password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "init-fill-digest.log")"
+assert_eq "fill-digest output does not print the new digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "init-fill-digest.log")"
+assert_eq "fill-digest output does not print the old digest" "ok" "$(fixture_secret_absent_from_files "moved/web_admin_digest" "init-fill-digest.log")"
+assert_eq "fill-digest output does not print the master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "init-fill-digest.log")"
+assert_eq "fill-digest output does not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "init-fill-digest.log")"
 assert_eq "password bytes unchanged when filling missing digest" "$PASSWORD_SHA" "$(container_sha "data/web-host/admin-password.txt")"
 assert_eq "password mtime unchanged when filling missing digest" "$PASSWORD_MTIME" "$(container_mtime_ns "data/web-host/admin-password.txt")"
 assert_eq "certificate bytes unchanged when filling missing digest" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
@@ -1399,6 +1620,360 @@ login_as_admin "cert-recovered"
 capture_logs "certificate recovered"
 
 # ---------------------------------------------------------------------------
+# Digest-only recovery: only the digest remains. The live service keeps
+# verifying the original password from the deployment backup directory;
+# explicit web-init refuses to recreate a password and leaves the digest
+# untouched; explicit --rotate-admin-password creates a fresh matching pair
+# and restart invalidates existing sessions.
+# ---------------------------------------------------------------------------
+SCOPE="digest-only-password-missing"
+STATE_SHA="$(container_sha "data/web/state.json")"
+STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
+CERT_SHA="$(container_sha "secrets/web-tls/admin.crt")"
+CERT_MTIME="$(container_mtime_ns "secrets/web-tls/admin.crt")"
+KEY_SHA="$(container_sha "secrets/web-tls/admin.key")"
+KEY_MTIME="$(container_mtime_ns "secrets/web-tls/admin.key")"
+MASTER_SHA="$(container_sha "secrets/web/web_master")"
+MASTER_MTIME="$(container_mtime_ns "secrets/web/web_master")"
+DIGEST_SHA="$(container_sha "secrets/web/web_admin_digest")"
+DIGEST_MTIME="$(container_mtime_ns "secrets/web/web_admin_digest")"
+login_as_admin "digest-only-before"
+if fixture_copy "project/data/web-host/admin-password.txt" "password-backup/admin-password.txt"; then
+    pass "original password can be backed up for digest-only recovery"
+else
+    fail "original password can be backed up for digest-only recovery"
+fi
+assert_eq "password backup metadata" "1000:1000 600" "$(fixture_meta "password-backup/admin-password.txt")"
+if fixture_copy "project/secrets/web/web_admin_digest" "moved/digest.before-digest-only"; then
+    pass "digest can be backed up before digest-only rotation"
+else
+    fail "digest can be backed up before digest-only rotation"
+fi
+if fixture_remove "project/data/web-host/admin-password.txt"; then
+    pass "original password source can be removed from the deployment directory"
+else
+    fail "original password source can be removed from the deployment directory"
+fi
+assert_eq "data/web-host is empty when only the digest remains" "" "$(container_ls "data/web-host")"
+assert_eq "secrets/web still contains the digest and master key" "$(printf 'web_admin_digest\nweb_master')" "$(container_ls "secrets/web")"
+login_as_admin "digest-only-live" "$PASSWORD_BACKUP_DIR"
+capture_logs "before digest-only refused"
+if run_web_init "$TMP/init-digest-only-refused.log"; then
+    fail "web-init refuses digest-only recovery without an explicit password"
+else
+    pass "web-init refuses digest-only recovery without an explicit password"
+fi
+if grep -Fqi 'restore the original admin password from backup' "$TMP/init-digest-only-refused.log" \
+    && grep -Fq -- '--rotate-admin-password' "$TMP/init-digest-only-refused.log"; then
+    pass "digest-only refusal guides restoring the original password or explicit rotation"
+else
+    fail "digest-only refusal guides restoring the original password or explicit rotation" "$(tail -n 20 "$TMP/init-digest-only-refused.log" 2>/dev/null)"
+fi
+assert_eq "digest-only refusal does not recreate the password file" "" "$(container_ls "data/web-host")"
+assert_eq "digest-only refusal leaves digest bytes unchanged" "$DIGEST_SHA" "$(container_sha "secrets/web/web_admin_digest")"
+assert_eq "digest-only refusal leaves digest mtime unchanged" "$DIGEST_MTIME" "$(container_mtime_ns "secrets/web/web_admin_digest")"
+assert_eq "digest-only refusal leaves certificate unchanged" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
+assert_eq "digest-only refusal leaves private key unchanged" "$KEY_SHA" "$(container_sha "secrets/web-tls/admin.key")"
+assert_eq "digest-only refusal leaves master key unchanged" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+assert_eq "digest-only refusal leaves state snapshot unchanged" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "digest-only refusal output does not print the backup password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "init-digest-only-refused.log")"
+assert_eq "digest-only refusal output does not print the digest" "ok" "$(fixture_secret_absent_from_files "moved/digest.before-digest-only" "init-digest-only-refused.log")"
+assert_eq "digest-only refusal output does not print the master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "init-digest-only-refused.log")"
+assert_eq "digest-only refusal output does not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "init-digest-only-refused.log")"
+capture_logs "digest-only refused"
+if run_web_init_rotate "$TMP/init-digest-only-rotate.log"; then
+    pass "explicit web-init rotation recovers a digest-only deployment"
+else
+    fail "explicit web-init rotation recovers a digest-only deployment" "$(tail -n 20 "$TMP/init-digest-only-rotate.log" 2>/dev/null)"
+fi
+if grep -Fqi 'still verifies the old password' "$TMP/init-digest-only-rotate.log" \
+    && grep -Fqi 'new password is not active yet' "$TMP/init-digest-only-rotate.log" \
+    && grep -Fqi 'existing sessions remain valid' "$TMP/init-digest-only-rotate.log" \
+    && grep -Fqi 'docker compose' "$TMP/init-digest-only-rotate.log" \
+    && grep -Fqi -- '--force-recreate runtime' "$TMP/init-digest-only-rotate.log" \
+    && grep -Fqi 'interrupted between the password and digest writes' "$TMP/init-digest-only-rotate.log" \
+    && grep -Fqi 'run web-init --rotate-admin-password again' "$TMP/init-digest-only-rotate.log"; then
+    pass "rotation output explains activation timing, concrete restart command and interrupted-write recovery"
+else
+    fail "rotation output explains activation timing, concrete restart command and interrupted-write recovery" "$(tail -n 20 "$TMP/init-digest-only-rotate.log" 2>/dev/null)"
+fi
+assert_meta "rotated admin-password.txt" "data/web-host/admin-password.txt" "1000:1000" "600"
+assert_meta "rotated web_admin_digest" "secrets/web/web_admin_digest" "1000:1000" "600"
+assert_meta "web-host directory after rotation" "data/web-host" "1000:1000" "700"
+assert_eq "rotated digest format is PBKDF2-HMAC-SHA256" "ok" "$(digest_format_check)"
+assert_eq "rotated password format is random 32-byte value" "ok" "$(password_format_check "$WEB_HOST_DIR")"
+assert_eq "rotated password matches rotated digest" "ok" "$(password_matches_digest_check "$WEB_HOST_DIR")"
+assert_eq "rotated digest does not contain the password" "ok" "$(digest_does_not_contain_password)"
+assert_eq "rotated password differs from the backed-up original" "ok" "$(fixture_files_differ "password-backup/admin-password.txt" "project/data/web-host/admin-password.txt")"
+assert_eq "rotated digest differs from the digest-only value" "ok" "$(fixture_files_differ "moved/digest.before-digest-only" "project/secrets/web/web_admin_digest")"
+assert_eq "backed-up original password no longer matches the rotated digest" "bad" "$(password_matches_digest_check "$PASSWORD_BACKUP_DIR")"
+assert_eq "rotation leaves certificate bytes unchanged" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
+assert_eq "rotation leaves certificate mtime unchanged" "$CERT_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.crt")"
+assert_eq "rotation leaves private key bytes unchanged" "$KEY_SHA" "$(container_sha "secrets/web-tls/admin.key")"
+assert_eq "rotation leaves private key mtime unchanged" "$KEY_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.key")"
+assert_eq "rotation leaves master key bytes unchanged" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+assert_eq "rotation leaves master key mtime unchanged" "$MASTER_MTIME" "$(container_mtime_ns "secrets/web/web_master")"
+assert_eq "rotation leaves state snapshot bytes unchanged" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "rotation leaves state snapshot mtime unchanged" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+web_curl -b "$TMP/digest-only-before.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/digest-only-pre-restart-session.code"
+assert_eq "existing session remains valid after rotation before restart" "200" "$(cat "$TMP/digest-only-pre-restart-session.code")"
+login_as_admin "digest-only-pre-restart-old" "$PASSWORD_BACKUP_DIR"
+assert_eq "new password is not active before the admin service restarts" "401" "$(attempt_login_with "digest-only-pre-restart-new" "$WEB_HOST_DIR")"
+assert_eq "rotation output does not print the new password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "init-digest-only-rotate.log")"
+assert_eq "rotation output does not print the old password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "init-digest-only-rotate.log")"
+assert_eq "rotation output does not print the new digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "init-digest-only-rotate.log")"
+assert_eq "rotation output does not print the old digest" "ok" "$(fixture_secret_absent_from_files "moved/digest.before-digest-only" "init-digest-only-rotate.log")"
+assert_eq "rotation output does not print the master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "init-digest-only-rotate.log")"
+assert_eq "rotation output does not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "init-digest-only-rotate.log")"
+compose_cmd up -d --no-build --force-recreate >"$TMP/after-digest-only.up.log" 2>&1 \
+    && pass "compose restarts after digest-only rotation" \
+    || fail "compose restarts after digest-only rotation" "$(tail -n 20 "$TMP/after-digest-only.up.log" 2>/dev/null)"
+if wait_http_ready; then pass "admin endpoint is ready after digest-only rotation"; else fail "admin endpoint is ready after digest-only rotation"; fi
+web_curl -b "$TMP/digest-only-before.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/digest-only-old-session.code"
+assert_eq "session created before rotation is invalid after restart" "401" "$(cat "$TMP/digest-only-old-session.code")"
+assert_eq "old password login is rejected after rotation" "401" "$(attempt_login_with "digest-only-old" "$PASSWORD_BACKUP_DIR")"
+login_as_admin "digest-only-after"
+fetch_overview_as "digest-only-after"
+capture_logs "digest-only rotated"
+assert_eq "digest-only logs do not print the old password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "all-container-logs.txt")"
+assert_eq "digest-only logs do not print the rotated password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "all-container-logs.txt")"
+assert_eq "digest-only logs do not print the old digest" "ok" "$(fixture_secret_absent_from_files "moved/digest.before-digest-only" "all-container-logs.txt")"
+assert_eq "digest-only logs do not print the rotated digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "all-container-logs.txt")"
+assert_eq "digest-only logs do not print the master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "all-container-logs.txt")"
+assert_eq "digest-only logs do not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "all-container-logs.txt")"
+PASSWORD_SHA="$(container_sha "data/web-host/admin-password.txt")"
+PASSWORD_MTIME="$(container_mtime_ns "data/web-host/admin-password.txt")"
+DIGEST_SHA="$(container_sha "secrets/web/web_admin_digest")"
+DIGEST_MTIME="$(container_mtime_ns "secrets/web/web_admin_digest")"
+if fixture_remove "password-backup/admin-password.txt" && fixture_remove "moved/digest.before-digest-only"; then
+    pass "digest-only recovery backups cleaned inside the test tree"
+else
+    fail "digest-only recovery backups cleaned inside the test tree"
+fi
+
+# ---------------------------------------------------------------------------
+# Mismatched password and digest: explicit web-init refuses without changing
+# either file; explicit rotation recovers a fresh matching pair; restart
+# invalidates the old session and rejects the old password.
+# ---------------------------------------------------------------------------
+SCOPE="password-digest-mismatch"
+STATE_SHA="$(container_sha "data/web/state.json")"
+STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
+CERT_SHA="$(container_sha "secrets/web-tls/admin.crt")"
+CERT_MTIME="$(container_mtime_ns "secrets/web-tls/admin.crt")"
+KEY_SHA="$(container_sha "secrets/web-tls/admin.key")"
+KEY_MTIME="$(container_mtime_ns "secrets/web-tls/admin.key")"
+MASTER_SHA="$(container_sha "secrets/web/web_master")"
+MASTER_MTIME="$(container_mtime_ns "secrets/web/web_master")"
+login_as_admin "mismatch-before"
+if fixture_copy "project/data/web-host/admin-password.txt" "password-backup/admin-password.txt"; then
+    pass "original password can be backed up before mismatch recovery"
+else
+    fail "original password can be backed up before mismatch recovery"
+fi
+assert_eq "mismatch password backup metadata" "1000:1000 600" "$(fixture_meta "password-backup/admin-password.txt")"
+if fixture_write_mismatched_digest >/dev/null 2>&1; then
+    pass "synthetic mismatched digest written in fixture"
+else
+    fail "synthetic mismatched digest written in fixture"
+fi
+assert_meta "mismatched digest" "secrets/web/web_admin_digest" "1000:1000" "600"
+assert_eq "fixture digest does not match the current password" "bad" "$(password_matches_digest_check "$WEB_HOST_DIR")"
+PASSWORD_SHA="$(container_sha "data/web-host/admin-password.txt")"
+PASSWORD_MTIME="$(container_mtime_ns "data/web-host/admin-password.txt")"
+DIGEST_SHA="$(container_sha "secrets/web/web_admin_digest")"
+DIGEST_MTIME="$(container_mtime_ns "secrets/web/web_admin_digest")"
+capture_logs "before mismatch refused"
+if run_web_init "$TMP/init-mismatch-refused.log"; then
+    fail "web-init refuses a mismatched password and digest"
+else
+    pass "web-init refuses a mismatched password and digest"
+fi
+if grep -Fqi 'do not match' "$TMP/init-mismatch-refused.log" \
+    && grep -Fq -- '--rotate-admin-password' "$TMP/init-mismatch-refused.log"; then
+    pass "mismatch refusal reports the mismatch and explicit rotation path"
+else
+    fail "mismatch refusal reports the mismatch and explicit rotation path" "$(tail -n 20 "$TMP/init-mismatch-refused.log" 2>/dev/null)"
+fi
+assert_eq "mismatch refusal leaves password bytes unchanged" "$PASSWORD_SHA" "$(container_sha "data/web-host/admin-password.txt")"
+assert_eq "mismatch refusal leaves password mtime unchanged" "$PASSWORD_MTIME" "$(container_mtime_ns "data/web-host/admin-password.txt")"
+assert_eq "mismatch refusal leaves digest bytes unchanged" "$DIGEST_SHA" "$(container_sha "secrets/web/web_admin_digest")"
+assert_eq "mismatch refusal leaves digest mtime unchanged" "$DIGEST_MTIME" "$(container_mtime_ns "secrets/web/web_admin_digest")"
+assert_eq "mismatch refusal leaves certificate unchanged" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
+assert_eq "mismatch refusal leaves private key unchanged" "$KEY_SHA" "$(container_sha "secrets/web-tls/admin.key")"
+assert_eq "mismatch refusal leaves master key unchanged" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+assert_eq "mismatch refusal leaves state snapshot unchanged" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "mismatch refusal output does not print the backup password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "init-mismatch-refused.log")"
+assert_eq "mismatch refusal output does not print the mismatched digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "init-mismatch-refused.log")"
+assert_eq "mismatch refusal output does not print the master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "init-mismatch-refused.log")"
+assert_eq "mismatch refusal output does not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "init-mismatch-refused.log")"
+capture_logs "mismatch refused"
+if fixture_copy "project/secrets/web/web_admin_digest" "moved/mismatch-digest.before-rotate"; then
+    pass "mismatched digest can be backed up before rotation"
+else
+    fail "mismatched digest can be backed up before rotation"
+fi
+if run_web_init_rotate "$TMP/init-mismatch-rotate.log"; then
+    pass "explicit web-init rotation recovers a mismatched password/digest pair"
+else
+    fail "explicit web-init rotation recovers a mismatched password/digest pair" "$(tail -n 20 "$TMP/init-mismatch-rotate.log" 2>/dev/null)"
+fi
+assert_meta "mismatch-rotated admin-password.txt" "data/web-host/admin-password.txt" "1000:1000" "600"
+assert_meta "mismatch-rotated web_admin_digest" "secrets/web/web_admin_digest" "1000:1000" "600"
+assert_eq "mismatch-rotated digest format is PBKDF2-HMAC-SHA256" "ok" "$(digest_format_check)"
+assert_eq "mismatch-rotated password matches rotated digest" "ok" "$(password_matches_digest_check "$WEB_HOST_DIR")"
+assert_eq "mismatch-rotated digest does not contain the password" "ok" "$(digest_does_not_contain_password)"
+assert_eq "mismatch-rotated password differs from the backed-up original" "ok" "$(fixture_files_differ "password-backup/admin-password.txt" "project/data/web-host/admin-password.txt")"
+assert_eq "mismatch-rotated digest differs from the mismatched digest" "ok" "$(fixture_files_differ "moved/mismatch-digest.before-rotate" "project/secrets/web/web_admin_digest")"
+assert_eq "backed-up original password does not match the mismatch-rotated digest" "bad" "$(password_matches_digest_check "$PASSWORD_BACKUP_DIR")"
+assert_eq "mismatch rotation leaves certificate unchanged" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
+assert_eq "mismatch rotation leaves certificate mtime unchanged" "$CERT_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.crt")"
+assert_eq "mismatch rotation leaves private key unchanged" "$KEY_SHA" "$(container_sha "secrets/web-tls/admin.key")"
+assert_eq "mismatch rotation leaves private key mtime unchanged" "$KEY_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.key")"
+assert_eq "mismatch rotation leaves master key unchanged" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+assert_eq "mismatch rotation leaves master key mtime unchanged" "$MASTER_MTIME" "$(container_mtime_ns "secrets/web/web_master")"
+assert_eq "mismatch rotation leaves state snapshot unchanged" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "mismatch rotation leaves state snapshot mtime unchanged" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+assert_eq "mismatch rotation output does not print the new password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "init-mismatch-rotate.log")"
+assert_eq "mismatch rotation output does not print the old password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "init-mismatch-rotate.log")"
+assert_eq "mismatch rotation output does not print the new digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "init-mismatch-rotate.log")"
+assert_eq "mismatch rotation output does not print the old mismatched digest" "ok" "$(fixture_secret_absent_from_files "moved/mismatch-digest.before-rotate" "init-mismatch-rotate.log")"
+assert_eq "mismatch rotation output does not print the master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "init-mismatch-rotate.log")"
+assert_eq "mismatch rotation output does not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "init-mismatch-rotate.log")"
+compose_cmd up -d --no-build --force-recreate >"$TMP/after-mismatch.up.log" 2>&1 \
+    && pass "compose restarts after mismatch rotation" \
+    || fail "compose restarts after mismatch rotation" "$(tail -n 20 "$TMP/after-mismatch.up.log" 2>/dev/null)"
+if wait_http_ready; then pass "admin endpoint is ready after mismatch rotation"; else fail "admin endpoint is ready after mismatch rotation"; fi
+web_curl -b "$TMP/mismatch-before.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/mismatch-old-session.code"
+assert_eq "mismatch session created before rotation is invalid after restart" "401" "$(cat "$TMP/mismatch-old-session.code")"
+assert_eq "mismatch old password login is rejected after rotation" "401" "$(attempt_login_with "mismatch-old" "$PASSWORD_BACKUP_DIR")"
+login_as_admin "mismatch-after"
+fetch_overview_as "mismatch-after"
+capture_logs "mismatch rotated"
+assert_eq "mismatch logs do not print the old password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "all-container-logs.txt")"
+assert_eq "mismatch logs do not print the rotated password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "all-container-logs.txt")"
+assert_eq "mismatch logs do not print the old mismatched digest" "ok" "$(fixture_secret_absent_from_files "moved/mismatch-digest.before-rotate" "all-container-logs.txt")"
+assert_eq "mismatch logs do not print the rotated digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "all-container-logs.txt")"
+assert_eq "mismatch logs do not print the master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "all-container-logs.txt")"
+assert_eq "mismatch logs do not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "all-container-logs.txt")"
+PASSWORD_SHA="$(container_sha "data/web-host/admin-password.txt")"
+PASSWORD_MTIME="$(container_mtime_ns "data/web-host/admin-password.txt")"
+DIGEST_SHA="$(container_sha "secrets/web/web_admin_digest")"
+DIGEST_MTIME="$(container_mtime_ns "secrets/web/web_admin_digest")"
+if fixture_remove "password-backup/admin-password.txt" && fixture_remove "moved/mismatch-digest.before-rotate"; then
+    pass "mismatch recovery backups cleaned inside the test tree"
+else
+    fail "mismatch recovery backups cleaned inside the test tree"
+fi
+
+# ---------------------------------------------------------------------------
+# Both password and digest missing on an initialized deployment: web-init must
+# not treat it as first initialization or regenerate credentials; explicit
+# rotation recovers a fresh pair while preserving other artifacts.
+# ---------------------------------------------------------------------------
+SCOPE="password-and-digest-missing"
+STATE_SHA="$(container_sha "data/web/state.json")"
+STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
+CERT_SHA="$(container_sha "secrets/web-tls/admin.crt")"
+CERT_MTIME="$(container_mtime_ns "secrets/web-tls/admin.crt")"
+KEY_SHA="$(container_sha "secrets/web-tls/admin.key")"
+KEY_MTIME="$(container_mtime_ns "secrets/web-tls/admin.key")"
+MASTER_SHA="$(container_sha "secrets/web/web_master")"
+MASTER_MTIME="$(container_mtime_ns "secrets/web/web_master")"
+login_as_admin "both-before"
+if fixture_copy "project/data/web-host/admin-password.txt" "password-backup/admin-password.txt" \
+    && fixture_copy "project/secrets/web/web_admin_digest" "moved/digest.before-missing-both"; then
+    pass "password and digest can be backed up before both-missing recovery"
+else
+    fail "password and digest can be backed up before both-missing recovery"
+fi
+assert_eq "both-missing password backup metadata" "1000:1000 600" "$(fixture_meta "password-backup/admin-password.txt")"
+if fixture_remove "project/data/web-host/admin-password.txt" \
+    && fixture_remove "project/secrets/web/web_admin_digest"; then
+    pass "password and digest sources removed while retaining initialized artifacts"
+else
+    fail "password and digest sources removed while retaining initialized artifacts"
+fi
+assert_eq "data/web-host is empty when password and digest are missing" "" "$(container_ls "data/web-host")"
+assert_eq "secrets/web contains only the master key when digest is missing" "web_master" "$(container_ls "secrets/web")"
+capture_logs "before both-missing refused"
+if run_web_init "$TMP/init-missing-both-refused.log"; then
+    fail "web-init refuses automatic re-initialization when both credentials are missing"
+else
+    pass "web-init refuses automatic re-initialization when both credentials are missing"
+fi
+if grep -Fqi 'initialized deployment' "$TMP/init-missing-both-refused.log" \
+    && grep -Fqi 'restore' "$TMP/init-missing-both-refused.log" \
+    && grep -Fq -- '--rotate-admin-password' "$TMP/init-missing-both-refused.log"; then
+    pass "both-missing refusal identifies an initialized deployment and guides restore or rotation"
+else
+    fail "both-missing refusal identifies an initialized deployment and guides restore or rotation" "$(tail -n 20 "$TMP/init-missing-both-refused.log" 2>/dev/null)"
+fi
+assert_eq "both-missing refusal does not recreate the password file" "" "$(container_ls "data/web-host")"
+assert_eq "both-missing refusal does not recreate the digest" "web_master" "$(container_ls "secrets/web")"
+assert_eq "both-missing refusal leaves certificate unchanged" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
+assert_eq "both-missing refusal leaves private key unchanged" "$KEY_SHA" "$(container_sha "secrets/web-tls/admin.key")"
+assert_eq "both-missing refusal leaves master key unchanged" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+assert_eq "both-missing refusal leaves state snapshot unchanged" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "both-missing refusal output does not print the old password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "init-missing-both-refused.log")"
+assert_eq "both-missing refusal output does not print the old digest" "ok" "$(fixture_secret_absent_from_files "moved/digest.before-missing-both" "init-missing-both-refused.log")"
+assert_eq "both-missing refusal output does not print the master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "init-missing-both-refused.log")"
+assert_eq "both-missing refusal output does not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "init-missing-both-refused.log")"
+capture_logs "both-missing refused"
+if run_web_init_rotate "$TMP/init-missing-both-rotate.log"; then
+    pass "explicit web-init rotation recovers when password and digest are both missing"
+else
+    fail "explicit web-init rotation recovers when password and digest are both missing" "$(tail -n 20 "$TMP/init-missing-both-rotate.log" 2>/dev/null)"
+fi
+assert_meta "both-missing rotated admin-password.txt" "data/web-host/admin-password.txt" "1000:1000" "600"
+assert_meta "both-missing rotated web_admin_digest" "secrets/web/web_admin_digest" "1000:1000" "600"
+assert_eq "both-missing rotated digest format is PBKDF2-HMAC-SHA256" "ok" "$(digest_format_check)"
+assert_eq "both-missing rotated password matches rotated digest" "ok" "$(password_matches_digest_check "$WEB_HOST_DIR")"
+assert_eq "both-missing rotated digest does not contain the password" "ok" "$(digest_does_not_contain_password)"
+assert_eq "both-missing rotated password differs from the backed-up original" "ok" "$(fixture_files_differ "password-backup/admin-password.txt" "project/data/web-host/admin-password.txt")"
+assert_eq "both-missing rotated digest differs from the old digest" "ok" "$(fixture_files_differ "moved/digest.before-missing-both" "project/secrets/web/web_admin_digest")"
+assert_eq "backed-up original password does not match both-missing rotated digest" "bad" "$(password_matches_digest_check "$PASSWORD_BACKUP_DIR")"
+assert_eq "both-missing rotation leaves certificate unchanged" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
+assert_eq "both-missing rotation leaves certificate mtime unchanged" "$CERT_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.crt")"
+assert_eq "both-missing rotation leaves private key unchanged" "$KEY_SHA" "$(container_sha "secrets/web-tls/admin.key")"
+assert_eq "both-missing rotation leaves private key mtime unchanged" "$KEY_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.key")"
+assert_eq "both-missing rotation leaves master key unchanged" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+assert_eq "both-missing rotation leaves master key mtime unchanged" "$MASTER_MTIME" "$(container_mtime_ns "secrets/web/web_master")"
+assert_eq "both-missing rotation leaves state snapshot unchanged" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "both-missing rotation leaves state snapshot mtime unchanged" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+assert_eq "both-missing rotation output does not print the new password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "init-missing-both-rotate.log")"
+assert_eq "both-missing rotation output does not print the old password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "init-missing-both-rotate.log")"
+assert_eq "both-missing rotation output does not print the new digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "init-missing-both-rotate.log")"
+assert_eq "both-missing rotation output does not print the old digest" "ok" "$(fixture_secret_absent_from_files "moved/digest.before-missing-both" "init-missing-both-rotate.log")"
+assert_eq "both-missing rotation output does not print the master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "init-missing-both-rotate.log")"
+assert_eq "both-missing rotation output does not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "init-missing-both-rotate.log")"
+compose_cmd up -d --no-build --force-recreate >"$TMP/after-missing-both.up.log" 2>&1 \
+    && pass "compose restarts after both-missing rotation" \
+    || fail "compose restarts after both-missing rotation" "$(tail -n 20 "$TMP/after-missing-both.up.log" 2>/dev/null)"
+if wait_http_ready; then pass "admin endpoint is ready after both-missing rotation"; else fail "admin endpoint is ready after both-missing rotation"; fi
+web_curl -b "$TMP/both-before.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/missing-both-old-session.code"
+assert_eq "both-missing session created before rotation is invalid after restart" "401" "$(cat "$TMP/missing-both-old-session.code")"
+assert_eq "both-missing old password login is rejected after rotation" "401" "$(attempt_login_with "missing-both-old" "$PASSWORD_BACKUP_DIR")"
+login_as_admin "both-after"
+fetch_overview_as "both-after"
+capture_logs "both-missing rotated"
+assert_eq "both-missing logs do not print the old password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "all-container-logs.txt")"
+assert_eq "both-missing logs do not print the rotated password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "all-container-logs.txt")"
+assert_eq "both-missing logs do not print the old digest" "ok" "$(fixture_secret_absent_from_files "moved/digest.before-missing-both" "all-container-logs.txt")"
+assert_eq "both-missing logs do not print the rotated digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "all-container-logs.txt")"
+assert_eq "both-missing logs do not print the master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "all-container-logs.txt")"
+assert_eq "both-missing logs do not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "all-container-logs.txt")"
+PASSWORD_SHA="$(container_sha "data/web-host/admin-password.txt")"
+PASSWORD_MTIME="$(container_mtime_ns "data/web-host/admin-password.txt")"
+DIGEST_SHA="$(container_sha "secrets/web/web_admin_digest")"
+DIGEST_MTIME="$(container_mtime_ns "secrets/web/web_admin_digest")"
+if fixture_remove "password-backup/admin-password.txt" && fixture_remove "moved/digest.before-missing-both"; then
+    pass "both-missing recovery backups cleaned inside the test tree"
+else
+    fail "both-missing recovery backups cleaned inside the test tree"
+fi
+
+# ---------------------------------------------------------------------------
 # Real Compose move 3: move master key source; admin still serves, overview is
 # read-only with manual-recovery priority, web-init refuses to re-key, state
 # bytes+mtime preserved.
@@ -1456,13 +2031,7 @@ state_restore() {
 STATE_SHA="$(container_sha "data/web/state.json")"
 STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
 assert_true "master key can be backed up before wrong-key test" fixture_copy "project/secrets/web/web_master" "moved/web_master.backup"
-WRONG_MASTER_VALUE="$(python3 - <<'PY'
-import base64
-import os
-print(base64.b64encode(os.urandom(32)).decode())
-PY
-)"
-if printf '%s\n' "$WRONG_MASTER_VALUE" | fixture_write_file "project/secrets/web/web_master" "600"; then
+if fixture_write_random_master >/dev/null 2>&1; then
     pass "wrong-format-valid master key written in fixture"
 else
     fail "wrong-format-valid master key written in fixture"
@@ -1555,27 +2124,17 @@ capture_logs "higher-version restored"
 # ---------------------------------------------------------------------------
 SCOPE="logs"
 if [ -f "$TMP/all-container-logs.txt" ]; then
-    leak=0
-    for secret in "$ADMIN_PASSWORD" "$MASTER_VALUE" "$WRONG_MASTER_VALUE" "$DIGEST_LINE" "$DIGEST_HASH" "$OLD_DIGEST_LINE" "$OLD_DIGEST_HASH" "$NEW_DIGEST_LINE" "$NEW_DIGEST_HASH" "$KEY_CONTENT"; do
-        [ -n "$secret" ] || continue
-        if grep -Fq -- "$secret" "$TMP/all-container-logs.txt"; then
-            leak=1
-        fi
-    done
-    for logfile in "$TMP"/init*.log "$TMP"/init-fill-digest.log "$TMP"/init-partial-cert.log "$TMP"/init-missing-master.log; do
+    log_files=("all-container-logs.txt")
+    for logfile in "$TMP"/init*.log; do
         [ -f "$logfile" ] || continue
-        for secret in "$ADMIN_PASSWORD" "$MASTER_VALUE" "$WRONG_MASTER_VALUE" "$DIGEST_LINE" "$DIGEST_HASH" "$OLD_DIGEST_LINE" "$OLD_DIGEST_HASH" "$NEW_DIGEST_LINE" "$NEW_DIGEST_HASH" "$KEY_CONTENT"; do
-            [ -n "$secret" ] || continue
-            if grep -Fq -- "$secret" "$logfile"; then
-                leak=1
-            fi
-        done
+        log_files+=("${logfile#"$TMP"/}")
     done
-    if [ "$leak" = 1 ]; then
-        fail "container and web-init logs contain no password, digest or key material"
-    else
-        pass "container and web-init logs contain no password, digest or key material"
-    fi
+    assert_eq "container and web-init logs do not print the password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "${log_files[@]}")"
+    assert_eq "container and web-init logs do not print the digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "${log_files[@]}")"
+    assert_eq "container and web-init logs do not print the master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "${log_files[@]}")"
+    assert_eq "container and web-init logs do not print the private key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web-tls/admin.key" "${log_files[@]}")"
+    assert_eq "state snapshot never contains the password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "project/data/web/state.json")"
+    assert_eq "state snapshot contract remains valid at end of run" "ok" "$(state_contract_check)"
 else
     fail "container logs were captured"
 fi

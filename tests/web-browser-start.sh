@@ -10,10 +10,13 @@
 # Fixture ownership: Web directories are owned by image user ubuntu (1000:1000)
 # with mode 0700 and generated files are 0600, matching production. On a host
 # whose user is not uid 1000, read the generated password through a disposable
-# same-image container (the printed WEB_BROWSER_PASSWORD_READ_CMD) rather than
-# reading the 0600 host file directly; no sudo or permission widening is
-# needed. The parent directory stays traversable for the Compose client while
-# the leaf directories remain 0700 owned by 1000:1000.
+# same-image uid 1000 container (the printed WEB_BROWSER_PASSWORD_READ_CMD)
+# rather than reading the 0600 host file directly; no sudo or permission
+# widening is needed. Use that command only inside a controlled session to
+# fill the login form or pipe it into a login client; do not copy the value
+# into shell variables, command arguments, logs, screenshots or attachments.
+# The parent directory stays traversable for the Compose client while the
+# leaf directories remain 0700 owned by 1000:1000.
 #
 # Usage:
 #   IMAGE=multica-runtime:<tag> tests/web-browser-start.sh
@@ -331,7 +334,7 @@ if [ "$status" != "200" ]; then
 fi
 
 PASSWORD_FILE="$WEB_HOST_DIR/admin-password.txt"
-PASSWORD_READ_CMD="docker run --rm --entrypoint /bin/cat -v ${WEB_HOST_DIR}:/host-web:ro ${IMAGE} /host-web/admin-password.txt"
+PASSWORD_READ_CMD="docker run --rm --user 1000:1000 --entrypoint /bin/cat -v ${WEB_HOST_DIR}:/host-web:ro ${IMAGE} /host-web/admin-password.txt"
 {
     printf 'PROJECT=%s\n' "$PROJECT"
     printf 'RUN_DIR=%s\n' "$RUN_DIR"
@@ -353,5 +356,5 @@ printf 'WEB_BROWSER_CERT_FILE=%s\n' "$TLS_DIR/admin.crt"
 printf 'WEB_BROWSER_RUN_DIR=%s\n' "$RUN_DIR"
 printf 'WEB_BROWSER_URL is the loopback address a browser opens (Host/SNI must stay loopback; other Host values return 421).\n'
 printf 'WEB_BROWSER_PUBLISH_URL/%s is where the port is actually published; from another machine forward this host loopback port to it and use SSH local forwarding (see README.md).\n' "WEB_BROWSER_PUBLISH_ADDR"
-printf 'Password files are 0600 owned by image uid 1000; on a host whose user is not 1000 run the PASSWORD_READ_CMD above (no sudo, no permission widening).\n'
+printf 'Password files are 0600 owned by image uid 1000; on a host whose user is not 1000 run the PASSWORD_READ_CMD above (no sudo, no permission widening). Use it only in a controlled session to fill the login form or pipe into a client; never pass the password in arguments, logs or attachments.\n'
 printf 'Stop with: tests/web-browser-stop.sh\n'
