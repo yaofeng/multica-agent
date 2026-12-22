@@ -2,6 +2,7 @@ package render
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -1772,4 +1773,71 @@ func TestDSHMultipleDocumentCorruptSecondRefused(t *testing.T) {
 	runDSHRefusalCase(t, profileText, "---", []string{
 		"[1]", "cannot parse", "single", "document", "rerun",
 	})
+}
+
+func TestDSHEmptyListTrailingCommentsPreserved(t *testing.T) {
+	t.Run("profile empty list root", func(t *testing.T) {
+		home, profilePath, _ := setupDSHRefusalFixture(t, "[] # keep profile comment\n")
+		stderr, code := renderConfigStderr(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if strings.Contains(stderr, "refusing") || strings.Contains(stderr, "changed comments") {
+			t.Fatalf("profile empty list trailing comment was refused: %s", stderr)
+		}
+		rendered := readFile(t, profilePath)
+		if !strings.Contains(rendered, "# keep profile comment") {
+			t.Fatalf("profile empty list trailing comment lost:\n%s", rendered)
+		}
+		entries := yamlEntries(t, profilePath)
+		requireString(t, entries["llm-pi-ai"], "config.providers.magpie.baseURL", testServer.URL, "provider created")
+		requireString(t, entries["agent-default-model"], "config.model", testDefault, "default created")
+		afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+		secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+		if secondCode != 0 {
+			t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+		}
+		if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+			t.Fatal("profile empty list trailing comment render is not idempotent")
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		global string
+	}{
+		{name: "global empty insert list", global: "- insert: [] # keep insert comment\n"},
+		{name: "global empty list root", global: "[] # keep global root comment\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, _, _ := setupDSHRefusalFixture(t, dshBaseProfileWith(""))
+			globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+			if err := os.WriteFile(globalPath, []byte(tc.global), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") || strings.Contains(stderr, "changed comments") || strings.Contains(stderr, "cannot add missing") {
+				t.Fatalf("global empty list trailing comment was refused: %s", stderr)
+			}
+			rendered := readFile(t, globalPath)
+			if !strings.Contains(rendered, "# keep") {
+				t.Fatalf("global empty list trailing comment lost:\n%s", rendered)
+			}
+			for _, server := range []string{"mcp-magpie-web-search", "mcp-magpie-image-gen", "mcp-magpie-vision", "mcp-magpie-hub"} {
+				if !strings.Contains(rendered, server) {
+					t.Fatalf("global missing MCP item %s not added:\n%s", server, rendered)
+				}
+			}
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("global empty list trailing comment render is not idempotent")
+			}
+		})
+	}
 }

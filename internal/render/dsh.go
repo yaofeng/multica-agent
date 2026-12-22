@@ -176,9 +176,25 @@ func dropEmptyFlowList(lines []string) []string {
 	for _, line := range lines {
 		if !emptyFlowRe.MatchString(line) {
 			out = append(out, line)
+			continue
+		}
+		_, comment := splitYAMLValueCommentRaw(line)
+		if trimmed := strings.TrimSpace(comment); trimmed != "" {
+			out = append(out, line[:leadingIndent(line)]+trimmed)
 		}
 	}
 	return out
+}
+
+func dropEmptyFlowListLines(doc *dshLineDoc) {
+	for index := len(doc.Lines()) - 1; index >= 0; index-- {
+		line := doc.Lines()[index]
+		if !emptyFlowRe.MatchString(line) {
+			continue
+		}
+		replacement := dropEmptyFlowList([]string{line})
+		doc.Replace(index, index+1, replacement)
+	}
 }
 
 func insertLinesAt(lines []string, at int, block []string) []string {
@@ -569,7 +585,7 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 	}
 	spans := yamlTopLevelEntries(lines, root)
 	if len(spans) == 0 {
-		doc.DropMatchingLines(func(line string) bool { return emptyFlowRe.MatchString(line) })
+		dropEmptyFlowListLines(doc)
 		lines = doc.Lines()
 	}
 
@@ -1841,7 +1857,7 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 	lines := doc.Lines()
 	spans := yamlTopLevelEntries(lines, root)
 	if len(spans) == 0 {
-		doc.DropMatchingLines(func(line string) bool { return emptyFlowRe.MatchString(line) })
+		dropEmptyFlowListLines(doc)
 		lines = doc.Lines()
 	}
 	items := make([]any, 0, len(missing))
@@ -1878,7 +1894,11 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 					remediation: "write insert as a block YAML list on its own line and rerun",
 				}
 			}
-			block := append([]string{"- insert:"}, dumpYAMLItems(items, 4)...)
+			header := "- insert:"
+			if _, comment := splitYAMLValueCommentRaw(lines[span.start]); strings.TrimSpace(comment) != "" {
+				header += " " + strings.TrimSpace(comment)
+			}
+			block := append([]string{header}, dumpYAMLItems(items, 4)...)
 			doc.Replace(span.start, span.start+1, block)
 		} else {
 			firstStart := yamlSequenceItemStartLine(lines, insertValue.Content[0])
