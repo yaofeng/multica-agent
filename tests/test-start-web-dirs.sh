@@ -13,7 +13,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/multica-start-web-dirs.XXXXXX")"
-cleanup() { rm -rf "$TMP"; }
+cleanup() {
+    chmod -R u+rwX "$TMP" 2>/dev/null || true
+    rm -rf "$TMP"
+}
 trap cleanup EXIT
 
 CHECKS=0
@@ -231,6 +234,31 @@ check "multica_pat symlink is preserved" test -L "$PROJECT_PAT_LINK/secrets/web/
 check "multica_pat symlink target is unchanged" test "$(python3 -c 'import os, sys; print(os.readlink(sys.argv[1]))' "$PROJECT_PAT_LINK/secrets/web/multica_pat")" = "$TMP/outside-pat"
 check "multica_pat symlink target content is preserved" test "$(file_fingerprint "$TMP/outside-pat")" = "$OUTSIDE_BEFORE"
 check "refused multica_pat symlink did not create password" test ! -e "$PROJECT_PAT_LINK/data/web-host/admin-password.txt"
+
+printf '== Unreadable Web directory prints explicit first-init command\n'
+PROJECT_UNREADABLE="$TMP/project-unreadable"
+setup_project "$PROJECT_UNREADABLE"
+make_web_dirs "$PROJECT_UNREADABLE"
+UNREADABLE_DIR="$PROJECT_UNREADABLE/secrets/web"
+chmod 000 "$UNREADABLE_DIR"
+cat >"$TMP/unreadable-bash-env" <<'ENVFILE'
+[() {
+    if { [[ "${1:-}" == "-r" ]] || [[ "${1:-}" == "-x" ]]; } && [[ "${2:-}" == "$UNREADABLE_DIR" ]]; then
+        return 1
+    fi
+    builtin [ "$@"
+}
+ENVFILE
+rc=0
+BASH_ENV="$TMP/unreadable-bash-env" UNREADABLE_DIR="$UNREADABLE_DIR" \
+    run_start "$PROJECT_UNREADABLE" "$TMP/unreadable.log" || rc=$?
+check "start.sh succeeds with an unreadable Web directory" test "$rc" -eq 0
+check "unreadable Web directory skips automatic web-init" file_lacks_path "$TMP/docker.log" "--profile web-init"
+check "unreadable branch warns that directories cannot be inspected" grep -Fq "cannot inspect" "$TMP/unreadable.log"
+check "unreadable branch prints the explicit first-init command directly" grep -Fqx "  docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init" "$TMP/unreadable.log"
+check "unreadable branch prints the explicit rotation command" grep -Fq -- "web-init --rotate-admin-password" "$TMP/unreadable.log"
+check "unreadable Web directory mode is left unchanged" test "$(mode_of "$UNREADABLE_DIR")" = "0"
+check "unreadable Web directory does not create password" test ! -e "$PROJECT_UNREADABLE/data/web-host/admin-password.txt"
 
 printf '== Existing init artifact suppresses automatic web-init\n'
 PROJECT_EXISTING="$TMP/project-existing"

@@ -233,6 +233,10 @@ if [ "$WEB_ENABLED" = 1 ]; then
         fi
     else
         echo "WARNING: cannot inspect $PWD/data/web or $PWD/secrets/web (owned by another user). Skipping automatic web-init; see the UID rules in README.md." >&2
+        echo "Run explicit first initialization (or recovery) after the Web directories are prepared:" >&2
+        echo "  docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init" >&2
+        echo "For a lost or mismatched admin password/digest, run explicit rotation:" >&2
+        echo "  docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init web-init --rotate-admin-password" >&2
     fi
     echo "==> Starting runtime"
     compose up -d

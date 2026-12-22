@@ -242,8 +242,20 @@ install -d -o 1000 -g 1000 -m 0700 \
   secrets data/web-host secrets/web secrets/web-tls data/web
 ```
 
-若宿主用户本身就是 UID 1000，直接 `mkdir -p` 这些目录并 `chmod 700` 即可（属主
-自然为 `1000:1000`）。准备后重新运行 `./start.sh`。
+三种宿主身份的首次初始化行为：
+
+- 宿主用户是 UID 1000：可直接 `mkdir -p` 这些目录并 `chmod 700`，属主自然为
+  `1000:1000`；`start.sh` 能检查目录，空目录会自动运行首次 `web-init`。
+- `start.sh` 以 root 运行：新建的 Web 叶目录由 `start.sh` 初始化为 `1000:1000`、
+  0700，空目录会自动运行首次 `web-init`；任何已存在目录仍只核对告警、不
+  `chmod`/`chown`，属主或模式不符合时需管理员先准备好。
+- 宿主用户既不是 root 也不是 UID 1000：若无法读取或进入 `1000:1000`、0700 的
+  Web 目录，`start.sh` 会跳过自动 `web-init`，直接打印显式首次初始化命令
+  `docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init`（以及口令轮换命令），不对目录做任何权限修改。请先按上面的
+  `install -d -o 1000 -g 1000 -m 0700` 由管理员准备目录，再按提示显式执行首次
+  初始化；之后重新启动容器。
+
+准备后重新运行 `./start.sh`。
 
 **读取管理口令（无需 sudo，不放宽权限）**：`data/web-host/admin-password.txt`
 是 0600、属主 `1000:1000` 的文件。在宿主用户不是 UID 1000 的机器（例如测试机
