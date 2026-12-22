@@ -30,3 +30,22 @@ func TestSnapshotTreeCapturesRegularFiles(t *testing.T) {
 		t.Fatalf("snapshot missing file: %#v", state)
 	}
 }
+
+func TestCodexHeadersAcceptMissingOrEmptyTable(t *testing.T) {
+	missing := map[string]any{}
+	if !codexHeadersAbsentOrEmpty(missing) {
+		t.Fatal("missing http_headers key should be accepted")
+	}
+	empty := map[string]any{"http_headers": map[string]any{}}
+	if !codexHeadersAbsentOrEmpty(empty) {
+		t.Fatal("empty http_headers table should be accepted")
+	}
+	nonEmpty := map[string]any{"http_headers": map[string]any{"Authorization": "Bearer sk-test"}}
+	if codexHeadersAbsentOrEmpty(nonEmpty) {
+		t.Fatal("non-empty http_headers table must be rejected")
+	}
+	nonMap := map[string]any{"http_headers": "Authorization"}
+	if codexHeadersAbsentOrEmpty(nonMap) {
+		t.Fatal("non-table http_headers value must be rejected")
+	}
+}

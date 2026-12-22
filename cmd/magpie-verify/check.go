@@ -159,6 +159,15 @@ func asMap(value any) map[string]any {
 	return mapping
 }
 
+func codexHeadersAbsentOrEmpty(table map[string]any) bool {
+	raw, exists := table["http_headers"]
+	if !exists {
+		return true
+	}
+	headers, ok := raw.(map[string]any)
+	return ok && len(headers) == 0
+}
+
 func dig(value any, keys ...string) (any, bool) {
 	current := value
 	for _, key := range keys {
@@ -603,8 +612,7 @@ func runCheck() int {
 		table := asMap(func() any { value, _ := dig(config, "mcp_servers", serverName); return value }())
 		check(stringEquals(table["url"], base+suffix), fmt.Sprintf("Codex MCP %s URL rendered", serverName))
 		check(stringEquals(table["bearer_token_env_var"], "MAGPIE_API_KEY"), fmt.Sprintf("Codex MCP %s uses the env credential", serverName))
-		_, hasHeaders := table["http_headers"]
-		check(!hasHeaders, fmt.Sprintf("Codex MCP %s has no plaintext headers", serverName))
+		check(codexHeadersAbsentOrEmpty(table), fmt.Sprintf("Codex MCP %s has no plaintext headers", serverName))
 	}
 	web := asMap(func() any { value, _ := dig(config, "mcp_servers", "magpie-web-search"); return value }())
 	check(numEquals(web["startup_timeout_sec"], 42), "Codex user key inside MCP table preserved")
