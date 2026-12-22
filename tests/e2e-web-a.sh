@@ -302,6 +302,123 @@ failure_detail() {
     printf 'assertion at %s:%s; diagnostic log withheld (%s, %s bytes)' "$(basename "$0")" "$line" "$logfile" "$size"
 }
 
+json_failure_summary() {
+    # Summarize a failed JSON assertion by status code, byte count, absent
+    # keys and field-level mismatches only. Never echo response bodies.
+    local file="$1" code_file="$2" mode="$3" line="$4" expected_reason="${5:-}"
+    local status="unknown" size="missing"
+    if [ -f "$code_file" ]; then
+        status="$(tr -d ' \r\n' < "$code_file" 2>/dev/null || true)"
+        [ -n "$status" ] || status="unknown"
+    fi
+    if [ -f "$file" ]; then
+        size="$(wc -c < "$file" 2>/dev/null | tr -d ' ')"
+        [ -n "$size" ] || size="unknown"
+    fi
+    python3 - "$file" "$mode" "$(basename "$0")" "$line" "$status" "$size" "$expected_reason" <<'PY'
+import json
+import sys
+
+path, mode, script, line, status, size, expected_reason = sys.argv[1:8]
+prefix = "assertion at %s:%s; status=%s; bytes=%s" % (script, line, status, size)
+try:
+    raw = open(path, "rb").read()
+except OSError:
+    print(prefix + "; body=unreadable")
+    sys.exit(0)
+try:
+    data = json.loads(raw)
+except Exception as exc:
+    print(prefix + "; json=invalid(%s)" % type(exc).__name__)
+    sys.exit(0)
+if not isinstance(data, dict):
+    print(prefix + "; root_type=%s" % type(data).__name__)
+    sys.exit(0)
+if mode == "overview":
+    missing = [key for key in [
+        "hostname", "user", "workdir", "device", "profile",
+        "default_workspace", "uptime", "state", "mounts", "clis",
+    ] if key not in data]
+    mismatches = []
+    if data.get("hostname") != "multica-docker":
+        mismatches.append("hostname")
+    for key in ("user", "workdir", "device", "uptime"):
+        if not data.get(key):
+            mismatches.append(key)
+    if data.get("profile") != "main":
+        mismatches.append("profile")
+    if data.get("default_workspace") != "":
+        mismatches.append("default_workspace")
+    state = data.get("state")
+    if not isinstance(state, dict):
+        mismatches.append("state.type")
+    else:
+        if state.get("status") != "ready":
+            mismatches.append("state.status")
+        if state.get("label") != "状态正常":
+            mismatches.append("state.label")
+    mounts = data.get("mounts")
+    if not isinstance(mounts, list) or len(mounts) != 5:
+        mismatches.append("mounts.count")
+    clis = data.get("clis")
+    if not isinstance(clis, list):
+        mismatches.append("clis.type")
+    else:
+        if len(clis) != 4:
+            mismatches.append("clis.count")
+        names = [cli.get("name") if isinstance(cli, dict) else None for cli in clis]
+        if names != ["multica", "claude", "codex", "dsh"]:
+            mismatches.append("clis.names")
+        if not all(isinstance(cli, dict) and cli.get("status") for cli in clis):
+            mismatches.append("clis.status")
+    print(prefix + "; missing_keys=%s; mismatches=%s" % (
+        ",".join(missing) or "none", ",".join(mismatches) or "none"))
+elif mode == "readonly":
+    missing = []
+    mismatches = []
+    state = data.get("state")
+    if not isinstance(state, dict):
+        missing.append("state")
+        mismatches.append("state.type")
+    else:
+        for key in ("status", "label", "priority", "primary_action", "reason", "message", "recovery"):
+            if key not in state or not state.get(key):
+                missing.append("state." + key)
+        if state.get("status") != "read_only":
+            mismatches.append("state.status")
+        if state.get("label") != "状态只读待恢复":
+            mismatches.append("state.label")
+        if state.get("priority") != "需人工恢复":
+            mismatches.append("state.priority")
+        if state.get("primary_action") != "查看恢复步骤":
+            mismatches.append("state.primary_action")
+        if expected_reason and state.get("reason") != expected_reason:
+            mismatches.append("state.reason")
+    if "uptime" not in data or not data.get("uptime"):
+        missing.append("uptime")
+    print(prefix + "; missing_keys=%s; mismatches=%s" % (
+        ",".join(missing) or "none", ",".join(mismatches) or "none"))
+else:
+    print(prefix + "; keys=%s" % ",".join(sorted(str(key) for key in data)))
+PY
+}
+
+cookie_attribute_summary() {
+    # Report only presence/missing attribute names; never echo cookie values.
+    local headers="$1" cookie="$2" expected="$3" line attr missing=""
+    line="$(grep -i "^set-cookie: ${cookie}=" "$headers" 2>/dev/null | head -n1 | tr -d '\r')"
+    if [ -z "$line" ]; then
+        printf 'present=no; missing=%s' "$expected"
+        return
+    fi
+    for attr in $expected; do
+        if ! printf '%s\n' "$line" | grep -Fq -- "$attr"; then
+            missing="${missing:+$missing,}$attr"
+        fi
+    done
+    printf 'present=yes; missing=%s' "${missing:-none}"
+}
+
 
 # ---------------------------------------------------------------------------
 # Same-image container helpers (read-only project mount, image user 1000)
@@ -1181,7 +1298,15 @@ capture_rc=0
 if [ "$capture_rc" -ne 0 ] && grep -Fq "container logs captured (capture-failure-control)" "$capture_control"; then
     pass "log capture failure is reported as FAIL"
 else
-    fail "log capture failure is reported as FAIL" "rc=$capture_rc output=$(head -c 200 "$capture_control" 2>/dev/null)"
+    capture_control_size="missing"
+    if [ -f "$capture_control" ]; then
+        capture_control_size="$(wc -c < "$capture_control" 2>/dev/null | tr -d ' ')"
+    fi
+    capture_failure_marker="missing"
+    if grep -Fq "container logs captured (capture-failure-control)" "$capture_control" 2>/dev/null; then
+        capture_failure_marker="present"
+    fi
+    fail "log capture failure is reported as FAIL" "assertion at $(basename "$0"):$LINENO; rc=$capture_rc; output_bytes=$capture_control_size; expected_failure_marker=$capture_failure_marker"
 fi
 fixture_remove "moved/control-secret.pem" >/dev/null 2>&1 || true
 fixture_remove "moved/control-flattened.log" >/dev/null 2>&1 || true
@@ -1205,7 +1330,7 @@ fi
 if python3 "$TMP/check-nonweb-compose.py" "$nonweb_config" "$nonweb_project_dir" "$TMP/nonweb-home" "$TMP/nonweb-workspace" >"$TMP/nonweb-check.out" 2>"$TMP/nonweb-check.err"; then
     pass "non-Web resolved config matches expected mount sources/targets and has no Web ports, secrets or paths"
 else
-    fail "non-Web resolved config matches expected mount sources/targets and has no Web ports, secrets or paths" "$(tr '\n' ' ' < "$TMP/nonweb-check.err" 2>/dev/null | cut -c 1-300)"
+    fail "non-Web resolved config matches expected mount sources/targets and has no Web ports, secrets or paths" "$(failure_detail "$TMP/nonweb-check.err" "$LINENO")"
 fi
 cat > "$TMP/nonweb-bad-override.yml" <<'YAML'
 services:
@@ -1320,7 +1445,12 @@ if [ -n "$CID" ]; then
     published="$(docker inspect -f '{{range $p, $conf := .NetworkSettings.Ports}}{{range $conf}}{{.HostIp}} {{.HostPort}}{{"\n"}}{{end}}{{end}}' "$CID" 2>/dev/null | head -n1)"
     assert_eq "published address and port are configurable and default to WEB_BIND_ADDR" "$WEB_BIND_ADDR $WEB_PORT" "$published"
     outside="$(docker inspect -f '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' "$CID" 2>/dev/null | grep -v "^$TMP/" || true)"
-    if [ -z "$outside" ]; then pass "all bind mounts come from the temporary tree"; else fail "all bind mounts come from the temporary tree" "$outside"; fi
+    if [ -z "$outside" ]; then
+        pass "all bind mounts come from the temporary tree"
+    else
+        outside_count="$(printf '%s\n' "$outside" | grep -c . 2>/dev/null || true)"
+        fail "all bind mounts come from the temporary tree" "assertion at $(basename "$0"):$LINENO; $outside_count mount source(s) outside the temporary tree"
+    fi
     assert_eq "runtime container runs as image uid 1000" "1000" "$(docker exec "$CID" id -u 2>/dev/null || echo unknown)"
 fi
 assert_eq "state.json is created on first start" "$(printf 'state.json\nstate.json.lock')" "$(container_ls "data/web")"
@@ -1377,7 +1507,7 @@ if header_contains_ci "$TMP/login.headers" "Set-Cookie" "Secure" \
     && header_contains_ci "$TMP/login.headers" "Set-Cookie" "Max-Age=1800"; then
     pass "pre-session cookie has __Host-/Secure/HttpOnly/SameSite=Strict/Path=/ and Max-Age"
 else
-    fail "pre-session cookie attributes" "$(grep -i '^set-cookie: __Host-multica_pre=' "$TMP/login.headers" | tr -d '\r')"
+    fail "pre-session cookie attributes" "assertion at $(basename "$0"):$LINENO; $(cookie_attribute_summary "$TMP/login.headers" "__Host-multica_pre" "Secure HttpOnly SameSite=Strict Path=/ Max-Age=1800")"
 fi
 if grep -qi '^set-cookie: __Host-multica_pre=.*[Dd]omain=' "$TMP/login.headers"; then
     fail "pre-session cookie has no Domain attribute"
@@ -1471,7 +1601,7 @@ if grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | grep
     && grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | grep -Fq 'Max-Age=28800'; then
     pass "session cookie has __Host-/Secure/HttpOnly/SameSite=Strict/Path=/ and Max-Age"
 else
-    fail "session cookie attributes" "$(grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | tr -d '\r')"
+    fail "session cookie attributes" "assertion at $(basename "$0"):$LINENO; $(cookie_attribute_summary "$TMP/login-ok.headers" "__Host-multica_session" "Secure HttpOnly SameSite=Strict Path=/ Max-Age=28800")"
 fi
 if grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | grep -q '[Dd]omain='; then
     fail "session cookie has no Domain attribute"
@@ -1545,7 +1675,7 @@ PY
 then
     pass "overview JSON has host, state, mounts and four CLIs"
 else
-    fail "overview JSON has host, state, mounts and four CLIs" "$(head -c 500 "$TMP/api.json" 2>/dev/null)"
+    fail "overview JSON has host, state, mounts and four CLIs" "$(json_failure_summary "$TMP/api.json" "$TMP/api.code" overview "$LINENO")"
 fi
 assert_eq "password never appears in pages or API" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "overview.html" "api.json")"
 assert_eq "digest never appears in pages or API" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "overview.html" "api.json")"
@@ -1699,7 +1829,7 @@ PY
     then
         pass "$prefix read-only API reports sanitized reason $reason and recovery"
     else
-        fail "$prefix read-only API reports sanitized reason $reason and recovery" "$(head -c 400 "$api" 2>/dev/null)"
+        fail "$prefix read-only API reports sanitized reason $reason and recovery" "$(json_failure_summary "$api" "$TMP/$prefix.api.code" readonly "$LINENO" "$reason")"
     fi
 }
 

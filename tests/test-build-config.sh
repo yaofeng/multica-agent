@@ -221,6 +221,14 @@ grep -Fq 'digest-only-password-missing' "$E2E_WEB" || fail "e2e-web-a.sh must co
 grep -Fq 'password-digest-mismatch' "$E2E_WEB" || fail "e2e-web-a.sh must cover mismatched password/digest"
 grep -Fq 'password-and-digest-missing' "$E2E_WEB" || fail "e2e-web-a.sh must cover both-missing initialized deployment"
 grep -Fq 'interrupted between the password and digest writes' "$E2E_WEB" || fail "e2e-web-a.sh must assert rotation guidance for interrupted writes"
+grep -Fq 'json_failure_summary' "$E2E_WEB" || fail "e2e-web-a.sh must sanitize JSON failure diagnostics"
+grep -Fq 'cookie_attribute_summary' "$E2E_WEB" || fail "e2e-web-a.sh must not echo raw cookie headers on failure"
+if grep -Fq 'head -c' "$E2E_WEB"; then
+    fail "e2e-web-a.sh must not print raw response snippets in failures"
+fi
+if grep -Eq 'fail .*\$\(head -c|fail .*\$\(cat |fail .*\$\(grep -i .*set-cookie' "$E2E_WEB"; then
+    fail "e2e-web-a.sh failure branches must not print raw bodies, logs or cookie headers"
+fi
 grep -Fq 'state snapshot bytes unchanged' "$E2E_WEB" || fail "e2e-web-a.sh must assert snapshot bytes are unchanged"
 grep -Fq 'state snapshot mtime unchanged' "$E2E_WEB" || fail "e2e-web-a.sh must assert snapshot mtime is unchanged"
 grep -Fq -- '--user 1000:1000' "$ROOT/tests/web-browser-start.sh" || fail "web-browser-start.sh password read command must use image uid 1000"
