@@ -962,7 +962,88 @@ func TestInitializeSecretsRequiresTrueFirstInitForBothMissing(t *testing.T) {
 			filepath.Join(layout.TLSDir, "admin.key"))...)
 	})
 
-	t.Run("optional multica_pat alone still counts as true first initialization", func(t *testing.T) {
+	t.Run("multica_pat directory is existing content and is preserved", func(t *testing.T) {
+		cfg := newCfg(t)
+		layout := testInitLayout(t.TempDir())
+		if err := os.MkdirAll(layout.SecretsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		patDir := filepath.Join(layout.SecretsDir, "multica_pat")
+		if err := os.Mkdir(patDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		inner := filepath.Join(patDir, "synthetic-entry")
+		if err := writePrivateFileAtomic(inner, []byte("synthetic-pat-dir-content\n")); err != nil {
+			t.Fatal(err)
+		}
+		beforeInner := snapshotFileState(t, inner)
+		err := InitializeSecrets(cfg, layout)
+		if err == nil {
+			t.Fatal("InitializeSecrets treated a multica_pat directory as an optional file")
+		}
+		if !strings.Contains(err.Error(), "multica_pat") || !strings.Contains(err.Error(), "regular file") {
+			t.Fatalf("multica_pat directory error = %v, want exact entry and regular-file guidance", err)
+		}
+		if info, statErr := os.Lstat(patDir); statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("multica_pat directory changed: info=%v err=%v", info, statErr)
+		}
+		assertFileUnchanged(t, inner, beforeInner)
+		for _, path := range []string{
+			filepath.Join(layout.HostDir, "admin-password.txt"),
+			filepath.Join(layout.SecretsDir, "web_admin_digest"),
+			filepath.Join(layout.SecretsDir, "web_master"),
+			filepath.Join(layout.TLSDir, "admin.crt"),
+			filepath.Join(layout.TLSDir, "admin.key"),
+		} {
+			if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+				t.Fatalf("multica_pat directory refusal created %s (err=%v)", path, statErr)
+			}
+		}
+	})
+
+	t.Run("multica_pat symlink is existing content and is preserved", func(t *testing.T) {
+		cfg := newCfg(t)
+		layout := testInitLayout(t.TempDir())
+		if err := os.MkdirAll(layout.SecretsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		outside := filepath.Join(t.TempDir(), "outside-pat")
+		if err := writePrivateFileAtomic(outside, []byte("synthetic-outside-pat\n")); err != nil {
+			t.Fatal(err)
+		}
+		beforeOutside := snapshotFileState(t, outside)
+		patLink := filepath.Join(layout.SecretsDir, "multica_pat")
+		if err := os.Symlink(outside, patLink); err != nil {
+			t.Fatal(err)
+		}
+		err := InitializeSecrets(cfg, layout)
+		if err == nil {
+			t.Fatal("InitializeSecrets treated a multica_pat symlink as an optional file")
+		}
+		if !strings.Contains(err.Error(), "multica_pat") || !strings.Contains(err.Error(), "regular file") {
+			t.Fatalf("multica_pat symlink error = %v, want exact entry and regular-file guidance", err)
+		}
+		if info, statErr := os.Lstat(patLink); statErr != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("multica_pat symlink changed: info=%v err=%v", info, statErr)
+		}
+		if target, readErr := os.Readlink(patLink); readErr != nil || target != outside {
+			t.Fatalf("multica_pat symlink target = %q err=%v, want %q", target, readErr, outside)
+		}
+		assertFileUnchanged(t, outside, beforeOutside)
+		for _, path := range []string{
+			filepath.Join(layout.HostDir, "admin-password.txt"),
+			filepath.Join(layout.SecretsDir, "web_admin_digest"),
+			filepath.Join(layout.SecretsDir, "web_master"),
+			filepath.Join(layout.TLSDir, "admin.crt"),
+			filepath.Join(layout.TLSDir, "admin.key"),
+		} {
+			if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+				t.Fatalf("multica_pat symlink refusal created %s (err=%v)", path, statErr)
+			}
+		}
+	})
+
+	t.Run("optional multica_pat regular file alone still counts as true first initialization", func(t *testing.T) {
 		cfg := newCfg(t)
 		layout := testInitLayout(t.TempDir())
 		if err := os.MkdirAll(layout.SecretsDir, 0o700); err != nil {

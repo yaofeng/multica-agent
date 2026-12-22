@@ -274,10 +274,36 @@ func existingRegularFile(path string) (bool, error) {
 	return true, nil
 }
 
+// validateOptionalPAT rejects a multica_pat entry that is not a regular file.
+// A directory, symlink or other special entry is deployment content: it is
+// never ignored, overwritten or removed.
+func validateOptionalPAT(secretsDir string) error {
+	path := filepath.Join(secretsDir, RuntimePATSecretName)
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("optional PAT entry %s: %w", path, err)
+	}
+	if info.Mode().IsRegular() {
+		return nil
+	}
+	kind := "special file"
+	if info.Mode()&os.ModeSymlink != 0 {
+		kind = "symlink"
+	} else if info.IsDir() {
+		kind = "directory"
+	}
+	return fmt.Errorf("optional PAT entry %s must be a regular file, found %s; refusing to initialize, modify or remove it", path, kind)
+}
+
 // directoryHasEntries reports whether dir exists and contains any entry other
-// than the optional ignoreName. A missing directory is empty. Directories
-// themselves must be real, never symlinks.
-func directoryHasEntries(dir, ignoreName string) (bool, error) {
+// than the named optional entries. An ignored name is skipped only when it is
+// an exact regular file; directories and symlinks always count as content.
+// A missing directory is empty. Directories themselves must be real, never
+// symlinks.
+func directoryHasEntries(dir string, ignoreNames ...string) (bool, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -296,7 +322,17 @@ func directoryHasEntries(dir, ignoreName string) (bool, error) {
 		return false, err
 	}
 	for _, entry := range entries {
-		if ignoreName != "" && entry.Name() == ignoreName {
+		ignored := false
+		for _, ignoreName := range ignoreNames {
+			if ignoreName != "" && entry.Name() == ignoreName {
+				info, infoErr := entry.Info()
+				if infoErr == nil && info.Mode().IsRegular() {
+					ignored = true
+					break
+				}
+			}
+		}
+		if ignored {
 			continue
 		}
 		return true, nil
@@ -319,6 +355,9 @@ func directoryHasEntries(dir, ignoreName string) (bool, error) {
 func InitializeSecrets(cfg Config, layout InitLayout) error {
 	cfg = cfg.withDefaults()
 	if err := layout.validate(); err != nil {
+		return err
+	}
+	if err := validateOptionalPAT(layout.SecretsDir); err != nil {
 		return err
 	}
 	passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
@@ -415,15 +454,15 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 		knownDeployment := certExists || keyExists || masterExists || snapshotExists
 		if !knownDeployment {
 			for _, spec := range []struct {
-				dir        string
-				ignoreName string
+				dir         string
+				ignoreNames []string
 			}{
-				{layout.HostDir, ""},
-				{layout.SecretsDir, "multica_pat"},
-				{layout.TLSDir, ""},
-				{layout.StateDir, ""},
+				{layout.HostDir, nil},
+				{layout.SecretsDir, []string{RuntimePATSecretName}},
+				{layout.TLSDir, nil},
+				{layout.StateDir, nil},
 			} {
-				hasEntries, dirErr := directoryHasEntries(spec.dir, spec.ignoreName)
+				hasEntries, dirErr := directoryHasEntries(spec.dir, spec.ignoreNames...)
 				if dirErr != nil {
 					return fmt.Errorf("checking directory %s: %w", spec.dir, dirErr)
 				}

@@ -156,7 +156,8 @@ web_dir_pristine() {
     fi
     while IFS= read -r entry; do
         [ -n "$entry" ] || continue
-        if [ "$dir" = "$PWD/secrets/web" ] && [ "$entry" = "multica_pat" ]; then
+        if [ "$dir" = "$PWD/secrets/web" ] && [ "$entry" = "multica_pat" ] \
+            && [ -f "$dir/$entry" ] && [ ! -L "$dir/$entry" ]; then
             continue
         fi
         return 1
@@ -207,6 +208,10 @@ if [ "$WEB_ENABLED" = 1 ]; then
         fi
     elif [ "$WEB_DIRS_INSPECTABLE" = 1 ]; then
         echo "==> Checking web initialization files"
+        if [ -L "$PWD/secrets/web/multica_pat" ] \
+            || { [ -e "$PWD/secrets/web/multica_pat" ] && [ ! -f "$PWD/secrets/web/multica_pat" ]; }; then
+            echo "WARNING: $PWD/secrets/web/multica_pat is not a regular file; treating it as existing deployment content and skipping automatic web-init. Leave it unchanged or replace it with a regular file." >&2
+        fi
         missing=""
         for path in \
             "$PWD/data/web-host/admin-password.txt" \

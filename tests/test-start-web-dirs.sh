@@ -176,6 +176,75 @@ check "shared secrets parent was not chmodded when newly created" file_lacks_lin
 check "shared secrets parent was not chowned when newly created" file_lacks_line "$TMP/chown.log" "chown 1000:1000 $PROJECT_NEW/secrets"
 check "newly created secrets parent exists" test -d "$PROJECT_NEW/secrets"
 
+file_fingerprint() {
+    python3 -c 'import hashlib, os, sys; st = os.stat(sys.argv[1]); print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest(), st.st_mtime_ns)' "$1"
+}
+make_web_dirs() {
+    local project="$1"
+    mkdir -p "$project/secrets" "$project/data/web-host" "$project/secrets/web" "$project/secrets/web-tls" "$project/data/web"
+}
+
+printf '== Regular multica_pat file is optional and still allows automatic first init\n'
+PROJECT_PAT_FILE="$TMP/project-pat-file"
+setup_project "$PROJECT_PAT_FILE"
+make_web_dirs "$PROJECT_PAT_FILE"
+printf 'synthetic-pat-value\n' >"$PROJECT_PAT_FILE/secrets/web/multica_pat"
+chmod 600 "$PROJECT_PAT_FILE/secrets/web/multica_pat"
+PAT_BEFORE="$(file_fingerprint "$PROJECT_PAT_FILE/secrets/web/multica_pat")"
+rc=0
+run_start "$PROJECT_PAT_FILE" "$TMP/pat-file.log" || rc=$?
+check "start.sh succeeds with a regular multica_pat file" test "$rc" -eq 0
+check "regular multica_pat is ignored for the first-init decision" grep -Fq -- '--profile web-init' "$TMP/docker.log"
+check "regular multica_pat bytes and mtime are preserved" test "$(file_fingerprint "$PROJECT_PAT_FILE/secrets/web/multica_pat")" = "$PAT_BEFORE"
+
+printf '== multica_pat directory is existing content: no automatic web-init\n'
+PROJECT_PAT_DIR="$TMP/project-pat-dir"
+setup_project "$PROJECT_PAT_DIR"
+make_web_dirs "$PROJECT_PAT_DIR"
+mkdir -p "$PROJECT_PAT_DIR/secrets/web/multica_pat"
+printf 'synthetic-pat-dir-content\n' >"$PROJECT_PAT_DIR/secrets/web/multica_pat/inner"
+INNER_BEFORE="$(file_fingerprint "$PROJECT_PAT_DIR/secrets/web/multica_pat/inner")"
+rc=0
+run_start "$PROJECT_PAT_DIR" "$TMP/pat-dir.log" || rc=$?
+check "start.sh still starts runtime with a multica_pat directory" test "$rc" -eq 0
+check "multica_pat directory does not trigger automatic web-init" file_lacks_path "$TMP/docker.log" "--profile web-init"
+check "multica_pat directory warning names the exact entry" grep -Fq "$PROJECT_PAT_DIR/secrets/web/multica_pat" "$TMP/pat-dir.log"
+check "multica_pat directory warning says regular file required" grep -Fq "not a regular file" "$TMP/pat-dir.log"
+check "multica_pat directory still exists" test -d "$PROJECT_PAT_DIR/secrets/web/multica_pat"
+check "multica_pat directory content is preserved" test "$(file_fingerprint "$PROJECT_PAT_DIR/secrets/web/multica_pat/inner")" = "$INNER_BEFORE"
+check "refused multica_pat directory did not create password" test ! -e "$PROJECT_PAT_DIR/data/web-host/admin-password.txt"
+check "refused multica_pat directory did not create digest" test ! -e "$PROJECT_PAT_DIR/secrets/web/web_admin_digest"
+
+printf '== multica_pat symlink is existing content: no automatic web-init\n'
+PROJECT_PAT_LINK="$TMP/project-pat-link"
+setup_project "$PROJECT_PAT_LINK"
+make_web_dirs "$PROJECT_PAT_LINK"
+printf 'synthetic-outside-pat\n' >"$TMP/outside-pat"
+OUTSIDE_BEFORE="$(file_fingerprint "$TMP/outside-pat")"
+ln -s "$TMP/outside-pat" "$PROJECT_PAT_LINK/secrets/web/multica_pat"
+rc=0
+run_start "$PROJECT_PAT_LINK" "$TMP/pat-link.log" || rc=$?
+check "start.sh still starts runtime with a multica_pat symlink" test "$rc" -eq 0
+check "multica_pat symlink does not trigger automatic web-init" file_lacks_path "$TMP/docker.log" "--profile web-init"
+check "multica_pat symlink warning names the exact entry" grep -Fq "$PROJECT_PAT_LINK/secrets/web/multica_pat" "$TMP/pat-link.log"
+check "multica_pat symlink is preserved" test -L "$PROJECT_PAT_LINK/secrets/web/multica_pat"
+check "multica_pat symlink target is unchanged" test "$(python3 -c 'import os, sys; print(os.readlink(sys.argv[1]))' "$PROJECT_PAT_LINK/secrets/web/multica_pat")" = "$TMP/outside-pat"
+check "multica_pat symlink target content is preserved" test "$(file_fingerprint "$TMP/outside-pat")" = "$OUTSIDE_BEFORE"
+check "refused multica_pat symlink did not create password" test ! -e "$PROJECT_PAT_LINK/data/web-host/admin-password.txt"
+
+printf '== Existing init artifact suppresses automatic web-init\n'
+PROJECT_EXISTING="$TMP/project-existing"
+setup_project "$PROJECT_EXISTING"
+make_web_dirs "$PROJECT_EXISTING"
+printf '{"synthetic":"state"}\n' >"$PROJECT_EXISTING/data/web/state.json"
+STATE_BEFORE="$(file_fingerprint "$PROJECT_EXISTING/data/web/state.json")"
+rc=0
+run_start "$PROJECT_EXISTING" "$TMP/existing.log" || rc=$?
+check "start.sh still starts runtime with an existing init artifact" test "$rc" -eq 0
+check "existing state artifact suppresses automatic web-init" file_lacks_path "$TMP/docker.log" "--profile web-init"
+check "existing state artifact is preserved" test "$(file_fingerprint "$PROJECT_EXISTING/data/web/state.json")" = "$STATE_BEFORE"
+check "existing artifact warning lists missing credentials" grep -Fq "Web initialization is incomplete" "$TMP/existing.log"
+
 printf 'SUMMARY: %d passed, %d failed\n' "$CHECKS" "$FAILURES"
 if [ "$FAILURES" -ne 0 ]; then
     exit 1

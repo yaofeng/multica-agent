@@ -1259,6 +1259,17 @@ for pair in \
     rel="${pair%%:*}"
     assert_eq "$rel starts empty" "" "$(container_ls "$rel")"
 done
+# A regular synthetic PAT file is allowed on a first start and must survive
+# web-init untouched, proving the optional injection point is not deployment
+# content.
+if printf 'synthetic-first-start-pat-value\n' | fixture_write_file "project/secrets/web/multica_pat" "600"; then
+    pass "synthetic multica_pat fixture written before first start"
+else
+    fail "synthetic multica_pat fixture written before first start"
+fi
+assert_meta "multica_pat fixture" "secrets/web/multica_pat" "1000:1000" "600"
+PAT_SHA="$(container_sha "secrets/web/multica_pat")"
+PAT_MTIME="$(container_mtime_ns "secrets/web/multica_pat")"
 init_log="$TMP/init.log"
 if run_web_init "$init_log"; then
     pass "Compose web-init service succeeds on empty directories"
@@ -1275,7 +1286,9 @@ assert_meta "data/web-host directory" "data/web-host" "1000:1000" "700"
 assert_meta "secrets/web directory" "secrets/web" "1000:1000" "700"
 assert_meta "secrets/web-tls directory" "secrets/web-tls" "1000:1000" "700"
 assert_eq "web-host directory contains only the password original" "admin-password.txt" "$(container_ls "data/web-host")"
-assert_eq "secrets/web directory contains only digest and master key" "$(printf 'web_admin_digest\nweb_master')" "$(container_ls "secrets/web")"
+assert_eq "secrets/web directory contains digest, master key and preserved PAT" "$(printf 'multica_pat\nweb_admin_digest\nweb_master')" "$(container_ls "secrets/web")"
+assert_eq "multica_pat bytes unchanged by first web-init" "$PAT_SHA" "$(container_sha "secrets/web/multica_pat")"
+assert_eq "multica_pat mtime unchanged by first web-init" "$PAT_MTIME" "$(container_mtime_ns "secrets/web/multica_pat")"
 assert_eq "secrets/web-tls directory contains only cert and key" "$(printf 'admin.crt\nadmin.key')" "$(container_ls "secrets/web-tls")"
 assert_eq "data/web directory stays empty after web-init" "" "$(container_ls "data/web")"
 assert_eq "certificate contains loopback SANs" "ok" "$(cert_has_loopback_sans "secrets/web-tls/admin.crt")"
@@ -1613,6 +1626,8 @@ assert_eq "master key bytes unchanged by second web-init" "$MASTER_SHA" "$(conta
 assert_eq "master key mtime unchanged by second web-init" "$MASTER_MTIME" "$(container_mtime_ns "secrets/web/web_master")"
 assert_eq "state snapshot bytes unchanged by second web-init" "$STATE_SHA" "$(container_sha "data/web/state.json")"
 assert_eq "state snapshot mtime unchanged by second web-init" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+assert_eq "multica_pat bytes unchanged by second web-init" "$PAT_SHA" "$(container_sha "secrets/web/multica_pat")"
+assert_eq "multica_pat mtime unchanged by second web-init" "$PAT_MTIME" "$(container_mtime_ns "secrets/web/multica_pat")"
 # Login still works with the preserved password (and new in-memory session).
 web_curl -c "$TMP/jar3.txt" -o "$TMP/pre3.html" "$URL/" >/dev/null 2>&1
 PRE3_CSRF="$(extract_csrf_input "$TMP/pre3.html")"
