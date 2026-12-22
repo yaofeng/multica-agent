@@ -182,7 +182,7 @@ run_entrypoint() { # run_entrypoint <home> <output-file> [ENV=VALUE ...]
         GH_STUB_LOG="$STUB_GH/gh.log" \
         GH_STUB_EXPECTED_TOKEN="${GH_STUB_EXPECTED_TOKEN:-$TEST_TOKEN}" \
         GH_STUB_LOGIN_FAIL="${GH_STUB_LOGIN_FAIL:-0}" \
-        "${extra[@]}" \
+        ${extra[@]+"${extra[@]}"} \
         bash "$ENTRYPOINT" daemon >"$out" 2>&1
 }
 

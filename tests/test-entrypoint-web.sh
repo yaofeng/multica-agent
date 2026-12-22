@@ -149,7 +149,7 @@ run_entrypoint() { # run_entrypoint <output-file> [ENV=VALUE ...] -- [args...]
         ENTRY_LOG="$ENTRY_LOG" ENV_DUMP_LOG="$ENV_DUMP_LOG" \
         GH_LOG="$GH_LOG" CLI_LOG="$CLI_LOG" \
         GH_EXPECTED_TOKEN="$GH_TOKEN_FIXTURE" \
-        "${extra[@]}" \
+        ${extra[@]+"${extra[@]}"} \
         bash "$ENTRYPOINT" "$@" >"$out" 2>&1
 }
 
