@@ -334,7 +334,7 @@ if [ "$status" != "200" ]; then
 fi
 
 PASSWORD_FILE="$WEB_HOST_DIR/admin-password.txt"
-PASSWORD_READ_CMD="docker run --rm --user 1000:1000 --entrypoint /bin/cat -v ${WEB_HOST_DIR}:/host-web:ro ${IMAGE} /host-web/admin-password.txt"
+PASSWORD_READ_CMD="docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat -v ${WEB_HOST_DIR}:/host-web:ro ${IMAGE} /host-web/admin-password.txt"
 {
     printf 'PROJECT=%s\n' "$PROJECT"
     printf 'RUN_DIR=%s\n' "$RUN_DIR"

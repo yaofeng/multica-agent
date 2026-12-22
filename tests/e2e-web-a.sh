@@ -328,7 +328,7 @@ password_read_stdout() {
     # original-password directory read-only. Its stdout is piped directly into
     # a login client; the host shell never captures or logs the password.
     local password_dir="$1"
-    timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+    timeout -k 5 30 docker run --rm --log-driver none --user 1000:1000 --entrypoint python3 \
         -v "$password_dir:/host-web:ro" "$IMAGE" -c '
 import sys
 try:
@@ -343,7 +343,7 @@ sys.stdout.write(raw.decode("utf-8"))
 
 password_format_check() {
     local password_dir="$1" out
-    if ! out="$(timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+    if ! out="$(timeout -k 5 30 docker run --rm --log-driver none --user 1000:1000 --entrypoint python3 \
         -v "$password_dir:/host-web:ro" "$IMAGE" -c '
 import base64
 try:
@@ -362,7 +362,7 @@ print("ok" if len(decoded) == 32 and len(raw) >= 40 else "bad")
 
 password_matches_digest_check() {
     local password_dir="$1" out
-    if ! out="$(timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+    if ! out="$(timeout -k 5 30 docker run --rm --log-driver none --user 1000:1000 --entrypoint python3 \
         -v "$password_dir:/host-web:ro" -v "$SECRETS_WEB_DIR:/secrets:ro" "$IMAGE" -c '
 import base64
 import hashlib
@@ -391,7 +391,7 @@ password_absent_from_files() {
     local -a args=()
     local rel
     for rel in "$@"; do args+=("/test-output/$rel"); done
-    if ! out="$(timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+    if ! out="$(timeout -k 5 30 docker run --rm --log-driver none --user 1000:1000 --entrypoint python3 \
         -v "$password_dir:/host-web:ro" -v "$TMP:/test-output:ro" "$IMAGE" -c '
 import sys
 try:
@@ -663,7 +663,7 @@ print("ok" if ok else "bad")
 
 digest_does_not_contain_password() {
     local password_dir="${1:-$WEB_HOST_DIR}" out
-    if ! out="$(timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+    if ! out="$(timeout -k 5 30 docker run --rm --log-driver none --user 1000:1000 --entrypoint python3 \
         -v "$password_dir:/host-web:ro" -v "$SECRETS_WEB_DIR:/secrets:ro" "$IMAGE" -c '
 try:
     password = open("/host-web/admin-password.txt", "rb").read().strip()

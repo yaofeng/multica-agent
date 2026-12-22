@@ -233,7 +233,7 @@ if [ "$WEB_ENABLED" = 1 ]; then
     compose up -d
     echo "Admin console: https://127.0.0.1:${WEB_PORT}/"
     echo "Admin password: data/web-host/admin-password.txt"
-    echo "Read password without sudo: docker run --rm --user 1000:1000 --entrypoint /bin/cat -v \"$PWD/data/web-host:/host-web:ro\" multica-runtime:latest /host-web/admin-password.txt"
+    echo "Read password without sudo: docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat -v \"$PWD/data/web-host:/host-web:ro\" multica-runtime:latest /host-web/admin-password.txt"
     echo "Certificate: secrets/web-tls/admin.crt"
     compose logs -f
     exit 0

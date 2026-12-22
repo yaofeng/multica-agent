@@ -134,6 +134,7 @@ grep -Fq 'chmod 700' "$START" || fail "start.sh must set Web directories to 0700
 grep -Fq 'chown 1000:1000' "$START" || fail "start.sh must hand root-created Web directories to image uid 1000"
 grep -Fq 'dir_owner' "$START" || fail "start.sh must inspect ownership of pre-existing Web directories"
 grep -Fq 'ensure_web_parent_dir' "$START" || fail "start.sh must leave the shared secrets parent uninitialized"
+grep -Fq -- '--log-driver none' "$START" || fail "start.sh password read command must disable the Docker log driver"
 grep -Fq "never chmods or chowns a pre-existing directory" "$START" || fail "start.sh must never chmod/chown pre-existing directories, including under root"
 test -x "$ROOT/tests/test-start-web-dirs.sh" || fail "tests/test-start-web-dirs.sh must exist"
 if grep -Fq 'admin-password.digest' "$START"; then
@@ -166,6 +167,7 @@ grep -Fq -- '--force-recreate runtime' "$README" || fail "README must document t
 grep -Fq '旧口令仍能登录' "$README" || fail "README must explain rotation activation timing before restart"
 grep -Fq '两次写入之间' "$README" || fail "README must explain interrupted rotation recovery"
 grep -Fq -- '--user 1000:1000' "$README" || fail "README password read command must use image uid 1000"
+grep -Fq -- '--log-driver none' "$README" || fail "README password read command must disable the Docker log driver"
 grep -Fq 'secrets/web/multica_pat' "$README" || fail "README must document the optional host PAT path"
 grep -Fq '/run/secrets/multica_pat' "$README" || fail "README must document the optional container PAT path"
 grep -Fq 'runtime.lock' "$README" || fail "README must document the global runtime lock semantics"
@@ -216,5 +218,8 @@ grep -Fq 'interrupted between the password and digest writes' "$E2E_WEB" || fail
 grep -Fq 'state snapshot bytes unchanged' "$E2E_WEB" || fail "e2e-web-a.sh must assert snapshot bytes are unchanged"
 grep -Fq 'state snapshot mtime unchanged' "$E2E_WEB" || fail "e2e-web-a.sh must assert snapshot mtime is unchanged"
 grep -Fq -- '--user 1000:1000' "$ROOT/tests/web-browser-start.sh" || fail "web-browser-start.sh password read command must use image uid 1000"
+grep -Fq -- '--log-driver none' "$ROOT/tests/web-browser-start.sh" || fail "web-browser-start.sh password read command must disable the Docker log driver"
+grep -Eq 'docker run --rm --log-driver none --user 1000:1000' "$ROOT/tests/e2e-web-a.sh" || fail "e2e-web-a.sh password read helpers must disable the Docker log driver"
+[ "$(grep -Fc -- '--log-driver none' "$ROOT/tests/e2e-web-a.sh")" -ge 5 ] || fail "e2e-web-a.sh password readers must all disable the Docker log driver"
 
 echo "PASS: build configuration invariants"

@@ -248,10 +248,10 @@ install -d -o 1000 -g 1000 -m 0700 \
 **读取管理口令（无需 sudo，不放宽权限）**：`data/web-host/admin-password.txt`
 是 0600、属主 `1000:1000` 的文件。在宿主用户不是 UID 1000 的机器（例如测试机
 UID 1001）上不要直接读取或修改它的权限；用同镜像的一次性容器以 UID 1000 只读
-挂载口令目录：
+挂载口令目录，并用 `--log-driver none` 避免读取容器在 Docker 日志中留下输出：
 
 ```bash
-docker run --rm --user 1000:1000 --entrypoint /bin/cat \
+docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
   -v "$PWD/data/web-host:/host-web:ro" \
   multica-runtime:latest /host-web/admin-password.txt
 ```
