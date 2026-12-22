@@ -567,6 +567,9 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 	if failure := validateDSHDefaultModelTypes(lines, root); failure != nil {
 		return refuse(failure)
 	}
+	if failure := validateDSHMCPItemTypesAll(lines, root); failure != nil {
+		return refuse(failure)
+	}
 	spans := yamlTopLevelEntries(lines, root)
 	if len(spans) == 0 {
 		doc.DropMatchingLines(func(line string) bool { return emptyFlowRe.MatchString(line) })
@@ -1578,6 +1581,9 @@ func (r *Renderer) locateDSHMCPItemPlan(lines []string, span yamlMCPItemSpan, se
 			remediation: "write the MCP item as a block mapping and rerun",
 		}
 	}
+	if failure := validateDSHMCPItemTypes(lines, span.node, basePath, span.start+1); failure != nil {
+		return nil, failure
+	}
 	if span.node.Style&yaml.FlowStyle == 0 {
 		if configNode, ok := yamlMappingLookup(span.node, "config"); ok && configNode != nil && configNode.Kind == yaml.MappingNode {
 			if configNode.Style&yaml.FlowStyle != 0 {
@@ -1697,6 +1703,10 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 		return fail()
 	}
 	if failure := validateDSHDefaultModelTypes(lines, root); failure != nil {
+		r.warnDSHLayoutRefusal(path, failure)
+		return fail()
+	}
+	if failure := validateDSHMCPItemTypesAll(lines, root); failure != nil {
 		r.warnDSHLayoutRefusal(path, failure)
 		return fail()
 	}

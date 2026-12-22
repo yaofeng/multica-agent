@@ -288,6 +288,18 @@ func runDSHRefusalCase(t *testing.T, profileText, lineNeedle string, parts []str
 	assertOtherToolsRendered(t, home)
 }
 
+func runDSHRefusalCaseAtLine(t *testing.T, profileText string, line int, parts []string) {
+	t.Helper()
+	home, profilePath, before := setupDSHRefusalFixture(t, profileText)
+	stderr, code := renderConfigStderr(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	assertDSHRefusalUnchanged(t, home, stderr, profilePath, line, parts)
+	assertDSHSnapshotUnchanged(t, home, before)
+	assertOtherToolsRendered(t, home)
+}
+
 func TestDSHTopLevelOwnershipConstructsRefusedBlockAndFlow(t *testing.T) {
 	providerFlow := "{id: llm-pi-ai, name: '@deepseek-ai/dsh-llm-pi-ai', config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}"
 	cases := []struct {

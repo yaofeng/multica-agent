@@ -1,6 +1,7 @@
 package render
 
 import (
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -1207,6 +1208,350 @@ func TestDSHDefaultModelTypesSupportedBlockAndFlow(t *testing.T) {
 			}
 			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
 				t.Fatal("created default entry render is not idempotent")
+			}
+		})
+	}
+}
+
+func dshMCPProfileWithFields(style string, fields [][2]string) string {
+	var blockFields, flowFields strings.Builder
+	for _, field := range fields {
+		fmt.Fprintf(&blockFields, "        %s: %s\n", field[0], field[1])
+		if flowFields.Len() > 0 {
+			flowFields.WriteString(", ")
+		}
+		fmt.Fprintf(&flowFields, "%s: %s", field[0], field[1])
+	}
+	if style == "flow" {
+		return dshBaseProfileWith("- insert:\n    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, " + flowFields.String() + "}}\n")
+	}
+	return dshBaseProfileWith("- insert:\n    - id: mcp-magpie-web-search\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: magpie-web-search\n" + blockFields.String())
+}
+
+func dshMCPProfileConfigRaw(style, raw string) string {
+	if style == "flow" {
+		return dshBaseProfileWith("- insert:\n    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: " + raw + "}\n")
+	}
+	return dshBaseProfileWith("- insert:\n    - id: mcp-magpie-web-search\n      name: '@deepseek-ai/dsh-mcp-client'\n      config: " + raw + "\n")
+}
+
+func TestDSHMCPConfigTypesRefusedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		for _, tc := range []struct {
+			name string
+			raw  string
+			kind string
+		}{
+			{"null", "null", "null"},
+			{"scalar", "plain", "scalar"},
+			{"sequence", "[one]", "sequence"},
+			{"bool", "true", "scalar"},
+		} {
+			t.Run("config/"+tc.name+"/"+style, func(t *testing.T) {
+				profileText := dshMCPProfileConfigRaw(style, tc.raw)
+				line := lineOfNthText(t, profileText, "config:", 3)
+				runDSHRefusalCaseAtLine(t, profileText, line, []string{
+					"insert[id=mcp-magpie-web-search].config", "mapping", tc.kind, "rerun",
+				})
+			})
+		}
+		for _, tc := range []struct {
+			name string
+			raw  string
+			kind string
+		}{
+			{"null", "null", "null"},
+			{"scalar", "plain", "scalar"},
+			{"sequence", "[one]", "sequence"},
+		} {
+			t.Run("ordinary config shape/"+tc.name+"/"+style, func(t *testing.T) {
+				var profileText string
+				if style == "flow" {
+					profileText = dshBaseProfileWith("- insert:\n    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: " + tc.raw + "}\n")
+				} else {
+					profileText = dshBaseProfileWith("- insert:\n    - id: user-tool\n      name: '@deepseek-ai/dsh-mcp-client'\n      config: " + tc.raw + "\n")
+				}
+				line := lineOfNthText(t, profileText, "config:", 3)
+				runDSHRefusalCaseAtLine(t, profileText, line, []string{
+					"[2].insert[0].config", "mapping", tc.kind, "rerun",
+				})
+			})
+		}
+		for _, tc := range []struct {
+			name string
+			raw  string
+			kind string
+		}{
+			{"null", "null", "null"},
+			{"bool", "true", "scalar"},
+			{"int", "123", "scalar"},
+			{"mapping", "{value: x}", "mapping"},
+			{"sequence", "[x]", "sequence"},
+			{"js", "!!js 'url'", "dynamic"},
+			{"empty", `""`, "empty"},
+			{"whitespace", `" https://x "`, "whitespace"},
+		} {
+			for _, field := range []string{"url", "transport"} {
+				t.Run(field+"/"+tc.name+"/"+style, func(t *testing.T) {
+					fields := [][2]string{{"url", "https://old.example/mcp/magpie/web-search"}, {"transport", "streamable-http"}}
+					replaced := false
+					for index := range fields {
+						if fields[index][0] == field {
+							fields[index][1] = tc.raw
+							replaced = true
+						}
+					}
+					if !replaced {
+						t.Fatal("unknown field")
+					}
+					profileText := dshMCPProfileWithFields(style, fields)
+					runDSHRefusalCase(t, profileText, field+":", []string{
+						"insert[id=mcp-magpie-web-search].config." + field, "string", tc.kind, "rerun",
+					})
+				})
+			}
+		}
+		for _, tc := range []struct {
+			name string
+			raw  string
+			kind string
+		}{
+			{"string false", `"false"`, "scalar"},
+			{"string true", `"true"`, "scalar"},
+			{"number zero", "0", "scalar"},
+			{"number one", "1", "scalar"},
+			{"null", "null", "null"},
+			{"mapping", "{value: true}", "mapping"},
+			{"sequence", "[true]", "sequence"},
+			{"js", "!!js 'false'", "dynamic"},
+			{"empty", `""`, "empty"},
+		} {
+			t.Run("failOnStartupError/"+tc.name+"/"+style, func(t *testing.T) {
+				profileText := dshMCPProfileWithFields(style, [][2]string{
+					{"url", "https://old.example/mcp/magpie/web-search"},
+					{"transport", "streamable-http"},
+					{"failOnStartupError", tc.raw},
+				})
+				runDSHRefusalCase(t, profileText, "failOnStartupError:", []string{
+					"insert[id=mcp-magpie-web-search].config.failOnStartupError", "boolean", tc.kind, "rerun",
+				})
+			})
+		}
+		for _, tc := range []struct {
+			name string
+			raw  string
+			kind string
+		}{
+			{"null", "null", "null"},
+			{"int", "123", "scalar"},
+			{"bool", "true", "scalar"},
+			{"mapping", "{name: ENV}", "mapping"},
+			{"sequence", "[ENV]", "sequence"},
+			{"js", "!!js 'SECRET_ENV_VALUE'", "dynamic"},
+			{"empty", `""`, "empty"},
+			{"blank", `"   "`, "blank"},
+			{"whitespace", `" OLD_MCP_KEY "`, "whitespace"},
+			{"invalid leading digit", `"1BAD"`, "scalar"},
+			{"invalid hyphen", `"BAD-NAME"`, "scalar"},
+		} {
+			t.Run("apiKeyEnv/"+tc.name+"/"+style, func(t *testing.T) {
+				profileText := dshMCPProfileWithFields(style, [][2]string{
+					{"url", "https://old.example/mcp/magpie/web-search"},
+					{"transport", "streamable-http"},
+					{"apiKeyEnv", tc.raw},
+				})
+				home, profilePath, before := setupDSHRefusalFixture(t, profileText)
+				stderr, code := renderConfigStderr(t, testServer.URL)
+				if code != 0 {
+					t.Fatalf("exit code %d: %s", code, stderr)
+				}
+				line := lineOfNthText(t, profileText, "apiKeyEnv:", 2)
+				assertDSHRefusalUnchanged(t, home, stderr, profilePath, line, []string{
+					"insert[id=mcp-magpie-web-search].config.apiKeyEnv", "environment", "variable", "name", "rerun",
+				})
+				if strings.Contains(stderr, "SECRET_ENV_VALUE") {
+					t.Errorf("warning printed apiKeyEnv expression value: %s", stderr)
+				}
+				assertDSHSnapshotUnchanged(t, home, before)
+				assertOtherToolsRendered(t, home)
+			})
+		}
+		for _, tc := range []struct {
+			name string
+			raw  string
+			kind string
+		}{
+			{"null", "null", "null"},
+			{"scalar", "plain", "scalar"},
+			{"sequence", "[one]", "sequence"},
+			{"bool", "true", "scalar"},
+			{"int", "123", "scalar"},
+			{"js", "!!js 'headers'", "dynamic"},
+		} {
+			t.Run("headers shape/"+tc.name+"/"+style, func(t *testing.T) {
+				profileText := dshMCPProfileWithFields(style, [][2]string{
+					{"url", "https://old.example/mcp/magpie/web-search"},
+					{"transport", "streamable-http"},
+					{"headers", tc.raw},
+				})
+				runDSHRefusalCase(t, profileText, "headers:", []string{
+					"insert[id=mcp-magpie-web-search].config.headers", "mapping", tc.kind, "rerun",
+				})
+			})
+		}
+		t.Run("headers duplicate case/"+style, func(t *testing.T) {
+			profileText := dshMCPProfileWithFields(style, [][2]string{
+				{"url", "https://old.example/mcp/magpie/web-search"},
+				{"transport", "streamable-http"},
+				{"headers", "{X-Test: one, x-test: two}"},
+			})
+			runDSHRefusalCase(t, profileText, "x-test:", []string{
+				"insert[id=mcp-magpie-web-search].config.headers", "duplicate", "x-test", "X-Test", "ignoring case", "rerun",
+			})
+		})
+		t.Run("headers non-string key/"+style, func(t *testing.T) {
+			profileText := dshMCPProfileWithFields(style, [][2]string{
+				{"url", "https://old.example/mcp/magpie/web-search"},
+				{"transport", "streamable-http"},
+				{"headers", "{1: value}"},
+			})
+			runDSHRefusalCase(t, profileText, "headers:", []string{
+				"insert[id=mcp-magpie-web-search].config.headers", "header name", "string", "rerun",
+			})
+		})
+		for _, tc := range []struct {
+			name string
+			raw  string
+			kind string
+		}{
+			{"null", "null", "null"},
+			{"bool", "true", "scalar"},
+			{"int", "123", "scalar"},
+			{"mapping", "{value: x}", "mapping"},
+			{"sequence", "[a, b]", "sequence"},
+			{"empty", `""`, "empty"},
+			{"whitespace", `" token "`, "whitespace"},
+		} {
+			t.Run("headers value/"+tc.name+"/"+style, func(t *testing.T) {
+				profileText := dshMCPProfileWithFields(style, [][2]string{
+					{"url", "https://old.example/mcp/magpie/web-search"},
+					{"transport", "streamable-http"},
+					{"headers", "{X-Test: " + tc.raw + "}"},
+				})
+				runDSHRefusalCase(t, profileText, "X-Test:", []string{
+					"insert[id=mcp-magpie-web-search].config.headers.X-Test", "scalar", tc.kind, "rerun",
+				})
+			})
+		}
+	}
+}
+
+func TestDSHMCPConfigHeadersSupportedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run("fields preserved/"+style, func(t *testing.T) {
+			profileText := dshMCPProfileWithFields(style, [][2]string{
+				{"transport", `"streamable-http"`},
+				{"url", `"` + testServer.URL + WebSearchPath + `"`},
+				{"failOnStartupError", "true"},
+				{"apiKeyEnv", "OLD_MCP_KEY"},
+				{"headers", "{Authorization: 'Bearer old', X-Custom: keep-mcp, X-Expr: !!js 'process.env.MCP_CUSTOM'}"},
+				{"timeoutMs", "1500"},
+			})
+			home, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("supported MCP config refused: %s", stderr)
+			}
+			item := yamlInsertItems(t, profilePath)["magpie-web-search"]
+			if item == nil {
+				t.Fatalf("managed MCP item missing:\n%s", readFile(t, profilePath))
+			}
+			requireString(t, item, "id", "mcp-magpie-web-search", "id")
+			requireString(t, item, "config.serverName", "magpie-web-search", "serverName")
+			requireString(t, item, "config.transport", "streamable-http", "transport")
+			requireString(t, item, "config.url", testServer.URL+WebSearchPath, "url updated")
+			requireNumber(t, item, "config.timeoutMs", 1500, "custom config preserved")
+			requireString(t, item, "config.apiKeyEnv", "OLD_MCP_KEY", "apiKeyEnv preserved")
+			failValue, ok := getPath(item, "config.failOnStartupError")
+			if !ok || failValue != false {
+				t.Errorf("failOnStartupError = %#v, want false", failValue)
+			}
+			requireString(t, item, "config.headers.X-Custom", "keep-mcp", "custom header preserved")
+			for _, key := range []string{"config.headers.Authorization", "config.headers.X-Expr"} {
+				value, ok := getPath(item, key)
+				if !ok {
+					t.Fatalf("%s missing", key)
+				}
+				if _, ok := value.(JsExpr); !ok {
+					t.Errorf("%s = %#v, want JsExpr", key, value)
+				}
+			}
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("supported MCP config render is not idempotent")
+			}
+		})
+		for _, missing := range []string{"absent", "empty mapping"} {
+			t.Run("missing config "+missing+"/"+style, func(t *testing.T) {
+				var profileText string
+				if style == "flow" {
+					profileText = dshBaseProfileWith("- insert:\n    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client'}\n")
+					if missing == "empty mapping" {
+						profileText = dshBaseProfileWith("- insert:\n    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {}}\n")
+					}
+				} else {
+					profileText = dshBaseProfileWith("- insert:\n    - id: mcp-magpie-web-search\n      name: '@deepseek-ai/dsh-mcp-client'\n")
+					if missing == "empty mapping" {
+						profileText = dshBaseProfileWith("- insert:\n    - id: mcp-magpie-web-search\n      name: '@deepseek-ai/dsh-mcp-client'\n      config: {}\n")
+					}
+				}
+				home, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+				stderr, code := renderConfigStderr(t, testServer.URL)
+				if code != 0 {
+					t.Fatalf("exit code %d: %s", code, stderr)
+				}
+				if strings.Contains(stderr, "refusing") {
+					t.Fatalf("missing MCP config refused: %s", stderr)
+				}
+				item := yamlInsertItems(t, profilePath)["magpie-web-search"]
+				if item == nil {
+					t.Fatalf("managed MCP item missing:\n%s", readFile(t, profilePath))
+				}
+				requireString(t, item, "config.serverName", "magpie-web-search", "serverName filled")
+				requireString(t, item, "config.url", testServer.URL+WebSearchPath, "url filled")
+				afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+				secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+				if secondCode != 0 {
+					t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+				}
+				if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+					t.Fatal("missing MCP config render is not idempotent")
+				}
+			})
+		}
+		t.Run("ordinary item without config preserved/"+style, func(t *testing.T) {
+			profileText := dshBaseProfileWith("- insert:\n    - id: user-tool\n      name: '@deepseek-ai/dsh-mcp-client'\n      description: keep ordinary item\n")
+			if style == "flow" {
+				profileText = dshBaseProfileWith("- insert:\n    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', description: keep ordinary item}\n")
+			}
+			_, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("ordinary insert item refused: %s", stderr)
+			}
+			rendered := readFile(t, profilePath)
+			if !strings.Contains(rendered, "description: keep ordinary item") {
+				t.Errorf("ordinary item without config was altered:\n%s", rendered)
 			}
 		})
 	}

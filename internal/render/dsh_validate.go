@@ -313,6 +313,28 @@ func analyzeDSHMCPItem(rawItem *yaml.Node, entryIndex, itemIndex int) dshMCPItem
 			remediation: "write config.serverName as a direct non-empty string scalar matching the managed server and rerun",
 		}}
 	}
+	if hasConfig && !configAlias && !configAnchor && !configViaMerge && (configResolved == nil || configResolved.Kind != yaml.MappingNode) {
+		line := maxLine(configKeyLine, rawItem.Line)
+		if configFound.node != nil {
+			line = maxLine(line, configFound.node.Line)
+		}
+		reason := fmt.Sprintf("insert item config must be a YAML mapping (got %s); an explicit non-mapping config cannot be inspected for serverName and is not treated as missing", dshOwnershipNodeKindDescription(configResolved))
+		remediation := "write the insert item config as a YAML mapping, or remove the config key when only a managed id matches, and rerun"
+		if owner != "" {
+			return dshMCPItemCheck{owner: owner, managedErr: &dshLayoutError{
+				line:        line,
+				path:        pathBase + ".config",
+				reason:      reason,
+				remediation: remediation,
+			}}
+		}
+		return dshMCPItemCheck{owner: "", fallbackErr: &dshLayoutError{
+			line:        line,
+			path:        fallbackPath + ".config",
+			reason:      reason,
+			remediation: remediation,
+		}}
+	}
 
 	ownershipIndirect := idField.alias || idField.anchor || idField.viaMerge ||
 		configAlias || configAnchor || configViaMerge ||
@@ -1431,6 +1453,121 @@ func validateDSHDefaultModelTypes(lines []string, root *yaml.Node) *dshLayoutErr
 		}
 		if failure := validateDSHDefaultModelEntry(top, startLine); failure != nil {
 			return failure
+		}
+	}
+	return nil
+}
+
+func validateDSHMCPItemTypes(lines []string, item *yaml.Node, basePath string, fallbackLine int) *dshLayoutError {
+	if item == nil || item.Kind != yaml.MappingNode {
+		return nil
+	}
+	configNode, hasConfig := yamlMappingLookup(item, "config")
+	if !hasConfig {
+		return nil
+	}
+	configLine := maxLine(yamlMappingKeyNodeLine(item, "config"), fallbackLine)
+	if configNode == nil || configNode.Kind != yaml.MappingNode {
+		line := configLine
+		if configNode != nil {
+			line = maxLine(line, configNode.Line)
+		}
+		return &dshLayoutError{
+			line:        line,
+			path:        basePath + ".config",
+			reason:      fmt.Sprintf("managed MCP config must be a YAML mapping (got %s); an explicit non-mapping config is not treated as missing", dshOwnershipNodeKindDescription(configNode)),
+			remediation: "write MCP config as a YAML mapping, or remove it when only the managed id matches, and rerun",
+		}
+	}
+	for _, key := range []string{"url", "transport"} {
+		valueNode, has := yamlMappingLookup(configNode, key)
+		if !has {
+			continue
+		}
+		line := maxLine(dshProviderFieldLine(configNode, key, valueNode), fallbackLine)
+		if _, valid := yamlScalarStringValue(valueNode); !valid {
+			return &dshLayoutError{
+				line:        line,
+				path:        basePath + ".config." + key,
+				reason:      fmt.Sprintf("MCP config.%s must be a non-empty string scalar (got %s)", key, dshOwnershipNodeKindDescription(valueNode)),
+				remediation: fmt.Sprintf("write config.%s as a literal non-empty string scalar and rerun", key),
+			}
+		}
+	}
+	if valueNode, has := yamlMappingLookup(configNode, "failOnStartupError"); has {
+		line := maxLine(dshProviderFieldLine(configNode, "failOnStartupError", valueNode), fallbackLine)
+		if valueNode == nil || valueNode.Kind != yaml.ScalarNode || valueNode.ShortTag() != "!!bool" {
+			return &dshLayoutError{
+				line:        line,
+				path:        basePath + ".config.failOnStartupError",
+				reason:      fmt.Sprintf("MCP config.failOnStartupError must be a YAML boolean (bool) scalar true or false (got %s)", dshOwnershipNodeKindDescription(valueNode)),
+				remediation: "write config.failOnStartupError as true or false, or remove it and rerun",
+			}
+		}
+	}
+	if valueNode, has := yamlMappingLookup(configNode, "headers"); has {
+		line := maxLine(dshProviderFieldLine(configNode, "headers", valueNode), fallbackLine)
+		if valueNode == nil || valueNode.Kind != yaml.MappingNode {
+			return &dshLayoutError{
+				line:        line,
+				path:        basePath + ".config.headers",
+				reason:      fmt.Sprintf("MCP config.headers must be a YAML mapping (got %s)", dshOwnershipNodeKindDescription(valueNode)),
+				remediation: "write config.headers as a YAML mapping or remove it and rerun",
+			}
+		}
+		if failure := validateDSHHeaderMapping(valueNode, basePath+".config.headers", false, line); failure != nil {
+			return failure
+		}
+	}
+	if valueNode, has := yamlMappingLookup(configNode, "apiKeyEnv"); has {
+		line := maxLine(dshProviderFieldLine(configNode, "apiKeyEnv", valueNode), fallbackLine)
+		text, valid := yamlScalarStringValue(valueNode)
+		if !valid || !validateDSHEnvVarName(text) {
+			return &dshLayoutError{
+				line:        line,
+				path:        basePath + ".config.apiKeyEnv",
+				reason:      fmt.Sprintf("MCP config.apiKeyEnv must be a literal environment variable name string matching [A-Za-z_][A-Za-z0-9_]* (got %s)", dshOwnershipNodeKindDescription(valueNode)),
+				remediation: "write config.apiKeyEnv as a literal environment variable name such as MAGPIE_API_KEY and rerun",
+			}
+		}
+	}
+	_ = lines
+	return nil
+}
+
+func validateDSHMCPItemTypesAll(lines []string, root *yaml.Node) *dshLayoutError {
+	if dshRootIsEmptyDocument(root) || root.Kind != yaml.SequenceNode {
+		return nil
+	}
+	for _, rawTop := range root.Content {
+		top := followYAMLNodeAlias(rawTop)
+		if top == nil || top.Kind != yaml.MappingNode {
+			continue
+		}
+		insertNode, hasInsert := yamlMappingLookup(top, "insert")
+		if !hasInsert {
+			continue
+		}
+		sequence := followYAMLNodeAlias(insertNode)
+		if sequence == nil || sequence.Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, rawItem := range sequence.Content {
+			item := followYAMLNodeAlias(rawItem)
+			if item == nil || item.Kind != yaml.MappingNode {
+				continue
+			}
+			server := quickDSHMCPOwner(item)
+			if server == "" {
+				continue
+			}
+			startLine := maxLine(item.Line, 1)
+			if start := yamlSequenceItemStartLine(lines, rawItem); start >= 0 {
+				startLine = maxLine(start+1, 1)
+			}
+			if failure := validateDSHMCPItemTypes(lines, item, "insert[id=mcp-"+server+"]", startLine); failure != nil {
+				return failure
+			}
 		}
 	}
 	return nil
