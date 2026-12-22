@@ -33,6 +33,14 @@ check() {
 file_has_line() { grep -Fqx -- "$2" "$1" 2>/dev/null; }
 file_lacks_path() { ! grep -Fq -- "$2" "$1" 2>/dev/null; }
 file_lacks_line() { ! grep -Fqx -- "$2" "$1" 2>/dev/null; }
+file_lacks_regex() { ! grep -Eiq -- "$2" "$1" 2>/dev/null; }
+warning_block_matching() {
+    awk -v pat="$2" '
+        /^WARNING: / { printing = index($0, pat) > 0; if (printing) print; next }
+        printing && /^[[:space:]]/ { print; next }
+        { printing = 0 }
+    ' "$1"
+}
 mode_of() {
     python3 -c 'import os, stat, sys; print("%o" % stat.S_IMODE(os.stat(sys.argv[1]).st_mode))' "$1"
 }
@@ -325,6 +333,22 @@ check "mode 0755 warning reports the mode" grep -Fq "has mode 755" "$TMP/existin
 check "mode 0755 warning requires mode 0700" grep -Fq "mode 0700" "$TMP/existing-mode0755.log"
 check "mode 0755 warning does not mention ownership when owner is 1000:1000" file_lacks_path "$TMP/existing-mode0755.log" "owned by"
 check "mode 0755 leaves chmod/chown logs empty" test ! -s "$TMP/chmod.log" -a ! -s "$TMP/chown.log"
+
+printf '== Mode and ownership mismatches both warn independently\n'
+PROJECT_BOTH="$TMP/project-existing-both"
+setup_project "$PROJECT_BOTH"
+make_web_dirs "$PROJECT_BOTH"
+write_leaf_stat_map "$PROJECT_BOTH" "$TMP/stat-map.tsv" 755 "2000:2000"
+rc=0
+START_UID=1001 START_UNAME=Darwin run_start "$PROJECT_BOTH" "$TMP/existing-both.log" "$TMP/stat-map.tsv" || rc=$?
+check "start.sh succeeds with 0755 third-party-owned dirs" test "$rc" -eq 0
+warning_block_matching "$TMP/existing-both.log" "has mode 755" >"$TMP/existing-both-mode.log"
+warning_block_matching "$TMP/existing-both.log" "owned by 2000:2000" >"$TMP/existing-both-owner.log"
+check "dual mismatch emits mode warnings" test -s "$TMP/existing-both-mode.log"
+check "dual mismatch emits ownership warnings" test -s "$TMP/existing-both-owner.log"
+check "mode warning does not mention ownership" file_lacks_regex "$TMP/existing-both-mode.log" 'owner|owned|ownership'
+check "owner warning does not mention mode" file_lacks_regex "$TMP/existing-both-owner.log" 'mode'
+check "dual mismatch leaves chmod/chown logs empty" test ! -s "$TMP/chmod.log" -a ! -s "$TMP/chown.log"
 
 printf '== Existing 1000:1000 0700 directories do not warn\n'
 PROJECT_NORMAL="$TMP/project-existing-normal"

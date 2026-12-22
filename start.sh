@@ -172,7 +172,7 @@ ensure_web_host_dir() {
         elif [ "$owner_uid" = "$uid" ]; then
             if [ "$uid" != "1000" ] && [ "$(uname -s 2>/dev/null || true)" = "Linux" ]; then
                 echo "WARNING: pre-existing $dir is owned by the current user (uid $uid), not container uid 1000; on Linux container uid 1000 may not be able to write it." >&2
-                echo "         Ownership and mode are left unchanged; if container uid 1000 cannot write it on Linux, prepare the Web directories as the host administrator with:" >&2
+                echo "         Ownership is left unchanged; if container uid 1000 cannot write it on Linux, prepare the Web directories as the host administrator with:" >&2
                 echo "         install -d -o 1000 -g 1000 -m 0700 secrets data/web-host secrets/web secrets/web-tls data/web" >&2
                 echo "         See README.md (Linux UID rules) for details." >&2
             fi
