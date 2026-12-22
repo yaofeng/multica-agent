@@ -567,6 +567,10 @@ func (r *Renderer) renderCodex() (bool, error) {
 		}
 	}
 
+	if patcher.inlineError != nil {
+		r.warnf("refusing to write TOML to %s: %v", path, patcher.inlineError)
+		return false, nil
+	}
 	rendered, _, err := patcher.apply()
 	if err != nil {
 		r.warnf("refusing to write TOML to %s: %v", path, err)

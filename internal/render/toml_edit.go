@@ -34,6 +34,7 @@ type tomlPatcher struct {
 	touched      [][]string
 	expectations []tomlExpectation
 	appendTables []tomlAppendTable
+	inlineError  error
 }
 
 func newTOMLPatcher(doc *tomlASTDocument, original map[string]any) *tomlPatcher {
@@ -371,38 +372,19 @@ func findInlineComma(text string, start, end int, comments []tomlInlinePart) int
 	return -1
 }
 
-func inlineLineEnd(text string, offset int) (int, int) {
-	index := strings.IndexByte(text[offset:], '\n')
-	if index < 0 {
-		return len(text), len(text)
-	}
-	lineEnd := offset + index
-	return lineEnd, lineEnd + 1
+type inlineRemoval struct {
+	edits       []tomlEdit
+	removedKeys []string
 }
 
-func onlyInlineSeparatorAndComment(suffix string) bool {
-	trimmed := strings.TrimSpace(suffix)
-	if strings.HasPrefix(trimmed, ",") {
-		trimmed = strings.TrimSpace(trimmed[1:])
-	}
-	return trimmed == "" || strings.HasPrefix(trimmed, "#")
-}
-
-func (p *tomlPatcher) removeInlineKeyEdits(entry *tomlASTEntry, key string) ([]tomlEdit, bool) {
+// removeInlineKeyEdits removes every fold-case match of key from a TOML inline
+// table using only lexical edits: the exact key/equals/value span and one
+// separator comma per removed item. Comments, formatting, and other keys are
+// never rewritten. If the separator cannot be identified unambiguously, no
+// edits are returned and error explains the uncertainty.
+func (p *tomlPatcher) removeInlineKeyEdits(entry *tomlASTEntry, key string) (inlineRemoval, error) {
 	text := p.doc.text
-	targetIndex := -1
-	for index := range entry.InlineParts {
-		part := entry.InlineParts[index]
-		if !part.Comment && equalFoldASCII(strings.TrimSpace(part.Key), key) {
-			targetIndex = index
-			break
-		}
-	}
-	if targetIndex < 0 {
-		return nil, false
-	}
-	target := entry.InlineParts[targetIndex]
-	var prevPart, nextPart *tomlInlinePart
+	var targets []*tomlInlinePart
 	comments := make([]tomlInlinePart, 0)
 	for index := range entry.InlineParts {
 		part := entry.InlineParts[index]
@@ -410,53 +392,100 @@ func (p *tomlPatcher) removeInlineKeyEdits(entry *tomlASTEntry, key string) ([]t
 			comments = append(comments, part)
 			continue
 		}
-		if part.End <= target.Start && (prevPart == nil || part.End > prevPart.End) {
-			selected := entry.InlineParts[index]
-			prevPart = &selected
-		}
-		if part.Start >= target.End && (nextPart == nil || part.Start < nextPart.Start) {
-			selected := entry.InlineParts[index]
-			nextPart = &selected
+		if equalFoldASCII(strings.TrimSpace(part.Key), key) {
+			targets = append(targets, &entry.InlineParts[index])
 		}
 	}
-	if prevPart != nil && prevPart.Start == target.Start {
-		return nil, false
+	if len(targets) == 0 {
+		return inlineRemoval{}, nil
 	}
-	lineStart := tomlLineStart(text, target.Start)
-	lineEnd, lineEndWithNewline := inlineLineEnd(text, target.End)
-	prefix := text[lineStart:target.Start]
-	suffix := text[target.End:lineEnd]
-	if lineStart >= entry.ValueStart+1 && lineEnd <= entry.ValueEnd &&
-		strings.TrimSpace(prefix) == "" && onlyInlineSeparatorAndComment(suffix) {
-		edits := []tomlEdit{{start: lineStart, end: lineEndWithNewline, replacement: ""}}
-		if nextPart == nil && prevPart != nil {
-			comma := findInlineComma(text, prevPart.End, target.Start, comments)
-			if comma < 0 {
-				return nil, false
+	for _, target := range targets {
+		if target.Start < entry.ValueStart || target.End > entry.ValueEnd || target.Start >= target.End {
+			return inlineRemoval{}, fmt.Errorf("managed inline key %q has an uncertain source range", key)
+		}
+	}
+	type inlineItem struct {
+		part  *tomlInlinePart
+		isKey bool
+	}
+	targetFlags := make(map[*tomlInlinePart]bool, len(targets))
+	for _, target := range targets {
+		targetFlags[target] = true
+	}
+	items := make([]inlineItem, 0)
+	for index := range entry.InlineParts {
+		part := &entry.InlineParts[index]
+		if part.Comment {
+			continue
+		}
+		items = append(items, inlineItem{part: part, isKey: targetFlags[part]})
+	}
+	commaAfter := make([]int, len(items))
+	for index := range items {
+		start := items[index].part.End
+		end := entry.ValueEnd
+		if index+1 < len(items) {
+			end = items[index+1].part.Start
+		}
+		if end < start {
+			end = start
+		}
+		commaAfter[index] = findInlineComma(text, start, end, comments)
+	}
+	allCommas := make([]int, 0)
+	seenComma := map[int]bool{}
+	for _, comma := range commaAfter {
+		if comma >= 0 && !seenComma[comma] {
+			seenComma[comma] = true
+			allCommas = append(allCommas, comma)
+		}
+	}
+	selectedCommas := map[int]bool{}
+	result := inlineRemoval{}
+	for index := range items {
+		if !items[index].isKey {
+			continue
+		}
+		target := items[index].part
+		result.removedKeys = append(result.removedKeys, target.Key)
+		result.edits = append(result.edits, tomlEdit{start: target.Start, end: target.End, replacement: ""})
+		choice := -1
+		if commaAfter[index] >= 0 && !selectedCommas[commaAfter[index]] {
+			choice = commaAfter[index]
+		}
+		if choice < 0 && index > 0 && commaAfter[index-1] >= 0 && !selectedCommas[commaAfter[index-1]] {
+			choice = commaAfter[index-1]
+		}
+		if choice < 0 {
+			for search := index - 1; search >= 0; search-- {
+				if commaAfter[search] >= 0 && !selectedCommas[commaAfter[search]] {
+					choice = commaAfter[search]
+					break
+				}
 			}
-			edits = append(edits, tomlEdit{start: comma, end: comma + 1, replacement: ""})
 		}
-		return edits, true
+		if choice < 0 {
+			for _, comma := range allCommas {
+				if !selectedCommas[comma] {
+					choice = comma
+					break
+				}
+			}
+		}
+		if choice >= 0 {
+			selectedCommas[choice] = true
+			result.edits = append(result.edits, tomlEdit{start: choice, end: choice + 1, replacement: ""})
+			continue
+		}
+		// Adjacent managed keys can share the only separator before the
+		// closing brace; removing both spans plus that already selected comma
+		// yields a valid empty table. If there was no separator at all, the
+		// layout is not one we can edit safely.
+		if len(allCommas) == 0 {
+			return inlineRemoval{}, fmt.Errorf("managed inline key %q has no unambiguous separator to remove", key)
+		}
 	}
-	if nextPart != nil {
-		comma := findInlineComma(text, target.End, nextPart.Start, comments)
-		if comma < 0 {
-			return nil, false
-		}
-		end := comma + 1
-		for end < len(text) && (text[end] == ' ' || text[end] == '\t') {
-			end++
-		}
-		return []tomlEdit{{start: target.Start, end: end, replacement: ""}}, true
-	}
-	if prevPart != nil {
-		comma := findInlineComma(text, prevPart.End, target.Start, comments)
-		if comma < 0 {
-			return nil, false
-		}
-		return []tomlEdit{{start: comma, end: target.End, replacement: ""}}, true
-	}
-	return nil, false
+	return result, nil
 }
 
 func (p *tomlPatcher) sanitizeCodexMCPHeaders(tablePath []string, config map[string]any, server string) {
@@ -471,18 +500,26 @@ func (p *tomlPatcher) sanitizeCodexMCPHeaders(tablePath []string, config map[str
 		if !present {
 			continue
 		}
-		authPath := append(copyStringSlice(headerPath), "Authorization")
 		if len(remaining) == 0 {
 			p.removeEntry(entry)
 			continue
 		}
-		edits, ok := p.removeInlineKeyEdits(entry, "Authorization")
-		if !ok {
+		removal, err := p.removeInlineKeyEdits(entry, "Authorization")
+		if err != nil {
+			if p.inlineError == nil {
+				p.inlineError = fmt.Errorf("cannot safely update inline http_headers for Codex MCP server %s: %v; leaving Codex config unchanged", server, err)
+			}
 			continue
 		}
-		p.edits = append(p.edits, edits...)
-		p.recordTouched(authPath)
-		p.expectAbsent(authPath)
+		if len(removal.edits) == 0 {
+			continue
+		}
+		p.edits = append(p.edits, removal.edits...)
+		for _, removedKey := range removal.removedKeys {
+			authPath := append(copyStringSlice(headerPath), removedKey)
+			p.recordTouched(authPath)
+			p.expectAbsent(authPath)
+		}
 	}
 	if inlineFound {
 		return

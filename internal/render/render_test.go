@@ -3732,3 +3732,329 @@ func TestCredentialProtectionAcrossToolsAndAddressChanges(t *testing.T) {
 		}
 	})
 }
+
+type inlineHeaderLayoutSpec struct {
+	keyToken    string
+	keySpelling string
+	position    int
+	mode        string
+	comment     string
+}
+
+func buildInlineHeaderTOML(spec inlineHeaderLayoutSpec) (text string, targetRaw string, comments []string, ok bool) {
+	nonTarget := []string{`"X-One" = "keep-one"`, `"X-Two" = "keep-two"`}
+	targetRaw = spec.keyToken + ` = "old"`
+	entries := make([]string, 0, 3)
+	nextNonTarget := 0
+	for index := 0; index < 3; index++ {
+		if index == spec.position {
+			entries = append(entries, targetRaw)
+			continue
+		}
+		entries = append(entries, nonTarget[nextNonTarget])
+		nextNonTarget++
+	}
+	if spec.mode == "single-line" {
+		if spec.comment != "none" && spec.comment != "trailing-line" {
+			return "", "", nil, false
+		}
+		line := "http_headers = { " + strings.Join(entries, ", ") + " }"
+		if spec.comment == "trailing-line" {
+			line += " # trailing line comment"
+			comments = append(comments, "# trailing line comment")
+		}
+		return "[mcp_servers.magpie-web-search]\n" + line + "\n", targetRaw, comments, true
+	}
+	if spec.mode != "multi-own-brace" && spec.mode != "multi-brace-after-value" {
+		return "", "", nil, false
+	}
+	if spec.comment == "after-previous-comma" && spec.position == 0 {
+		return "", "", nil, false
+	}
+	if spec.mode == "multi-brace-after-value" && spec.comment == "after-value" && spec.position == 2 {
+		return "", "", nil, false
+	}
+	if spec.mode == "multi-brace-after-value" && spec.comment == "after-value" {
+		// A comment cannot appear before a brace that shares the value's line;
+		// this combination is represented by multi-own-brace.
+		return "", "", nil, false
+	}
+	lines := []string{"http_headers = {"}
+	for index, raw := range entries {
+		comma := ""
+		if index < len(entries)-1 {
+			comma = ","
+		}
+		line := "  " + raw + comma
+		if spec.mode == "multi-brace-after-value" && index == len(entries)-1 {
+			line += " }"
+		}
+		if spec.comment == "after-value" && index == spec.position && !(spec.mode == "multi-brace-after-value" && index == len(entries)-1) {
+			line += " # comment after value"
+			comments = append(comments, "# comment after value")
+		}
+		lines = append(lines, line)
+	}
+	if spec.comment == "after-previous-comma" {
+		previousLine := spec.position // lines[0] is header
+		lines[previousLine] += " # comment after previous comma"
+		comments = append(comments, "# comment after previous comma")
+	}
+	if spec.comment == "before-brace" {
+		commentLine := "  # comment before brace"
+		comments = append(comments, "# comment before brace")
+		if spec.mode == "multi-own-brace" {
+			lines = append(lines, commentLine, "}")
+		} else {
+			// Closing brace follows the last value; place the standalone
+			// comment line immediately before that value so it remains before
+			// the brace in source order.
+			lastEntryIndex := len(lines) - 1
+			lines = insertLinesAt(lines, lastEntryIndex, []string{commentLine})
+		}
+	} else if spec.mode == "multi-own-brace" {
+		lines = append(lines, "}")
+	}
+	return "[mcp_servers.magpie-web-search]\n" + strings.Join(lines, "\n") + "\n", targetRaw, comments, true
+}
+
+func inlineHeaderLayoutMatrix() []inlineHeaderLayoutSpec {
+	casings := []struct {
+		token    string
+		spelling string
+	}{
+		{"Authorization", "Authorization"},
+		{"authorization", "authorization"},
+		{"AUTHORIZATION", "AUTHORIZATION"},
+		{`"Authorization"`, "Authorization"},
+	}
+	modes := []string{"single-line", "multi-own-brace", "multi-brace-after-value"}
+	comments := []string{"none", "after-previous-comma", "after-value", "before-brace"}
+	var rows []inlineHeaderLayoutSpec
+	for _, casing := range casings {
+		for position := 0; position < 3; position++ {
+			for _, mode := range modes {
+				for _, comment := range comments {
+					rows = append(rows, inlineHeaderLayoutSpec{
+						keyToken:    casing.token,
+						keySpelling: casing.spelling,
+						position:    position,
+						mode:        mode,
+						comment:     comment,
+					})
+				}
+			}
+		}
+	}
+	return rows
+}
+
+func TestTomlInlineHeaderRemovalIsLexicalMatrix(t *testing.T) {
+	ran := 0
+	for _, spec := range inlineHeaderLayoutMatrix() {
+		text, targetRaw, comments, ok := buildInlineHeaderTOML(spec)
+		if !ok {
+			continue
+		}
+		ran++
+		name := fmt.Sprintf("%s/pos=%d/%s/%s", spec.keyToken, spec.position, spec.mode, spec.comment)
+		t.Run(name, func(t *testing.T) {
+			original, err := parseTOMLDocument(text)
+			if err != nil {
+				t.Fatalf("generated TOML is invalid: %v\n%s", err, text)
+			}
+			document, err := parseTOMLForEdit(text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			patcher := newTOMLPatcher(document, original)
+			patcher.sanitizeCodexMCPHeaders([]string{"mcp_servers", "magpie-web-search"}, original, "magpie-web-search")
+			rendered, changed, err := patcher.apply()
+			if err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if !changed {
+				t.Fatalf("inline Authorization was not changed:\n%s", rendered)
+			}
+			renderedConfig, err := parseTOMLDocument(rendered)
+			if err != nil {
+				t.Fatalf("rendered TOML is invalid: %v\n%s", err, rendered)
+			}
+			if err := patcher.verifyNonManaged(renderedConfig); err != nil {
+				t.Fatalf("verifyNonManaged rejected lexical edit for actual key %q: %v\n%s", spec.keySpelling, err, rendered)
+			}
+			servers := renderedConfig["mcp_servers"].(map[string]any)
+			server := servers["magpie-web-search"].(map[string]any)
+			headers := server["http_headers"].(map[string]any)
+			for key := range headers {
+				if equalFoldASCII(key, "Authorization") {
+					t.Errorf("managed Authorization key %q survived:\n%s", key, rendered)
+				}
+			}
+			if headers["X-One"] != "keep-one" || headers["X-Two"] != "keep-two" {
+				t.Errorf("other headers changed: %#v\n%s", headers, rendered)
+			}
+			for _, comment := range comments {
+				if strings.Count(rendered, comment) != 1 {
+					t.Errorf("comment %q was not preserved exactly once:\n%s", comment, rendered)
+				}
+			}
+			if strings.Contains(rendered, targetRaw) {
+				t.Errorf("target lexical span %q survived:\n%s", targetRaw, rendered)
+			}
+			stripped := strings.Replace(text, targetRaw, "", 1)
+			matched := false
+			for index := 0; index < len(stripped); index++ {
+				if stripped[index] == ',' {
+					candidate := stripped[:index] + stripped[index+1:]
+					if rendered == candidate {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				t.Errorf("render changed bytes outside the managed key/equals/value and one separator:\noriginal:\n%s\nrendered:\n%s", text, rendered)
+			}
+			if strings.Count(rendered, ",") != strings.Count(text, ",")-1 {
+				t.Errorf("expected exactly one separator removed, original commas=%d rendered commas=%d\n%s", strings.Count(text, ","), strings.Count(rendered, ","), rendered)
+			}
+		})
+	}
+	if ran == 0 {
+		t.Fatal("inline layout matrix generated no cases")
+	}
+}
+
+func TestCodexInlineHeaderLayoutsRenderWithoutRefusal(t *testing.T) {
+	ran := 0
+	for _, spec := range inlineHeaderLayoutMatrix() {
+		text, targetRaw, comments, ok := buildInlineHeaderTOML(spec)
+		if !ok {
+			continue
+		}
+		ran++
+		name := fmt.Sprintf("%s/pos=%d/%s/%s", spec.keyToken, spec.position, spec.mode, spec.comment)
+		t.Run(name, func(t *testing.T) {
+			home := setupTest(t)
+			path := filepath.Join(home, ".codex", "config.toml")
+			if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, stderr, code := renderConfig(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(strings.ToLower(stderr), "refusing") || strings.Contains(stderr, "cannot update") {
+				t.Fatalf("Codex unexpectedly refused inline layout: %s", stderr)
+			}
+			if strings.Contains(strings.ToLower(stderr), "warning") {
+				t.Fatalf("unexpected warning while rendering valid inline layout: %s", stderr)
+			}
+			rendered := readFile(t, path)
+			cfg := loadTOMLFile(t, path)
+			headersValue, ok := getPath(cfg, "mcp_servers.magpie-web-search.http_headers")
+			if !ok {
+				t.Fatalf("http_headers disappeared:\n%s", rendered)
+			}
+			headers, _ := headersValue.(map[string]any)
+			for key := range headers {
+				if equalFoldASCII(key, "Authorization") {
+					t.Errorf("managed Authorization key %q survived:\n%s", key, rendered)
+				}
+			}
+			if headers["X-One"] != "keep-one" || headers["X-Two"] != "keep-two" {
+				t.Errorf("other headers changed: %#v\n%s", headers, rendered)
+			}
+			if strings.Contains(rendered, targetRaw) {
+				t.Errorf("target lexical span %q survived:\n%s", targetRaw, rendered)
+			}
+			for _, comment := range comments {
+				if !strings.Contains(rendered, comment) {
+					t.Errorf("comment %q lost:\n%s", comment, rendered)
+				}
+			}
+			requireString(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", APIKeyEnv, "managed Codex MCP env ref")
+		})
+	}
+	if ran == 0 {
+		t.Fatal("inline layout matrix generated no integration cases")
+	}
+}
+
+func TestTomlInlineHeaderRemovalRefusesUncertainSeparator(t *testing.T) {
+	text := "[mcp_servers.magpie-web-search]\nhttp_headers = { Authorization = \"old\" }\n"
+	original, err := parseTOMLDocument(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := parseTOMLForEdit(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patcher := newTOMLPatcher(document, original)
+	// Fabricate a decoded header map that claims another header exists even
+	// though the source layout has no separator we can attribute safely.
+	mismatched := map[string]any{
+		"mcp_servers": map[string]any{
+			"magpie-web-search": map[string]any{
+				"http_headers": map[string]any{
+					"Authorization": "old",
+					"X-Keep":        "keep",
+				},
+			},
+		},
+	}
+	patcher.sanitizeCodexMCPHeaders([]string{"mcp_servers", "magpie-web-search"}, mismatched, "magpie-web-search")
+	if patcher.inlineError == nil {
+		t.Fatal("expected uncertain separator to be refused")
+	}
+	message := patcher.inlineError.Error()
+	for _, want := range []string{"magpie-web-search", "Authorization", "unchanged"} {
+		if !strings.Contains(message, want) {
+			t.Errorf("refusal message %q does not mention %q", message, want)
+		}
+	}
+	rendered, changed, err := patcher.apply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed || rendered != text {
+		t.Fatalf("uncertain range must leave the document unchanged:\n%s", rendered)
+	}
+}
+
+func TestTomlInlineHeaderRemovalMultipleCaseVariants(t *testing.T) {
+	text := "[mcp_servers.magpie-web-search]\nhttp_headers = {\n  Authorization = \"old-a\",\n  authorization = \"old-b\",\n  \"X-Keep\" = \"keep\"\n}\n"
+	original, err := parseTOMLDocument(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := parseTOMLForEdit(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patcher := newTOMLPatcher(document, original)
+	patcher.sanitizeCodexMCPHeaders([]string{"mcp_servers", "magpie-web-search"}, original, "magpie-web-search")
+	rendered, changed, err := patcher.apply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("expected managed case variants to be removed")
+	}
+	cfg, err := parseTOMLDocument(rendered)
+	if err != nil {
+		t.Fatalf("rendered TOML invalid: %v\n%s", err, rendered)
+	}
+	if err := patcher.verifyNonManaged(cfg); err != nil {
+		t.Fatalf("verifyNonManaged: %v\n%s", err, rendered)
+	}
+	headers := cfg["mcp_servers"].(map[string]any)["magpie-web-search"].(map[string]any)["http_headers"].(map[string]any)
+	if len(headers) != 1 || headers["X-Keep"] != "keep" {
+		t.Fatalf("unexpected remaining headers: %#v\n%s", headers, rendered)
+	}
+	if strings.Contains(rendered, "old-a") || strings.Contains(rendered, "old-b") {
+		t.Fatalf("managed values survived:\n%s", rendered)
+	}
+}
