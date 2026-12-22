@@ -118,7 +118,8 @@ func assertDSHRefusalUnchanged(t *testing.T, home, stderr, profilePath string, l
 	if !strings.Contains(lineWarning, "leaving DSH profile unchanged") {
 		t.Errorf("warning %q missing final refusal statement", lineWarning)
 	}
-	lower := strings.ToLower(lineWarning)
+	message := strings.ReplaceAll(lineWarning, profilePath, "<profile>")
+	lower := strings.ToLower(message)
 	for _, part := range parts {
 		if !strings.Contains(lower, strings.ToLower(part)) {
 			t.Errorf("warning %q missing %q", lineWarning, part)
@@ -267,6 +268,815 @@ func TestDSHMCPConflictingIdentifiersRefusedBlockAndFlow(t *testing.T) {
 				"magpie-vision",
 				"same",
 				"rerun",
+			})
+			assertDSHSnapshotUnchanged(t, home, before)
+			assertOtherToolsRendered(t, home)
+		})
+	}
+}
+
+func runDSHRefusalCase(t *testing.T, profileText, lineNeedle string, parts []string) {
+	t.Helper()
+	home, profilePath, before := setupDSHRefusalFixture(t, profileText)
+	stderr, code := renderConfigStderr(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	line := lineOfText(t, profileText, lineNeedle)
+	assertDSHRefusalUnchanged(t, home, stderr, profilePath, line, parts)
+	assertDSHSnapshotUnchanged(t, home, before)
+	assertOtherToolsRendered(t, home)
+}
+
+func TestDSHTopLevelOwnershipConstructsRefusedBlockAndFlow(t *testing.T) {
+	providerFlow := "{id: llm-pi-ai, name: '@deepseek-ai/dsh-llm-pi-ai', config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}"
+	cases := []struct {
+		name       string
+		block      string
+		flow       string
+		lineNeedle string
+		parts      []string
+	}{
+		{
+			name: "top-level entry alias",
+			block: `- id: holder
+  payload: &managed-provider
+    id: llm-pi-ai
+    name: "@deepseek-ai/dsh-llm-pi-ai"
+    config:
+      providers:
+        magpie:
+          apiKeyEnv: OLD_MAGPIE_KEY
+          baseURL: https://old.example
+          api: openai-completions
+          models:
+            - id: user/keep
+- *managed-provider
+`,
+			flow: `- id: holder
+  payload: &managed-provider ` + providerFlow + `
+- *managed-provider
+`,
+			lineNeedle: "- *managed-provider",
+			parts:      []string{"alias", "[1]", "llm-pi-ai", "remove", "direct"},
+		},
+		{
+			name: "top-level managed entry anchor",
+			block: `- &managed-provider
+  id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+`,
+			flow: `- &managed-provider ` + providerFlow + `
+`,
+			lineNeedle: "- &managed-provider",
+			parts:      []string{"anchor", "llm-pi-ai", "remove", "rerun"},
+		},
+		{
+			name: "top-level managed entry merge key",
+			block: `- id: holder
+  payload: &provider-base
+    name: "@deepseek-ai/dsh-llm-pi-ai"
+    config:
+      providers:
+        magpie:
+          apiKeyEnv: OLD_MAGPIE_KEY
+          baseURL: https://old.example
+          api: openai-completions
+          models:
+            - id: user/keep
+- id: llm-pi-ai
+  <<: *provider-base
+`,
+			flow: `- id: holder
+  payload: &provider-base {name: '@deepseek-ai/dsh-llm-pi-ai', config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}
+- {id: llm-pi-ai, <<: *provider-base}
+`,
+			lineNeedle: "<<: *provider-base",
+			parts:      []string{"merge", "llm-pi-ai", "remove", "rerun"},
+		},
+		{
+			name: "top-level merge supplies managed id",
+			block: `- id: holder
+  payload: &provider-base
+    id: llm-pi-ai
+    name: "@deepseek-ai/dsh-llm-pi-ai"
+    config:
+      providers:
+        magpie:
+          apiKeyEnv: OLD_MAGPIE_KEY
+          baseURL: https://old.example
+          api: openai-completions
+          models:
+            - id: user/keep
+- <<: *provider-base
+`,
+			flow: `- id: holder
+  payload: &provider-base ` + providerFlow + `
+- {<<: *provider-base}
+`,
+			lineNeedle: "<<: *provider-base",
+			parts:      []string{"merge", "llm-pi-ai", "remove", "rerun"},
+		},
+		{
+			name: "top-level id alias value",
+			block: `- id: holder
+  payload:
+    id: &managed-id llm-pi-ai
+- id: *managed-id
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+`,
+			flow: `- id: holder
+  payload: {id: &managed-id llm-pi-ai}
+- {id: *managed-id, name: '@deepseek-ai/dsh-llm-pi-ai', config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}
+`,
+			lineNeedle: "id: *managed-id",
+			parts:      []string{"alias", ".id", "remove", "direct"},
+		},
+		{
+			name: "top-level id anchor value",
+			block: `- id: &managed-id llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+`,
+			flow: `- {id: &managed-id llm-pi-ai, name: '@deepseek-ai/dsh-llm-pi-ai', config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}
+`,
+			lineNeedle: "id: &managed-id llm-pi-ai",
+			parts:      []string{"anchor", ".id", "remove", "rerun"},
+		},
+		{
+			name: "insert list alias",
+			block: `- id: holder
+  payload: &insert-list
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+- insert: *insert-list
+`,
+			flow: `- id: holder
+  payload: &insert-list [{id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}]
+- {insert: *insert-list}
+`,
+			lineNeedle: "insert: *insert-list",
+			parts:      []string{"alias", "insert", "remove", "direct"},
+		},
+		{
+			name: "insert list anchor",
+			block: `- insert: &insert-list
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`,
+			flow: `- {insert: &insert-list [{id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}]}
+`,
+			lineNeedle: "insert: &insert-list",
+			parts:      []string{"anchor", "insert", "remove", "rerun"},
+		},
+	}
+	for _, tc := range cases {
+		for _, style := range []string{"block", "flow"} {
+			t.Run(tc.name+"/"+style, func(t *testing.T) {
+				profileText := dshBaseProfileWith("")
+				if style == "block" {
+					profileText = tc.block
+				} else {
+					profileText = tc.flow
+				}
+				runDSHRefusalCase(t, profileText, tc.lineNeedle, tc.parts)
+			})
+		}
+	}
+}
+
+func TestDSHMCPOwnershipConstructsRefusedBlockAndFlow(t *testing.T) {
+	cases := []struct {
+		name       string
+		block      string
+		flow       string
+		lineNeedle string
+		parts      []string
+	}{
+		{
+			name: "managed item anchor",
+			block: `- insert:
+    - &managed-item
+      id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`,
+			flow: `- insert:
+    - &managed-item {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+`,
+			lineNeedle: "&managed-item",
+			parts:      []string{"anchor", "insert[id=mcp-magpie-web-search]", "remove", "rerun"},
+		},
+		{
+			name: "managed item merge key",
+			block: `- id: holder
+  payload: &mcp-base
+    name: '@deepseek-ai/dsh-mcp-client'
+    config:
+      serverName: magpie-web-search
+      transport: streamable-http
+      url: https://old.example/mcp/magpie/web-search
+- insert:
+    - id: mcp-magpie-web-search
+      <<: *mcp-base
+`,
+			flow: `- id: holder
+  payload: &mcp-base {name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+- insert:
+    - {id: mcp-magpie-web-search, <<: *mcp-base}
+`,
+			lineNeedle: "<<: *mcp-base",
+			parts:      []string{"merge", "insert[id=mcp-magpie-web-search]", "remove", "rerun"},
+		},
+		{
+			name: "item merge key carries managed ownership",
+			block: `- id: holder
+  payload: &mcp-base
+    id: mcp-magpie-web-search
+    name: '@deepseek-ai/dsh-mcp-client'
+    config:
+      serverName: magpie-web-search
+      transport: streamable-http
+      url: https://old.example/mcp/magpie/web-search
+- insert:
+    - <<: *mcp-base
+`,
+			flow: `- id: holder
+  payload: &mcp-base {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+- insert:
+    - {<<: *mcp-base}
+`,
+			lineNeedle: "<<: *mcp-base",
+			parts:      []string{"merge", "insert[id=mcp-magpie-web-search]", "remove", "direct"},
+		},
+		{
+			name: "config value alias",
+			block: `- id: holder
+  payload: &mcp-config
+    serverName: magpie-web-search
+    transport: streamable-http
+    url: https://old.example/mcp/magpie/web-search
+- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config: *mcp-config
+`,
+			flow: `- id: holder
+  payload: &mcp-config {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}
+- insert:
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: *mcp-config}
+`,
+			lineNeedle: "config: *mcp-config",
+			parts:      []string{"alias", "insert[id=mcp-magpie-web-search].config", "remove", "direct"},
+		},
+		{
+			name: "config alias without direct id",
+			block: `- id: holder
+  payload: &mcp-config
+    serverName: magpie-vision
+    transport: streamable-http
+    url: https://old.example/mcp/magpie/vision
+- insert:
+    - name: '@deepseek-ai/dsh-mcp-client'
+      config: *mcp-config
+`,
+			flow: `- id: holder
+  payload: &mcp-config {serverName: magpie-vision, transport: streamable-http, url: https://old.example/mcp/magpie/vision}
+- insert:
+    - {name: '@deepseek-ai/dsh-mcp-client', config: *mcp-config}
+`,
+			lineNeedle: "config: *mcp-config",
+			parts:      []string{"alias", "insert[id=mcp-magpie-vision].config", "remove", "direct"},
+		},
+		{
+			name: "id value alias",
+			block: `- id: holder
+  payload:
+    id: &managed-id mcp-magpie-image-gen
+- insert:
+    - id: *managed-id
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-image-gen
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/image-gen
+`,
+			flow: `- id: holder
+  payload: {id: &managed-id mcp-magpie-image-gen}
+- insert:
+    - {id: *managed-id, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-image-gen, transport: streamable-http, url: https://old.example/mcp/magpie/image-gen}}
+`,
+			lineNeedle: "id: *managed-id",
+			parts:      []string{"alias", "insert[id=mcp-magpie-image-gen].id", "remove", "direct"},
+		},
+		{
+			name: "serverName value alias",
+			block: `- id: holder
+  payload:
+    name: &managed-name magpie-hub
+- insert:
+    - id: mcp-magpie-hub
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: *managed-name
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/hub
+`,
+			flow: `- id: holder
+  payload: {name: &managed-name magpie-hub}
+- insert:
+    - {id: mcp-magpie-hub, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: *managed-name, transport: streamable-http, url: https://old.example/mcp/magpie/hub}}
+`,
+			lineNeedle: "serverName: *managed-name",
+			parts:      []string{"alias", "insert[id=mcp-magpie-hub].config.serverName", "remove", "direct"},
+		},
+	}
+	for _, tc := range cases {
+		for _, style := range []string{"block", "flow"} {
+			t.Run(tc.name+"/"+style, func(t *testing.T) {
+				profileText := dshBaseProfileWith("")
+				if style == "block" {
+					profileText = tc.block
+				} else {
+					profileText = tc.flow
+				}
+				runDSHRefusalCase(t, profileText, tc.lineNeedle, tc.parts)
+			})
+		}
+	}
+}
+
+func TestDSHMCPInvalidOwnershipIdentifiersRefusedBlockAndFlow(t *testing.T) {
+	cases := []struct {
+		name       string
+		block      string
+		flow       string
+		lineNeedle string
+		parts      []string
+	}{
+		{
+			name: "blank id with managed serverName",
+			block: `- insert:
+    - id: ""
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`,
+			flow: `- insert:
+    - {id: "", name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+`,
+			lineNeedle: `id: ""`,
+			parts:      []string{"insert[id=mcp-magpie-web-search].id", "expected", "string", "rerun"},
+		},
+		{
+			name: "dynamic expression id with managed serverName",
+			block: `- insert:
+    - id: !!js 'mcp-magpie-web-search'
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`,
+			flow: `- insert:
+    - {id: !!js 'mcp-magpie-web-search', name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+`,
+			lineNeedle: "id: !!js",
+			parts:      []string{"insert[id=mcp-magpie-web-search].id", "dynamic", "string", "rerun"},
+		},
+		{
+			name: "non-string id with managed serverName",
+			block: `- insert:
+    - id: 123
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`,
+			flow: `- insert:
+    - {id: 123, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+`,
+			lineNeedle: "id: 123",
+			parts:      []string{"insert[id=mcp-magpie-web-search].id", "expected", "string", "rerun"},
+		},
+		{
+			name: "blank serverName with managed id",
+			block: `- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: ""
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`,
+			flow: `- insert:
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: "", transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+`,
+			lineNeedle: `serverName: ""`,
+			parts:      []string{"insert[id=mcp-magpie-web-search].config.serverName", "expected", "string", "rerun"},
+		},
+		{
+			name: "container serverName with managed id",
+			block: `- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName:
+          - magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`,
+			flow: `- insert:
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: [magpie-web-search], transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+`,
+			lineNeedle: "serverName:",
+			parts:      []string{"insert[id=mcp-magpie-web-search].config.serverName", "expected", "string", "rerun"},
+		},
+	}
+	for _, tc := range cases {
+		for _, style := range []string{"block", "flow"} {
+			t.Run(tc.name+"/"+style, func(t *testing.T) {
+				profileText := dshBaseProfileWith("")
+				if style == "block" {
+					profileText = tc.block
+				} else {
+					profileText = tc.flow
+				}
+				runDSHRefusalCase(t, profileText, tc.lineNeedle, tc.parts)
+			})
+		}
+	}
+}
+
+func TestDSHMCPDuplicateOwnershipAcrossInsertListsRefusedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			var profileText string
+			if style == "block" {
+				profileText = dshBaseProfileWith(`- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+- insert:
+    - config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+`)
+			} else {
+				profileText = dshBaseProfileWith(`- insert:
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+- insert:
+    - {config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}, name: '@deepseek-ai/dsh-mcp-client'}
+`)
+			}
+			lineNeedle := "    - config:"
+			if style == "flow" {
+				lineNeedle = "- insert:\n    - {config:"
+			}
+			line := lineOfText(t, profileText, lineNeedle)
+			if style == "flow" {
+				line = line + 1
+			}
+			home, profilePath, before := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			assertDSHRefusalUnchanged(t, home, stderr, profilePath, line, []string{
+				"insert[id=mcp-magpie-web-search]", "duplicate", "lines", "single", "rerun",
+			})
+			assertDSHSnapshotUnchanged(t, home, before)
+			assertOtherToolsRendered(t, home)
+		})
+	}
+}
+
+func TestDSHOwnershipSupportedRowsPreserveAndFill(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			var profileText string
+			if style == "block" {
+				profileText = `# supported ownership rows
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  description: "ordinary llm-pi-ai magpie-web-search mention"
+  config:
+    custom:
+      model: magpie-web-search
+    providers:
+      other:
+        magpie: keep-other-data
+        baseURL: https://other.example
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: other
+    model: keep-other-model
+- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+    - name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-vision
+    - id: mcp-magpie-image-gen
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-image-gen
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/image-gen
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      description: "ordinary magpie-web-search and mcp-magpie-vision data"
+      custom:
+        model: magpie-hub
+`
+			} else {
+				profileText = `# supported ownership rows
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  description: "ordinary llm-pi-ai magpie-web-search mention"
+  config:
+    custom:
+      model: magpie-web-search
+    providers:
+      other: {magpie: keep-other-data, baseURL: https://other.example}
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config: {provider: other, model: keep-other-model}
+- insert:
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client'}
+    - {name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-vision}}
+    - {id: mcp-magpie-image-gen, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-image-gen, transport: streamable-http, url: https://old.example/mcp/magpie/image-gen}}
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', description: 'ordinary magpie-web-search and mcp-magpie-vision data', custom: {model: magpie-hub}}
+`
+			}
+			home, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("supported ownership row was refused: %s", stderr)
+			}
+			entries := yamlEntries(t, profilePath)
+			llm := entries["llm-pi-ai"]
+			requireString(t, llm, "config.providers.magpie.baseURL", testServer.URL, "magpie provider updated")
+			requireString(t, llm, "config.providers.other.magpie", "keep-other-data", "ordinary same-name data preserved")
+			requireString(t, llm, "config.custom.model", "magpie-web-search", "ordinary custom model data preserved")
+			requireString(t, llm, "description", "ordinary llm-pi-ai magpie-web-search mention", "description preserved")
+			defaultEntry := entries["agent-default-model"]
+			requireString(t, defaultEntry, "config.provider", "other", "other default provider preserved")
+			requireString(t, defaultEntry, "config.model", "keep-other-model", "other default model preserved")
+			items := yamlInsertItems(t, profilePath)
+			for server, expectedID := range map[string]string{
+				"magpie-web-search": "mcp-magpie-web-search",
+				"magpie-vision":     "mcp-magpie-vision",
+				"magpie-image-gen":  "mcp-magpie-image-gen",
+			} {
+				item := items[server]
+				if item == nil {
+					t.Fatalf("managed MCP item %q missing after render:\n%s", server, readFile(t, profilePath))
+				}
+				requireString(t, item, "id", expectedID, "managed MCP id for "+server)
+				requireString(t, item, "config.serverName", server, "managed MCP serverName for "+server)
+				requireString(t, item, "config.transport", "streamable-http", "managed MCP transport for "+server)
+			}
+			rendered := readFile(t, profilePath)
+			for _, preserved := range []string{"user-tool", "ordinary magpie-web-search and mcp-magpie-vision data", "model: magpie-hub"} {
+				if !strings.Contains(rendered, preserved) {
+					t.Errorf("ordinary unmatched insert data %q lost:\n%s", preserved, rendered)
+				}
+			}
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			if !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatalf("supported render is not idempotent:\nfirst=%#v\nsecond=%#v", afterFirst, afterSecond)
+			}
+		})
+	}
+}
+
+func TestDSHTopLevelInvalidIDRefusedBlockAndFlow(t *testing.T) {
+	cases := []struct {
+		name       string
+		block      string
+		flow       string
+		lineNeedle string
+		parts      []string
+	}{
+		{
+			name: "dynamic expression id",
+			block: `- id: !!js 'llm-pi-ai'
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+`,
+			flow: `- {id: !!js 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}
+`,
+			lineNeedle: "id: !!js",
+			parts:      []string{".id", "dynamic", "string", "rerun"},
+		},
+		{
+			name: "blank id",
+			block: `- id: "   "
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+`,
+			flow: `- {id: "   ", name: '@deepseek-ai/dsh-llm-pi-ai', config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}
+`,
+			lineNeedle: "id: \"   \"",
+			parts:      []string{".id", "blank", "string", "rerun"},
+		},
+		{
+			name: "non-string id",
+			block: `- id: 123
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+`,
+			flow: `- {id: 123, name: '@deepseek-ai/dsh-llm-pi-ai', config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}
+`,
+			lineNeedle: "id: 123",
+			parts:      []string{".id", "string", "rerun"},
+		},
+		{
+			name: "container id",
+			block: `- id:
+    - llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+`,
+			flow: `- {id: [llm-pi-ai], name: '@deepseek-ai/dsh-llm-pi-ai', config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}
+`,
+			lineNeedle: "id:",
+			parts:      []string{".id", "sequence", "string", "rerun"},
+		},
+	}
+	for _, tc := range cases {
+		for _, style := range []string{"block", "flow"} {
+			t.Run(tc.name+"/"+style, func(t *testing.T) {
+				profileText := tc.flow
+				if style == "block" {
+					profileText = tc.block
+				}
+				runDSHRefusalCase(t, profileText, tc.lineNeedle, tc.parts)
+			})
+		}
+	}
+}
+
+func TestDSHMCPConflictWithCustomServiceRefusedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			var profileText string
+			if style == "block" {
+				profileText = dshBaseProfileWith(`- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-custom
+        transport: streamable-http
+        url: https://user.example/mcp
+`)
+			} else {
+				profileText = dshBaseProfileWith(`- insert:
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-custom, transport: streamable-http, url: https://user.example/mcp}}
+`)
+			}
+			runDSHRefusalCase(t, profileText, "serverName: user-custom", []string{
+				"insert[id=mcp-magpie-web-search].config.serverName",
+				"conflict",
+				"magpie-web-search",
+				"user-custom",
+				"same",
+				"rerun",
+			})
+		})
+	}
+}
+
+func TestDSHTopLevelDuplicateManagedIDReportsBothPositions(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			var profileText string
+			if style == "block" {
+				profileText = `# duplicate llm entry
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+`
+			} else {
+				profileText = `# duplicate llm entry
+- {id: llm-pi-ai, name: '@deepseek-ai/dsh-llm-pi-ai', config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}
+- {id: llm-pi-ai, name: '@deepseek-ai/dsh-llm-pi-ai', config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}
+`
+			}
+			lineNeedle := "id: llm-pi-ai"
+			second := strings.LastIndex(profileText, lineNeedle)
+			secondLine := strings.Count(profileText[:second], "\n") + 1
+			home, profilePath, before := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			assertDSHRefusalUnchanged(t, home, stderr, profilePath, secondLine, []string{
+				"duplicate", "llm-pi-ai", fmt.Sprintf("lines %d and %d", 2, secondLine), "single", "rerun",
 			})
 			assertDSHSnapshotUnchanged(t, home, before)
 			assertOtherToolsRendered(t, home)
