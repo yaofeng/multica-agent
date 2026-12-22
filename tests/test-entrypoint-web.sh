@@ -155,6 +155,11 @@ run_entrypoint() { # run_entrypoint <output-file> [ENV=VALUE ...] -- [args...]
 
 echo "==> Syntax check"
 if bash -n "$ENTRYPOINT"; then pass "bash -n scripts/entrypoint.sh"; else fail "bash -n scripts/entrypoint.sh"; fi
+if grep -Fq 'TOKEN_FILE="${MULTICA_TOKEN_FILE:-/run/secrets/multica_pat}"' "$ENTRYPOINT"; then
+    pass "entrypoint keeps optional /run/secrets/multica_pat token injection point"
+else
+    fail "entrypoint keeps optional /run/secrets/multica_pat token injection point"
+fi
 
 echo
 echo "==> Web mode 1 with GH_TOKEN and Magpie env"

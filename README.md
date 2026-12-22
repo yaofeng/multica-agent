@@ -166,58 +166,134 @@ cp .env.example .env
 
 1. 传入 `-f docker-compose.yml -f docker-compose.web.yml` 叠加 Web 覆盖层（基础
    `docker-compose.yml` 不变，不开 Web 的用户不会发布端口或挂载 Web 路径）；
-2. 创建宿主目录（目录 0700，绝不交给 Docker 以 root 身份创建），并判断是否首次
-   初始化：**仅当 `data/web/state.json` 与 `secrets/web/web_master` 都不存在**时，
-   才通过覆盖层里的独立 `web-init` Compose 服务执行初始化。已有快照但缺主密钥
-   时不会自动生成新密钥；后续启动只检查文件是否齐全并提示恢复办法；
+2. 创建宿主目录（新目录设为 0700，绝不交给 Docker 以 root 身份创建；已存在且
+   不归当前用户所有的目录只告警、不 `chmod`，见下文 UID 规则），并判断是否首次
+   初始化：**仅当 `data/web-host`、`secrets/web`、`secrets/web-tls`、`data/web`
+   四个 Web 目录都能检查且均为空**时，才通过覆盖层里的独立 `web-init` Compose
+   服务执行初始化；`secrets/web/multica_pat` 是可选注入文件，不算 Web 初始化
+   产物，它的存在不影响首次判定。已有任何 Web 初始化文件或目录内容的部署都按
+   已知部署处理：缺失口令、摘要或主密钥时只告警并提示恢复/显式轮换，绝不自动
+   重发口令、重建摘要或重新生成 state 主密钥；常规启动也从不写口令或摘要；
 3. 跳过强制 `multica login`，`docker compose up -d` 启动服务并跟随日志。入口在
    Web 模式下只清理空环境变量、初始化 gh，然后由 `tini` 托管
    `runtime-manager serve`；A 段只提供管理入口和只读概览，不渲染工具配置也不启动
    daemon。
 
-`web-init` 只补齐缺失文件，从不覆盖已有文件：空目录会生成管理口令原值
-`data/web-host/admin-password.txt`、摘要 `secrets/web/web_admin_digest`、主密钥
-`secrets/web/web_master`、TLS 证书和私钥 `secrets/web-tls/admin.crt` /
-`admin.key`；只有口令没有摘要时从口令推导摘要；只有摘要没有口令、口令与摘要不
-匹配、证书/私钥不成对、已有文件格式非法或存在 `state.json` 但缺少
-`web_master` 都会报错退出且不写任何文件。`web-init` 输出只打印路径，不打印口令、
-摘要或密钥内容。需要显式恢复（例如恢复证书或缺失摘要）时运行：
+`web-init` 对管理口令与摘要执行**单向恢复**，对证书、主密钥和已有状态保持只读，
+并且只在真正首次初始化时生成缺失产物：
+
+- 真正首次初始化（四个 Web 目录均为空，忽略可选的 `secrets/web/multica_pat`）：
+  生成 `data/web-host/admin-password.txt`、`secrets/web/web_admin_digest`、
+  `secrets/web/web_master`、`secrets/web-tls/admin.crt` 与
+  `secrets/web-tls/admin.key`；先持久化口令原值，再生成摘要，若在两步之间
+  中断，后续显式 `web-init` 会走“只有口令”分支补出摘要；
+- 只有有效口令、缺少摘要：保留口令原文件的字节与 mtime，由它推导摘要；
+- 只有有效摘要、缺少口令：保留摘要并提示从备份恢复原口令（现有运行中的服务
+  仍可用该原口令验证），或用显式轮换；绝不凭摘要反推或重发原口令；
+- 口令与摘要不匹配、摘要损坏、已知部署同时缺少口令和摘要、证书/私钥不成对、
+  主密钥缺失或不匹配、`state.json` 损坏等：报错退出且不覆盖任何文件，提示从
+  备份恢复或显式轮换；
+- 再次运行普通 `web-init` 是幂等的：不修改已有口令、摘要、证书、主密钥、状态或
+  可选 `multica_pat`；`web-init` 只打印路径与恢复提示，不打印口令、摘要或密钥
+  内容。
+
+显式维护命令（服务默认命令就是 `web-init`）：
 
 ```bash
+# 恢复缺失文件（按上述单向规则；不会覆盖已有文件）
 docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init
+# 显式轮换管理口令与摘要（仅替换这两个文件，保留证书、私钥、主密钥、状态和可选 multica_pat）
+docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init web-init --rotate-admin-password
+```
+
+显式轮换只替换口令原值与摘要，先写口令再写摘要；如果在两次写入之间被打断，
+两个文件可能不匹配，需要再执行一次 `--rotate-admin-password`。`serve` 只在启动
+时读取摘要，所以**轮换后、重启管理服务前**：旧口令仍能登录，新口令还不能用，
+既有会话也仍然有效。轮换输出会说明这一生效时间并打印具体重启命令；管理员执行
+下面的命令重启管理服务后，新口令才生效、既有会话失效：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-recreate runtime
 ```
 
 | 路径（宿主机，均 0700/0600、属主 1000:1000） | 容器内 | 说明 |
 | --- | --- | --- |
 | `data/web/` | `/var/lib/multica-web`（读写） | 仅保存 `state.json` 和 `state.json.lock`；状态快照与锁文件 0600 |
 | `data/web-host/admin-password.txt` | 不挂载 | 管理口令原值（独立随机 32 字节），仅宿主机保管，0600 |
-| `secrets/web/` | `/run/secrets`（整目录只读） | 服务只看到 `web_admin_digest`（PBKDF2-HMAC-SHA256 摘要）和 `web_master`（`state.json` 凭据加密用的 32 字节主密钥） |
+| `secrets/web/` | `/run/secrets`（整目录只读） | `web_admin_digest`（PBKDF2-HMAC-SHA256 摘要）、`web_master`（`state.json` 凭据加密用的 32 字节主密钥）以及可选的业务 PAT `multica_pat`（`/run/secrets/multica_pat`） |
 | `secrets/web-tls/` | `/run/web-tls`（整目录只读） | `admin.crt`（自签名 ECDSA P-256，SAN 含 `localhost`、`127.0.0.1`、`::1`）与 `admin.key` |
 | `data/multica/`、宿主 `~/.claude` 等 | 原有挂载 | 与经典模式相同 |
 
 **Linux UID 规则**：镜像以基础镜像的 `ubuntu` 用户（UID/GID 1000）运行，生成的
 Web 文件属主为 `1000:1000`，与经典模式 `./data/multica` 的要求相同。`start.sh`
-在宿主上创建 Web 目录并设为 0700：如果运行 `start.sh` 的宿主用户不是 UID 1000
-且没有以 root 运行（root 会把目录 `chown 1000:1000`），0700 目录属于宿主用户，
-容器内 UID 1000 将无法写入，管理台文件名会缺失并记录 `admin listener disabled`；
-此时请以 UID 1000 用户启动、以 root 运行 `start.sh`，或让宿主管理员按与
-`./data/multica` 相同的办法把目录属主设为 `1000:1000`（A 段不引入新的属主管理
-机制）。
+创建缺失的 Web 目录并设为 0700；若以 root 运行，会把新建目录 `chown 1000:1000`；
+如果目录已存在但其属主不是当前用户（且不是 root），`start.sh` 只打印警告，不会
+对他人目录执行 `chmod`/`chown`，也不做 UID 映射或提权。此时需由宿主管理员把
+`secrets`（父目录）和四个 Web 目录准备为 `1000:1000`、0700，例如由管理员/root
+执行：
+
+```bash
+install -d -o 1000 -g 1000 -m 0700 \
+  secrets data/web-host secrets/web secrets/web-tls data/web
+```
+
+若宿主用户本身就是 UID 1000，直接 `mkdir -p` 这些目录并 `chmod 700` 即可（属主
+自然为 `1000:1000`）。准备后重新运行 `./start.sh`。
 
 **读取管理口令（无需 sudo，不放宽权限）**：`data/web-host/admin-password.txt`
 是 0600、属主 `1000:1000` 的文件。在宿主用户不是 UID 1000 的机器（例如测试机
-UID 1001）上不要直接读取或修改它的权限；用同镜像的一次性容器以默认 UID 1000
-读取：
+UID 1001）上不要直接读取或修改它的权限；用同镜像的一次性容器以 UID 1000 只读
+挂载口令目录：
 
 ```bash
-docker run --rm --entrypoint /bin/cat \
+docker run --rm --user 1000:1000 --entrypoint /bin/cat \
   -v "$PWD/data/web-host:/host-web:ro" \
   multica-runtime:latest /host-web/admin-password.txt
 ```
 
-浏览器启动脚本 `tests/web-browser-start.sh` 也会打印同样的
-`WEB_BROWSER_PASSWORD_READ_CMD`。`tests/e2e-web-a.sh` 实际用这条路径取到口令并
-登录一次。
+这条命令只应在受控会话中使用：把结果直接填入登录框或经管道交给登录客户端，
+不要把口令放进 shell 变量、命令参数、日志、截图或附件。浏览器启动脚本
+`tests/web-browser-start.sh` 会打印同样的受控读取命令
+`WEB_BROWSER_PASSWORD_READ_CMD`；`tests/e2e-web-a.sh` 用同镜像 UID 1000 的一次性
+辅助容器只读挂载当前部署的口令目录（或备份场景的该部署备份目录），把 stdout
+直接经 stdin 交给 `curl --data-urlencode "password@-"` 完成真实登录，口令不进入
+命令参数、宿主变量、日志或附件。文件内容/摘要比较也在同镜像辅助容器内完成，
+读取失败明确标为 FAIL；宿主只比较容器返回的标量/元数据和测试树内的 `stat`，
+清理仅限测试临时树。
+
+**运行时接管标记与业务 PAT 注入点**：`~/.multica/web-runtime/takeover.json`
+采用版本 2 的分服务格式（`version`/`owner`/`profile`/`services`）：
+
+```json
+{"version":2,"owner":"multica-web","profile":"main","services":{"multica":{"mode":"inherited"},"magpie":{"mode":"takeover"}}}
+```
+
+`multica` 与 `magpie` 各自独立取 `inherited`、`takeover` 或 `disabled`。标记
+缺失时两者均为 `inherited`；`takeover`/`disabled` 只约束对应服务，且在
+`runtime.lock` 释放后仍持久保持、不会自动回退。标记保留单个 `profile` 对象，
+其语义为：
+
+1. `multica` 为 `inherited` 时，旧入口按自己的 `MULTICA_PROFILE`（空视为
+   `main`）走原启动路径，标记里的 `profile` 不参与凭据选择；此时标记 profile
+   与入口 profile 不同不算冲突，`magpie` 已接管且锁空闲时这条 Multica 路径
+   仍然保留；
+2. `multica` 为 `takeover` 或 `disabled` 时，换 profile 或锁空闲都不会恢复旧
+   入口的登录和 daemon；只有这两种模式下，标记 profile 与入口请求 profile
+   不一致才报告冲突，语义结果同时给出记录值、请求值和恢复操作，供 Web 显示
+   「需人工恢复」；
+3. `magpie` 的模式约束共享工具挂载的渲染，与 profile 无关，任何 profile 都不
+   产生 Magpie profile 冲突；活跃 `runtime.lock` 内核 flock 仍是全局互斥，
+   **任何 profile** 、两个服务在锁被持有期间都不得并行持有或启动旧路径。
+
+标记损坏、缺服务、未知模式/字段或版本不支持时 fail closed，错误提示人工修复
+或恢复 `takeover.json`，不会当作首次运行。A 段固定该格式、校验、上述语义辅助
+函数和单测；标记的写入、锁获取及入口层的三个 profile 用例留给 B/C 段接入。
+
+Web 覆盖层把 `./secrets/web` 整目录只读挂载到 `/run/secrets`，因此可选的业务
+PAT 文件放在宿主 `./secrets/web/multica_pat` 即暴露为
+`/run/secrets/multica_pat`，与旁边的摘要、主密钥共存（整个目录挂载会覆盖镜像
+内原路径，见 Docker bind mount 文档）。`web-init`、首次初始化判定和常规 Web
+启动都不要求、不创建、不读取也不改写该 PAT，Web 管理台没有业务 PAT 也能启动。
 
 **证书信任**：浏览器首次访问 `https://127.0.0.1:18443/` 会提示自签名证书；可先
 查看 SHA-256 指纹，再导入系统或浏览器信任库：
@@ -247,9 +323,9 @@ socat TCP-LISTEN:18443,bind=127.0.0.1,reuseaddr,fork TCP:192.168.1.10:18443
 `https://127.0.0.1:18443/`（最后一段也可写在本机 shell 中执行；只需一条转发
 示例，避免把管理台暴露给非回环 Host）。
 
-**首次启动、三个真实 Compose 迁移场景与只读保护**（测试脚本按真实文件移动/
-恢复执行，并断言 `state.json` 字节和 mtime 不被改动；字节和 mtime 由同镜像一次性
-容器读取后在宿主比较）：
+**首次启动、口令恢复/轮换、三个真实 Compose 迁移场景与只读保护**（测试脚本按
+真实文件移动/恢复执行，并断言 `state.json` 字节和 mtime 不被改动；文件内容比较
+在同镜像一次性容器内完成，读取失败明确 FAIL，宿主只比较容器返回的标量/元数据）：
 
 1. **首次启动**：空目录经 `web-init` 服务生成上述五个文件（归属 1000:1000，
    文件 0600、目录 0700），随后 `serve` 创建 `state.json`（v1，两个服务均为
@@ -267,6 +343,15 @@ socat TCP-LISTEN:18443,bind=127.0.0.1,reuseaddr,fork TCP:192.168.1.10:18443
    文件；移回主密钥并重启后恢复。
 5. 错主密钥、损坏的 `state.json`、版本高于当前程序的 `state.json` 同样只读显示
    脱敏原因与恢复指引（不显示为未配置/继承），且不会改写快照。
+6. **仅摘要保留、口令缺失**：现有运行中的服务仍可用该部署备份目录里的原口令
+   验证；显式普通 `web-init` 拒绝重发并保持摘要字节与 mtime 不变；显式
+   `--rotate-admin-password` 生成新的匹配对，保留证书、私钥、主密钥和状态；
+   重启前旧口令/既有会话仍有效、新口令未生效，重启后旧会话与旧口令失效、新
+   口令可登录。
+7. **口令与摘要不匹配**：显式普通 `web-init` 报错且不修改任一文件；显式轮换
+   恢复匹配对并重启后新口令生效。
+8. **已知部署口令与摘要都缺**（其他产物仍在）：普通 `web-init` 不按首次初始化
+   生成文件，提示恢复或显式轮换；显式轮换恢复新匹配对且保留证书、主密钥和状态。
 
 安全行为：口令原值和摘要不会进入日志或页面，验证通过前不返回容器、服务地址或
 配置信息；服务端内存会话使用随机 256 位 ID，登录轮换，空闲 30 分钟或最长 8 小时
@@ -638,26 +723,32 @@ IMAGE=multica-runtime:ppy56-candidate tests/e2e-dsh-tools.sh
 ```
 
 Web 管理入口 A 段的端到端验证（空配置首次启动、口令与限速、登录/退出/验证状态、
-Host 不符、跨站写请求、重建后会话失效；四个真实 Compose 文件场景：首次启动、
-移走摘要来源、移走证书来源、移走主密钥来源，以及错主密钥、损坏快照、更高版本
-快照时状态只读且 `state.json` 字节和 mtime 不被覆盖；容器日志无口令和密钥；
-非 Web `docker compose config` 不含 `ports`、`secrets` 或 `./data/web`）。脚本
-默认只发布到 `127.0.0.1`，可用 `WEB_BIND_ADDR` 覆盖发布地址并自动选空闲端口；
-所有请求都通过 `--resolve` 连接实际发布地址，同时保持回环 Host/SNI，因此非回环
-`WEB_BIND_ADDR` 也可运行且不改 Host 白名单和证书：
+Host 不符、跨站写请求、重建后会话失效；真实 Compose 文件和口令恢复场景：首次
+启动、移走摘要来源（仅口令补齐摘要）、仅摘要保留时拒绝重发并显式轮换、口令/
+摘要不匹配时拒绝并显式轮换、已知部署两者都缺时拒绝自动初始化并显式轮换，以及
+轮换后重启前/重启后的生效时间和会话失效、移走证书来源、移走主密钥来源，错主
+密钥、损坏快照、更高版本快照时状态只读且 `state.json` 字节和 mtime 不被覆盖；
+容器日志与各次 `web-init` 日志无口令、摘要或密钥；非 Web `docker compose config`
+不含 `ports`、`secrets` 或 `./data/web`）。脚本默认只发布到 `127.0.0.1`，可用
+`WEB_BIND_ADDR` 覆盖发布地址并自动选空闲端口；所有请求都通过 `--resolve` 连接
+实际发布地址，同时保持回环 Host/SNI，因此非回环 `WEB_BIND_ADDR` 也可运行且
+不改 Host 白名单和证书：
 
 ```bash
 IMAGE=multica-runtime:ppy56-candidate tests/e2e-web-a.sh
 ```
 
-`e2e-web-a.sh` 的夹具说明：镜像以 UID 1000 运行，临时目录里的 Web 叶子目录由
-一次性 root 容器 `chown 1000:1000` 并设为 0700，因此“目录 0700、文件 0600、
-属主 1000:1000”的断言与生产一致。为保证在宿主测试用户不是 UID 1000（例如
-rtx4090 的 UID 1001、无 sudo）时也能跑通：读取/比较容器生成文件的内容（口令、
-摘要、主密钥、证书、`state.json`、哈希）一律在同镜像的一次性容器里完成；宿主
-只比较容器返回的标量和可见目录的 `stat` 元数据（属主、模式、mtime）；物理移动/
-备份/写回文件和清理临时目录也用一次性容器完成。口令通过一次性容器读取后用于
-真实登录，全程不需要 sudo，也不放宽 0600/0700 权限。
+`e2e-web-a.sh` 的夹具说明：镜像以 UID 1000 运行，临时目录里的 Web 叶子目录和
+口令备份目录由一次性 root 容器 `chown 1000:1000` 并设为 0700，因此“目录
+0700、文件 0600、属主 1000:1000”的断言与生产一致。为保证在宿主测试用户不是
+UID 1000（例如 rtx4090 的 UID 1001、无 sudo）时也能跑通：读取/比较容器生成文件
+的内容（口令、摘要、主密钥、证书、`state.json`、哈希）一律在同镜像的一次性
+UID 1000 容器里完成，读取失败会明确输出 FAIL 而不是跳过；宿主只比较容器返回
+的标量和可见目录的 `stat` 元数据（属主、模式、mtime）；物理移动/备份/写回
+文件、写入测试夹具和清理临时目录也用一次性容器完成。读取原口令时，同镜像
+UID 1000 一次性辅助容器只读挂载当前部署的口令目录或该部署的备份目录，并把
+stdout 直接经管道交给登录客户端；口令不进入命令参数、宿主变量、日志或附件。
+全程不需要 sudo，也不放宽 0600/0700 权限，清理仅限测试临时树。
 
 浏览器（ego-lite）验证用的常驻部署由一对脚本管理，启动后保持运行并打印回环
 浏览器地址 `WEB_BROWSER_URL`、端口实际发布地址 `WEB_BROWSER_PUBLISH_URL` /

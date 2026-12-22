@@ -119,11 +119,17 @@ for target in /host-web /host-secrets /host-tls /host-state; do
 done
 grep -Fq 'docker-compose.web.yml' "$START" || fail "start.sh must layer docker-compose.web.yml for Web mode"
 grep -Fq -- '--profile web-init run --rm --no-deps web-init' "$START" || fail "start.sh must run the web-init service"
-grep -Fq 'data/web/state.json' "$START" || fail "start.sh first-init check must inspect data/web/state.json"
-grep -Fq 'secrets/web/web_master' "$START" || fail "start.sh first-init check must inspect secrets/web/web_master"
+grep -Fq 'web_dir_pristine' "$START" || fail "start.sh must check pristine Web directories before first initialization"
+for dir in 'data/web-host' 'secrets/web' 'secrets/web-tls' 'data/web'; do
+    grep -Fq "$dir" "$START" || fail "start.sh first-init check must inspect $dir"
+done
+grep -Fq 'multica_pat' "$START" || fail "start.sh first-init check must ignore the optional multica_pat file"
+grep -Fq -- '--rotate-admin-password' "$START" || fail "start.sh must point operators to explicit password rotation"
 grep -Fq 'ensure_web_host_dir' "$START" || fail "start.sh must create private Web directories safely"
 grep -Fq 'chmod 700' "$START" || fail "start.sh must set Web directories to 0700"
 grep -Fq 'chown 1000:1000' "$START" || fail "start.sh must hand root-created Web directories to image uid 1000"
+grep -Fq 'dir_owner' "$START" || fail "start.sh must inspect ownership of pre-existing Web directories"
+grep -Fq "never chmods another user's directory" "$START" || fail "start.sh must not chmod directories owned by other users"
 if grep -Fq 'admin-password.digest' "$START"; then
     fail "start.sh still uses the old single-file digest layout"
 fi
@@ -134,8 +140,11 @@ grep -Fq 'MULTICA_WEB_MODE' "$START" || fail "start.sh must detect explicit Web 
 grep -Fq 'tini -- runtime-manager serve' "$ROOT/scripts/entrypoint.sh" || fail "web entrypoint must exec tini supervising runtime-manager serve"
 if grep -Fq 'CHANGE_ME' "$ROOT/.env.example"; then fail "unexpected placeholder"; fi
 grep -Fq 'data/web-host/admin-password.txt' "$ROOT/.env.example" || fail ".env.example must describe the host password layout"
-grep -Fq 'secrets/web/web_master' "$ROOT/.env.example" || fail ".env.example must describe the secrets/web layout"
+grep -Fq 'secrets/web' "$ROOT/.env.example" || fail ".env.example must describe the secrets/web layout"
+grep -Fq 'web_master' "$ROOT/.env.example" || fail ".env.example must describe the secrets/web master key layout"
 grep -Fq 'web-init' "$ROOT/.env.example" || fail ".env.example must document explicit web-init recovery"
+grep -Fq -- '--rotate-admin-password' "$ROOT/.env.example" || fail ".env.example must document explicit password rotation"
+grep -Fq 'multica_pat' "$ROOT/.env.example" || fail ".env.example must document the optional multica_pat injection point"
 
 README="$ROOT/README.md"
 grep -Fq 'web-init' "$README" || fail "README must document web-init"
@@ -145,6 +154,21 @@ grep -Fq 'tests/e2e-web-a.sh' "$README" || fail "README must document e2e-web-a.
 grep -Fq 'tests/web-browser-start.sh' "$README" || fail "README must document web-browser-start.sh"
 grep -Fq 'UID 1000' "$README" || fail "README must document the Linux UID rules"
 grep -Fq 'state.json' "$README" || fail "README must document state.json handling"
+grep -Fq -- '--rotate-admin-password' "$README" || fail "README must document explicit password rotation"
+grep -Fq -- '--force-recreate runtime' "$README" || fail "README must document the concrete restart command after rotation"
+grep -Fq '旧口令仍能登录' "$README" || fail "README must explain rotation activation timing before restart"
+grep -Fq '两次写入之间' "$README" || fail "README must explain interrupted rotation recovery"
+grep -Fq -- '--user 1000:1000' "$README" || fail "README password read command must use image uid 1000"
+grep -Fq 'secrets/web/multica_pat' "$README" || fail "README must document the optional host PAT path"
+grep -Fq '/run/secrets/multica_pat' "$README" || fail "README must document the optional container PAT path"
+grep -Fq 'runtime.lock' "$README" || fail "README must document the global runtime lock semantics"
+grep -Fq 'MULTICA_PROFILE' "$README" || fail "README must document marker profile semantics for MULTICA_PROFILE"
+grep -Fq '需人工恢复' "$README" || fail "README must document profile-conflict manual recovery reporting"
+grep -Fq 'takeover.json' "$README" || fail "README must document the per-service takeover marker"
+grep -Fq 'install -d -o 1000 -g 1000 -m 0700' "$README" || fail "README must show how to prepare 1000:1000 0700 directories"
+grep -Fq '421' "$README" || fail "README must document loopback Host restriction (421)"
+grep -Fq 'socat' "$README" || fail "README must document the local loopback forward example"
+grep -Fq 'multica_pat' "$WEB_COMPOSE" || fail "web overlay comments must document the optional multica_pat injection point"
 if python3 - "$README" <<'PY'
 import re
 import sys
@@ -166,10 +190,24 @@ fi
 
 E2E_WEB="$ROOT/tests/e2e-web-a.sh"
 [ -f "$E2E_WEB" ] || fail "tests/e2e-web-a.sh is missing"
-grep -Fq 'docker run --rm --entrypoint /bin/cat' "$E2E_WEB" || grep -Fq -- '--entrypoint /bin/cat' "$E2E_WEB" || fail "e2e-web-a.sh must read the password through a same-image container"
+grep -Fq 'password_read_stdout' "$E2E_WEB" || fail "e2e-web-a.sh must read the password through a disposable same-image container"
+grep -Fq -- '--user 1000:1000' "$E2E_WEB" || fail "e2e-web-a.sh helper containers must use image uid 1000"
+grep -Fq -- '--data-urlencode "password@-"' "$E2E_WEB" || fail "e2e-web-a.sh must pipe the password into the login client"
+grep -Fq 'password_matches_digest_check' "$E2E_WEB" || fail "e2e-web-a.sh must compare password and digest inside a container"
+grep -Fq 'password_absent_from_files' "$E2E_WEB" || fail "e2e-web-a.sh must check password absence inside a container"
+grep -Fq 'digest_does_not_contain_password' "$E2E_WEB" || fail "e2e-web-a.sh must check digest contents inside a container"
+if grep -Eq 'container_cat_file|ADMIN_PASSWORD|MASTER_VALUE|DIGEST_LINE|KEY_CONTENT|read_password_via_image' "$E2E_WEB"; then
+    fail "e2e-web-a.sh must not capture password, digest, master key or private key in host variables"
+fi
 grep -Fq 'remove_tmp_tree' "$E2E_WEB" || fail "e2e-web-a.sh must clean up container-owned temp trees in a container"
 grep -Fq 'web-init' "$E2E_WEB" || fail "e2e-web-a.sh must exercise the web-init Compose service"
+grep -Fq -- '--rotate-admin-password' "$E2E_WEB" || fail "e2e-web-a.sh must exercise explicit password rotation"
+grep -Fq 'digest-only-password-missing' "$E2E_WEB" || fail "e2e-web-a.sh must cover digest-only recovery"
+grep -Fq 'password-digest-mismatch' "$E2E_WEB" || fail "e2e-web-a.sh must cover mismatched password/digest"
+grep -Fq 'password-and-digest-missing' "$E2E_WEB" || fail "e2e-web-a.sh must cover both-missing initialized deployment"
+grep -Fq 'interrupted between the password and digest writes' "$E2E_WEB" || fail "e2e-web-a.sh must assert rotation guidance for interrupted writes"
 grep -Fq 'state snapshot bytes unchanged' "$E2E_WEB" || fail "e2e-web-a.sh must assert snapshot bytes are unchanged"
 grep -Fq 'state snapshot mtime unchanged' "$E2E_WEB" || fail "e2e-web-a.sh must assert snapshot mtime is unchanged"
+grep -Fq -- '--user 1000:1000' "$ROOT/tests/web-browser-start.sh" || fail "web-browser-start.sh password read command must use image uid 1000"
 
 echo "PASS: build configuration invariants"

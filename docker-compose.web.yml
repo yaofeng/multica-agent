@@ -6,7 +6,7 @@
 # Compose runs; create_host_path is false so Docker never creates root-owned
 # directories):
 #   ./data/web-host  admin-password.txt (host-only; never mounted)
-#   ./secrets/web    web_admin_digest + web_master (whole dir read-only)
+#   ./secrets/web    web_admin_digest + web_master + optional multica_pat (whole dir read-only)
 #   ./secrets/web-tls admin.crt + admin.key (whole dir read-only)
 #   ./data/web       state.json + lock (writable state directory)
 services:
@@ -24,8 +24,10 @@ services:
         target: /var/lib/multica-web
         bind:
           create_host_path: false
-      # Entire secrets directory: service sees only web_admin_digest and
-      # web_master, read-only. The password original is never mounted.
+      # Entire secrets directory read-only: web_admin_digest, web_master and
+      # the optional business PAT multica_pat (exposed at
+      # /run/secrets/multica_pat). Web never requires, creates or rewrites the
+      # PAT. The password original is never mounted.
       - type: bind
         source: ./secrets/web
         target: /run/secrets
@@ -41,9 +43,13 @@ services:
           create_host_path: false
 
   # Dedicated one-shot initialization service. It is independent from the
-  # runtime's secret/certificate/state mounts, is only run explicitly by
-  # start.sh on first initialization (or by the operator for recovery), and
-  # only fills missing files without overwriting existing ones.
+  # runtime's secret/certificate/state mounts, is only run automatically by
+  # start.sh on a genuine first initialization (or explicitly by the operator
+  # for recovery/rotation), and never overwrites existing files. Explicit
+  # rotation overrides the service command:
+  #   docker compose ... --profile web-init run --rm --no-deps web-init \
+  #     web-init --rotate-admin-password
+  # The optional secrets/web/multica_pat is ignored by web-init and preserved.
   web-init:
     profiles: ["web-init"]
     image: multica-runtime:latest
