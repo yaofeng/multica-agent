@@ -1418,20 +1418,29 @@ run_helper_negative_controls() {
     local residual="$parent/residual"
     mkdir -p "$residual"
     printf 'leftover\n' >"$residual/file"
-    chmod 500 "$parent"
+    local fail_bin="$TMP/self-test-host-fail-bin"
+    mkdir -p "$fail_bin"
+    printf '#!/bin/sh\nexit 1\n' >"$fail_bin/rm"
+    printf '#!/bin/sh\nexit 1\n' >"$fail_bin/rmdir"
+    chmod 0755 "$fail_bin/rm" "$fail_bin/rmdir"
     : > "$docker_log"
     rc=0
-    out="$(DOCKER_STUB_RUN_RC=1; export DOCKER_STUB_RUN_RC; handle_tmp_cleanup "$residual" 0 2>&1)" || rc=$?
-    if [ "$(id -u)" != "0" ]; then
-        assert_true "cleanup failure returns nonzero for a residual path" test "$rc" -ne 0
-        case "$out" in
-            *"$residual"*) pass "cleanup failure reports the residual path" ;;
-            *) fail "cleanup failure reports the residual path" ;;
-        esac
-    else
-        pass "cleanup failure residual-path control is covered on non-root hosts"
-    fi
-    chmod 700 "$parent" 2>/dev/null || true
+    out="$(
+        PATH="$fail_bin:$PATH"
+        export PATH
+        DOCKER_STUB_RUN_RC=1
+        export DOCKER_STUB_RUN_RC
+        handle_tmp_cleanup "$residual" 0 2>&1
+    )" || rc=$?
+    assert_true "cleanup failure returns nonzero for a residual path" test "$rc" -ne 0
+    case "$out" in
+        *"FAIL: temporary cleanup left residual path: $residual"*) pass "cleanup failure reports the residual path" ;;
+        *) fail "cleanup failure reports the residual path" "got: $out" ;;
+    esac
+    case "$(command -v rm 2>/dev/null || true)" in
+        "$fail_bin"/*) fail "host cleanup failure stubs stay scoped to the residual control" ;;
+        *) pass "host cleanup failure stubs stay scoped to the residual control" ;;
+    esac
     rm -rf "$parent" 2>/dev/null || true
 
     local kept="$TMP/self-test-kept"
