@@ -319,7 +319,8 @@ func markDSHManagedTopLevelScope(top *yaml.Node, nodes map[*yaml.Node]bool) {
 		providersNode, _ := yamlMappingLookup(configNode, "providers")
 		markYAMLMappingPairTree(providersNode, Provider, nodes)
 	case "agent-default-model":
-		markYAMLMappingPairTree(top, "config", nodes)
+		configNode, _ := yamlMappingLookup(top, "config")
+		markYAMLMappingPairTree(configNode, "model", nodes)
 	}
 }
 
@@ -1710,14 +1711,6 @@ func validateDSHDefaultModelEntry(entry *yaml.Node, startLine int) *dshLayoutErr
 	}
 	if provider != "magpie" {
 		return nil
-	}
-	if line, foundPath, reason, ok := findDSHAnchorOrAlias(configNode, "id=agent-default-model.config"); ok {
-		return &dshLayoutError{
-			line:        maxLine(line, configLine),
-			path:        foundPath,
-			reason:      reason,
-			remediation: "remove anchors, aliases, and merge keys from direct config and rerun",
-		}
 	}
 	modelNode, hasModel := yamlMappingLookup(configNode, "model")
 	if !hasModel {

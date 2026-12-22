@@ -1944,7 +1944,8 @@ func TestDSHUnrelatedInsertItemCrossBoundaryReferencesRefusedBlockAndFlow(t *tes
 						"cross-boundary", "alias", "managed", "rerun",
 					})
 				} else if direction == "alias into managed default config" {
-					profileText = `# managed default config holds the referenced anchor
+					if style == "block" {
+						profileText = `# managed default config holds the referenced anchor
 - id: llm-pi-ai
   name: "@deepseek-ai/dsh-llm-pi-ai"
   config:
@@ -1968,6 +1969,13 @@ func TestDSHUnrelatedInsertItemCrossBoundaryReferencesRefusedBlockAndFlow(t *tes
         url: https://user.example/mcp
         copy: *default-model
 `
+					} else {
+						profileText = `- {id: llm-pi-ai, name: '@deepseek-ai/dsh-llm-pi-ai', config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}
+- {id: agent-default-model, config: {provider: magpie, model: &default-model old-default}}
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp, copy: *default-model}}
+`
+					}
 					runDSHRefusalCase(t, profileText, "copy: *default-model", []string{
 						"cross-boundary", "alias", "managed", "rerun",
 					})
@@ -2009,13 +2017,14 @@ func TestDSHUnrelatedInsertItemCrossBoundaryReferencesRefusedBlockAndFlow(t *tes
 
 func TestDSHUnrelatedInsertItemReferencesOutsideManagedRangesPreserved(t *testing.T) {
 	cases := []struct {
-		name        string
-		profileText string
-		want        []string
+		name  string
+		block string
+		flow  string
+		want  []string
 	}{
 		{
 			name: "top-level custom anchor",
-			profileText: `# managed top-level entry keeps an out-of-range anchor
+			block: `# managed top-level entry keeps an out-of-range anchor
 - id: llm-pi-ai
   name: "@deepseek-ai/dsh-llm-pi-ai"
   custom:
@@ -2041,11 +2050,25 @@ func TestDSHUnrelatedInsertItemReferencesOutsideManagedRangesPreserved(t *testin
         url: https://user.example/mcp
         copy: *managed-note
 `,
+			flow: `# managed top-level entry keeps an out-of-range anchor
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  custom: {note: &managed-note keep}
+  config:
+    providers:
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp, copy: *managed-note}}
+`,
 			want: []string{"custom:", "note: &managed-note keep", "copy: *managed-note"},
 		},
 		{
 			name: "sibling provider anchor",
-			profileText: `# sibling provider keeps an out-of-range anchor
+			block: `# sibling provider keeps an out-of-range anchor
 - id: llm-pi-ai
   name: "@deepseek-ai/dsh-llm-pi-ai"
   config:
@@ -2072,40 +2095,105 @@ func TestDSHUnrelatedInsertItemReferencesOutsideManagedRangesPreserved(t *testin
         url: https://user.example/mcp
         copy: *other-note
 `,
+			flow: `# sibling provider keeps an out-of-range anchor
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      other: {baseURL: https://other.example, note: &other-note keep}
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp, copy: *other-note}}
+`,
 			want: []string{"other:", "baseURL: https://other.example", "note: &other-note keep", "copy: *other-note"},
+		},
+		{
+			name: "default config sibling anchor",
+			block: `# default config keeps an out-of-range anchor
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+    note: &default-note keep
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+        copy: *default-note
+`,
+			flow: `# default config keeps an out-of-range anchor
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+    note: &default-note {value: keep}
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp, copy: *default-note}}
+`,
+			want: []string{"note: &default-note", "copy: *default-note", "provider: magpie"},
 		},
 	}
 	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			home := setupTest(t)
-			profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
-			if err := os.WriteFile(profilePath, []byte(testCase.profileText), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			stderr, code := renderConfigStderr(t, testServer.URL)
-			if code != 0 {
-				t.Fatalf("exit code %d: %s", code, stderr)
-			}
-			if strings.Contains(stderr, "refusing") {
-				t.Fatalf("out-of-boundary references were refused: %s", stderr)
-			}
-			rendered := readFile(t, profilePath)
-			for _, needle := range testCase.want {
-				if !strings.Contains(rendered, needle) {
-					t.Fatalf("rendered profile missing preserved out-of-boundary content %q:\n%s", needle, rendered)
+		testCase := testCase
+		for _, style := range []string{"block", "flow"} {
+			t.Run(testCase.name+"/"+style, func(t *testing.T) {
+				profileText := testCase.block
+				if style == "flow" {
+					profileText = testCase.flow
 				}
-			}
-			entries := yamlEntries(t, profilePath)
-			requireString(t, entries["llm-pi-ai"], "config.providers.magpie.baseURL", testServer.URL, "provider updated")
-			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
-			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
-			if secondCode != 0 {
-				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
-			}
-			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
-				t.Fatal("render with out-of-boundary references is not idempotent")
-			}
-		})
+				home := setupTest(t)
+				profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+				if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				stderr, code := renderConfigStderr(t, testServer.URL)
+				if code != 0 {
+					t.Fatalf("exit code %d: %s", code, stderr)
+				}
+				if strings.Contains(stderr, "refusing") {
+					t.Fatalf("out-of-boundary references were refused: %s", stderr)
+				}
+				rendered := readFile(t, profilePath)
+				for _, needle := range testCase.want {
+					if !strings.Contains(rendered, needle) {
+						t.Fatalf("rendered profile missing preserved out-of-boundary content %q:\n%s", needle, rendered)
+					}
+				}
+				entries := yamlEntries(t, profilePath)
+				requireString(t, entries["llm-pi-ai"], "config.providers.magpie.baseURL", testServer.URL, "provider updated")
+				requireString(t, entries["agent-default-model"], "config.model", testDefault, "default model updated")
+				afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+				secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+				if secondCode != 0 {
+					t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+				}
+				if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+					t.Fatal("render with out-of-boundary references is not idempotent")
+				}
+			})
+		}
 	}
 }
 

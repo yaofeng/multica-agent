@@ -1054,14 +1054,6 @@ func locateDSHDefaultPlan(lines []string, entry yamlEntrySpan) (*dshDefaultPlan,
 			remediation: "move direct config.provider and config.model onto their own lines in block style and rerun",
 		}
 	}
-	if line, foundPath, reason, ok := findDSHAnchorOrAlias(configNode, "id=agent-default-model.config"); ok {
-		return nil, &dshLayoutError{
-			line:        maxLine(line, configSpan.keyLine+1),
-			path:        foundPath,
-			reason:      reason,
-			remediation: "remove anchors, aliases, and merge keys from direct config and rerun",
-		}
-	}
 	plan.configChildIndent = yamlMappingChildIndent(configNode, configSpan.indent)
 	modelNode, hasModel := yamlMappingLookup(configNode, "model")
 	if !hasModel {
@@ -1074,6 +1066,14 @@ func locateDSHDefaultPlan(lines []string, entry yamlEntrySpan) (*dshDefaultPlan,
 			path:        "id=agent-default-model.config.model",
 			reason:      "cannot locate the direct config.model key",
 			remediation: "write direct config.model on its own line and rerun",
+		}
+	}
+	if line, foundPath, reason, ok := findDSHAnchorOrAlias(modelNode, "id=agent-default-model.config.model"); ok {
+		return nil, &dshLayoutError{
+			line:        maxLine(line, modelSpan.keyLine+1),
+			path:        foundPath,
+			reason:      reason,
+			remediation: "remove anchors, aliases, and merge keys from direct config.model and rerun",
 		}
 	}
 	if modelNode.Kind != yaml.ScalarNode || modelNode.Style&yaml.FlowStyle != 0 {
