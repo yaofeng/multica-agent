@@ -8,8 +8,8 @@ cd "$(dirname "$0")"
 # Locked toolchain versions shared with scripts/prepare.sh and Dockerfile.
 # shellcheck disable=SC1091
 . "$PWD/scripts/versions.env"
-GO_TARBALL="offline/go/go${GO_VERSION}.linux-amd64.tar.gz"
-NODE_TARBALL="offline/node-${NODE_VERSION}-linux-x64.tar.xz"
+GO_TARBALL="offline/go/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
+NODE_TARBALL="offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
 
 if [ ! -x offline/bin/multica ] || ! compgen -G "offline/gh/gh_*.deb" >/dev/null \
     || [ ! -d offline/npm-global ] || [ ! -d offline/debs ] \

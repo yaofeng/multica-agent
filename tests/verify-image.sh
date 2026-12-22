@@ -28,7 +28,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # Locked toolchain versions shared with scripts/prepare.sh and Dockerfile.
 # shellcheck disable=SC1091
 . "$ROOT/scripts/versions.env"
-GO_TARBALL="$ROOT/offline/go/go${GO_VERSION}.linux-amd64.tar.gz"
+GO_TARBALL="$ROOT/offline/go/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
 IMAGE="${IMAGE:-multica-runtime:latest}"
 NO_BUILD="${NO_BUILD:-0}"
 REFRESH_MODELS="${REFRESH_MODELS:-0}"

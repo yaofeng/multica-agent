@@ -56,18 +56,25 @@ Multica runtime。首次启动时完成 Multica 登录。
 | 内容 | 位置 | 说明 |
 | --- | --- | --- |
 | Ubuntu `.deb` | `offline/debs/` | 在临时 `ubuntu:24.04` 容器里按基础镜像解析依赖，走 USTC 镜像 |
-| Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9；版本锁定在 `scripts/versions.env` |
+| Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9；版本、架构和 SHA-256 锁定在 `scripts/versions.env`，缓存命中只做本地校验 |
 | claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制 |
 | Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64` |
-| GitHub CLI | `offline/gh/gh_*.deb` | 官方 release Debian 包，构建时由 apt 本地安装；默认 2.107.0（`GH_VERSION` 可改） |
+| GitHub CLI | `offline/gh/gh_*.deb` | 官方 release Debian 包，构建时由 apt 本地安装；默认 2.107.0 的版本、架构和 SHA-256 锁定在 `scripts/versions.env`。自定义 `GH_VERSION` 需提供可信的 `GH_SHA256`，或首次联网取得官方校验清单并在验证成功后按版本和架构原子保存摘要 |
 | DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
-| Go 工具链 1.27.5 | `offline/go/go1.27.5.linux-amd64.tar.gz` | 官方 linux-amd64 tarball，版本与 SHA-256 锁定在 `scripts/versions.env`（复用缓存也校验） |
+| Go 工具链 1.27.5 | `offline/go/go1.27.5.linux-amd64.tar.gz` | 官方 linux-amd64 tarball，版本、架构与 SHA-256 锁定在 `scripts/versions.env`（复用缓存也校验） |
 | Go vendor | `offline/vendor/` | 在临时 `ubuntu:24.04` 容器里按 go.mod/go.sum 执行 `go mod download && go mod verify && go mod vendor`；依赖或 `cmd/`、`internal/` 下 Go 源码变化会自动重建 |
 
-Go 与 Node 版本统一锁定在 `scripts/versions.env`，由 `scripts/prepare.sh`、`Dockerfile`、
-`start.sh` 和 `tests/verify-image.sh` 共用；不能用环境变量覆盖（否则 Dockerfile
-`COPY` 的固定 tarball 路径会与实际下载文件不一致）。升级工具链时修改该文件后执行
-`./scripts/prepare.sh --force`。
+Go、Node 与默认 gh 的版本、架构和 SHA-256 统一锁定在 `scripts/versions.env`，由
+`scripts/prepare.sh`、`Dockerfile`、`start.sh` 和 `tests/verify-image.sh` 共用；不能用
+环境变量覆盖（否则 Dockerfile `COPY` 的固定 tarball 路径会与实际下载文件不一致）。
+升级工具链时修改该文件后执行 `./scripts/prepare.sh --force`。
+
+`prepare.sh` 的所有下载和替换都先落在 `offline/` 下的独占暂存目录，并拒绝符号链接形式的
+缓存根和父目录；缓存命中只做本地校验，不访问网络（自定义 `GH_VERSION` 且本地还没有可信
+摘要时才会联网读取官方校验清单）。curl 设置了连接超时和低速中断；npm 使用内置重试参数
+安装到独立前缀，确认 `claude`、`codex`、`dsh`、`pnpm` 都在后再连同戳替换；apt 在容器内
+配置 `Acquire::Retries`，下载到新目录并核对包集完整后连同戳替换。失败时保留旧的 npm
+前缀、`.deb` 目录和戳。
 
 ### 2. 配置 token
 

@@ -29,10 +29,10 @@ COPY scripts/versions.env /tmp/versions.env
 COPY offline/go/ /tmp/go/
 RUN --network=none \
     . /tmp/versions.env \
- && test -f "/tmp/go/go${GO_VERSION}.linux-amd64.tar.gz" \
- && tar -xzf "/tmp/go/go${GO_VERSION}.linux-amd64.tar.gz" -C /usr/local \
+ && test -f "/tmp/go/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" \
+ && tar -xzf "/tmp/go/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" -C /usr/local \
  && rm -rf /tmp/go /tmp/versions.env \
- && test "$(go version)" = "go version go${GO_VERSION} linux/amd64"
+ && test "$(go version)" = "go version go${GO_VERSION} linux/${GO_ARCH}"
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -93,11 +93,11 @@ RUN --network=none \
 # 2. Node.js (dsh requires >= 24.9). Tarball was downloaded on the host.
 # ---------------------------------------------------------------------------
 COPY scripts/versions.env /tmp/versions.env
-COPY offline/node-*-linux-x64.tar.xz /tmp/
+COPY offline/node-*-linux-*.tar.xz /tmp/
 RUN --network=none \
     . /tmp/versions.env \
- && test -f "/tmp/node-${NODE_VERSION}-linux-x64.tar.xz" \
- && tar -xJf "/tmp/node-${NODE_VERSION}-linux-x64.tar.xz" -C /usr/local --strip-components=1 \
+ && test -f "/tmp/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" \
+ && tar -xJf "/tmp/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" -C /usr/local --strip-components=1 \
  && rm -f /tmp/versions.env /tmp/node-*.tar.xz \
  && test "$(node --version)" = "$NODE_VERSION" \
  && node --version && npm --version
