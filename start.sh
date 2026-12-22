@@ -121,10 +121,10 @@ warn_current_user_owned_web_dir() {
 # Initialize only a Web leaf directory created by this run: always chmod 0700
 # (failure aborts startup), and under root hand it to image uid 1000. A
 # non-root, non-UID-1000 creator keeps its existing owner and only warns, with
-# mode already set to 0700. Pre-existing directories are never chmodded or
-# chowned, even when start.sh runs as root; warnings cover a non-0700 mode and
-# ownership mismatches that matter for container uid 1000 (current-user
-# ownership only warns on Linux hosts).
+# mode already set to 0700. start.sh never chmods or chowns a pre-existing directory,
+# even when running as root; warnings cover a non-0700 mode and ownership
+# mismatches that matter for container uid 1000 (current-user ownership only
+# warns on Linux hosts).
 ensure_web_host_dir() {
     local dir="$1" mode owner created=0 uid
     if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
