@@ -468,6 +468,26 @@ tests/verify-image.sh
 > `./scripts/prepare.sh` 以重建 `offline/vendor/`（脚本会自动检测变化）；
 > `packages.txt` 变化会自动触发 `.deb` 重新下载。之后重新 `docker compose build`。
 
+DSH 只读挂载端到端验证（需要可用的 Docker 守护进程与 Compose 插件；缺少 Docker
+时输出 `SKIP` 并以非零退出）。使用已构建镜像，脚本不会构建：
+
+```bash
+IMAGE=multica-runtime:ppy56-candidate tests/e2e-dsh-readonly.sh
+```
+
+脚本复用产品 `docker-compose.yml`，只在临时目录生成一次性 override，不改产品
+compose、不发布端口，项目名和容器名带唯一时间戳。所有 bind mount 都来自临时目录，
+不接触宿主 `~/.claude`、`~/.codex`、`~/.dsh` 或 `~/workspace`。
+`tests/fake-magpie-gateway` 只绑定 docker0 网关地址，提供 `tests/fixtures/models.json`
+与 `tests/fixtures/magpie-me.json`，请求日志只记录方法和路径。
+
+脚本先验证只读 profile 场景：DSH 候选组全部字节与 mtime 不变、全局补丁不新建、
+Codex/Claude 仍写入，并按统一格式检查告警（文件:行、带索引键路径、原因、改法；若
+实现只输出通用 `cannot write` 告警，该格式断言会失败并暴露缺口）；随后运行可写
+对照，验证两份 profile 与全局补丁都更新且第二次运行零改动。结束时只清理本次创建
+的项目容器（带超时）；可用 `E2E_TIMEOUT` 调整单次运行超时，`E2E_KEEP_TMP=1` 保留
+临时目录排查。
+
 ## 常用命令
 
 ```bash

@@ -1,0 +1,10 @@
+{
+  "object": "magpie.me",
+  "id": "e2e-fixture-user",
+  "name": "E2E Fixture User",
+  "email": "e2e@example.invalid",
+  "workspace": {
+    "slug": "e2e-fixture",
+    "name": "E2E Fixture"
+  }
+}
