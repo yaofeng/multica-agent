@@ -35,19 +35,18 @@ func (r *Renderer) renderClaude() (bool, error) {
 			baseChanged = false
 		}
 	}
-	hasExistingToken := false
-	for _, key := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"} {
-		if value, exists := environment.Get(key); exists && hasNonEmptyStringValue(value) {
-			hasExistingToken = true
+	settingsConflict := false
+	if baseChanged {
+		if keys := claudeSettingsRetainedCredentialKeys(environment, r.cfg.APIKey != ""); len(keys) > 0 {
+			r.warnCredentialConflict("Claude Code ANTHROPIC_BASE_URL", "base URL", keys)
+			settingsConflict = true
 		}
 	}
-	if r.cfg.APIKey == "" && baseChanged && hasExistingToken {
-		r.warnf("skipping Claude Code ANTHROPIC_BASE_URL update: changing base URL would send the existing credential to the new address")
-	} else {
+	if !settingsConflict {
 		environment.Set("ANTHROPIC_BASE_URL", r.cfg.BaseURL)
-	}
-	if r.cfg.APIKey != "" {
-		environment.Set("ANTHROPIC_AUTH_TOKEN", r.cfg.APIKey)
+		if r.cfg.APIKey != "" {
+			environment.Set("ANTHROPIC_AUTH_TOKEN", r.cfg.APIKey)
+		}
 	}
 	if r.cfg.DefaultModel != "" {
 		for _, alias := range ClaudeAliases {
@@ -112,11 +111,13 @@ func (r *Renderer) renderClaude() (bool, error) {
 				entry.Set("headers", headers)
 			}
 		}
-		if addressChanged && renderMapHasRetainedCredentialHeaders(headers, r.cfg.APIKey != "") {
-			_, existed := servers.Get(server.Name)
-			if existed {
-				r.warnf("skipping Claude MCP server %s update: changing url would send existing credentials to the new address", server.Name)
-				continue
+		if addressChanged {
+			if keys := credentialHeaderKeysMap(headers, r.cfg.APIKey != "", false); len(keys) > 0 {
+				_, existed := servers.Get(server.Name)
+				if existed {
+					r.warnCredentialConflict("Claude MCP server "+server.Name, "url", prefixCredentialKeys("headers", keys))
+					continue
+				}
 			}
 		}
 		servers.Set(server.Name, entry)

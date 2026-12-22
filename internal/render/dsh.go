@@ -518,6 +518,14 @@ func entryProviderValue(entry any) string {
 	return text
 }
 
+func existingBaseMatches(provider *Map, baseURL string) bool {
+	if provider == nil {
+		return false
+	}
+	value, ok := provider.GetString("baseURL")
+	return ok && sameServiceBase(value, baseURL)
+}
+
 func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) bool {
 	exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
 	if pathErr != nil {
@@ -567,14 +575,23 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) b
 		}
 		existing := providerMapFromEntry(entry)
 		provider := r.buildProvider(existing)
-		updated, ok, updateErr := replaceMagpieBlock(lines, span, provider)
-		if updateErr != nil {
-			r.warnf("cannot update the %s provider in %s: %v; leaving file unchanged", Provider, path, updateErr)
-			return false
+		providerConflicted := false
+		if !existingBaseMatches(existing, r.cfg.BaseURL) {
+			if keys := dshProviderRetainedCredentialKeys(provider, r.cfg.APIKey != ""); len(keys) > 0 {
+				r.warnCredentialConflict("DSH provider in "+path, "baseURL", keys)
+				providerConflicted = true
+			}
 		}
-		if ok {
-			lines = updated
-			changed = true
+		if !providerConflicted {
+			updated, ok, updateErr := replaceMagpieBlock(lines, span, provider)
+			if updateErr != nil {
+				r.warnf("cannot update the %s provider in %s: %v; leaving file unchanged", Provider, path, updateErr)
+				return false
+			}
+			if ok {
+				lines = updated
+				changed = true
+			}
 		}
 	} else if create {
 		provider := r.buildProvider(nil)
@@ -1137,10 +1154,8 @@ func (r *Renderer) prepareMCPInFile(path string) (map[string]bool, preparedMCPFi
 		}
 		merged := r.mergeMCPItem(existing, serverName)
 		if dshMCPAddressChanged(existing, r.cfg.BaseURL+mcpPath(serverName)) {
-			mergedHeaders, _ := getPath(merged, "config.headers")
-			headers, _ := mergedHeaders.(*Map)
-			if renderMapHasRetainedCredentialHeaders(headers, r.cfg.APIKey != "") {
-				r.warnf("skipping DSH MCP item %s in %s update: changing url would send existing credentials to the new address", serverName, path)
+			if keys := dshMCPRetainedCredentialKeys(merged, r.cfg.APIKey != ""); len(keys) > 0 {
+				r.warnCredentialConflict("DSH MCP item "+serverName+" in "+path, "url", keys)
 				continue
 			}
 		}

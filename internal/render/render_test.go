@@ -3115,3 +3115,620 @@ func TestRenderSecondPassWritesNothing(t *testing.T) {
 		})
 	}
 }
+
+func warningLineContaining(stderr string, parts ...string) (string, bool) {
+	for _, line := range strings.Split(stderr, "\n") {
+		if !strings.Contains(strings.ToLower(line), "warning") {
+			continue
+		}
+		matched := true
+		for _, part := range parts {
+			if !strings.Contains(line, part) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return line, true
+		}
+	}
+	return "", false
+}
+
+func TestCredentialProtectionAcrossToolsAndAddressChanges(t *testing.T) {
+	t.Run("DSH provider", func(t *testing.T) {
+		credentials := []string{"apiKeyEnv", "static-api-key", "static-header", "none"}
+		for _, credential := range credentials {
+			for _, withKey := range []bool{false, true} {
+				for _, addressChanged := range []bool{false, true} {
+					name := fmt.Sprintf("%s/key=%v/addressChanged=%v", credential, withKey, addressChanged)
+					t.Run(name, func(t *testing.T) {
+						home := setupTest(t)
+						if !withKey {
+							t.Setenv("MAGPIE_API_KEY", "")
+						}
+						profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+						text := readFile(t, profilePath)
+						targetBase := testServer.URL
+						base := "https://old.example"
+						if !addressChanged {
+							base = targetBase
+						}
+						text = strings.Replace(text, "baseURL: https://old.example", "baseURL: "+base, 1)
+						switch credential {
+						case "static-api-key":
+							text = strings.Replace(text, "        apiKeyEnv: OLD_MAGPIE_KEY\n", "        apiKeyEnv: OLD_MAGPIE_KEY\n        apiKey: old-provider-key\n", 1)
+						case "static-header":
+							text = strings.Replace(text, "        apiKeyEnv: OLD_MAGPIE_KEY\n", "        apiKeyEnv: OLD_MAGPIE_KEY\n        headers:\n          X-Provider-Key: old-provider-header\n", 1)
+						case "none":
+							text = strings.Replace(text, "        apiKeyEnv: OLD_MAGPIE_KEY\n", "", 1)
+						}
+						if err := os.WriteFile(profilePath, []byte(text), 0o644); err != nil {
+							t.Fatal(err)
+						}
+						wantConflict := addressChanged && (credential != "none") && (!withKey || credential != "apiKeyEnv")
+						_, stderr, code := renderConfig(t, testServer.URL)
+						if code != 0 {
+							t.Fatalf("exit code %d: %s", code, stderr)
+						}
+						magpie := valueAt(t, yamlEntries(t, profilePath)["llm-pi-ai"], "config.providers.magpie")
+						if wantConflict {
+							line, ok := warningLineContaining(stderr, "DSH provider")
+							if !ok {
+								t.Fatalf("expected DSH provider conflict warning, got %q", stderr)
+							}
+							if !strings.Contains(strings.ToLower(line), "remove or update") {
+								t.Errorf("conflict warning does not say what to do: %q", line)
+							}
+							requireString(t, magpie, "baseURL", "https://old.example", "conflicting DSH provider keeps old baseURL")
+							switch credential {
+							case "apiKeyEnv":
+								requireString(t, magpie, "apiKeyEnv", "OLD_MAGPIE_KEY", "conflicting apiKeyEnv kept")
+								if !strings.Contains(line, "apiKeyEnv") {
+									t.Errorf("warning does not name apiKeyEnv: %q", line)
+								}
+							case "static-api-key":
+								if !strings.Contains(line, "apiKey") {
+									t.Errorf("warning does not name apiKey: %q", line)
+								}
+								requireString(t, magpie, "apiKey", "old-provider-key", "conflicting static apiKey kept")
+								requireString(t, magpie, "apiKeyEnv", "OLD_MAGPIE_KEY", "conflicting provider keeps original apiKeyEnv")
+							case "static-header":
+								if !strings.Contains(line, "X-Provider-Key") {
+									t.Errorf("warning does not name X-Provider-Key: %q", line)
+								}
+								requireString(t, magpie, "headers.X-Provider-Key", "old-provider-header", "conflicting provider header kept")
+								requireString(t, magpie, "apiKeyEnv", "OLD_MAGPIE_KEY", "conflicting provider keeps original apiKeyEnv")
+							}
+						} else {
+							if line, ok := warningLineContaining(stderr, "DSH provider"); ok {
+								t.Errorf("unexpected DSH provider conflict warning: %q", line)
+							}
+							requireString(t, magpie, "baseURL", targetBase, "non-conflicting DSH provider baseURL")
+							if !addressChanged && credential != "none" {
+								if credential == "apiKeyEnv" || credential == "static-api-key" || credential == "static-header" {
+									if withKey {
+										requireString(t, magpie, "apiKeyEnv", APIKeyEnv, "with key always registers managed apiKeyEnv")
+									}
+								}
+							}
+							switch credential {
+							case "apiKeyEnv":
+								if withKey {
+									requireString(t, magpie, "apiKeyEnv", APIKeyEnv, "with-key DSH provider uses managed apiKeyEnv")
+								} else {
+									requireString(t, magpie, "apiKeyEnv", "OLD_MAGPIE_KEY", "same-address apiKeyEnv preserved")
+								}
+							case "static-api-key":
+								requireString(t, magpie, "apiKey", "old-provider-key", "non-conflicting static apiKey preserved")
+								if withKey {
+									requireString(t, magpie, "apiKeyEnv", APIKeyEnv, "with-key provider adds managed apiKeyEnv alongside static key")
+								}
+							case "static-header":
+								requireString(t, magpie, "headers.X-Provider-Key", "old-provider-header", "non-conflicting provider header preserved")
+								if withKey {
+									requireString(t, magpie, "apiKeyEnv", APIKeyEnv, "with-key provider adds managed apiKeyEnv alongside header")
+								}
+							case "none":
+								if withKey {
+									requireString(t, magpie, "apiKeyEnv", APIKeyEnv, "with-key provider adds apiKeyEnv")
+								} else {
+									requireMissing(t, magpie, "apiKeyEnv", "no-key provider without existing reference has no apiKeyEnv")
+								}
+							}
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("DSH MCP", func(t *testing.T) {
+		credentials := []string{"static-header", "env-header", "managed-auth", "none"}
+		for _, credential := range credentials {
+			for _, withKey := range []bool{false, true} {
+				for _, addressChanged := range []bool{false, true} {
+					name := fmt.Sprintf("%s/key=%v/addressChanged=%v", credential, withKey, addressChanged)
+					t.Run(name, func(t *testing.T) {
+						home := setupTest(t)
+						if !withKey {
+							t.Setenv("MAGPIE_API_KEY", "")
+						}
+						globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+						targetURL := testServer.URL + WebSearchPath
+						url := "https://old.example" + WebSearchPath
+						if !addressChanged {
+							url = targetURL
+						}
+						var extra string
+						switch credential {
+						case "static-header":
+							extra = "          X-Api-Key: dsh-old-key\n"
+						case "env-header":
+							extra = "          X-Credential: !!js process.env.OLD_DSH_SECRET\n"
+						case "managed-auth", "none":
+						}
+						headers := ""
+						if credential != "none" {
+							headers = "        headers:\n          Authorization: Bearer old-token\n" + extra
+						}
+						text := "- insert:\n" +
+							"    - id: mcp-magpie-web-search\n" +
+							"      name: '@deepseek-ai/dsh-mcp-client'\n" +
+							"      config:\n" +
+							"        serverName: magpie-web-search\n" +
+							"        transport: streamable-http\n" +
+							"        url: " + url + "\n" +
+							headers
+						if err := os.WriteFile(globalPath, []byte(text), 0o644); err != nil {
+							t.Fatal(err)
+						}
+						wantConflict := addressChanged && (credential == "static-header" || credential == "env-header")
+						_, stderr, code := renderConfig(t, testServer.URL)
+						if code != 0 {
+							t.Fatalf("exit code %d: %s", code, stderr)
+						}
+						item := yamlInsertItems(t, globalPath)["magpie-web-search"]
+						if item == nil {
+							t.Fatalf("missing DSH web-search item:\n%s", readFile(t, globalPath))
+						}
+						if wantConflict {
+							line, ok := warningLineContaining(stderr, "DSH MCP item magpie-web-search")
+							if !ok {
+								t.Fatalf("expected DSH MCP conflict warning, got %q", stderr)
+							}
+							if !strings.Contains(strings.ToLower(line), "remove or update") {
+								t.Errorf("DSH MCP warning does not say what to do: %q", line)
+							}
+							requireString(t, item, "config.url", "https://old.example"+WebSearchPath, "conflicting DSH MCP item keeps old URL")
+							requireString(t, item, "config.headers.Authorization", "Bearer old-token", "conflicting DSH MCP keeps old Authorization")
+							if credential == "static-header" {
+								if !strings.Contains(line, "X-Api-Key") {
+									t.Errorf("DSH MCP warning does not name X-Api-Key: %q", line)
+								}
+								requireString(t, item, "config.headers.X-Api-Key", "dsh-old-key", "conflicting DSH MCP keeps custom header")
+							} else {
+								if !strings.Contains(line, "X-Credential") {
+									t.Errorf("DSH MCP warning does not name X-Credential: %q", line)
+								}
+								envRef, ok := valueAt(t, item, "config.headers.X-Credential").(JsExpr)
+								if !ok || string(envRef) != "process.env.OLD_DSH_SECRET" {
+									t.Errorf("conflicting DSH MCP env header changed: %#v", valueAt(t, item, "config.headers.X-Credential"))
+								}
+							}
+						} else {
+							if line, ok := warningLineContaining(stderr, "DSH MCP item magpie-web-search"); ok {
+								t.Errorf("unexpected DSH MCP conflict warning: %q", line)
+							}
+							requireString(t, item, "config.url", targetURL, "DSH MCP URL for non-conflicting item")
+							switch credential {
+							case "static-header":
+								requireString(t, item, "config.headers.X-Api-Key", "dsh-old-key", "DSH MCP static header preserved")
+							case "env-header":
+								envRef, ok := valueAt(t, item, "config.headers.X-Credential").(JsExpr)
+								if !ok || string(envRef) != "process.env.OLD_DSH_SECRET" {
+									t.Errorf("DSH MCP env header changed: %#v", valueAt(t, item, "config.headers.X-Credential"))
+								}
+							}
+							if withKey {
+								authValue, _ := getPath(item, "config.headers.Authorization")
+								if expr, ok := authValue.(JsExpr); !ok || !strings.Contains(string(expr), APIKeyEnv) {
+									t.Errorf("with-key DSH MCP Authorization = %#v, want managed env expression", authValue)
+								}
+							} else {
+								requireMissing(t, item, "config.headers.Authorization", "no-key DSH MCP Authorization removed")
+							}
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("Codex provider", func(t *testing.T) {
+		credentials := []string{"experimental-token", "static-header", "env-header", "env-key", "none"}
+		for _, credential := range credentials {
+			for _, withKey := range []bool{false, true} {
+				for _, addressChanged := range []bool{false, true} {
+					name := fmt.Sprintf("%s/key=%v/addressChanged=%v", credential, withKey, addressChanged)
+					t.Run(name, func(t *testing.T) {
+						home := setupTest(t)
+						if !withKey {
+							t.Setenv("MAGPIE_API_KEY", "")
+						}
+						base := "https://old.example"
+						if !addressChanged {
+							base = testServer.URL
+						}
+						var extra string
+						switch credential {
+						case "experimental-token":
+							extra = "experimental_bearer_token = \"old-provider-token\"\n"
+						case "static-header":
+							extra = "http_headers = { Authorization = \"Bearer old-provider-token\", \"X-Custom\" = \"keep-provider\" }\n"
+						case "env-header":
+							extra = "env_http_headers = { X-Custom = \"OLD_PROVIDER_ENV\" }\n"
+						case "env-key":
+							extra = "env_key = \"OLD_PROVIDER_KEY\"\n"
+						}
+						text := "[model_providers.magpie]\n" +
+							"name = \"magpie\"\n" +
+							"base_url = \"" + base + "/v1\"\n" +
+							"wire_api = \"responses\"\n" +
+							"requires_openai_auth = false\n" +
+							extra
+						path := filepath.Join(home, ".codex", "config.toml")
+						if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+							t.Fatal(err)
+						}
+						wantConflict := addressChanged &&
+							(credential == "static-header" || credential == "env-header" ||
+								(credential == "experimental-token" && !withKey))
+						_, stderr, code := renderConfig(t, testServer.URL)
+						if code != 0 {
+							t.Fatalf("exit code %d: %s", code, stderr)
+						}
+						cfg := loadTOMLFile(t, path)
+						if wantConflict {
+							line, ok := warningLineContaining(stderr, "Codex model_providers.magpie")
+							if !ok {
+								t.Fatalf("expected Codex provider conflict warning, got %q", stderr)
+							}
+							if !strings.Contains(strings.ToLower(line), "remove or update") {
+								t.Errorf("Codex provider warning does not say what to do: %q", line)
+							}
+							requireString(t, cfg, "model_providers.magpie.base_url", "https://old.example/v1", "conflicting Codex provider keeps old base_url")
+							switch credential {
+							case "experimental-token":
+								if !strings.Contains(line, "experimental_bearer_token") {
+									t.Errorf("warning does not name experimental_bearer_token: %q", line)
+								}
+								requireString(t, cfg, "model_providers.magpie.experimental_bearer_token", "old-provider-token", "conflicting provider token kept")
+							case "static-header":
+								if !strings.Contains(line, "Authorization") {
+									t.Errorf("warning does not name Authorization: %q", line)
+								}
+								requireString(t, cfg, "model_providers.magpie.http_headers.Authorization", "Bearer old-provider-token", "conflicting provider header kept")
+								requireString(t, cfg, "model_providers.magpie.http_headers.X-Custom", "keep-provider", "conflicting provider custom header kept")
+							case "env-header":
+								if !strings.Contains(line, "X-Custom") {
+									t.Errorf("warning does not name X-Custom: %q", line)
+								}
+								requireString(t, cfg, "model_providers.magpie.env_http_headers.X-Custom", "OLD_PROVIDER_ENV", "conflicting provider env header kept")
+							}
+						} else {
+							if line, ok := warningLineContaining(stderr, "Codex model_providers.magpie"); ok {
+								t.Errorf("unexpected Codex provider conflict warning: %q", line)
+							}
+							requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "non-conflicting Codex provider base_url")
+							switch credential {
+							case "experimental-token":
+								if withKey {
+									requireMissing(t, cfg, "model_providers.magpie.experimental_bearer_token", "with-key removes old plaintext token")
+									requireString(t, cfg, "model_providers.magpie.env_key", APIKeyEnv, "with-key adds env_key")
+								} else {
+									requireString(t, cfg, "model_providers.magpie.experimental_bearer_token", "old-provider-token", "same-address plaintext token preserved without key")
+								}
+							case "static-header":
+								requireString(t, cfg, "model_providers.magpie.http_headers.X-Custom", "keep-provider", "provider custom header preserved")
+							case "env-header":
+								requireString(t, cfg, "model_providers.magpie.env_http_headers.X-Custom", "OLD_PROVIDER_ENV", "provider env header preserved")
+							case "env-key":
+								if withKey {
+									requireString(t, cfg, "model_providers.magpie.env_key", APIKeyEnv, "with-key overwrites env_key")
+								} else {
+									requireMissing(t, cfg, "model_providers.magpie.env_key", "no-key removes env_key")
+								}
+							case "none":
+								if withKey {
+									requireString(t, cfg, "model_providers.magpie.env_key", APIKeyEnv, "with-key sets env_key")
+								}
+							}
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("Codex MCP", func(t *testing.T) {
+		credentials := []string{"static-header", "env-header", "managed-auth", "env-ref", "none"}
+		for _, credential := range credentials {
+			for _, withKey := range []bool{false, true} {
+				for _, addressChanged := range []bool{false, true} {
+					name := fmt.Sprintf("%s/key=%v/addressChanged=%v", credential, withKey, addressChanged)
+					t.Run(name, func(t *testing.T) {
+						home := setupTest(t)
+						if !withKey {
+							t.Setenv("MAGPIE_API_KEY", "")
+						}
+						targetURL := testServer.URL + WebSearchPath
+						url := "https://old.example" + WebSearchPath
+						if !addressChanged {
+							url = targetURL
+						}
+						var extra string
+						switch credential {
+						case "static-header":
+							extra = "http_headers = { Authorization = \"Bearer old-web\", \"X-Api-Key\" = \"old-key\" }\n"
+						case "env-header":
+							extra = "env_http_headers = { X-Custom = \"OLD_MCP_ENV\" }\n"
+						case "managed-auth":
+							extra = "http_headers = { Authorization = \"Bearer old-web\" }\n"
+						case "env-ref":
+							extra = "bearer_token_env_var = \"OLD_TOKEN_ENV\"\n"
+						}
+						text := "[mcp_servers.magpie-web-search]\n" +
+							"url = \"" + url + "\"\n" +
+							extra
+						path := filepath.Join(home, ".codex", "config.toml")
+						if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+							t.Fatal(err)
+						}
+						wantConflict := addressChanged &&
+							(credential == "static-header" || credential == "env-header" ||
+								(credential == "managed-auth" && !withKey))
+						_, stderr, code := renderConfig(t, testServer.URL)
+						if code != 0 {
+							t.Fatalf("exit code %d: %s", code, stderr)
+						}
+						cfg := loadTOMLFile(t, path)
+						if wantConflict {
+							line, ok := warningLineContaining(stderr, "Codex MCP server magpie-web-search")
+							if !ok {
+								t.Fatalf("expected Codex MCP conflict warning, got %q", stderr)
+							}
+							if !strings.Contains(strings.ToLower(line), "remove or update") {
+								t.Errorf("Codex MCP warning does not say what to do: %q", line)
+							}
+							requireString(t, cfg, "mcp_servers.magpie-web-search.url", "https://old.example"+WebSearchPath, "conflicting Codex MCP keeps old URL")
+							switch credential {
+							case "static-header":
+								if !strings.Contains(line, "X-Api-Key") {
+									t.Errorf("warning does not name X-Api-Key: %q", line)
+								}
+								requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.X-Api-Key", "old-key", "conflicting Codex MCP keeps custom header")
+								requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "Bearer old-web", "conflicting Codex MCP keeps old auth")
+							case "env-header":
+								if !strings.Contains(line, "X-Custom") {
+									t.Errorf("warning does not name X-Custom: %q", line)
+								}
+								requireString(t, cfg, "mcp_servers.magpie-web-search.env_http_headers.X-Custom", "OLD_MCP_ENV", "conflicting Codex MCP keeps env header")
+							case "managed-auth":
+								if !strings.Contains(line, "Authorization") {
+									t.Errorf("warning does not name Authorization: %q", line)
+								}
+								requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "Bearer old-web", "conflicting Codex MCP keeps managed auth without key")
+							}
+						} else {
+							if line, ok := warningLineContaining(stderr, "Codex MCP server magpie-web-search"); ok {
+								t.Errorf("unexpected Codex MCP conflict warning: %q", line)
+							}
+							requireString(t, cfg, "mcp_servers.magpie-web-search.url", targetURL, "Codex MCP URL for non-conflicting item")
+							switch credential {
+							case "static-header":
+								requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.X-Api-Key", "old-key", "Codex MCP custom header preserved")
+							case "env-header":
+								requireString(t, cfg, "mcp_servers.magpie-web-search.env_http_headers.X-Custom", "OLD_MCP_ENV", "Codex MCP env header preserved")
+							case "env-ref":
+								if withKey {
+									requireString(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", APIKeyEnv, "with-key overwrites MCP env ref")
+								} else {
+									requireMissing(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", "no-key removes MCP env ref")
+								}
+							case "none":
+								if withKey {
+									requireString(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", APIKeyEnv, "with-key adds MCP env ref")
+								}
+							}
+							if withKey {
+								requireString(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", APIKeyEnv, "with-key Codex MCP env ref")
+								requireMissing(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "with-key managed Authorization removed")
+							} else {
+								requireMissing(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", "no-key Codex MCP removes env ref")
+								if credential == "managed-auth" {
+									requireString(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "Bearer old-web", "same-address no-key handwritten auth preserved")
+								}
+							}
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("Claude Code settings", func(t *testing.T) {
+		credentials := []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "none"}
+		for _, credential := range credentials {
+			for _, withKey := range []bool{false, true} {
+				for _, addressChanged := range []bool{false, true} {
+					name := fmt.Sprintf("%s/key=%v/addressChanged=%v", credential, withKey, addressChanged)
+					t.Run(name, func(t *testing.T) {
+						home := setupTest(t)
+						if !withKey {
+							t.Setenv("MAGPIE_API_KEY", "")
+						}
+						settingsPath := filepath.Join(home, ".claude", "settings.json")
+						settings := loadJSONFile(t, settingsPath)
+						envValue, _ := settings.Get("env")
+						envMap, _ := envValue.(*Map)
+						base := "https://old.example"
+						if !addressChanged {
+							base = testServer.URL
+						}
+						envMap.Set("ANTHROPIC_BASE_URL", base)
+						envMap.Delete("ANTHROPIC_AUTH_TOKEN")
+						envMap.Delete("ANTHROPIC_API_KEY")
+						switch credential {
+						case "ANTHROPIC_AUTH_TOKEN":
+							envMap.Set("ANTHROPIC_AUTH_TOKEN", "old-token")
+						case "ANTHROPIC_API_KEY":
+							envMap.Set("ANTHROPIC_AUTH_TOKEN", "old-token")
+							envMap.Set("ANTHROPIC_API_KEY", "user-old-api-key")
+						}
+						if err := os.WriteFile(settingsPath, []byte(dumpJSON(settings)), 0o644); err != nil {
+							t.Fatal(err)
+						}
+						wantConflict := addressChanged &&
+							(credential == "ANTHROPIC_API_KEY" || (credential == "ANTHROPIC_AUTH_TOKEN" && !withKey))
+						_, stderr, code := renderConfig(t, testServer.URL)
+						if code != 0 {
+							t.Fatalf("exit code %d: %s", code, stderr)
+						}
+						got := loadJSONFile(t, settingsPath)
+						if wantConflict {
+							line, ok := warningLineContaining(stderr, "Claude Code")
+							if !ok {
+								t.Fatalf("expected Claude settings conflict warning, got %q", stderr)
+							}
+							if !strings.Contains(strings.ToLower(line), "remove or update") {
+								t.Errorf("Claude settings warning does not say what to do: %q", line)
+							}
+							if !strings.Contains(line, credential) {
+								t.Errorf("Claude settings warning does not name %s: %q", credential, line)
+							}
+							requireString(t, got, "env.ANTHROPIC_BASE_URL", "https://old.example", "conflicting Claude settings keeps old base URL")
+							requireString(t, got, "env.ANTHROPIC_AUTH_TOKEN", "old-token", "conflicting Claude settings keeps original AUTH_TOKEN")
+							if credential == "ANTHROPIC_API_KEY" {
+								requireString(t, got, "env.ANTHROPIC_API_KEY", "user-old-api-key", "conflicting Claude settings keeps user API key")
+							}
+							for _, alias := range ClaudeAliases {
+								requireString(t, got, "env."+alias, testDefault, "Claude alias still updated during credential conflict")
+							}
+							requireString(t, got, "env.KEEP_ME", "yes", "Claude unrelated env preserved")
+						} else {
+							if line, ok := warningLineContaining(stderr, "Claude Code"); ok {
+								t.Errorf("unexpected Claude settings conflict warning: %q", line)
+							}
+							requireString(t, got, "env.ANTHROPIC_BASE_URL", testServer.URL, "non-conflicting Claude base URL")
+							if withKey {
+								requireString(t, got, "env.ANTHROPIC_AUTH_TOKEN", testKey, "with-key Claude AUTH_TOKEN")
+							} else if credential == "none" {
+								requireMissing(t, got, "env.ANTHROPIC_AUTH_TOKEN", "no-key/no-token Claude AUTH_TOKEN absent")
+							} else {
+								requireString(t, got, "env.ANTHROPIC_AUTH_TOKEN", "old-token", "same-address no-key Claude token preserved")
+							}
+							if credential == "ANTHROPIC_API_KEY" {
+								requireString(t, got, "env.ANTHROPIC_API_KEY", "user-old-api-key", "same-address user API key preserved")
+							}
+							for _, alias := range ClaudeAliases {
+								requireString(t, got, "env."+alias, testDefault, "Claude alias updated")
+							}
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("Claude MCP", func(t *testing.T) {
+		credentials := []string{"static-header", "env-header", "managed-auth", "none"}
+		for _, credential := range credentials {
+			for _, withKey := range []bool{false, true} {
+				for _, addressChanged := range []bool{false, true} {
+					name := fmt.Sprintf("%s/key=%v/addressChanged=%v", credential, withKey, addressChanged)
+					t.Run(name, func(t *testing.T) {
+						home := setupTest(t)
+						if !withKey {
+							t.Setenv("MAGPIE_API_KEY", "")
+						}
+						claudePath := filepath.Join(home, ".claude.json")
+						claude := loadJSONFile(t, claudePath)
+						serversValue, _ := claude.Get("mcpServers")
+						servers, _ := serversValue.(*Map)
+						visionValue, _ := servers.Get("magpie-vision")
+						vision, _ := visionValue.(*Map)
+						targetURL := testServer.URL + VisionPath
+						url := "https://old.example" + VisionPath
+						if !addressChanged {
+							url = targetURL
+						}
+						vision.Set("url", url)
+						vision.Delete("headers")
+						headers := NewMap()
+						switch credential {
+						case "static-header":
+							headers.Set("Authorization", "Bearer old-vision")
+							headers.Set("X-Api-Key", "old-claude-key")
+						case "env-header":
+							headers.Set("Authorization", "Bearer old-vision")
+							headers.Set("X-Credential", "${OLD_CLAUDE_SECRET}")
+						case "managed-auth":
+							headers.Set("Authorization", "Bearer old-vision")
+						}
+						if headers.Len() > 0 {
+							vision.Set("headers", headers)
+						}
+						if err := os.WriteFile(claudePath, []byte(dumpJSON(claude)), 0o644); err != nil {
+							t.Fatal(err)
+						}
+						wantConflict := addressChanged && (credential == "static-header" || credential == "env-header")
+						_, stderr, code := renderConfig(t, testServer.URL)
+						if code != 0 {
+							t.Fatalf("exit code %d: %s", code, stderr)
+						}
+						got := loadJSONFile(t, claudePath)
+						if wantConflict {
+							line, ok := warningLineContaining(stderr, "Claude MCP server magpie-vision")
+							if !ok {
+								t.Fatalf("expected Claude MCP conflict warning, got %q", stderr)
+							}
+							if !strings.Contains(strings.ToLower(line), "remove or update") {
+								t.Errorf("Claude MCP warning does not say what to do: %q", line)
+							}
+							requireString(t, got, "mcpServers.magpie-vision.url", "https://old.example"+VisionPath, "conflicting Claude MCP keeps old URL")
+							requireString(t, got, "mcpServers.magpie-vision.headers.Authorization", "Bearer old-vision", "conflicting Claude MCP keeps old Authorization")
+							if credential == "static-header" {
+								if !strings.Contains(line, "X-Api-Key") {
+									t.Errorf("Claude MCP warning does not name X-Api-Key: %q", line)
+								}
+								requireString(t, got, "mcpServers.magpie-vision.headers.X-Api-Key", "old-claude-key", "conflicting Claude MCP keeps custom header")
+							} else {
+								if !strings.Contains(line, "X-Credential") {
+									t.Errorf("Claude MCP warning does not name X-Credential: %q", line)
+								}
+								requireString(t, got, "mcpServers.magpie-vision.headers.X-Credential", "${OLD_CLAUDE_SECRET}", "conflicting Claude MCP keeps env header")
+							}
+						} else {
+							if line, ok := warningLineContaining(stderr, "Claude MCP server magpie-vision"); ok {
+								t.Errorf("unexpected Claude MCP conflict warning: %q", line)
+							}
+							requireString(t, got, "mcpServers.magpie-vision.url", targetURL, "Claude MCP URL for non-conflicting item")
+							switch credential {
+							case "static-header":
+								requireString(t, got, "mcpServers.magpie-vision.headers.X-Api-Key", "old-claude-key", "Claude MCP custom header preserved")
+							case "env-header":
+								requireString(t, got, "mcpServers.magpie-vision.headers.X-Credential", "${OLD_CLAUDE_SECRET}", "Claude MCP env header preserved")
+							}
+							if withKey {
+								requireString(t, got, "mcpServers.magpie-vision.headers.Authorization", "Bearer "+testKey, "with-key Claude MCP managed auth")
+							} else {
+								requireMissing(t, got, "mcpServers.magpie-vision.headers.Authorization", "no-key Claude MCP managed auth removed")
+							}
+						}
+					})
+				}
+			}
+		}
+	})
+}
