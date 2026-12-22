@@ -433,6 +433,16 @@ func TestStoreCorruptAndHigherVersionStateRefusesOverwrite(t *testing.T) {
 	tamperedCheck.KeyCheck.Ciphertext = base64.StdEncoding.EncodeToString([]byte("bad-check"))
 	unknownVersion := parsed
 	unknownVersion.Version = 2
+	var futureMap map[string]any
+	if err := json.Unmarshal(valid, &futureMap); err != nil {
+		t.Fatal(err)
+	}
+	futureMap["version"] = float64(2)
+	futureMap["future_connection_state"] = map[string]any{"added_in_v2": []any{"synthetic", float64(2)}}
+	higherVersionWithExtraFields, err := json.Marshal(futureMap)
+	if err != nil {
+		t.Fatal(err)
+	}
 	badConnection := parsed
 	badConnection.Connections.Multica = ServiceConnectionState{
 		Mode: ConnectionModeTakeover,
@@ -468,6 +478,7 @@ func TestStoreCorruptAndHigherVersionStateRefusesOverwrite(t *testing.T) {
 		{"invalid json", []byte("{not json"), ErrStateCorrupt, nil},
 		{"trailing data", append(append([]byte(nil), valid...), []byte("{}")...), ErrStateCorrupt, nil},
 		{"higher version", mustMarshal(unknownVersion), ErrStateVersion, ErrStateCorrupt},
+		{"higher version with extra fields", higherVersionWithExtraFields, ErrStateVersion, ErrStateCorrupt},
 		{"unknown field", unknownField, ErrStateCorrupt, nil},
 		{"missing key check", mustMarshal(emptyState), ErrStateDecrypt, nil},
 		{"tampered key check", mustMarshal(tamperedCheck), ErrStateDecrypt, nil},
@@ -499,6 +510,62 @@ func TestStoreCorruptAndHigherVersionStateRefusesOverwrite(t *testing.T) {
 				t.Fatal("corrupt state.json was overwritten")
 			}
 		})
+	}
+}
+
+func TestStoreStartReturnsWithoutWaitingWhenLockHeld(t *testing.T) {
+	store, statePath, keyPath, clock := newStateTestStore(t)
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+	before := mustRead(t, statePath)
+	beforeInfo, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockFile, err := os.OpenFile(statePath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockHeld := true
+	defer func() {
+		if lockHeld {
+			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+			_ = lockFile.Close()
+		}
+	}()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatalf("hold independent state lock: %v", err)
+	}
+	started := make(chan error, 1)
+	go func() {
+		started <- NewStore(statePath, keyPath, clock.Now).Start()
+	}()
+	select {
+	case err := <-started:
+		if !errors.Is(err, ErrStateUnavailable) {
+			t.Fatalf("Start with held lock error = %v, want ErrStateUnavailable", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Start blocked waiting for a held state lock instead of degrading")
+	}
+	after := mustRead(t, statePath)
+	afterInfo, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+		t.Fatal("state.json changed while startup lock was held by another holder")
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := lockFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lockHeld = false
+	if err := NewStore(statePath, keyPath, clock.Now).Start(); err != nil {
+		t.Fatalf("Start after lock release: %v", err)
 	}
 }
 

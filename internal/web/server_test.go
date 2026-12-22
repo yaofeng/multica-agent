@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -249,6 +251,86 @@ func TestLoginRateLimitUsesPeerAddressOnly(t *testing.T) {
 	}
 	if rec.Header().Get("Retry-After") == "" {
 		t.Fatal("429 response missing Retry-After")
+	}
+}
+
+func TestServerStartupDegradesWhenStateLockHeld(t *testing.T) {
+	env := newTestEnv(t)
+	seed := NewStore(env.cfg.StateFile, env.cfg.MasterKeyFile, env.clock.Now)
+	if err := seed.Start(); err != nil {
+		t.Fatal(err)
+	}
+	before := mustRead(t, env.cfg.StateFile)
+	beforeInfo, err := os.Stat(env.cfg.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockFile, err := os.OpenFile(env.cfg.StateFile+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+	type startupResult struct {
+		srv *Server
+		err error
+	}
+	done := make(chan startupResult, 1)
+	go func() {
+		srv, err := New(env.cfg)
+		done <- startupResult{srv: srv, err: err}
+	}()
+	var result startupResult
+	select {
+	case result = <-done:
+	case <-time.After(time.Second):
+		t.Fatal("New blocked on the state lock instead of starting read-only")
+	}
+	if result.err != nil {
+		t.Fatalf("New: %v", result.err)
+	}
+	if !errors.Is(result.srv.stateErr, ErrStateUnavailable) {
+		t.Fatalf("state error = %v, want ErrStateUnavailable", result.srv.stateErr)
+	}
+	pre, csrf := getLoginPreSession(t, result.srv)
+	login := performRequest(result.srv, http.MethodPost, "/login", url.Values{"csrf_token": {csrf}, "password": {testAdminPassword}},
+		map[string]string{"Origin": "https://127.0.0.1:18443"}, pre)
+	if login.Code != http.StatusSeeOther {
+		t.Fatalf("login while state lock held status = %d body=%s", login.Code, login.Body.String())
+	}
+	session := cookieByName(login, sessionCookieName)
+	if session == nil {
+		t.Fatal("login while state lock held did not issue a session")
+	}
+	page := performRequest(result.srv, http.MethodGet, "/", nil, nil, session)
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `data-state-status="read_only"`) {
+		t.Fatalf("overview page while state lock held status=%d body=%.400s", page.Code, page.Body.String())
+	}
+	api := performRequest(result.srv, http.MethodGet, "/api/overview", nil, nil, session)
+	if api.Code != http.StatusOK {
+		t.Fatalf("overview API while state lock held status = %d", api.Code)
+	}
+	var payload struct {
+		State StateOverview `json:"state"`
+	}
+	if err := json.Unmarshal(api.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.State.Status != "read_only" || payload.State.Reason != "unavailable" {
+		t.Fatalf("overview state while lock held = %+v", payload.State)
+	}
+	after := mustRead(t, env.cfg.StateFile)
+	afterInfo, err := os.Stat(env.cfg.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+		t.Fatal("state.json changed while startup lock was held")
 	}
 }
 

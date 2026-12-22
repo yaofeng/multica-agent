@@ -454,6 +454,18 @@ func validateServiceConnection(service string, connection ServiceConnectionState
 }
 
 func parseState(raw []byte, key []byte) (*State, error) {
+	// Classify the version from the complete JSON document before applying the
+	// strict v1 schema. A future version may legitimately add or reshape fields;
+	// it must be reported as unsupported rather than as corrupt data.
+	var header struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &header); err != nil {
+		return nil, ErrStateCorrupt
+	}
+	if header.Version > StateVersion {
+		return nil, fmt.Errorf("%w: %w: unsupported version %d", ErrStateCorrupt, ErrStateVersion, header.Version)
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	var state State
@@ -463,9 +475,6 @@ func parseState(raw []byte, key []byte) (*State, error) {
 	var trailing any
 	if err := decoder.Decode(&trailing); err != io.EOF {
 		return nil, ErrStateCorrupt
-	}
-	if state.Version > StateVersion {
-		return nil, fmt.Errorf("%w: %w: unsupported version %d", ErrStateCorrupt, ErrStateVersion, state.Version)
 	}
 	if state.Version != StateVersion || state.Revision < 1 || state.UpdatedAt == "" || state.Credentials == nil {
 		return nil, ErrStateCorrupt
@@ -499,7 +508,7 @@ func parseState(raw []byte, key []byte) (*State, error) {
 	return &state, nil
 }
 
-func (s *Store) lock() (*os.File, error) {
+func (s *Store) lock(nonBlocking bool) (*os.File, error) {
 	lockPath := s.path + ".lock"
 	if info, err := os.Lstat(lockPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return nil, ErrStateUnavailable
@@ -508,7 +517,11 @@ func (s *Store) lock() (*os.File, error) {
 	if err != nil {
 		return nil, ErrStateUnavailable
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+	flags := syscall.LOCK_EX
+	if nonBlocking {
+		flags |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(file.Fd()), flags); err != nil {
 		_ = file.Close()
 		return nil, ErrStateUnavailable
 	}
@@ -523,13 +536,13 @@ func unlock(file *os.File) {
 	_ = file.Close()
 }
 
-func (s *Store) withLocked(fn func(key []byte) error) error {
+func (s *Store) withLockedMode(fn func(key []byte) error, nonBlocking bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ensurePrivateDir(filepath.Dir(s.path)); err != nil {
 		return fmt.Errorf("%w: state directory", ErrStateUnavailable)
 	}
-	lockFile, err := s.lock()
+	lockFile, err := s.lock(nonBlocking)
 	if err != nil {
 		return err
 	}
@@ -539,6 +552,10 @@ func (s *Store) withLocked(fn func(key []byte) error) error {
 		return fmt.Errorf("%w: master key", ErrStateKey)
 	}
 	return fn(key)
+}
+
+func (s *Store) withLocked(fn func(key []byte) error) error {
+	return s.withLockedMode(fn, false)
 }
 
 func (s *Store) readStateLocked(key []byte) (*State, error) {
@@ -565,10 +582,12 @@ func (s *Store) writeStateLocked(state *State) error {
 }
 
 // Start creates state.json on first start, or verifies the existing snapshot
-// and records this startup. On any key/decryption/corruption/version/lock
-// failure it returns an error without modifying the file.
+// and records this startup. The startup lock is non-blocking so contention
+// degrades the admin entry to read-only instead of delaying the listener. On
+// any key/decryption/corruption/version/lock failure it returns an error
+// without modifying the file.
 func (s *Store) Start() error {
-	return s.withLocked(func(key []byte) error {
+	return s.withLockedMode(func(key []byte) error {
 		now := s.now()
 		state, err := s.readStateLocked(key)
 		if err != nil {
@@ -585,7 +604,7 @@ func (s *Store) Start() error {
 		state.Revision++
 		state.UpdatedAt = now.UTC().Format(time.RFC3339Nano)
 		return s.writeStateLocked(state)
-	})
+	}, true)
 }
 
 func copyState(state *State) State {
