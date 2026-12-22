@@ -166,14 +166,17 @@ cp .env.example .env
 
 1. 传入 `-f docker-compose.yml -f docker-compose.web.yml` 叠加 Web 覆盖层（基础
    `docker-compose.yml` 不变，不开 Web 的用户不会发布端口或挂载 Web 路径）；
-2. 创建宿主目录（新目录设为 0700，绝不交给 Docker 以 root 身份创建；已存在且
-   不归当前用户所有的目录只告警、不 `chmod`，见下文 UID 规则），并判断是否首次
-   初始化：**仅当 `data/web-host`、`secrets/web`、`secrets/web-tls`、`data/web`
-   四个 Web 目录都能检查且均为空**时，才通过覆盖层里的独立 `web-init` Compose
-   服务执行初始化；`secrets/web/multica_pat` 是可选注入文件，不算 Web 初始化
-   产物，它的存在不影响首次判定。已有任何 Web 初始化文件或目录内容的部署都按
-   已知部署处理：缺失口令、摘要或主密钥时只告警并提示恢复/显式轮换，绝不自动
-   重发口令、重建摘要或重新生成 state 主密钥；常规启动也从不写口令或摘要；
+2. 创建宿主目录（只对本次新建的 Web 专用叶目录 `data/web-host`、`secrets/web`、
+   `secrets/web-tls`、`data/web` 设置 0700，以 root 运行时再 `chown 1000:1000`；
+   共享父目录 `secrets` 缺失时仅创建，不初始化其属主/模式。**任何已存在目录都只
+   核对和告警，不 `chmod`/`chown`，root 运行也一样**，见下文 UID 规则），并判断
+   是否首次初始化：**仅当 `data/web-host`、`secrets/web`、`secrets/web-tls`、
+   `data/web` 四个 Web 目录都能检查且均为空**时，才通过覆盖层里的独立 `web-init`
+   Compose 服务执行初始化；`secrets/web/multica_pat` 是可选注入普通文件，不算
+   Web 初始化产物，它的存在不影响首次判定。已有任何 Web 初始化文件或目录内容
+   的部署都按已知部署处理：缺失口令、摘要或主密钥时只告警并提示恢复/显式轮换，
+   绝不自动重发口令、重建摘要或重新生成 state 主密钥；常规启动也从不写口令或
+   摘要；
 3. 跳过强制 `multica login`，`docker compose up -d` 启动服务并跟随日志。入口在
    Web 模式下只清理空环境变量、初始化 gh，然后由 `tini` 托管
    `runtime-manager serve`；A 段只提供管理入口和只读概览，不渲染工具配置也不启动
@@ -226,11 +229,13 @@ docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-rec
 
 **Linux UID 规则**：镜像以基础镜像的 `ubuntu` 用户（UID/GID 1000）运行，生成的
 Web 文件属主为 `1000:1000`，与经典模式 `./data/multica` 的要求相同。`start.sh`
-创建缺失的 Web 目录并设为 0700；若以 root 运行，会把新建目录 `chown 1000:1000`；
-如果目录已存在但其属主不是当前用户（且不是 root），`start.sh` 只打印警告，不会
-对他人目录执行 `chmod`/`chown`，也不做 UID 映射或提权。此时需由宿主管理员把
-`secrets`（父目录）和四个 Web 目录准备为 `1000:1000`、0700，例如由管理员/root
-执行：
+只初始化本次运行新建的 Web 专用叶目录：设为 0700，若以 root 运行再把新目录
+`chown 1000:1000`；共享父目录 `secrets` 缺失时只创建，不改其属主或模式。任何
+已存在的目录（包括共享父目录和四个 Web 叶目录），无论属主是不是当前用户、
+也无论 `start.sh` 是否以 root 运行，都只核对并告警、不执行 `chmod`/`chown`，
+其属主和模式保持原样；`start.sh` 也不做 UID 映射或提权。已有目录不符合
+`1000:1000`、0700 时，需由宿主管理员把 `secrets`（父目录）和四个 Web 目录准备为
+`1000:1000`、0700，例如由管理员/root 执行：
 
 ```bash
 install -d -o 1000 -g 1000 -m 0700 \

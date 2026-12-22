@@ -81,12 +81,11 @@ dir_owner() {
     stat -c '%u:%g' "$1" 2>/dev/null || stat -f '%u:%g' "$1" 2>/dev/null || echo unknown
 }
 
-# Create a Web host directory with mode 0700 without letting Docker create it
-# as root. If the directory already exists and is not owned by this user (for
-# example it was created by image uid 1000), do not chmod it: chmod would fail
-# under set -e and the directory is already private to its owner.
-ensure_web_host_dir() {
-    local dir="$1" mode
+# Create the shared parent (secrets) when missing without changing any
+# pre-existing directory's mode or owner. Existing parents are only checked
+# for traversal by the current user and reported otherwise.
+ensure_web_parent_dir() {
+    local dir="$1" mode owner
     if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
         echo "ERROR: $dir must be a real directory (not a file or symlink)." >&2
         exit 1
@@ -96,20 +95,53 @@ ensure_web_host_dir() {
             echo "ERROR: could not create $dir." >&2
             exit 1
         fi
+        return 0
     fi
-    if [ "$(id -u)" = "0" ]; then
-        # A root-run start must hand the directories to the image user (1000)
-        # so web-init and serve can write them without root-owned files.
-        chmod 700 "$dir" || { echo "ERROR: could not set mode 0700 on $dir." >&2; exit 1; }
-        chown 1000:1000 "$dir" || { echo "ERROR: could not set owner 1000:1000 on $dir." >&2; exit 1; }
-    elif [ -O "$dir" ]; then
-        chmod 700 "$dir" || { echo "ERROR: could not set mode 0700 on $dir." >&2; exit 1; }
-    else
+    if [ ! -r "$dir" ] || [ ! -x "$dir" ]; then
         mode="$(dir_mode "$dir")"
         owner="$(dir_owner "$dir")"
-        echo "WARNING: $dir is owned by $owner (uid:gid) and has mode $mode; leaving it unchanged." >&2
+        echo "WARNING: existing shared parent $dir is owned by $owner (uid:gid) and has mode $mode; leaving it unchanged." >&2
+        echo "         The current user cannot traverse it; have the host administrator grant read/execute access." >&2
+    fi
+}
+
+# Initialize only a Web leaf directory created by this run: 0700, and under
+# root also hand it to image uid 1000. Pre-existing directories are never
+# chmodded or chowned, even when start.sh runs as root; mismatches are reported
+# so the host administrator can prepare them explicitly.
+ensure_web_host_dir() {
+    local dir="$1" mode owner created=0
+    if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+        echo "ERROR: $dir must be a real directory (not a file or symlink)." >&2
+        exit 1
+    fi
+    if [ ! -d "$dir" ]; then
+        if ! mkdir -p "$dir"; then
+            echo "ERROR: could not create $dir." >&2
+            exit 1
+        fi
+        created=1
+    fi
+    if [ "$created" = 1 ]; then
+        if [ "$(id -u)" = "0" ]; then
+            # A root-run start must hand newly created Web leaf directories to
+            # the image user (1000) so web-init and serve can write them.
+            chmod 700 "$dir" || { echo "ERROR: could not set mode 0700 on $dir." >&2; exit 1; }
+            chown 1000:1000 "$dir" || { echo "ERROR: could not set owner 1000:1000 on $dir." >&2; exit 1; }
+        elif [ -O "$dir" ]; then
+            chmod 700 "$dir" || { echo "ERROR: could not set mode 0700 on $dir." >&2; exit 1; }
+        else
+            echo "ERROR: could not initialize ownership of newly created $dir." >&2
+            exit 1
+        fi
+        return 0
+    fi
+    mode="$(dir_mode "$dir")"
+    owner="$(dir_owner "$dir")"
+    if [ "$mode" != "700" ] || [ "$owner" != "1000:1000" ]; then
+        echo "WARNING: pre-existing $dir is owned by $owner (uid:gid) and has mode $mode; leaving it unchanged." >&2
         echo "         Container uid 1000 needs this directory owned by 1000:1000 with mode 0700." >&2
-        echo "         Have the host administrator prepare it (chown 1000:1000 and chmod 700); start.sh never chmods another user's directory." >&2
+        echo "         Have the host administrator prepare it (chown 1000:1000 and chmod 700); start.sh never chmods or chowns a pre-existing directory." >&2
     fi
 }
 
@@ -138,7 +170,7 @@ if [ "$WEB_ENABLED" = 1 ]; then
     # Host layout: password original, secrets directory, TLS directory, state
     # directory. All directories are created here so bind mounts never rely on
     # Docker's root-owned create_host_path behavior.
-    ensure_web_host_dir "$PWD/secrets"
+    ensure_web_parent_dir "$PWD/secrets"
     ensure_web_host_dir "$PWD/data/web-host"
     ensure_web_host_dir "$PWD/secrets/web"
     ensure_web_host_dir "$PWD/secrets/web-tls"

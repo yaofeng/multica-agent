@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+#
+# Hermetic regression checks for start.sh Web directory preparation.
+#
+# Runs start.sh in a temporary project with stubbed Docker/id/stat/chown log
+# helpers. Simulates uid 0 so the root branch is exercised even when the test
+# runs unprivileged. Verifies that pre-existing Web directories (including a
+# foreign-owned shared secrets parent) keep their mode and owner and are never
+# passed to chmod/chown, while newly created Web leaf directories are still
+# initialized to 0700 (and chown 1000:1000 under root).
+#
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/multica-start-web-dirs.XXXXXX")"
+cleanup() { rm -rf "$TMP"; }
+trap cleanup EXIT
+
+CHECKS=0
+FAILURES=0
+pass() { printf 'ok   %s\n' "$*"; CHECKS=$((CHECKS + 1)); }
+fail() { printf 'FAIL %s\n' "$*"; CHECKS=$((CHECKS + 1)); FAILURES=$((FAILURES + 1)); }
+check() {
+    local label="$1"
+    shift
+    if "$@"; then pass "$label"; else fail "$label"; fi
+}
+file_has_line() { grep -Fqx -- "$2" "$1" 2>/dev/null; }
+file_lacks_path() { ! grep -Fq -- "$2" "$1" 2>/dev/null; }
+file_lacks_line() { ! grep -Fqx -- "$2" "$1" 2>/dev/null; }
+mode_of() {
+    python3 -c 'import os, stat, sys; print("%o" % stat.S_IMODE(os.stat(sys.argv[1]).st_mode))' "$1"
+}
+owner_of() {
+    python3 -c 'import os, sys; st = os.stat(sys.argv[1]); print("%d:%d" % (st.st_uid, st.st_gid))' "$1"
+}
+
+REAL_STAT="$(command -v stat)"
+REAL_ID="$(command -v id)"
+REAL_CHMOD="$(command -v chmod)"
+STUBS="$TMP/stubs"
+mkdir -p "$STUBS"
+
+cat >"$STUBS/id" <<'STUB'
+#!/usr/bin/env bash
+case "${1:-}" in
+    -u) printf '0\n'; exit 0 ;;
+    -g) printf '0\n'; exit 0 ;;
+esac
+exec "$REAL_ID" "$@"
+STUB
+cat >"$STUBS/stat" <<'STUB'
+#!/usr/bin/env bash
+fmt="${2:-}"
+path="${3:-}"
+if [ -n "${STAT_MAP:-}" ] && [ -f "$STAT_MAP" ]; then
+    line="$(grep -F -- "$path" "$STAT_MAP" 2>/dev/null | head -n 1 || true)"
+    if [ -n "$line" ]; then
+        mode="$(printf '%s\n' "$line" | awk -F '\t' '{print $2}')"
+        owner="$(printf '%s\n' "$line" | awk -F '\t' '{print $3}')"
+        case "$fmt" in
+            %a|%Lp) printf '%s\n' "$mode"; exit 0 ;;
+            %u:%g) printf '%s\n' "$owner"; exit 0 ;;
+        esac
+    fi
+fi
+exec "$REAL_STAT" "$@"
+STUB
+cat >"$STUBS/chmod" <<'STUB'
+#!/usr/bin/env bash
+printf 'chmod %s\n' "$*" >>"$CHMOD_LOG"
+exec "$REAL_CHMOD" "$@"
+STUB
+cat >"$STUBS/chown" <<'STUB'
+#!/usr/bin/env bash
+printf 'chown %s\n' "$*" >>"$CHOWN_LOG"
+exit 0
+STUB
+cat >"$STUBS/docker" <<'STUB'
+#!/usr/bin/env bash
+printf 'docker %s\n' "$*" >>"$DOCKER_LOG"
+exit 0
+STUB
+chmod +x "$STUBS/id" "$STUBS/stat" "$STUBS/chmod" "$STUBS/chown" "$STUBS/docker"
+
+setup_project() {
+    local project="$1"
+    mkdir -p "$project/scripts" \
+        "$project/offline/bin" "$project/offline/gh" "$project/offline/npm-global" \
+        "$project/offline/debs" "$project/offline/go" "$project/offline/node" \
+        "$project/offline/vendor"
+    cp "$ROOT/start.sh" "$project/start.sh"
+    cp "$ROOT/scripts/versions.env" "$project/scripts/versions.env"
+    printf 'MULTICA_WEB_MODE=1\n' >"$project/.env"
+    (
+        . "$ROOT/scripts/versions.env"
+        : >"$project/offline/go/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
+        : >"$project/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
+    )
+    : >"$project/offline/bin/multica"
+    chmod +x "$project/offline/bin/multica"
+    : >"$project/offline/gh/gh_test.deb"
+    : >"$project/offline/vendor/modules.txt"
+}
+
+run_start() {
+    local project="$1" log="$2"
+    : >"$TMP/chmod.log"
+    : >"$TMP/chown.log"
+    : >"$TMP/docker.log"
+    PATH="$STUBS:$PATH" \
+        REAL_ID="$REAL_ID" REAL_STAT="$REAL_STAT" REAL_CHMOD="$REAL_CHMOD" \
+        STAT_MAP="${3:-}" CHMOD_LOG="$TMP/chmod.log" CHOWN_LOG="$TMP/chown.log" \
+        DOCKER_LOG="$TMP/docker.log" \
+        "$project/start.sh" >"$log" 2>&1
+}
+
+printf '== Pre-existing foreign directories are reported and left untouched under root\n'
+PROJECT_FOREIGN="$TMP/project-foreign"
+setup_project "$PROJECT_FOREIGN"
+mkdir -p \
+    "$PROJECT_FOREIGN/secrets" \
+    "$PROJECT_FOREIGN/data/web-host" \
+    "$PROJECT_FOREIGN/secrets/web" \
+    "$PROJECT_FOREIGN/secrets/web-tls" \
+    "$PROJECT_FOREIGN/data/web"
+declare -a DIRS=(
+    "$PROJECT_FOREIGN/secrets"
+    "$PROJECT_FOREIGN/data/web-host"
+    "$PROJECT_FOREIGN/secrets/web"
+    "$PROJECT_FOREIGN/secrets/web-tls"
+    "$PROJECT_FOREIGN/data/web"
+)
+declare -a MODES=(751 750 755 700 711)
+STAT_MAP_FILE="$TMP/stat-map.tsv"
+: >"$STAT_MAP_FILE"
+for i in 0 1 2 3 4; do
+    chmod "${MODES[$i]}" "${DIRS[$i]}"
+    printf '%s\t%s\t2000:2000\n' "${DIRS[$i]}" "${MODES[$i]}" >>"$STAT_MAP_FILE"
+done
+declare -a BEFORE_OWNERS=()
+for i in 0 1 2 3 4; do
+    BEFORE_OWNERS[$i]="$(owner_of "${DIRS[$i]}")"
+done
+rc=0
+run_start "$PROJECT_FOREIGN" "$TMP/foreign.log" "$STAT_MAP_FILE" || rc=$?
+check "start.sh succeeds with pre-existing foreign Web directories" test "$rc" -eq 0
+for i in 0 1 2 3 4; do
+    check "pre-existing ${DIRS[$i]#$PROJECT_FOREIGN/} mode preserved" test "$(mode_of "${DIRS[$i]}")" = "${MODES[$i]}"
+    check "pre-existing ${DIRS[$i]#$PROJECT_FOREIGN/} owner preserved" test "$(owner_of "${DIRS[$i]}")" = "${BEFORE_OWNERS[$i]}"
+    check "pre-existing ${DIRS[$i]#$PROJECT_FOREIGN/} not passed to chmod" file_lacks_path "$TMP/chmod.log" "${DIRS[$i]}"
+    check "pre-existing ${DIRS[$i]#$PROJECT_FOREIGN/} not passed to chown" file_lacks_path "$TMP/chown.log" "${DIRS[$i]}"
+done
+for i in 1 2 3 4; do
+    check "warning reports pre-existing ${DIRS[$i]#$PROJECT_FOREIGN/}" grep -Fq "${DIRS[$i]}" "$TMP/foreign.log"
+done
+check "warnings state the directory is left unchanged" grep -Fq "leaving it unchanged" "$TMP/foreign.log"
+check "root branch did not invoke chmod at all for pre-existing dirs" test ! -s "$TMP/chmod.log"
+check "root branch did not invoke chown at all for pre-existing dirs" test ! -s "$TMP/chown.log"
+
+printf '== Newly created Web leaf directories are initialized under root, shared parent untouched\n'
+PROJECT_NEW="$TMP/project-new"
+setup_project "$PROJECT_NEW"
+: >"$TMP/stat-map.tsv"
+rc=0
+run_start "$PROJECT_NEW" "$TMP/new.log" "$TMP/stat-map.tsv" || rc=$?
+check "start.sh succeeds with a fresh Web layout" test "$rc" -eq 0
+for rel in data/web-host secrets/web secrets/web-tls data/web; do
+    dir="$PROJECT_NEW/$rel"
+    check "new $rel exists as a directory" test -d "$dir"
+    check "new $rel has mode 0700" test "$(mode_of "$dir")" = "700"
+    check "new $rel is chmodded by start.sh" file_has_line "$TMP/chmod.log" "chmod 700 $dir"
+    check "new $rel is chowned to 1000:1000 under root" file_has_line "$TMP/chown.log" "chown 1000:1000 $dir"
+done
+check "shared secrets parent was not chmodded when newly created" file_lacks_line "$TMP/chmod.log" "chmod 700 $PROJECT_NEW/secrets"
+check "shared secrets parent was not chowned when newly created" file_lacks_line "$TMP/chown.log" "chown 1000:1000 $PROJECT_NEW/secrets"
+check "newly created secrets parent exists" test -d "$PROJECT_NEW/secrets"
+
+printf 'SUMMARY: %d passed, %d failed\n' "$CHECKS" "$FAILURES"
+if [ "$FAILURES" -ne 0 ]; then
+    exit 1
+fi
+exit 0

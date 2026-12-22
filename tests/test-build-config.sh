@@ -129,7 +129,9 @@ grep -Fq 'ensure_web_host_dir' "$START" || fail "start.sh must create private We
 grep -Fq 'chmod 700' "$START" || fail "start.sh must set Web directories to 0700"
 grep -Fq 'chown 1000:1000' "$START" || fail "start.sh must hand root-created Web directories to image uid 1000"
 grep -Fq 'dir_owner' "$START" || fail "start.sh must inspect ownership of pre-existing Web directories"
-grep -Fq "never chmods another user's directory" "$START" || fail "start.sh must not chmod directories owned by other users"
+grep -Fq 'ensure_web_parent_dir' "$START" || fail "start.sh must leave the shared secrets parent uninitialized"
+grep -Fq "never chmods or chowns a pre-existing directory" "$START" || fail "start.sh must never chmod/chown pre-existing directories, including under root"
+test -x "$ROOT/tests/test-start-web-dirs.sh" || fail "tests/test-start-web-dirs.sh must exist"
 if grep -Fq 'admin-password.digest' "$START"; then
     fail "start.sh still uses the old single-file digest layout"
 fi
@@ -153,6 +155,7 @@ grep -Fq -- '--profile web-init run --rm --no-deps web-init' "$README" || fail "
 grep -Fq 'tests/e2e-web-a.sh' "$README" || fail "README must document e2e-web-a.sh"
 grep -Fq 'tests/web-browser-start.sh' "$README" || fail "README must document web-browser-start.sh"
 grep -Fq 'UID 1000' "$README" || fail "README must document the Linux UID rules"
+grep -Fq '任何已存在目录' "$README" || fail "README must state pre-existing directories are never chmod/chowned under root either"
 grep -Fq 'state.json' "$README" || fail "README must document state.json handling"
 grep -Fq -- '--rotate-admin-password' "$README" || fail "README must document explicit password rotation"
 grep -Fq -- '--force-recreate runtime' "$README" || fail "README must document the concrete restart command after rotation"
