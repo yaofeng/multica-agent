@@ -288,6 +288,21 @@ assert_eq() {
     if [ "$expected" = "$actual" ]; then pass "$desc"; else fail "$desc" "expected: $expected; actual: $actual"; fi
 }
 
+assert_redirect_to_root() {
+    # Never echo a Location header value: malformed redirects may carry a
+    # password or session token. Report only whether it is exactly "/".
+    local desc="$1" headers="$2" line="${3:-?}" location matches="no"
+    location="$(header_value "$headers" "Location")"
+    if [ "$location" = "/" ]; then
+        matches="yes"
+    fi
+    if [ "$matches" = "yes" ]; then
+        pass "$desc"
+    else
+        fail "$desc" "assertion at $(basename "$0"):$line; location_is_root=$matches"
+    fi
+}
+
 assert_contains() {
     local desc="$1" needle="$2" file="$3"
     if [ -f "$file" ] && [ -r "$file" ] && grep -Fq -- "$needle" "$file"; then pass "$desc"; else fail "$desc" "missing: $needle in $file"; fi
@@ -1278,6 +1293,24 @@ cleanup() {
 
 run_helper_negative_controls() {
     SCOPE="self-test"
+    local redirect_headers="$TMP/self-test-redirect.headers"
+    printf 'HTTP/1.1 303 See Other\r\nLocation: /?leak=SYNTHETIC_REDIRECT_MARKER_7f3a\r\n\r\n' >"$redirect_headers"
+    local redirect_out=""
+    redirect_out="$(assert_redirect_to_root "redirect negative control" "$redirect_headers" "$LINENO" 2>&1)" || true
+    case "$redirect_out" in
+        *"FAIL: [self-test] redirect negative control"*"assertion at $(basename "$0"):"*)
+            pass "redirect failure reports the assertion location" ;;
+        *)
+            fail "redirect failure reports the assertion location" ;;
+    esac
+    case "$redirect_out" in
+        *SYNTHETIC_REDIRECT_MARKER_7f3a*)
+            fail "redirect failure does not echo the Location value" ;;
+        *)
+            pass "redirect failure does not echo the Location value" ;;
+    esac
+    rm -f "$redirect_headers" 2>/dev/null || true
+
     local parent="$TMP/self-test-cleanup-parent"
     local residual="$parent/residual"
     mkdir -p "$residual"
@@ -1738,7 +1771,7 @@ if grep -qi '^set-cookie: __Host-multica_session=' "$TMP/cross-login.headers"; t
 password_login "$WEB_HOST_DIR" "$TMP/jar1.txt" "$PRE_CSRF" "https://127.0.0.1:${WEB_PORT}" \
     "$TMP/login-ok.headers" "$TMP/login-ok.body" "$TMP/login-ok.code"
 assert_eq "correct login returns 303" "303" "$(cat "$TMP/login-ok.code")"
-assert_eq "login redirects to /" "/" "$(header_value "$TMP/login-ok.headers" "Location")"
+assert_redirect_to_root "login redirects to /" "$TMP/login-ok.headers" "$LINENO"
 SESSION_COOKIE="$(grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | sed -n 's/^[Ss]et-[Cc]ookie: __Host-multica_session=\([^;]*\).*/\1/p' | tr -d '\r')"
 if [ -n "$SESSION_COOKIE" ] && [ "$SESSION_COOKIE" != "$PRE_COOKIE" ]; then
     pass "login rotates to a fresh session ID"
@@ -1851,7 +1884,7 @@ web_curl -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" -H "Origin: https://127.0.0.1:${W
     -H "Referer:" --data-urlencode "csrf_token=${SESSION_CSRF}" \
     -D "$TMP/logout.headers" -o /dev/null -w '%{http_code}' "$URL/logout" >"$TMP/logout.code"
 assert_eq "browser-style native form logout returns 303" "303" "$(cat "$TMP/logout.code")"
-assert_eq "logout redirects to /" "/" "$(header_value "$TMP/logout.headers" "Location")"
+assert_redirect_to_root "logout redirects to /" "$TMP/logout.headers" "$LINENO"
 if grep -i '^set-cookie: __Host-multica_session=' "$TMP/logout.headers" | grep -q 'Max-Age=0'; then
     pass "logout clears the session cookie"
 else

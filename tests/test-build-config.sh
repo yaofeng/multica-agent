@@ -235,6 +235,10 @@ grep -Fq -- 'compose_cmd logs --no-color --no-log-prefix runtime' "$E2E_WEB" || 
 grep -Fq 'strip_log_prefixes' "$E2E_WEB" || fail "e2e-web-a.sh leak checker must strip per-line log prefixes"
 grep -Fq 'control-prefixed.log' "$E2E_WEB" || fail "e2e-web-a.sh must include a per-line prefixed PEM negative control"
 grep -Fq 'cookie_attribute_summary' "$E2E_WEB" || fail "e2e-web-a.sh must not echo raw cookie headers on failure"
+grep -Fq 'assert_redirect_to_root' "$E2E_WEB" || fail "e2e-web-a.sh must assert redirect targets without echoing Location values"
+if grep -Eq 'assert_eq .*header_value .*"Location"' "$E2E_WEB"; then
+    fail "e2e-web-a.sh must not compare redirect Location values through assert_eq"
+fi
 if grep -Fq 'head -c' "$E2E_WEB"; then
     fail "e2e-web-a.sh must not print raw response snippets in failures"
 fi
