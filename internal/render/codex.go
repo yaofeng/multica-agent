@@ -288,50 +288,113 @@ func (r *Renderer) resolveCodexCatalogPath(configured string) (string, error) {
 	return candidate, nil
 }
 
-func (r *Renderer) renderCodexCatalog(config map[string]any) (string, bool, bool) {
+type codexCatalogPlan struct {
+	path        string
+	rendered    string
+	before      string
+	existed     bool
+	writeTarget bool
+	usable      bool
+	stopCodex   bool
+}
+
+func (r *Renderer) validateCodexCatalogCandidate(catalogPath, rendered string) bool {
+	if _, err := parseJSONOrdered([]byte(rendered)); err != nil {
+		r.warnf("cannot update the Codex model catalog at %s: generated catalog is invalid: %v", catalogPath, err)
+		return false
+	}
+	return true
+}
+
+// planCodexCatalog builds and validates the catalog candidate without writing
+// it. Existing corrupt catalogs stop all Codex writes; a missing catalog whose
+// built-in template cannot be generated degrades to legacy TOML rendering.
+func (r *Renderer) planCodexCatalog(config map[string]any) codexCatalogPlan {
 	configured, _ := config["model_catalog_json"].(string)
 	catalogPath, err := r.resolveCodexCatalogPath(configured)
 	if err != nil {
 		r.warnf("cannot update the Codex model catalog: %v", err)
-		return "", false, false
+		return codexCatalogPlan{}
 	}
 
-	if info, err := os.Stat(catalogPath); err == nil && !info.IsDir() {
+	info, statErr := os.Lstat(catalogPath)
+	if statErr == nil && !info.IsDir() {
 		raw, err := os.ReadFile(catalogPath)
 		if err != nil {
 			r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
-			return catalogPath, false, false
+			return codexCatalogPlan{path: catalogPath, stopCodex: true}
 		}
 		value, err := parseJSONOrdered(raw)
 		if err != nil {
 			r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
-			return catalogPath, false, false
+			return codexCatalogPlan{path: catalogPath, stopCodex: true}
 		}
 		data, ok := value.(*Map)
 		if !ok {
 			r.warnf("cannot update the Codex model catalog at %s: catalog is not a JSON object", catalogPath)
-			return catalogPath, false, false
+			return codexCatalogPlan{path: catalogPath, stopCodex: true}
 		}
 		if err := mergeCodexCatalog(data, r.fetched, r.cfg.DefaultModel); err != nil {
 			r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
-			return catalogPath, false, false
+			return codexCatalogPlan{path: catalogPath, stopCodex: true}
 		}
 		rendered := formatJSON(data, false)
-		changed := r.writeIfChanged(catalogPath, rendered, 0o600)
-		return catalogPath, fileExists(catalogPath), changed
-	} else {
-		data, err := r.codexBuiltinCatalog()
-		if err != nil {
-			r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
-			return catalogPath, false, false
+		if !r.validateCodexCatalogCandidate(catalogPath, rendered) {
+			return codexCatalogPlan{path: catalogPath, stopCodex: true}
 		}
-		if err := mergeCodexCatalog(data, r.fetched, r.cfg.DefaultModel); err != nil {
-			r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
-			return catalogPath, false, false
+		return codexCatalogPlan{
+			path:        catalogPath,
+			rendered:    rendered,
+			before:      string(raw),
+			existed:     true,
+			writeTarget: true,
+			usable:      true,
 		}
-		rendered := formatJSON(data, false)
-		changed := r.writeIfChanged(catalogPath, rendered, 0o600)
-		return catalogPath, fileExists(catalogPath), changed
+	} else if statErr != nil && !os.IsNotExist(statErr) {
+		r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, statErr)
+		return codexCatalogPlan{path: catalogPath, stopCodex: true}
+	}
+
+	data, err := r.codexBuiltinCatalog()
+	if err != nil {
+		r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
+		return codexCatalogPlan{path: catalogPath}
+	}
+	if err := mergeCodexCatalog(data, r.fetched, r.cfg.DefaultModel); err != nil {
+		r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
+		return codexCatalogPlan{path: catalogPath}
+	}
+	rendered := formatJSON(data, false)
+	if !r.validateCodexCatalogCandidate(catalogPath, rendered) {
+		return codexCatalogPlan{path: catalogPath, stopCodex: true}
+	}
+	return codexCatalogPlan{
+		path:        catalogPath,
+		rendered:    rendered,
+		writeTarget: true,
+		usable:      true,
+	}
+}
+
+func (r *Renderer) writeCodexCatalogPlan(plan codexCatalogPlan) (bool, error) {
+	if !plan.writeTarget {
+		return false, nil
+	}
+	return r.writeIfChangedErr(plan.path, plan.rendered, 0o600)
+}
+
+func (r *Renderer) rollbackCodexCatalogPlan(plan codexCatalogPlan) {
+	if !plan.writeTarget {
+		return
+	}
+	if plan.existed {
+		if _, err := r.writeIfChangedErr(plan.path, plan.before, 0o600); err != nil {
+			r.warnf("cannot restore Codex model catalog %s: %v", plan.path, err)
+		}
+		return
+	}
+	if err := os.Remove(plan.path); err != nil && !os.IsNotExist(err) {
+		r.warnf("cannot remove Codex model catalog %s during rollback: %v", plan.path, err)
 	}
 }
 
@@ -461,7 +524,10 @@ func (r *Renderer) renderCodex() (bool, error) {
 	}
 	patcher := newTOMLPatcher(document, config)
 
-	catalogPath, catalogUsable, catalogChanged := r.renderCodexCatalog(config)
+	catalogPlan := r.planCodexCatalog(config)
+	if catalogPlan.stopCodex {
+		return false, nil
+	}
 
 	if r.cfg.DefaultModel != "" {
 		patcher.setTopLevelValue("model", tomlString(r.cfg.DefaultModel))
@@ -470,8 +536,8 @@ func (r *Renderer) renderCodex() (bool, error) {
 			patcher.setTopLevelValue("model_context_window", strconv.Itoa(*contextWindow))
 		}
 	}
-	if catalogUsable {
-		patcher.setTopLevelValue("model_catalog_json", tomlString(catalogPath))
+	if catalogPlan.usable {
+		patcher.setTopLevelValue("model_catalog_json", tomlString(catalogPlan.path))
 	}
 
 	providerBasePath := "model_providers." + Provider + ".base_url"
@@ -544,6 +610,19 @@ func (r *Renderer) renderCodex() (bool, error) {
 		r.warnf("refusing to write TOML to %s: %v", path, err)
 		return false, nil
 	}
-	changed := r.writeIfChanged(path, rendered, 0o600)
+
+	catalogChanged, err := r.writeCodexCatalogPlan(catalogPlan)
+	if err != nil {
+		r.warnf("cannot write Codex model catalog %s: %v", catalogPlan.path, err)
+		return false, nil
+	}
+	changed, err := r.writeIfChangedErr(path, rendered, 0o600)
+	if err != nil {
+		r.warnf("cannot write %s: %v", path, err)
+		if catalogChanged {
+			r.rollbackCodexCatalogPlan(catalogPlan)
+		}
+		return false, nil
+	}
 	return changed || catalogChanged, nil
 }

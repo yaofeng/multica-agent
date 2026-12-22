@@ -13,18 +13,29 @@ import (
 // writeIfChanged atomically writes text unless the target already has exactly
 // that content. Existing file modes are preserved; new files use newMode.
 func (r *Renderer) writeIfChanged(path, text string, newMode os.FileMode) bool {
+	changed, err := r.writeIfChangedErr(path, text, newMode)
+	if err != nil {
+		r.warnf("cannot write %s: %v", path, err)
+		return false
+	}
+	return changed
+}
+
+// writeIfChangedErr writes text atomically when it differs from the current
+// file and reports whether the file changed. Errors are returned so callers
+// coordinating multiple files can avoid partial updates.
+func (r *Renderer) writeIfChangedErr(path, text string, newMode os.FileMode) (bool, error) {
 	old, err := os.ReadFile(path)
 	oldExists := true
 	if err != nil {
 		if os.IsNotExist(err) {
 			oldExists = false
 		} else {
-			r.warnf("cannot read %s: %v", path, err)
-			return false
+			return false, err
 		}
 	}
 	if oldExists && string(old) == text {
-		return false
+		return false, nil
 	}
 	mode := newMode
 	if oldExists {
@@ -33,26 +44,22 @@ func (r *Renderer) writeIfChanged(path, text string, newMode os.FileMode) bool {
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		r.warnf("cannot write %s: %v", path, err)
-		return false
+		return false, err
 	}
 	tmp := filepath.Join(filepath.Dir(path), fmt.Sprintf(".%s.tmp.%d", filepath.Base(path), os.Getpid()))
 	if err := os.WriteFile(tmp, []byte(text), mode); err != nil {
-		r.warnf("cannot write %s: %v", path, err)
 		_ = os.Remove(tmp)
-		return false
+		return false, err
 	}
 	if err := os.Chmod(tmp, mode); err != nil {
-		r.warnf("cannot write %s: %v", path, err)
 		_ = os.Remove(tmp)
-		return false
+		return false, err
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		r.warnf("cannot write %s: %v", path, err)
 		_ = os.Remove(tmp)
-		return false
+		return false, err
 	}
-	return true
+	return true, nil
 }
 
 func parseJSONOrdered(data []byte) (any, error) {

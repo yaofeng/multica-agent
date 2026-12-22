@@ -1579,3 +1579,112 @@ func TestCodexDottedManagedKeysAreUpdatedInPlace(t *testing.T) {
 		requireString(t, cfg, "mcp_servers."+pair.Name+".url", testServer.URL+pair.Path, "all MCP URLs rendered")
 	}
 }
+
+func writeMinimalCodexCatalog(t *testing.T, home string) string {
+	t.Helper()
+	path := filepath.Join(home, ".codex", "models.json")
+	content := "{\n  \"models\": [\n    {\"slug\": \"user/current\", \"display_name\": \"User Current\"}\n  ]\n}\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return content
+}
+
+func TestCodexCorruptCatalogStopsAllCodexWrites(t *testing.T) {
+	cases := []struct {
+		name        string
+		content     string
+		warningPart string
+	}{
+		{"invalid JSON", "{not-json", "cannot update the Codex model catalog"},
+		{"not an object", "[]\n", "catalog is not a JSON object"},
+		{"merge failure", "{\"models\": {}}\n", "catalog has no models array"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := setupTest(t)
+			catalogPath := filepath.Join(home, ".codex", "models.json")
+			if err := os.WriteFile(catalogPath, []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			configPath := filepath.Join(home, ".codex", "config.toml")
+			originalConfig := readFile(t, configPath)
+			_, stderr, code := renderConfig(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if !strings.Contains(stderr, tc.warningPart) {
+				t.Fatalf("expected warning containing %q, got %q", tc.warningPart, stderr)
+			}
+			if got := readFile(t, configPath); got != originalConfig {
+				t.Fatalf("config.toml was modified despite corrupt catalog:\n%s", got)
+			}
+			if got := readFile(t, catalogPath); got != tc.content {
+				t.Fatalf("corrupt catalog was overwritten: %q", got)
+			}
+			if !dshModelIDs(t, home)["group/glm-5.3-flash"] {
+				t.Fatal("DSH was not rendered after a Codex catalog error")
+			}
+			settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+			requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered after Codex catalog error")
+		})
+	}
+}
+
+func TestCodexInvalidTomlCandidateLeavesCatalogUntouched(t *testing.T) {
+	home := setupTest(t)
+	catalogPath := filepath.Join(home, ".codex", "models.json")
+	originalCatalog := writeMinimalCodexCatalog(t, home)
+	configPath := filepath.Join(home, ".codex", "config.toml")
+	originalConfig := strings.Join([]string{
+		`model = "user/current"`,
+		`model_provider = "user"`,
+		`model_providers = "conflict"`,
+		``,
+	}, "\n")
+	if err := os.WriteFile(configPath, []byte(originalConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if !strings.Contains(stderr, "refusing to write invalid TOML") {
+		t.Fatalf("expected invalid TOML warning, got %q", stderr)
+	}
+	if got := readFile(t, configPath); got != originalConfig {
+		t.Fatalf("invalid config.toml candidate was written:\n%s", got)
+	}
+	if got := readFile(t, catalogPath); got != originalCatalog {
+		t.Fatalf("catalog changed although config.toml was rejected:\n%s", got)
+	}
+	if !dshModelIDs(t, home)["group/glm-5.3-flash"] {
+		t.Fatal("DSH was not rendered after a Codex TOML error")
+	}
+	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+	requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered after Codex TOML error")
+}
+
+func TestCodexMissingCatalogTemplateFailureStillRendersToml(t *testing.T) {
+	home := setupTest(t)
+	catalogPath := filepath.Join(home, ".codex", "models.json")
+	if err := os.Remove(catalogPath); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	configPath := filepath.Join(home, ".codex", "config.toml")
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if !strings.Contains(stderr, "cannot update the Codex model catalog") {
+		t.Fatalf("expected catalog warning, got %q", stderr)
+	}
+	if _, err := os.Stat(catalogPath); !os.IsNotExist(err) {
+		t.Fatalf("catalog should not be created when template generation fails: %v", err)
+	}
+	cfg := loadTOMLFile(t, configPath)
+	requireString(t, cfg, "model", testDefault, "top-level model rendered without catalog")
+	requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "provider rendered without catalog")
+	requireString(t, cfg, "mcp_servers.magpie-web-search.url", testServer.URL+"/mcp/magpie/web-search", "MCP rendered without catalog")
+}
