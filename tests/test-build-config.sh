@@ -80,6 +80,7 @@ if grep -q 'go1\.27\.5' "$VERIFY"; then
     fail "verify-image.sh still hardcodes the Go tarball version"
 fi
 grep -q -- '--no-build.*offline\|offline.*--no-build\|verify helper' "$VERIFY" || fail "verify-image.sh does not document/check helper asset requirements"
+grep -Eq 'docker run --rm --log-driver none --network none --user ubuntu --entrypoint /bin/sh' "$VERIFY" || fail "verify-image.sh disposable inspection command must disable the Docker log driver"
 
 WEB_COMPOSE="$ROOT/docker-compose.web.yml"
 [ -f "$WEB_COMPOSE" ] || fail "docker-compose.web.yml is missing"

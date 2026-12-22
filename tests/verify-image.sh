@@ -197,7 +197,7 @@ else
     {
         printf 'FAIL: web-init failed inside the image (exit code %s; init.log %s bytes).\n' "$web_init_rc" "$init_log_bytes"
         printf 'To inspect the failure privately after this script exits, run this disposable container with the same image, user, arguments and web-init command (no network, no host mounts; it creates its own directories):\n'
-        printf "  docker run --rm --network none --user ubuntu --entrypoint /bin/sh %s -c 'mkdir -p /tmp/multica-web-verify/host /tmp/multica-web-verify/secrets /tmp/multica-web-verify/tls /tmp/multica-web-verify/state && /usr/local/bin/runtime-manager web-init --host-dir /tmp/multica-web-verify/host --secrets-dir /tmp/multica-web-verify/secrets --tls-dir /tmp/multica-web-verify/tls --state-dir /tmp/multica-web-verify/state'\n" "$IMAGE"
+        printf "  docker run --rm --log-driver none --network none --user ubuntu --entrypoint /bin/sh %s -c 'mkdir -p /tmp/multica-web-verify/host /tmp/multica-web-verify/secrets /tmp/multica-web-verify/tls /tmp/multica-web-verify/state && /usr/local/bin/runtime-manager web-init --host-dir /tmp/multica-web-verify/host --secrets-dir /tmp/multica-web-verify/secrets --tls-dir /tmp/multica-web-verify/tls --state-dir /tmp/multica-web-verify/state'\n" "$IMAGE"
         printf 'The output may contain deployment secrets. Inspect it privately in your terminal only; do not paste it into an issue or attachment.\n'
     } >&2
     exit 1
