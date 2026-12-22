@@ -1223,6 +1223,17 @@ func (r *Renderer) renderDSH() (bool, error) {
 	}
 	profilesRoot := filepath.Join(r.cfg.DshHome, "profiles")
 	directories := make(map[string]string)
+	symlinkedProfileNames := make(map[string]bool)
+	skippedProfileSymlinks := make(map[string]bool)
+	skippedProfileSymlink := false
+	warnSkippedProfile := func(directory string) {
+		clean := filepath.Clean(directory)
+		if skippedProfileSymlinks[clean] {
+			return
+		}
+		skippedProfileSymlinks[clean] = true
+		r.warnf("跳过 DSH profile %s（skipping DSH profile: symlink）：该目录是符号链接。其他安全候选照常校验与渲染，本轮暂停向全局补丁补齐 MCP 缺项。请改用容器内可见的真实目录或移除该链接后重试。", directory)
+	}
 	profilesSafe := true
 	profilesExists, profilesErr := checkSafePath(r.cfg.DshHome, profilesRoot, controlledPathDir)
 	if profilesErr != nil {
@@ -1238,7 +1249,9 @@ func (r *Renderer) renderDSH() (bool, error) {
 			for _, entry := range entries {
 				directory := filepath.Join(profilesRoot, entry.Name())
 				if entry.Type()&os.ModeSymlink != 0 {
-					r.warnf("skipping DSH profile %s: symlink", directory)
+					warnSkippedProfile(directory)
+					symlinkedProfileNames[entry.Name()] = true
+					skippedProfileSymlink = true
 					continue
 				}
 				if !entry.IsDir() {
@@ -1260,7 +1273,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 		}
 	}
 	if profilesSafe {
-		if _, ok := directories["multica"]; !ok {
+		if _, ok := directories["multica"]; !ok && !symlinkedProfileNames["multica"] {
 			directories["multica"] = filepath.Join(profilesRoot, "multica")
 		}
 	}
@@ -1344,8 +1357,8 @@ func (r *Renderer) renderDSH() (bool, error) {
 					continue
 				}
 				if entryInfo.Mode()&os.ModeSymlink != 0 {
-					r.warnf("skipping DSH profile %s: symlink", directory)
-					scanComplete = false
+					warnSkippedProfile(directory)
+					skippedProfileSymlink = true
 					continue
 				}
 				if !entryInfo.IsDir() {
@@ -1426,7 +1439,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 			missing = append(missing, server.Name)
 		}
 	}
-	if len(missing) > 0 && len(prepared) > 0 && filepath.Clean(prepared[0].path) == filepath.Clean(globalPatch) {
+	if !skippedProfileSymlink && len(missing) > 0 && len(prepared) > 0 && filepath.Clean(prepared[0].path) == filepath.Clean(globalPatch) {
 		baseText := prepared[0].text
 		if !prepared[0].exists {
 			baseText = defaultDSHGlobalHeader()

@@ -2079,33 +2079,234 @@ func dshEligiblePackageJSON() string {
 }
 
 func TestDSHRejectsSymlinkedProfilesAndPatches(t *testing.T) {
-	t.Run("profile directory symlink", func(t *testing.T) {
-		home := setupTest(t)
+	profileWithExistingMCP := func(t *testing.T, profilePath string) {
+		t.Helper()
+		text := readFile(t, profilePath)
+		text = strings.Replace(text,
+			"    provider: deepseek-official\n    model: deepseek-flash",
+			"    provider: magpie\n    model: old-default", 1)
+		if !strings.HasSuffix(text, "\n") {
+			text += "\n"
+		}
+		text += `- insert:
+    - id: mcp-magpie-hub
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-hub
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/hub
+`
+		if err := os.WriteFile(profilePath, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeLinkedProfile := func(t *testing.T, home, name string, putGlobal bool) (string, string, string) {
+		t.Helper()
 		outside := filepath.Join(t.TempDir(), "outside-profile")
 		if err := os.MkdirAll(outside, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(outside, "package.json"), []byte(dshEligiblePackageJSON()), 0o644); err != nil {
+		pkgPath := filepath.Join(outside, "package.json")
+		if err := os.WriteFile(pkgPath, []byte(dshEligiblePackageJSON()), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		outsidePatch := filepath.Join(outside, "cordis.patch.yml")
-		original := "# outside profile must stay untouched\n- id: user-entry\n  config: {}\n"
+		original := `# outside profile must stay untouched
+- id: user-entry
+  config: {}
+- insert:
+    - id: mcp-magpie-image-gen
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-image-gen
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/image
+`
 		if err := os.WriteFile(outsidePatch, []byte(original), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		linkDir := filepath.Join(home, ".dsh", "profiles", "linked-profile")
+		linkDir := filepath.Join(home, ".dsh", "profiles", name)
 		if err := os.Symlink(outside, linkDir); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
+		if !putGlobal {
+			if err := os.Remove(filepath.Join(home, ".dsh", "cordis.patch.yml")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return linkDir, outsidePatch, pkgPath
+	}
+
+	assertLinkedProfileWarning := func(t *testing.T, stderr, linkPath string) {
+		t.Helper()
+		if got := countLinesContaining(stderr, "[magpie] warning:"); got != 1 {
+			t.Fatalf("expected exactly one warning line, got %d: %s", got, stderr)
+		}
+		for _, part := range []string{"skipping DSH profile", linkPath, "符号链接", "全局补丁", "真实目录", "移除该链接"} {
+			if !strings.Contains(stderr, part) {
+				t.Errorf("DSH symlink warning missing %q: %s", part, stderr)
+			}
+		}
+	}
+
+	t.Run("profile directory symlink", func(t *testing.T) {
+		home := setupTest(t)
+		profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+		profileWithExistingMCP(t, profilePath)
+		linkDir, outsidePatch, pkgPath := writeLinkedProfile(t, home, "linked-profile", true)
+		outsidePatchBefore := readFile(t, outsidePatch)
+		outsidePatchMtime := fileMtime(t, outsidePatch)
+		pkgBefore := readFile(t, pkgPath)
+		pkgMtime := fileMtime(t, pkgPath)
+		linkTargetBefore, err := os.Readlink(linkDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+
 		_, stderr, code := renderConfig(t, testServer.URL)
 		if code != 0 {
 			t.Fatalf("exit code %d: %s", code, stderr)
 		}
-		if got := readFile(t, outsidePatch); got != original {
+		assertLinkedProfileWarning(t, stderr, linkDir)
+		if got := readFile(t, outsidePatch); got != outsidePatchBefore {
 			t.Fatalf("symlinked profile patch was modified:\n%s", got)
 		}
-		if !strings.Contains(stderr, "skipping DSH profile") {
-			t.Errorf("expected DSH profile symlink skip warning, got %q", stderr)
+		if got := fileMtime(t, outsidePatch); got != outsidePatchMtime {
+			t.Fatalf("symlinked profile patch mtime changed: %d -> %d", outsidePatchMtime, got)
+		}
+		if got := readFile(t, pkgPath); got != pkgBefore {
+			t.Fatalf("symlinked profile package.json was modified:\n%s", got)
+		}
+		if got := fileMtime(t, pkgPath); got != pkgMtime {
+			t.Fatalf("symlinked profile package.json mtime changed: %d -> %d", pkgMtime, got)
+		}
+		if got, err := os.Readlink(linkDir); err != nil || got != linkTargetBefore {
+			t.Fatalf("symlinked profile link changed: %q (%v), want %q", got, err, linkTargetBefore)
+		}
+
+		entries := yamlEntries(t, profilePath)
+		llm := entries["llm-pi-ai"]
+		if llm == nil {
+			t.Fatal("missing llm-pi-ai in real profile")
+		}
+		requireString(t, valueAt(t, llm, "config.providers.magpie"), "baseURL", testServer.URL, "real profile provider baseURL")
+		defaultEntry := entries["agent-default-model"]
+		if defaultEntry == nil {
+			t.Fatal("missing agent-default-model in real profile")
+		}
+		requireString(t, defaultEntry, "config.provider", "magpie", "real profile default provider")
+		requireString(t, defaultEntry, "config.model", testDefault, "real profile default model")
+		profileServers := yamlInsertItems(t, profilePath)
+		hub := profileServers["magpie-hub"]
+		if hub == nil {
+			t.Fatal("real profile missing existing magpie-hub MCP item")
+		}
+		requireString(t, hub, "config.url", testServer.URL+"/mcp/magpie/hub", "real profile existing MCP url")
+
+		globalServers := yamlInsertItems(t, globalPath)
+		for _, server := range []string{"magpie-web-search", "magpie-vision"} {
+			item := globalServers[server]
+			if item == nil {
+				t.Fatalf("existing global MCP item %s disappeared:\n%s", server, readFile(t, globalPath))
+			}
+			requireString(t, item, "config.url", testServer.URL+mcpPath(server), "existing global MCP "+server)
+		}
+		if _, exists := globalServers["magpie-image-gen"]; exists {
+			t.Fatalf("link-only MCP was supplemented into global patch:\n%s", readFile(t, globalPath))
+		}
+	})
+
+	t.Run("profile directory symlink does not create absent global patch", func(t *testing.T) {
+		home := setupTest(t)
+		linkDir, outsidePatch, pkgPath := writeLinkedProfile(t, home, "linked-profile", false)
+		outsidePatchBefore := readFile(t, outsidePatch)
+		outsidePatchMtime := fileMtime(t, outsidePatch)
+		pkgMtime := fileMtime(t, pkgPath)
+		globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		assertLinkedProfileWarning(t, stderr, linkDir)
+		if _, err := os.Lstat(globalPath); !os.IsNotExist(err) {
+			t.Fatalf("global patch was created despite skipped symlinked profile (err=%v)", err)
+		}
+		if got := readFile(t, outsidePatch); got != outsidePatchBefore {
+			t.Fatalf("symlinked profile patch was modified:\n%s", got)
+		}
+		if got := fileMtime(t, outsidePatch); got != outsidePatchMtime {
+			t.Fatalf("symlinked profile patch mtime changed: %d -> %d", outsidePatchMtime, got)
+		}
+		if got := fileMtime(t, pkgPath); got != pkgMtime {
+			t.Fatalf("symlinked profile package.json mtime changed: %d -> %d", pkgMtime, got)
+		}
+		entries := yamlEntries(t, filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml"))
+		requireString(t, valueAt(t, entries["llm-pi-ai"], "config.providers.magpie"), "baseURL", testServer.URL, "real profile provider still rendered")
+	})
+
+	t.Run("no symlink control still supplements missing MCPs", func(t *testing.T) {
+		home := setupTest(t)
+		profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+		profileWithExistingMCP(t, profilePath)
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if strings.Contains(stderr, "skipping DSH profile") {
+			t.Fatalf("unexpected DSH symlink warning without symlink: %s", stderr)
+		}
+		globalServers := yamlInsertItems(t, filepath.Join(home, ".dsh", "cordis.patch.yml"))
+		imageGen := globalServers["magpie-image-gen"]
+		if imageGen == nil {
+			t.Fatal("control run did not supplement missing magpie-image-gen")
+		}
+		requireString(t, imageGen, "config.url", testServer.URL+"/mcp/magpie/image", "supplemented MCP url")
+	})
+
+	t.Run("multica profile symlink is not re-added for creation", func(t *testing.T) {
+		home := setupTest(t)
+		outside := filepath.Join(t.TempDir(), "outside-multica")
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		pkgPath := filepath.Join(outside, "package.json")
+		if err := os.WriteFile(pkgPath, []byte(dshEligiblePackageJSON()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outsidePatch := filepath.Join(outside, "cordis.patch.yml")
+		original := "# outside multica profile must stay untouched\n- id: user-entry\n  config: {}\n"
+		if err := os.WriteFile(outsidePatch, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		profileDir := filepath.Join(home, ".dsh", "profiles", "multica")
+		if err := os.RemoveAll(profileDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, profileDir); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		patchMtime := fileMtime(t, outsidePatch)
+		pkgMtime := fileMtime(t, pkgPath)
+
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		assertLinkedProfileWarning(t, stderr, profileDir)
+		if info, err := os.Lstat(profileDir); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlinked multica profile was replaced: info=%v err=%v", info, err)
+		}
+		if got := readFile(t, outsidePatch); got != original {
+			t.Fatalf("symlinked multica profile patch was modified:\n%s", got)
+		}
+		if got := fileMtime(t, outsidePatch); got != patchMtime {
+			t.Fatalf("symlinked multica profile patch mtime changed: %d -> %d", patchMtime, got)
+		}
+		if got := fileMtime(t, pkgPath); got != pkgMtime {
+			t.Fatalf("symlinked multica profile package.json mtime changed: %d -> %d", pkgMtime, got)
 		}
 	})
 
@@ -4881,22 +5082,6 @@ func TestDSHScanIncompleteStopsMCPAndGlobalSupplement(t *testing.T) {
 				}
 			},
 			warningParts: []string{"dsh", "profiles", "symlink"},
-		},
-		{
-			name: "profile-directory-symlink",
-			setup: func(t *testing.T, home string) {
-				outside := filepath.Join(t.TempDir(), "linked-profile")
-				if err := os.MkdirAll(outside, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(outside, "cordis.patch.yml"), []byte("[]\n"), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(outside, filepath.Join(home, ".dsh", "profiles", "linked")); err != nil {
-					t.Skipf("symlinks unavailable: %v", err)
-				}
-			},
-			warningParts: []string{"dsh", "profile", "symlink"},
 		},
 		{
 			name: "non-regular-patch",

@@ -423,6 +423,66 @@ file_not_matches_ci() {
     [ -f "$1" ] && [ -r "$1" ] && ! grep -Eqi -- "$2" "$1"
 }
 
+count_file_lines() {
+    local file="$1" needle="$2"
+    if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+        echo "ERROR:unreadable:$file"
+        return 1
+    fi
+    local count
+    count="$(grep -cF -- "$needle" "$file" 2>/dev/null || true)"
+    if [ -z "$count" ]; then
+        echo "ERROR:count-failed:$file"
+        return 1
+    fi
+    printf '%s\n' "$count"
+}
+
+dsh_mcp_endpoint_matches() {
+    local patch="$1" item="$2" want="$3"
+    python3 - "$patch" "$item" "$want" <<'PY'
+import sys
+
+path, item, want = sys.argv[1:4]
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+except OSError:
+    sys.exit(1)
+found = {}
+current = None
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("- id:"):
+        value = stripped[len("- id:"):].strip().strip("'\"")
+        current = value if value.startswith("mcp-") else None
+    elif current and stripped.startswith("url:"):
+        found[current] = stripped[len("url:"):].strip().strip("'\"")
+sys.exit(0 if found.get(item) == want else 1)
+PY
+}
+
+dsh_mcp_item_missing() {
+    local patch="$1" item="$2"
+    python3 - "$patch" "$item" <<'PY'
+import sys
+
+path, item = sys.argv[1:3]
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+except OSError:
+    sys.exit(1)
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("- id:"):
+        value = stripped[len("- id:"):].strip().strip("'\"")
+        if value == item:
+            sys.exit(1)
+sys.exit(0)
+PY
+}
+
 log_marker_value() {
     local file="$1" key="$2"
     if [ ! -f "$file" ] || [ ! -r "$file" ]; then
@@ -1035,10 +1095,31 @@ run_dsh_profile_symlink_scenario() {
     local link="$scen/home/.dsh/profiles/linked-profile"
     local target_patch="$target_dir/cordis.patch.yml"
     local target_pkg="$target_dir/package.json"
+    local profile_patch="$scen/home/.dsh/profiles/multica/cordis.patch.yml"
+    local global_patch="$scen/home/.dsh/cordis.patch.yml"
     local log="$scen/container.log"
 
     SCOPE="setup"
     make_fixture_home "$scen"
+    cat >> "$profile_patch" <<'YAML'
+- insert:
+    - id: mcp-magpie-hub
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-hub
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/hub
+YAML
+    cat > "$global_patch" <<'YAML'
+# global comment stays: keep me
+- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+YAML
     mkdir -p "$target_dir"
     cat > "$target_pkg" <<'JSON'
 {"name": "linked-profile", "dsh": {"profile": {"bundles": ["@deepseek-ai/dsh-base"]}}}
@@ -1060,6 +1141,13 @@ JSON
   config:
     provider: magpie
     model: old-linked-model
+- insert:
+    - id: mcp-magpie-vision
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-vision
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/vision
 YAML
     ln -s ../linked-profile-target "$link"
     chmod -R a+rwX "$scen/home"
@@ -1086,6 +1174,29 @@ YAML
     assert_true "writable multica profile still renders" dsh_profile_rendered "$scen/home/.dsh/profiles/multica/cordis.patch.yml"
     assert_true "Codex still renders when a DSH profile is skipped" codex_config_rendered "$scen/home/.codex/config.toml"
     assert_true "Claude still renders when a DSH profile is skipped" claude_settings_rendered "$scen/home/.claude/settings.json"
+    assert_eq "DSH profile symlink warning appears once" "1" "$(count_file_lines "$log" "skipping DSH profile")"
+    assert_true "DSH profile symlink warning explains paused global MCP supplementation" file_contains "$log" "本轮暂停向全局补丁补齐 MCP 缺项"
+    assert_true "DSH profile symlink warning explains how to recover" file_contains "$log" "真实目录"
+    assert_true "DSH profile updates existing magpie-hub MCP endpoint" dsh_mcp_endpoint_matches "$profile_patch" "mcp-magpie-hub" "$GATEWAY_URL/mcp/magpie/hub"
+    assert_true "DSH global patch updates existing magpie-web-search MCP endpoint" dsh_mcp_endpoint_matches "$global_patch" "mcp-magpie-web-search" "$GATEWAY_URL/mcp/magpie/web-search"
+    assert_true "link-only magpie-vision MCP is not supplemented into global patch" dsh_mcp_item_missing "$global_patch" "mcp-magpie-vision"
+    assert_true "missing magpie-image-gen MCP is not supplemented into global patch" dsh_mcp_item_missing "$global_patch" "mcp-magpie-image-gen"
+    assert_true "profile magpie-hub MCP is not duplicated into global patch" dsh_mcp_item_missing "$global_patch" "mcp-magpie-hub"
+
+    local snap_after_first
+    snap_after_first="$(snapshot "dsh=$scen/home/.dsh")"
+    local first_finished
+    first_finished="$(docker inspect -f '{{.State.FinishedAt}}' "$container" 2>/dev/null || true)"
+    sleep 1
+    local log2="$scen/container-second.log"
+    run_container "$scen" "$project" "$container" "$log2" "$first_finished"
+    assert_container_ok "$scen" "$project" "$container" "$log2" "second symlinked DSH profile directory"
+    assert_true "second run still reports DSH profile symlink warning" file_contains "$log2" "linked-profile"
+    assert_eq "second run reports DSH profile symlink warning once" "1" "$(count_file_lines "$log2" "skipping DSH profile")"
+    assert_true "second run reports no render updates" no_render_updates "$log2"
+    local snap_after_second
+    snap_after_second="$(snapshot "dsh=$scen/home/.dsh")"
+    assert_snapshot_eq "second run leaves all DSH files byte- and mtime-identical" "$snap_after_first" "$snap_after_second"
 }
 
 run_host_symlink_source_scenario() {
