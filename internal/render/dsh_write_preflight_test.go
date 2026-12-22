@@ -257,6 +257,151 @@ func TestDSHReadOnlyDefaultWarningUsesConfigModelLine(t *testing.T) {
 	assertOtherToolsRendered(t, home)
 }
 
+func TestDSHReadOnlyMCPWarningUsesDirectConfigURLLine(t *testing.T) {
+	home := setupTest(t)
+	globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+	globalText := `# global MCP profile comment
+- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        custom:
+          url: https://custom.example/keep
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`
+	if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(globalPath, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(globalPath, 0o644) })
+	before := takeSnapshot(t, filepath.Join(home, ".dsh"))
+	stderr, code := renderConfigStderr(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if got := countLinesContaining(stderr, "warning"); got != 1 {
+		t.Fatalf("expected exactly one structured warning, got %d: %q", got, stderr)
+	}
+	warning, ok := warningLineContaining(stderr, "warning")
+	if !ok {
+		t.Fatalf("expected structured write warning, got %q", stderr)
+	}
+	directURLLine := lineOfText(t, globalText, "        url: https://old.example/mcp/magpie/web-search")
+	customURLLine := lineOfText(t, globalText, "          url: https://custom.example/keep")
+	if !strings.Contains(warning, fmt.Sprintf("%s:%d:", globalPath, directURLLine)) {
+		t.Errorf("warning %q missing direct config.url line %s:%d (custom url line %d)", warning, globalPath, directURLLine, customURLLine)
+	}
+	if strings.Contains(warning, fmt.Sprintf("%s:%d:", globalPath, customURLLine)) {
+		t.Errorf("warning %q points at custom.url line %s:%d", warning, globalPath, customURLLine)
+	}
+	if !strings.Contains(warning, "key insert[id=mcp-magpie-web-search].config.url:") {
+		t.Errorf("warning %q missing indexed key path", warning)
+	}
+	lower := strings.ToLower(warning)
+	for _, part := range []string{"permission denied", "writable", "rerun", "leaving dsh profile unchanged"} {
+		if !strings.Contains(lower, part) {
+			t.Errorf("warning %q missing %q", warning, part)
+		}
+	}
+	assertDSHSnapshotUnchanged(t, home, before)
+	assertOtherToolsRendered(t, home)
+}
+
+func TestDSHReadOnlyMissingMCPWarningUsesInsertedItemLine(t *testing.T) {
+	home := setupTest(t)
+	globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+	globalText := `# note id: mcp-magpie-web-search
+- insert:
+    - id: mcp-user
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-mcp
+        transport: streamable-http
+        url: https://user.example/mcp
+`
+	if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(globalPath, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(globalPath, 0o644) })
+	before := takeSnapshot(t, filepath.Join(home, ".dsh"))
+	stderr, code := renderConfigStderr(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if got := countLinesContaining(stderr, "warning"); got != 1 {
+		t.Fatalf("expected exactly one structured warning, got %d: %q", got, stderr)
+	}
+	warning, ok := warningLineContaining(stderr, "warning")
+	if !ok {
+		t.Fatalf("expected structured write warning, got %q", stderr)
+	}
+	insertedLine := strings.Count(globalText, "\n") + 1
+	if !strings.Contains(warning, fmt.Sprintf("%s:%d:", globalPath, insertedLine)) {
+		t.Errorf("warning %q missing inserted item line %s:%d", warning, globalPath, insertedLine)
+	}
+	if strings.Contains(warning, fmt.Sprintf("%s:1:", globalPath)) {
+		t.Errorf("warning %q points at comment line %s:1", warning, globalPath)
+	}
+	if !strings.Contains(warning, "key insert[id=mcp-magpie-web-search]:") {
+		t.Errorf("warning %q missing indexed key path", warning)
+	}
+	assertDSHSnapshotUnchanged(t, home, before)
+	assertOtherToolsRendered(t, home)
+}
+
+func TestDSHReadOnlyCreatedEntryWarningUsesAppendedLine(t *testing.T) {
+	home := setupTest(t)
+	profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+	profileText := `# ordinary holder with a block scalar resembling a managed entry
+- id: holder
+  note: |
+    - id: llm-pi-ai
+- id: agent-default-model
+  config:
+    provider: other
+    model: keep-other
+`
+	if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(profilePath, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(profilePath, 0o644) })
+	before := takeSnapshot(t, filepath.Join(home, ".dsh"))
+	stderr, code := renderConfigStderr(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if got := countLinesContaining(stderr, "warning"); got != 1 {
+		t.Fatalf("expected exactly one structured warning, got %d: %q", got, stderr)
+	}
+	warning, ok := warningLineContaining(stderr, "warning")
+	if !ok {
+		t.Fatalf("expected structured write warning, got %q", stderr)
+	}
+	fakeLine := lineOfText(t, profileText, "    - id: llm-pi-ai")
+	expectedLine := strings.Count(profileText, "\n") + 2
+	if !strings.Contains(warning, fmt.Sprintf("%s:%d:", profilePath, expectedLine)) {
+		t.Errorf("warning %q missing appended entry line %s:%d (block scalar line %d)", warning, profilePath, expectedLine, fakeLine)
+	}
+	if strings.Contains(warning, fmt.Sprintf("%s:%d:", profilePath, fakeLine)) {
+		t.Errorf("warning %q points at block scalar line %s:%d", warning, profilePath, fakeLine)
+	}
+	if !strings.Contains(warning, "key [2].config.providers.magpie.baseURL:") {
+		t.Errorf("warning %q missing indexed key path", warning)
+	}
+	assertDSHSnapshotUnchanged(t, home, before)
+	assertOtherToolsRendered(t, home)
+}
+
 func TestDSHReadOnlyUpToDateProfileIsSkippedWithoutWarning(t *testing.T) {
 	home := setupTest(t)
 	if _, code := renderConfigStderr(t, testServer.URL); code != 0 {

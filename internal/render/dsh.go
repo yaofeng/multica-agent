@@ -541,17 +541,12 @@ func pickDSHWriteLocation(current, candidate dshWriteLocation) dshWriteLocation 
 	return current
 }
 
-func dshFindEntryLine(lines []string, id string, fallback int) int {
-	for index, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "- id:") {
-			continue
-		}
-		if parseScalar(strings.TrimPrefix(trimmed, "- id:")) == id {
-			return index + 1
-		}
+func dshAppendedBlockStartLine(lines []string) int {
+	line := len(lines) + 1
+	if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
+		line++
 	}
-	return fallback
+	return line
 }
 
 func dshProviderWriteLocation(lines []string, span yamlEntrySpan, plan *dshProviderPlan) dshWriteLocation {
@@ -581,12 +576,11 @@ func dshDefaultWriteLocation(span yamlEntrySpan, plan *dshDefaultPlan) dshWriteL
 	}
 }
 
-func dshMCPItemWriteLocation(lines []string, span yamlMCPItemSpan, exactEnd int, serverName string) dshWriteLocation {
-	line := span.start + 1
-	for index := span.start; index < exactEnd && index < len(lines); index++ {
-		if strings.HasPrefix(strings.TrimSpace(lines[index]), "url:") {
-			line = index + 1
-			break
+func dshMCPItemWriteLocation(plan *dshMCPItemPlan, serverName string) dshWriteLocation {
+	line := plan.span.start + 1
+	if configNode, ok := yamlMappingLookup(plan.span.node, "config"); ok {
+		if urlLine := yamlMappingKeyNodeLine(configNode, "url"); urlLine > 0 {
+			line = urlLine
 		}
 	}
 	return dshWriteLocation{
@@ -595,15 +589,9 @@ func dshMCPItemWriteLocation(lines []string, span yamlMCPItemSpan, exactEnd int,
 	}
 }
 
-func dshMissingWriteLocation(text string, server string) dshWriteLocation {
-	line := 1
-	lines := strings.Split(text, "\n")
-	needle := "id: mcp-" + server
-	for index, raw := range lines {
-		if strings.Contains(raw, needle) {
-			line = index + 1
-			break
-		}
+func dshMissingWriteLocation(line int, server string) dshWriteLocation {
+	if line <= 0 {
+		line = 1
 	}
 	return dshWriteLocation{line: line, path: "insert[id=mcp-" + server + "]"}
 }
@@ -892,9 +880,10 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 					"config", orderedMap("providers", orderedMap(Provider, providerDesired)),
 				),
 			}, 0)
+			providerEntryLine := dshAppendedBlockStartLine(doc.Lines())
 			doc.AppendSeparatedBlock(newLines)
 			providerLoc = dshWriteLocation{
-				line: dshFindEntryLine(doc.Lines(), "llm-pi-ai", 1),
+				line: providerEntryLine,
 				path: fmt.Sprintf("[%d].config.providers.magpie.baseURL", len(originalData)),
 			}
 			providerUpdated = true
@@ -953,13 +942,14 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 					"config", orderedMap("provider", Provider, "model", r.cfg.DefaultModel),
 				),
 			}, 0)
+			defaultEntryLine := dshAppendedBlockStartLine(doc.Lines())
 			doc.AppendSeparatedBlock(newLines)
 			defaultTopIndex := len(originalData)
 			if providerCreated {
 				defaultTopIndex++
 			}
 			defaultLoc = dshWriteLocation{
-				line: dshFindEntryLine(doc.Lines(), "agent-default-model", 1),
+				line: defaultEntryLine,
 				path: fmt.Sprintf("[%d].config.model", defaultTopIndex),
 			}
 			defaultUpdated = true
@@ -1380,7 +1370,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 		if !prepared[0].exists {
 			baseText = defaultDSHGlobalHeader()
 		}
-		newText, err := r.addMissingMCPToText(baseText, missing)
+		newText, missingLocation, err := r.addMissingMCPToText(baseText, missing)
 		if err != nil {
 			if layoutErr, ok := err.(*dshLayoutError); ok {
 				r.warnDSHLayoutRefusal(globalPatch, layoutErr)
@@ -1393,7 +1383,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 		prepared[0].text = newText
 		prepared[0].changed = true
 		prepared[0].exists = true
-		prepared[0].location = pickDSHWriteLocation(prepared[0].location, dshMissingWriteLocation(newText, missing[0]))
+		prepared[0].location = pickDSHWriteLocation(prepared[0].location, missingLocation)
 	}
 	if r.hasDSHRefusal() {
 		return false, nil
@@ -2020,7 +2010,7 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 		patched, itemChanged, supported := patchMCPItemBlock(currentLines[span.start:plan.exactEnd], span.indent, existing, merged)
 		if supported {
 			if itemChanged {
-				file.location = pickDSHWriteLocation(file.location, dshMCPItemWriteLocation(currentLines, span, plan.exactEnd, serverName))
+				file.location = pickDSHWriteLocation(file.location, dshMCPItemWriteLocation(&plan, serverName))
 				doc.Replace(span.start, plan.exactEnd, patched)
 				changed = true
 				expected[serverName] = deepCopyValue(merged).(*Map)
@@ -2043,7 +2033,7 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 		for _, comment := range yamlCommentTokens(strings.Join(itemLines, "\n")) {
 			rendered = append(rendered, strings.Repeat(" ", span.indent)+comment)
 		}
-		file.location = pickDSHWriteLocation(file.location, dshMCPItemWriteLocation(currentLines, span, plan.exactEnd, serverName))
+		file.location = pickDSHWriteLocation(file.location, dshMCPItemWriteLocation(&plan, serverName))
 		doc.Replace(span.start, plan.exactEnd, rendered)
 		changed = true
 		expected[serverName] = deepCopyValue(merged).(*Map)
@@ -2079,16 +2069,16 @@ func defaultDSHGlobalHeader() string {
 		"# (runtime-manager render-config). Everything else in this file is preserved.\n"
 }
 
-func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (string, error) {
+func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (string, dshWriteLocation, error) {
 	if len(missing) == 0 {
-		return baseText, nil
+		return baseText, dshWriteLocation{}, nil
 	}
 	if _, err := ensurePatchList(baseText); err != nil {
-		return "", err
+		return "", dshWriteLocation{}, err
 	}
 	root, err := parseYAMLNode(baseText)
 	if err != nil {
-		return "", err
+		return "", dshWriteLocation{}, err
 	}
 	doc := newDSHLineDoc(baseText)
 	lines := doc.Lines()
@@ -2101,6 +2091,7 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 	for _, server := range missing {
 		items = append(items, r.mcpItem(server))
 	}
+	insertLine := 1
 	insertSpanIndex := -1
 	for spanIndex, span := range spans {
 		if _, ok := yamlMappingLookup(span.node, "insert"); ok {
@@ -2110,12 +2101,18 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 	}
 	if insertSpanIndex < 0 {
 		block := append([]string{"- insert:"}, dumpYAMLItems(items, 4)...)
+		currentLines := doc.Lines()
+		insertIndex := len(currentLines)
+		if len(currentLines) > 0 && strings.TrimSpace(currentLines[len(currentLines)-1]) != "" {
+			insertIndex++
+		}
+		insertLine = insertIndex + 2
 		doc.AppendSeparatedBlock(block)
 	} else {
 		span := spans[insertSpanIndex]
 		insertValue, _ := yamlMappingLookup(span.node, "insert")
 		if insertValue == nil || insertValue.Kind != yaml.SequenceNode {
-			return "", &dshLayoutError{
+			return "", dshWriteLocation{}, &dshLayoutError{
 				line:        span.start + 1,
 				path:        "insert",
 				reason:      "direct insert block is not a YAML list (unsupported layout)",
@@ -2124,7 +2121,7 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 		}
 		if len(insertValue.Content) == 0 {
 			if !insertEmptyRe.MatchString(lines[span.start]) {
-				return "", &dshLayoutError{
+				return "", dshWriteLocation{}, &dshLayoutError{
 					line:        span.start + 1,
 					path:        "insert",
 					reason:      "cannot append to empty insert block (unsupported layout)",
@@ -2136,6 +2133,7 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 				header += " " + strings.TrimSpace(comment)
 			}
 			block := append([]string{header}, dumpYAMLItems(items, 4)...)
+			insertLine = span.start + 2
 			doc.Replace(span.start, span.start+1, block)
 		} else {
 			firstStart := yamlSequenceItemStartLine(lines, insertValue.Content[0])
@@ -2150,16 +2148,18 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 			for insertAt > span.start+1 && strings.TrimSpace(lines[insertAt-1]) == "" {
 				insertAt--
 			}
+			insertLine = insertAt + 1
 			doc.Insert(insertAt, dumpYAMLItems(items, indent))
 		}
 	}
+	location := dshMissingWriteLocation(insertLine, missing[0])
 	newText := doc.Text()
 	if _, err := ensurePatchList(newText); err != nil {
-		return "", fmt.Errorf("refusing to write invalid YAML: %w", err)
+		return "", dshWriteLocation{}, fmt.Errorf("refusing to write invalid YAML: %w", err)
 	}
 	baseData, err := ensurePatchList(baseText)
 	if err != nil {
-		return "", fmt.Errorf("cannot verify base DSH MCP file: %w", err)
+		return "", dshWriteLocation{}, fmt.Errorf("cannot verify base DSH MCP file: %w", err)
 	}
 	expectedData := buildExpectedDSHMCPList(baseData, nil)
 	missingItems := make([]any, 0, len(missing))
@@ -2179,7 +2179,7 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 		insertFound = true
 		items, ok := insertValue.([]any)
 		if !ok {
-			return "", fmt.Errorf("direct insert block is not a YAML list (unsupported layout)")
+			return "", dshWriteLocation{}, fmt.Errorf("direct insert block is not a YAML list (unsupported layout)")
 		}
 		entry.Set("insert", append(items, missingItems...))
 		break
@@ -2188,12 +2188,12 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 		expectedData = append(expectedData, orderedMap("insert", missingItems))
 	}
 	if err := verifyDSHMCPCandidateExpected(baseText, newText, expectedData); err != nil {
-		return "", err
+		return "", dshWriteLocation{}, err
 	}
 	for _, server := range missing {
 		if !dshMCPItemPresent(newText, server) {
-			return "", fmt.Errorf("generated DSH MCP item %s is missing", server)
+			return "", dshWriteLocation{}, fmt.Errorf("generated DSH MCP item %s is missing", server)
 		}
 	}
-	return newText, nil
+	return newText, location, nil
 }
