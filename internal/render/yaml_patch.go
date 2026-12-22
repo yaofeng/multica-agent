@@ -2,6 +2,8 @@ package render
 
 import (
 	"fmt"
+
+	"go.yaml.in/yaml/v3"
 	"reflect"
 	"strconv"
 	"strings"
@@ -404,7 +406,7 @@ func yamlRemoveKeyLine(lines []string, start, end, indent int, key string, fold 
 	return replaceStringLines(lines, index, entryEnd, replacement), true
 }
 
-func patchProviderBody(body []string, fieldIndent int, provider *Map) []string {
+func patchProviderBody(body []string, fieldIndent int, provider *Map) ([]string, error) {
 	upsertString := func(key string, present bool) {
 		value, _ := provider.GetString(key)
 		_, info, ok := findYAMLKeyLine(body, 0, len(body), fieldIndent, key, false, false, 0)
@@ -457,39 +459,47 @@ func patchProviderBody(body []string, fieldIndent int, provider *Map) []string {
 			trailing = append([]string{body[innerEnd]}, trailing...)
 		}
 		children := append([]string(nil), body[index+1:innerEnd]...)
-		children = patchYAMLModelsBlock(children, fieldIndent+2, desiredModels)
-		replacement := append(children, trailing...)
+		patched, err := patchYAMLModelsBlock(children, fieldIndent+2, desiredModels)
+		if err != nil {
+			return nil, err
+		}
+		replacement := append(patched, trailing...)
 		body = replaceStringLines(body, index+1, entryEnd, replacement)
 	}
-	return body
+	return body, nil
 }
 
-func patchYAMLModelsBlock(children []string, defaultItemIndent int, desired []any) []string {
-	itemIndent := -1
-	for _, line := range children {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "-" || strings.HasPrefix(trimmed, "- ") {
-			indent := leadingIndent(line)
-			if itemIndent < 0 || indent < itemIndent {
-				itemIndent = indent
-			}
+func patchYAMLModelsBlock(children []string, defaultItemIndent int, desired []any) ([]string, error) {
+	joined := strings.Join(children, "\n")
+	var sequence *yaml.Node
+	if strings.TrimSpace(joined) != "" {
+		root, err := parseYAMLNode(joined)
+		if err != nil {
+			return nil, fmt.Errorf("cannot parse models block: %w", err)
 		}
-	}
-	if itemIndent < 0 {
-		itemIndent = defaultItemIndent
+		if root != nil {
+			if root.Kind != yaml.SequenceNode {
+				return nil, fmt.Errorf("models block is not a YAML list")
+			}
+			sequence = root
+		}
 	}
 	var starts []int
-	for index, line := range children {
-		trimmed := strings.TrimSpace(line)
-		if leadingIndent(line) == itemIndent && (trimmed == "-" || strings.HasPrefix(trimmed, "- ")) {
-			starts = append(starts, index)
+	var nodes []*yaml.Node
+	if sequence != nil {
+		for _, child := range sequence.Content {
+			start := yamlSequenceItemStartLine(children, child)
+			if start < 0 || start >= len(children) {
+				return nil, fmt.Errorf("cannot locate model item in models block")
+			}
+			starts = append(starts, start)
+			nodes = append(nodes, child)
 		}
 	}
-	prefixEnd := len(children)
+	itemIndent := defaultItemIndent
 	if len(starts) > 0 {
-		prefixEnd = starts[0]
+		itemIndent = leadingIndent(children[starts[0]])
 	}
-	prefix := append([]string(nil), children[:prefixEnd]...)
 
 	type modelSpan struct {
 		start  int
@@ -498,24 +508,35 @@ func patchYAMLModelsBlock(children []string, defaultItemIndent int, desired []an
 		parsed *Map
 	}
 	spans := make([]modelSpan, 0, len(starts))
+	seenIDs := make(map[string]bool)
 	for index, start := range starts {
 		end := len(children)
 		if index+1 < len(starts) {
 			end = starts[index+1]
 		}
+		_ = nodes[index]
 		parsed := parseItemBlock(children, start, end, itemIndent)
-		id := ""
-		if parsed != nil {
-			id, _ = parsed.GetString("id")
+		if parsed == nil {
+			return nil, fmt.Errorf("model sub-block at line %d cannot be parsed independently (external anchor or unsupported layout)", start+1)
+		}
+		id, _ := parsed.GetString("id")
+		if id != "" {
+			if seenIDs[id] {
+				return nil, fmt.Errorf("duplicate model id %q in models block", id)
+			}
+			seenIDs[id] = true
 		}
 		spans = append(spans, modelSpan{start: start, end: end, id: id, parsed: parsed})
 	}
-	spanByID := make(map[string]int)
+	prefixEnd := len(children)
+	if len(starts) > 0 {
+		prefixEnd = starts[0]
+	}
+	prefix := append([]string(nil), children[:prefixEnd]...)
+	spanByID := make(map[string]int, len(spans))
 	for index, span := range spans {
 		if span.id != "" {
-			if _, exists := spanByID[span.id]; !exists {
-				spanByID[span.id] = index
-			}
+			spanByID[span.id] = index
 		}
 	}
 	used := make([]bool, len(spans))
@@ -543,7 +564,7 @@ func patchYAMLModelsBlock(children []string, defaultItemIndent int, desired []an
 			out = append(out, children[span.start:span.end]...)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func patchYAMLModelItem(span []string, itemIndent int, existing *Map, desired *Map) []string {

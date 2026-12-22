@@ -2587,3 +2587,239 @@ func TestCodexCatalogNonObjectEntryStopsAllCodexWrites(t *testing.T) {
 		})
 	}
 }
+
+func TestDSHProfileMCPFailureDoesNotSupplementGlobal(t *testing.T) {
+	home := setupTest(t)
+	profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+	broken := "not: [valid yaml\n"
+	if err := os.WriteFile(profilePath, []byte(broken), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if !strings.Contains(strings.ToLower(stderr), "warning") {
+		t.Fatalf("expected warning for broken profile, got %q", stderr)
+	}
+	items := yamlInsertItems(t, globalPath)
+	for _, unexpected := range []string{"magpie-hub", "magpie-image-gen"} {
+		if items[unexpected] != nil {
+			t.Errorf("broken profile triggered global supplement for %s:\n%s", unexpected, readFile(t, globalPath))
+		}
+	}
+	if got := readFile(t, profilePath); got != broken {
+		t.Fatalf("broken profile was rewritten:\n%s", got)
+	}
+}
+
+func TestDSHMPCUsesDirectServerNameNotDescriptionText(t *testing.T) {
+	home := setupTest(t)
+	globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+	original := `# user global comment: keep me
+- insert:
+    - id: mcp-user
+      name: '@deepseek-ai/dsh-mcp-client'
+      description: |
+        Documentation for the user MCP server.
+        serverName: magpie-hub
+        id: mcp-magpie-hub
+      config:
+        serverName: user-mcp
+        transport: streamable-http
+        url: https://user.example/mcp
+        customTimeout: 123
+`
+	if err := os.WriteFile(globalPath, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	value := loadYAMLFile(t, globalPath)
+	list, _ := value.([]any)
+	var userItem *Map
+	for _, rawEntry := range list {
+		entry, _ := rawEntry.(*Map)
+		if entry == nil {
+			continue
+		}
+		insertValue, _ := entry.Get("insert")
+		items, _ := insertValue.([]any)
+		for _, rawItem := range items {
+			item, _ := rawItem.(*Map)
+			if item == nil {
+				continue
+			}
+			if id, _ := item.GetString("id"); id == "mcp-user" {
+				userItem = item
+			}
+		}
+	}
+	if userItem == nil {
+		t.Fatalf("user MCP item disappeared:\n%s", readFile(t, globalPath))
+	}
+	requireString(t, userItem, "config.serverName", "user-mcp", "user MCP serverName kept")
+	requireString(t, userItem, "config.url", "https://user.example/mcp", "user MCP URL kept")
+	requireNumber(t, userItem, "config.customTimeout", 123, "user MCP custom field kept")
+	descriptionValue, _ := userItem.Get("description")
+	if description, _ := descriptionValue.(string); !strings.Contains(description, "serverName: magpie-hub") {
+		t.Fatalf("user MCP description changed: %q", descriptionValue)
+	}
+	servers := yamlInsertItems(t, globalPath)
+	if servers["user-mcp"] == nil {
+		t.Fatal("user MCP item no longer maps to user-mcp")
+	}
+	if servers["magpie-hub"] == nil {
+		t.Fatalf("missing separately added magpie-hub item:\n%s", readFile(t, globalPath))
+	}
+	requireString(t, servers["magpie-hub"], "config.url", testServer.URL+"/mcp/magpie/hub", "separate hub item URL")
+}
+
+func TestDSHProfileUsesDirectProviderAndDefaultModelPaths(t *testing.T) {
+	home := setupTest(t)
+	profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+	text := `# user profile comment: keep me
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      other:
+        magpie:
+          apiKeyEnv: OTHER_KEY
+          baseURL: https://other.example
+          api: openai-completions
+          models:
+            - id: other-model
+              contextWindow: 9
+- id: agent-default-model
+  config:
+    provider: magpie
+    custom:
+      model: nested-custom-model
+    model: old-default
+`
+	if err := os.WriteFile(profilePath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if strings.Contains(stderr, "unsupported layout") {
+		t.Fatalf("direct provider layout was rejected: %s", stderr)
+	}
+	entries := yamlEntries(t, profilePath)
+	llm := entries["llm-pi-ai"]
+	if llm == nil {
+		t.Fatal("missing llm-pi-ai entry")
+	}
+	other := valueAt(t, llm, "config.providers.other.magpie")
+	requireString(t, other, "apiKeyEnv", "OTHER_KEY", "nested other.magpie apiKeyEnv untouched")
+	requireString(t, other, "baseURL", "https://other.example", "nested other.magpie baseURL untouched")
+	modelsList, _ := valueAt(t, other, "models").([]any)
+	if len(modelsList) != 1 {
+		t.Fatalf("nested other.magpie models changed: %#v", modelsList)
+	}
+	direct := valueAt(t, llm, "config.providers.magpie")
+	if direct == nil {
+		t.Fatalf("direct providers.magpie was not created:\n%s", readFile(t, profilePath))
+	}
+	requireString(t, direct, "baseURL", testServer.URL, "direct magpie baseURL")
+	requireString(t, direct, "apiKeyEnv", APIKeyEnv, "direct magpie apiKeyEnv")
+	defaultEntry := entries["agent-default-model"]
+	if defaultEntry == nil {
+		t.Fatal("missing agent-default-model entry")
+	}
+	requireString(t, defaultEntry, "config.provider", "magpie", "default provider kept")
+	requireString(t, defaultEntry, "config.model", testDefault, "direct default model updated")
+	requireString(t, defaultEntry, "config.custom.model", "nested-custom-model", "nested custom.model untouched")
+}
+
+func TestDSHDuplicateModelIDsWarnAndDoNotWrite(t *testing.T) {
+	home := setupTest(t)
+	profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+	text := readFile(t, profilePath)
+	oldModels := `        models:
+          - id: user/magpie-only-model
+            contextWindow: 4096
+          - id: group/deepseek-v4.1-flash
+            contextWindow: 1
+            maxTokens: 1
+`
+	newModels := `        models:
+          - id: group/deepseek-v4.1-flash
+            contextWindow: 1
+            maxTokens: 1
+            customLabel: first
+          - id: group/deepseek-v4.1-flash
+            contextWindow: 2
+            maxTokens: 2
+            customLabel: second
+`
+	if !strings.Contains(text, oldModels) {
+		t.Fatal("fixture profile does not contain expected models block")
+	}
+	text = strings.Replace(text, oldModels, newModels, 1)
+	if err := os.WriteFile(profilePath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	lower := strings.ToLower(stderr)
+	if !strings.Contains(lower, "duplicate") && !strings.Contains(lower, "ambiguous") && !strings.Contains(lower, "conflict") {
+		t.Fatalf("expected duplicate model id warning, got %q", stderr)
+	}
+	if got := readFile(t, profilePath); got != text {
+		t.Fatalf("profile with duplicate model ids was rewritten:\n%s", got)
+	}
+	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+	requireString(t, cfg, "model", testDefault, "Codex still rendered after DSH duplicate refusal")
+}
+
+func TestDSHAnchoredModelOutsideBlockWarnsAndDoesNotWrite(t *testing.T) {
+	home := setupTest(t)
+	profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+	text := `# user profile comment: keep me
+- &shared-model
+  id: user/shared-model
+  contextWindow: 7
+  customLabel: shared
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - *shared-model
+          - id: user/magpie-only-model
+            contextWindow: 4096
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`
+	if err := os.WriteFile(profilePath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	lower := strings.ToLower(stderr)
+	if !strings.Contains(lower, "warning") || (!strings.Contains(lower, "parse") && !strings.Contains(lower, "anchor") && !strings.Contains(lower, "alias")) {
+		t.Fatalf("expected warning for model anchored outside block, got %q", stderr)
+	}
+	if got := readFile(t, profilePath); got != text {
+		t.Fatalf("profile with externally anchored model was rewritten:\n%s", got)
+	}
+	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+	requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude still rendered after DSH anchored model refusal")
+}
