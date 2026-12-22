@@ -44,6 +44,7 @@ REAL_STAT="$(command -v stat)"
 REAL_ID="$(command -v id)"
 REAL_CHMOD="$(command -v chmod)"
 REAL_UNAME="$(command -v uname)"
+REAL_MKDIR="$(command -v mkdir)"
 STUBS="$TMP/stubs"
 mkdir -p "$STUBS"
 
@@ -90,6 +91,15 @@ cat >"$STUBS/chown" <<'STUB'
 printf 'chown %s\n' "$*" >>"$CHOWN_LOG"
 exit 0
 STUB
+cat >"$STUBS/mkdir" <<'STUB'
+#!/usr/bin/env bash
+if [ -n "${RACE_MKDIR:-}" ] && [ "$#" -eq 1 ] && [ "$1" = "$RACE_MKDIR" ]; then
+    "$REAL_MKDIR" "$1"
+    printf 'mkdir: cannot create directory %s: File exists\n' "$1" >&2
+    exit 1
+fi
+exec "$REAL_MKDIR" "$@"
+STUB
 cat >"$STUBS/docker" <<'STUB'
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >>"$DOCKER_LOG"
@@ -103,7 +113,7 @@ if [ "${DOCKER_FAIL_WEB_INIT:-0}" = 1 ]; then
 fi
 exit 0
 STUB
-chmod +x "$STUBS/id" "$STUBS/uname" "$STUBS/stat" "$STUBS/chmod" "$STUBS/chown" "$STUBS/docker"
+chmod +x "$STUBS/id" "$STUBS/uname" "$STUBS/stat" "$STUBS/chmod" "$STUBS/chown" "$STUBS/mkdir" "$STUBS/docker"
 
 setup_project() {
     local project="$1"
@@ -132,7 +142,8 @@ run_start() {
     : >"$TMP/docker.log"
     PATH="$STUBS:$PATH" \
         REAL_ID="$REAL_ID" REAL_STAT="$REAL_STAT" REAL_CHMOD="$REAL_CHMOD" \
-        REAL_UNAME="$REAL_UNAME" STUB_UID="${START_UID:-0}" STUB_UNAME="${START_UNAME:-}" \
+        REAL_UNAME="$REAL_UNAME" REAL_MKDIR="$REAL_MKDIR" RACE_MKDIR="${START_RACE_MKDIR:-}" \
+        STUB_UID="${START_UID:-0}" STUB_UNAME="${START_UNAME:-}" \
         STAT_MAP="${3:-}" CHMOD_LOG="$TMP/chmod.log" CHOWN_LOG="$TMP/chown.log" \
         DOCKER_LOG="$TMP/docker.log" DOCKER_FAIL_WEB_INIT="${FAIL_WEB_INIT:-0}" \
         "$project/start.sh" >"$log" 2>&1
@@ -198,6 +209,23 @@ done
 check "shared secrets parent was not chmodded when newly created" file_lacks_line "$TMP/chmod.log" "chmod 700 $PROJECT_NEW/secrets"
 check "shared secrets parent was not chowned when newly created" file_lacks_line "$TMP/chown.log" "chown 1000:1000 $PROJECT_NEW/secrets"
 check "newly created secrets parent exists" test -d "$PROJECT_NEW/secrets"
+
+printf '== Concurrent creation of a Web leaf directory is treated as pre-existing\n'
+PROJECT_RACE="$TMP/project-race"
+setup_project "$PROJECT_RACE"
+RACE_DIR="$PROJECT_RACE/secrets/web"
+: >"$TMP/stat-map.tsv"
+rc=0
+START_RACE_MKDIR="$RACE_DIR" run_start "$PROJECT_RACE" "$TMP/race.log" "$TMP/stat-map.tsv" || rc=$?
+check "start.sh succeeds when another process creates a leaf directory concurrently" test "$rc" -eq 0
+check "concurrently created secrets/web exists as a directory" test -d "$RACE_DIR"
+check "concurrently created secrets/web is not chmodded by start.sh" file_lacks_line "$TMP/chmod.log" "chmod 700 $RACE_DIR"
+check "concurrently created secrets/web is not chowned by start.sh" file_lacks_line "$TMP/chown.log" "chown 1000:1000 $RACE_DIR"
+for rel in data/web-host secrets/web-tls data/web; do
+    dir="$PROJECT_RACE/$rel"
+    check "other new $rel is still chmodded to 0700" file_has_line "$TMP/chmod.log" "chmod 700 $dir"
+    check "other new $rel is still chowned to 1000:1000" file_has_line "$TMP/chown.log" "chown 1000:1000 $dir"
+done
 
 printf '== Non-root non-UID-1000 newly created leaf dirs warn but still start\n'
 PROJECT_UID1001="$TMP/project-uid1001"

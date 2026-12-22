@@ -132,11 +132,15 @@ ensure_web_host_dir() {
         exit 1
     fi
     if [ ! -d "$dir" ]; then
-        if ! mkdir -p "$dir"; then
+        if mkdir "$dir" 2>/dev/null; then
+            created=1
+        elif [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+            echo "ERROR: $dir must be a real directory (not a file or symlink)." >&2
+            exit 1
+        elif [ ! -d "$dir" ]; then
             echo "ERROR: could not create $dir." >&2
             exit 1
         fi
-        created=1
     fi
     if [ "$created" = 1 ]; then
         uid="$(id -u)"
