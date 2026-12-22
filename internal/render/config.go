@@ -27,7 +27,10 @@ const (
 	VisionPath    = "/mcp/magpie/vision"
 	HubPath       = "/mcp/magpie/hub"
 	httpTimeout   = 10 * time.Second
-	maxFetchBytes = 8 << 20
+	// WebModelsResponseBytes is the hard response cap the Milestone 2 Web
+	// handler must apply. The legacy entry keeps the cap optional (see
+	// Config.MaxModelsResponseBytes).
+	WebModelsResponseBytes = 8 << 20
 )
 
 type MCPServer struct {
@@ -64,6 +67,10 @@ type Config struct {
 	HTTPClient   *http.Client
 	CodexPath    string
 	Env          []string
+	// MaxModelsResponseBytes optionally caps the /v1/models response body.
+	// Zero means no fixed limit for the legacy entry; the Web handler must
+	// set a hard limit (8 MiB).
+	MaxModelsResponseBytes int64
 }
 
 func envValue(name string) string {

@@ -1336,3 +1336,102 @@ func TestNoKeyAddressChangeSkipsCredentialConflicts(t *testing.T) {
 	requireString(t, claudeUser, "mcpServers.magpie-vision.url", testServer.URL+"/mcp/magpie/vision", "Claude MCP URL updated after auth removal")
 	requireMissing(t, claudeUser, "mcpServers.magpie-vision.headers.Authorization", "Claude MCP auth removed without key")
 }
+
+func renderConfigWithLimit(t *testing.T, base string, limit int64) (string, string, int) {
+	t.Helper()
+	t.Setenv("MAGPIE_BASE_URL", base)
+	cfg := LoadConfig()
+	cfg.MaxModelsResponseBytes = limit
+	var stdout, stderr bytes.Buffer
+	cfg.Stdout = &stdout
+	cfg.Stderr = &stderr
+	code := Run(cfg)
+	return stdout.String(), stderr.String(), code
+}
+
+func dshModelIDs(t *testing.T, home string) map[string]bool {
+	t.Helper()
+	entries := yamlEntries(t, filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml"))
+	magpie := valueAt(t, entries["llm-pi-ai"], "config.providers.magpie")
+	modelsList, _ := valueAt(t, magpie, "models").([]any)
+	ids := make(map[string]bool)
+	for _, raw := range modelsList {
+		if model, ok := raw.(*Map); ok {
+			if id, ok := model.GetString("id"); ok {
+				ids[id] = true
+			}
+		}
+	}
+	return ids
+}
+
+func TestModelFetchRejectsTrailingData(t *testing.T) {
+	home := setupTest(t)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write(append(append([]byte(nil), testModelsJSON...), []byte(" trailing-garbage")...))
+	}))
+	defer server.Close()
+	_, stderr, code := renderConfigWithLimit(t, server.URL, 0)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if !strings.Contains(strings.ToLower(stderr), "warning") {
+		t.Fatalf("expected warning, got %q", stderr)
+	}
+	ids := dshModelIDs(t, home)
+	if ids["group/glm-5.3-flash"] {
+		t.Fatal("models from a response with trailing data were accepted")
+	}
+	if !ids["user/magpie-only-model"] || !ids[testDefault] {
+		t.Fatalf("existing/default models lost: %v", ids)
+	}
+}
+
+func TestModelFetchResponseLimit(t *testing.T) {
+	t.Run("over configured limit is rejected", func(t *testing.T) {
+		home := setupTest(t)
+		_, stderr, code := renderConfigWithLimit(t, testServer.URL, int64(len(testModelsJSON)-1))
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !strings.Contains(stderr, "configured limit") {
+			t.Fatalf("expected limit warning, got %q", stderr)
+		}
+		if dshModelIDs(t, home)["group/glm-5.3-flash"] {
+			t.Fatal("oversized model response was accepted")
+		}
+	})
+
+	t.Run("response exactly at the limit is accepted", func(t *testing.T) {
+		home := setupTest(t)
+		_, stderr, code := renderConfigWithLimit(t, testServer.URL, int64(len(testModelsJSON)))
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if strings.Contains(stderr, "could not fetch the model list") || strings.Contains(stderr, "configured limit") {
+			t.Fatalf("exact-limit response rejected: %q", stderr)
+		}
+		if !dshModelIDs(t, home)["group/glm-5.3-flash"] {
+			t.Fatal("exact-limit model response was not accepted")
+		}
+	})
+
+	t.Run("legacy entry has no fixed 8 MiB cap", func(t *testing.T) {
+		home := setupTest(t)
+		big := strings.Repeat("x", 8<<20+128)
+		body := `{"data":[{"id":"group/glm-5.3-flash","description":"` + big + `"}]}`
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(body))
+		}))
+		defer server.Close()
+		_, stderr, code := renderConfigWithLimit(t, server.URL, 0)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !dshModelIDs(t, home)["group/glm-5.3-flash"] {
+			t.Fatalf("legacy entry rejected a response over 8 MiB: %s", stderr)
+		}
+	})
+}

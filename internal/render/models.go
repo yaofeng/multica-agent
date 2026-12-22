@@ -63,6 +63,20 @@ func validateBaseURL(raw string) error {
 	return nil
 }
 
+func readModelResponseBody(reader io.Reader, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return io.ReadAll(reader)
+	}
+	body, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("response exceeds configured limit of %d bytes", limit)
+	}
+	return body, nil
+}
+
 func sprintf(format string, args ...any) string {
 	return fmt.Sprintf(format, args...)
 }
@@ -88,7 +102,11 @@ func (r *Renderer) fetchModels() []Model {
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxFetchBytes))
+		drainLimit := r.cfg.MaxModelsResponseBytes
+		if drainLimit <= 0 {
+			drainLimit = 1 << 20
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, drainLimit))
 		status := response.Status
 		if status == "" {
 			status = fmt.Sprintf("%d", response.StatusCode)
@@ -97,7 +115,7 @@ func (r *Renderer) fetchModels() []Model {
 		r.warnf("could not fetch the model list from %s: HTTP Error %s", redactURL(url), status)
 		return nil
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxFetchBytes))
+	body, err := readModelResponseBody(response.Body, r.cfg.MaxModelsResponseBytes)
 	if err != nil {
 		r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(err.Error()))
 		return nil
@@ -106,6 +124,13 @@ func (r *Renderer) fetchModels() []Model {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
 	if err := decoder.Decode(&payload); err != nil {
+		r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(err.Error()))
+		return nil
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		if err == nil {
+			err = errors.New("extra data after JSON document")
+		}
 		r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(err.Error()))
 		return nil
 	}
