@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -247,6 +250,148 @@ func TestLoginRateLimitUsesPeerAddressOnly(t *testing.T) {
 	if rec.Header().Get("Retry-After") == "" {
 		t.Fatal("429 response missing Retry-After")
 	}
+}
+
+func TestLoginRateLimitConcurrentAdmissionBeforeVerifier(t *testing.T) {
+	srv, _ := newTestServer(t)
+	pre, csrf := getLoginPreSession(t, srv)
+	digest := srv.digest
+	var calls atomic.Int32
+	entered := make(chan struct{}, 8)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	srv.verifyPassword = func(password string) bool {
+		calls.Add(1)
+		entered <- struct{}{}
+		<-release
+		return digest.Verify(password)
+	}
+	headers := map[string]string{"Origin": "https://127.0.0.1:18443"}
+	wrong := "concurrent-wrong-password"
+	const admitted = 5
+	first := make(chan *httptest.ResponseRecorder, admitted)
+	start := make(chan struct{})
+	for i := 0; i < admitted; i++ {
+		go func() {
+			<-start
+			first <- performRequest(srv, http.MethodPost, "/login", url.Values{"csrf_token": {csrf}, "password": {wrong}}, headers, pre)
+		}()
+	}
+	close(start)
+	for i := 0; i < admitted; i++ {
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("only %d of %d admitted requests reached the verifier", i, admitted)
+		}
+	}
+	extra := make(chan *httptest.ResponseRecorder, 3)
+	for i := 0; i < 3; i++ {
+		go func() {
+			extra <- performRequest(srv, http.MethodPost, "/login", url.Values{"csrf_token": {csrf}, "password": {wrong}}, headers, pre)
+		}()
+	}
+	for i := 0; i < 3; i++ {
+		select {
+		case rec := <-extra:
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("request beyond concurrent quota status = %d, want 429", rec.Code)
+			}
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatal("concurrent 429 missing Retry-After")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("request beyond concurrent quota did not return 429 while %d attempts were in flight", admitted)
+		}
+	}
+	if got := calls.Load(); got != admitted {
+		t.Fatalf("verifier entered %d times, want exactly %d", got, admitted)
+	}
+	unblock()
+	for i := 0; i < admitted; i++ {
+		select {
+		case rec := <-first:
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("in-flight wrong attempt status = %d, want 401", rec.Code)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("in-flight login attempt did not settle")
+		}
+	}
+	if got := calls.Load(); got != admitted {
+		t.Fatalf("verifier entered %d times after settlement, want %d", got, admitted)
+	}
+}
+
+func TestLoginPreSessionSuccessExchangedOnceConcurrently(t *testing.T) {
+	srv, _ := newTestServer(t)
+	pre, csrf := getLoginPreSession(t, srv)
+	digest := srv.digest
+	entered := make(chan struct{}, 5)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	srv.verifyPassword = func(password string) bool {
+		entered <- struct{}{}
+		<-release
+		return digest.Verify(password)
+	}
+	headers := map[string]string{"Origin": "https://127.0.0.1:18443"}
+	const attempts = 5
+	results := make(chan *httptest.ResponseRecorder, attempts)
+	start := make(chan struct{})
+	for i := 0; i < attempts; i++ {
+		go func() {
+			<-start
+			results <- performRequest(srv, http.MethodPost, "/login", url.Values{"csrf_token": {csrf}, "password": {testAdminPassword}}, headers, pre)
+		}()
+	}
+	close(start)
+	for i := 0; i < attempts; i++ {
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("only %d of %d requests reached the verifier", i, attempts)
+		}
+	}
+	unblock()
+	successes := 0
+	cookies := map[string]bool{}
+	for i := 0; i < attempts; i++ {
+		select {
+		case rec := <-results:
+			switch rec.Code {
+			case http.StatusSeeOther:
+				successes++
+				cookie := cookieByName(rec, sessionCookieName)
+				if cookie == nil {
+					t.Fatal("successful exchange missing session cookie")
+				}
+				cookies[cookie.Value] = true
+			case http.StatusForbidden:
+				if cookieByName(rec, sessionCookieName) != nil {
+					t.Fatal("rejected pre-session exchange set a session cookie")
+				}
+			default:
+				t.Fatalf("unexpected concurrent login status = %d", rec.Code)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("concurrent pre-session login did not settle")
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("pre-session successful exchanges = %d, want 1", successes)
+	}
+	if len(cookies) != 1 {
+		t.Fatalf("distinct session cookies issued = %d, want 1", len(cookies))
+	}
+	if got := srv.sessions.sessionCount(); got != 1 {
+		t.Fatalf("session count after concurrent exchange = %d, want 1", got)
+	}
+	loginSession(t, srv)
 }
 
 func TestLoginRotationLogoutAndSessionDestroyedOnRestart(t *testing.T) {

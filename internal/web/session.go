@@ -24,6 +24,12 @@ type preSessionRecord struct {
 type loginAttemptRecord struct {
 	windowStart time.Time
 	failures    int
+	inFlight    int
+}
+
+type loginAttemptReservation struct {
+	ip     string
+	record *loginAttemptRecord
 }
 
 type sessionManager struct {
@@ -102,13 +108,32 @@ func (m *sessionManager) preSession(id string) (string, bool) {
 	return record.csrfToken, true
 }
 
-func (m *sessionManager) consumePreSession(id string) {
+// exchangePreSession atomically consumes a valid pre-session and creates the
+// session it authorizes. Only one caller can exchange a given pre-session; the
+// lookup, deletion and session insertion happen under the same lock so
+// concurrent successful logins cannot both issue sessions from it.
+func (m *sessionManager) exchangePreSession(id string) (sessionID, csrf string, ok bool, err error) {
 	if id == "" {
-		return
+		return "", "", false, nil
 	}
+	sessionID, err = randomToken()
+	if err != nil {
+		return "", "", false, err
+	}
+	csrf, err = randomToken()
+	if err != nil {
+		return "", "", false, err
+	}
+	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.pruneLocked(now)
+	if _, exists := m.preSessions[id]; !exists {
+		return "", "", false, nil
+	}
 	delete(m.preSessions, id)
+	m.sessions[sessionID] = &sessionRecord{id: sessionID, csrfToken: csrf, createdAt: now, lastSeen: now}
+	return sessionID, csrf, true, nil
 }
 
 func (m *sessionManager) createSession() (id, csrf string, err error) {
@@ -174,43 +199,77 @@ func (m *sessionManager) pruneLocked(now time.Time) {
 	}
 }
 
-func (m *sessionManager) loginAllowed(ip string) (bool, time.Duration) {
+// beginLoginAttempt atomically reserves one of the per-peer login slots. The
+// reservation counts against the limit while password verification is still
+// running, so concurrent requests cannot all pass the check before failures
+// are recorded. The caller must settle the returned reservation with
+// finishLoginSuccess, finishLoginFailure or cancelLoginAttempt.
+func (m *sessionManager) beginLoginAttempt(ip string) (*loginAttemptReservation, bool, time.Duration) {
 	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	record, ok := m.attempts[ip]
-	if !ok {
-		return true, 0
+	m.pruneLocked(now)
+	record := m.attempts[ip]
+	if record == nil {
+		record = &loginAttemptRecord{windowStart: now}
+		m.attempts[ip] = record
 	}
-	if elapsed := now.Sub(record.windowStart); elapsed >= m.loginWindow {
-		delete(m.attempts, ip)
-		return true, 0
-	} else if record.failures >= m.maxAttempts {
-		retry := m.loginWindow - elapsed
+	if record.failures+record.inFlight >= m.maxAttempts {
+		retry := m.loginWindow - now.Sub(record.windowStart)
 		if retry < 0 {
 			retry = 0
 		}
-		return false, retry
+		return nil, false, retry
 	}
-	return true, 0
+	record.inFlight++
+	return &loginAttemptReservation{ip: ip, record: record}, true, 0
 }
 
-func (m *sessionManager) recordLoginFailure(ip string) {
+func (m *sessionManager) finishLoginFailure(reservation *loginAttemptReservation) {
+	if reservation == nil {
+		return
+	}
 	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	record, ok := m.attempts[ip]
-	if !ok || now.Sub(record.windowStart) >= m.loginWindow {
-		m.attempts[ip] = &loginAttemptRecord{windowStart: now, failures: 1}
+	if reservation.record != nil && reservation.record.inFlight > 0 {
+		reservation.record.inFlight--
+	}
+	current := m.attempts[reservation.ip]
+	if current != nil && now.Sub(current.windowStart) < m.loginWindow {
+		current.failures++
 		return
 	}
-	record.failures++
+	m.attempts[reservation.ip] = &loginAttemptRecord{windowStart: now, failures: 1}
 }
 
-func (m *sessionManager) resetLoginFailures(ip string) {
+func (m *sessionManager) finishLoginSuccess(reservation *loginAttemptReservation) {
+	if reservation == nil {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.attempts, ip)
+	if reservation.record != nil && reservation.record.inFlight > 0 {
+		reservation.record.inFlight--
+	}
+	// A successful login clears the peer's failure window. Other in-flight
+	// requests stay reserved on their own records and count as failures if
+	// they later settle as failed attempts.
+	delete(m.attempts, reservation.ip)
+}
+
+func (m *sessionManager) cancelLoginAttempt(reservation *loginAttemptReservation) {
+	if reservation == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if reservation.record != nil && reservation.record.inFlight > 0 {
+		reservation.record.inFlight--
+	}
+	if current := m.attempts[reservation.ip]; current == reservation.record && current.failures == 0 && current.inFlight == 0 {
+		delete(m.attempts, reservation.ip)
+	}
 }
 
 func (m *sessionManager) sessionCount() int {

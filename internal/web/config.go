@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -83,13 +82,16 @@ func envDuration(name string, fallback time.Duration) time.Duration {
 	return parsed
 }
 
-func envInt(name string, fallback int) int {
+// envBoundedDuration accepts a positive override only up to maximum. The
+// session idle and absolute limits are part of the acceptance contract, so a
+// production override may shorten but never extend them.
+func envBoundedDuration(name string, fallback, maximum time.Duration) time.Duration {
 	raw := envValue(name)
 	if raw == "" {
 		return fallback
 	}
-	parsed, err := strconv.Atoi(raw)
-	if err != nil || parsed <= 0 {
+	parsed, err := time.ParseDuration(raw)
+	if err != nil || parsed <= 0 || parsed > maximum {
 		return fallback
 	}
 	return parsed
@@ -158,11 +160,11 @@ func LoadConfig() Config {
 		DeviceName:       device,
 		DefaultWorkspace: envValue("MULTICA_WORKSPACE"),
 		WorkspacesRoot:   workspacesRoot,
-		SessionIdle:      envDuration("MULTICA_WEB_SESSION_IDLE", DefaultSessionIdle),
-		SessionMax:       envDuration("MULTICA_WEB_SESSION_MAX", DefaultSessionMax),
+		SessionIdle:      envBoundedDuration("MULTICA_WEB_SESSION_IDLE", DefaultSessionIdle, DefaultSessionIdle),
+		SessionMax:       envBoundedDuration("MULTICA_WEB_SESSION_MAX", DefaultSessionMax, DefaultSessionMax),
 		PreSessionTTL:    envDuration("MULTICA_WEB_PRE_SESSION_TTL", DefaultPreSessionTTL),
-		LoginWindow:      envDuration("MULTICA_WEB_LOGIN_WINDOW", DefaultLoginWindow),
-		LoginMaxAttempts: envInt("MULTICA_WEB_LOGIN_MAX_ATTEMPTS", DefaultLoginMaxAttempts),
+		LoginWindow:      DefaultLoginWindow,
+		LoginMaxAttempts: DefaultLoginMaxAttempts,
 		CLIProbeTimeout:  envDuration("MULTICA_WEB_CLI_TIMEOUT", DefaultCLIProbeTimeout),
 		Now:              now,
 		StartedAt:        now(),

@@ -31,13 +31,25 @@ func TestPreSessionRandomExpiryAndCSRF(t *testing.T) {
 	if _, ok := manager.preSession(id); ok {
 		t.Fatal("pre-session did not expire after TTL")
 	}
-	id2, _, err := manager.newPreSession()
+	id2, csrf2, err := manager.newPreSession()
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager.consumePreSession(id2)
+	sessionID, sessionCSRF, exchanged, err := manager.exchangePreSession(id2)
+	if err != nil || !exchanged {
+		t.Fatalf("pre-session exchange failed: exchanged=%v err=%v", exchanged, err)
+	}
+	if sessionID == "" || sessionCSRF == "" || sessionID == id2 || sessionCSRF == csrf2 {
+		t.Fatal("exchange did not issue distinct session credentials")
+	}
 	if _, ok := manager.preSession(id2); ok {
-		t.Fatal("consumed pre-session still valid")
+		t.Fatal("exchanged pre-session still valid")
+	}
+	if _, _, exchanged, err := manager.exchangePreSession(id2); err != nil || exchanged {
+		t.Fatalf("second exchange of same pre-session succeeded: exchanged=%v err=%v", exchanged, err)
+	}
+	if _, ok := manager.session(sessionID); !ok {
+		t.Fatal("exchanged session missing")
 	}
 }
 
@@ -110,35 +122,70 @@ func TestLoginRateLimitWindowAndPerIPIsolation(t *testing.T) {
 	manager := newSessionManager(30*time.Minute, 8*time.Hour, 30*time.Minute, time.Minute, 5, clock.Now)
 	ip := "192.0.2.10"
 	for i := 0; i < 5; i++ {
-		if allowed, _ := manager.loginAllowed(ip); !allowed {
+		reservation, allowed, _ := manager.beginLoginAttempt(ip)
+		if !allowed {
 			t.Fatalf("attempt %d unexpectedly limited", i+1)
 		}
-		manager.recordLoginFailure(ip)
+		manager.finishLoginFailure(reservation)
 	}
-	allowed, retry := manager.loginAllowed(ip)
+	reservation, allowed, retry := manager.beginLoginAttempt(ip)
 	if allowed {
 		t.Fatal("sixth attempt should be rate limited")
+	}
+	if reservation != nil {
+		t.Fatal("denied attempt returned a reservation")
 	}
 	if retry <= 0 || retry > time.Minute {
 		t.Fatalf("retry-after = %v, want in (0, 1m]", retry)
 	}
-	if other, _ := manager.loginAllowed("192.0.2.11"); !other {
+	other, allowed, _ := manager.beginLoginAttempt("192.0.2.11")
+	if !allowed {
 		t.Fatal("rate limit leaked to another client IP")
 	}
+	manager.cancelLoginAttempt(other)
 	clock.Advance(59 * time.Second)
-	if allowed, _ := manager.loginAllowed(ip); allowed {
+	if _, allowed, _ := manager.beginLoginAttempt(ip); allowed {
 		t.Fatal("limit lifted before the window elapsed")
 	}
 	clock.Advance(time.Second)
-	if allowed, _ := manager.loginAllowed(ip); !allowed {
+	reservation, allowed, _ = manager.beginLoginAttempt(ip)
+	if !allowed {
 		t.Fatal("limit did not reset after the window")
 	}
-	manager.recordLoginFailure(ip)
-	manager.resetLoginFailures(ip)
+	manager.finishLoginFailure(reservation)
+	reservation, allowed, _ = manager.beginLoginAttempt(ip)
+	if !allowed {
+		t.Fatal("attempt after one failure unexpectedly limited")
+	}
+	manager.finishLoginSuccess(reservation)
 	for i := 0; i < 5; i++ {
-		if allowed, _ := manager.loginAllowed(ip); !allowed {
+		reservation, allowed, _ := manager.beginLoginAttempt(ip)
+		if !allowed {
 			t.Fatalf("reset did not clear failures at %d", i+1)
 		}
-		manager.recordLoginFailure(ip)
+		manager.finishLoginFailure(reservation)
+	}
+}
+
+func TestLoginRateLimitCountsInFlightAdmissions(t *testing.T) {
+	clock := &testClock{t: time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)}
+	manager := newSessionManager(30*time.Minute, 8*time.Hour, 30*time.Minute, time.Minute, 5, clock.Now)
+	ip := "192.0.2.20"
+	reservations := make([]*loginAttemptReservation, 0, 5)
+	for i := 0; i < 5; i++ {
+		reservation, allowed, _ := manager.beginLoginAttempt(ip)
+		if !allowed {
+			t.Fatalf("in-flight reservation %d unexpectedly denied", i+1)
+		}
+		reservations = append(reservations, reservation)
+	}
+	if _, allowed, _ := manager.beginLoginAttempt(ip); allowed {
+		t.Fatal("sixth concurrent admission allowed while five attempts are in flight")
+	}
+	for _, reservation := range reservations {
+		manager.cancelLoginAttempt(reservation)
+	}
+	if _, allowed, _ := manager.beginLoginAttempt(ip); !allowed {
+		t.Fatal("cancelled in-flight attempts did not release their slots")
 	}
 }

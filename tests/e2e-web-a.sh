@@ -30,7 +30,8 @@
 #     web-init service fills credentials, certificate and state key; state.json
 #     v1 and serve start afterwards.
 #   - Login page / static JS verification states, wrong password, peer-address
-#     rate limit (spoofed forwarding headers ignored), CSRF rotation, cookie
+#     rate limit (fixed 5 per minute; spoofed forwarding headers ignored),
+#     recovery after 429 by recreating the service, CSRF rotation, cookie
 #     attributes and authenticated overview.
 #   - Host mismatch returns 421; loopback host with a different host port is
 #     accepted; cross-origin login/logout writes return 403; logout destroys
@@ -877,8 +878,6 @@ services:
       HOME: "/home/ubuntu"
       MULTICA_WEB_MODE: "1"
       MULTICA_WEB_LISTEN: ":8443"
-      MULTICA_WEB_LOGIN_WINDOW: "2s"
-      MULTICA_WEB_LOGIN_MAX_ATTEMPTS: "5"
       MULTICA_PROFILE: "main"
       MULTICA_DEVICE_NAME: "multica-docker"
       MULTICA_WORKSPACE: ""
@@ -1255,7 +1254,20 @@ else
     fail "429 response includes Retry-After"
 fi
 if grep -qi '^set-cookie: __Host-multica_session=' "$TMP/limited.headers"; then fail "rate-limited login sets no session cookie"; else pass "rate-limited login sets no session cookie"; fi
-sleep 2.3
+# The production limiter is fixed at 5 failures per minute; recover after the
+# 429 by recreating the service instead of relying on a shortened test window.
+compose_cmd up -d --no-build --force-recreate >"$TMP/rate-limit-reset.up.log" 2>&1 \
+    && pass "service recreate resets the in-memory login rate limit" \
+    || fail "service recreate resets the in-memory login rate limit" "$(tail -n 20 "$TMP/rate-limit-reset.up.log" 2>/dev/null)"
+if wait_http_ready; then pass "admin endpoint is ready after rate-limit reset"; else fail "admin endpoint is ready after rate-limit reset"; fi
+web_curl -D "$TMP/pre-rate-reset.headers" -c "$TMP/jar1.txt" -o "$TMP/pre-rate-reset.html" "$URL/" >/dev/null 2>&1
+PRE_CSRF="$(extract_csrf_input "$TMP/pre-rate-reset.html")"
+PRE_COOKIE="$(header_value "$TMP/pre-rate-reset.headers" "Set-Cookie" | sed -n 's/^__Host-multica_pre=\([^;]*\).*/\1/p')"
+if [ -n "$PRE_CSRF" ] && [ -n "$PRE_COOKIE" ]; then
+    pass "fresh pre-session obtained after rate-limit reset"
+else
+    fail "fresh pre-session obtained after rate-limit reset"
+fi
 
 SCOPE="login-session"
 # Cross-site login write is rejected even with a valid pre-session token.
@@ -1266,7 +1278,7 @@ password_login "$WEB_HOST_DIR" "$TMP/jar-cross.txt" "$CROSS_CSRF" "https://evil.
 assert_eq "cross-origin login POST returns 403" "403" "$(cat "$TMP/cross-login.code")"
 if grep -qi '^set-cookie: __Host-multica_session=' "$TMP/cross-login.headers"; then fail "cross-origin login sets no session cookie"; else pass "cross-origin login sets no session cookie"; fi
 
-# Correct login after the rate-limit window using the container-read password.
+# Correct login after the rate-limit reset using the container-read password.
 password_login "$WEB_HOST_DIR" "$TMP/jar1.txt" "$PRE_CSRF" "https://127.0.0.1:${WEB_PORT}" \
     "$TMP/login-ok.headers" "$TMP/login-ok.body" "$TMP/login-ok.code"
 assert_eq "correct login returns 303" "303" "$(cat "$TMP/login-ok.code")"
@@ -1779,6 +1791,7 @@ else
 fi
 assert_meta "mismatched digest" "secrets/web/web_admin_digest" "1000:1000" "600"
 assert_eq "fixture digest does not match the current password" "bad" "$(password_matches_digest_check "$WEB_HOST_DIR")"
+login_as_admin "mismatch-live-old" "$PASSWORD_BACKUP_DIR"
 PASSWORD_SHA="$(container_sha "data/web-host/admin-password.txt")"
 PASSWORD_MTIME="$(container_mtime_ns "data/web-host/admin-password.txt")"
 DIGEST_SHA="$(container_sha "secrets/web/web_admin_digest")"
@@ -1834,6 +1847,10 @@ assert_eq "mismatch rotation leaves master key unchanged" "$MASTER_SHA" "$(conta
 assert_eq "mismatch rotation leaves master key mtime unchanged" "$MASTER_MTIME" "$(container_mtime_ns "secrets/web/web_master")"
 assert_eq "mismatch rotation leaves state snapshot unchanged" "$STATE_SHA" "$(container_sha "data/web/state.json")"
 assert_eq "mismatch rotation leaves state snapshot mtime unchanged" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+web_curl -b "$TMP/mismatch-before.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/mismatch-pre-restart-session.code"
+assert_eq "mismatch existing session remains valid after rotation before restart" "200" "$(cat "$TMP/mismatch-pre-restart-session.code")"
+login_as_admin "mismatch-pre-restart-old" "$PASSWORD_BACKUP_DIR"
+assert_eq "mismatch new password is not active before the admin service restarts" "401" "$(attempt_login_with "mismatch-pre-restart-new" "$WEB_HOST_DIR")"
 assert_eq "mismatch rotation output does not print the new password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "init-mismatch-rotate.log")"
 assert_eq "mismatch rotation output does not print the old password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "init-mismatch-rotate.log")"
 assert_eq "mismatch rotation output does not print the new digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "init-mismatch-rotate.log")"
@@ -1844,7 +1861,7 @@ compose_cmd up -d --no-build --force-recreate >"$TMP/after-mismatch.up.log" 2>&1
     && pass "compose restarts after mismatch rotation" \
     || fail "compose restarts after mismatch rotation" "$(tail -n 20 "$TMP/after-mismatch.up.log" 2>/dev/null)"
 if wait_http_ready; then pass "admin endpoint is ready after mismatch rotation"; else fail "admin endpoint is ready after mismatch rotation"; fi
-web_curl -b "$TMP/mismatch-before.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/mismatch-old-session.code"
+web_curl -b "$TMP/mismatch-live-old.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/mismatch-old-session.code"
 assert_eq "mismatch session created before rotation is invalid after restart" "401" "$(cat "$TMP/mismatch-old-session.code")"
 assert_eq "mismatch old password login is rejected after rotation" "401" "$(attempt_login_with "mismatch-old" "$PASSWORD_BACKUP_DIR")"
 login_as_admin "mismatch-after"
@@ -1896,6 +1913,7 @@ else
 fi
 assert_eq "data/web-host is empty when password and digest are missing" "" "$(container_ls "data/web-host")"
 assert_eq "secrets/web contains only the master key when digest is missing" "web_master" "$(container_ls "secrets/web")"
+login_as_admin "both-live-old" "$PASSWORD_BACKUP_DIR"
 capture_logs "before both-missing refused"
 if run_web_init "$TMP/init-missing-both-refused.log"; then
     fail "web-init refuses automatic re-initialization when both credentials are missing"
@@ -1941,6 +1959,10 @@ assert_eq "both-missing rotation leaves master key unchanged" "$MASTER_SHA" "$(c
 assert_eq "both-missing rotation leaves master key mtime unchanged" "$MASTER_MTIME" "$(container_mtime_ns "secrets/web/web_master")"
 assert_eq "both-missing rotation leaves state snapshot unchanged" "$STATE_SHA" "$(container_sha "data/web/state.json")"
 assert_eq "both-missing rotation leaves state snapshot mtime unchanged" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+web_curl -b "$TMP/both-before.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/missing-both-pre-restart-session.code"
+assert_eq "both-missing existing session remains valid after rotation before restart" "200" "$(cat "$TMP/missing-both-pre-restart-session.code")"
+login_as_admin "both-pre-restart-old" "$PASSWORD_BACKUP_DIR"
+assert_eq "both-missing new password is not active before the admin service restarts" "401" "$(attempt_login_with "both-pre-restart-new" "$WEB_HOST_DIR")"
 assert_eq "both-missing rotation output does not print the new password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "init-missing-both-rotate.log")"
 assert_eq "both-missing rotation output does not print the old password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "init-missing-both-rotate.log")"
 assert_eq "both-missing rotation output does not print the new digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "init-missing-both-rotate.log")"
@@ -1951,7 +1973,7 @@ compose_cmd up -d --no-build --force-recreate >"$TMP/after-missing-both.up.log" 
     && pass "compose restarts after both-missing rotation" \
     || fail "compose restarts after both-missing rotation" "$(tail -n 20 "$TMP/after-missing-both.up.log" 2>/dev/null)"
 if wait_http_ready; then pass "admin endpoint is ready after both-missing rotation"; else fail "admin endpoint is ready after both-missing rotation"; fi
-web_curl -b "$TMP/both-before.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/missing-both-old-session.code"
+web_curl -b "$TMP/both-live-old.jar" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/missing-both-old-session.code"
 assert_eq "both-missing session created before rotation is invalid after restart" "401" "$(cat "$TMP/missing-both-old-session.code")"
 assert_eq "both-missing old password login is rejected after rotation" "401" "$(attempt_login_with "missing-both-old" "$PASSWORD_BACKUP_DIR")"
 login_as_admin "both-after"

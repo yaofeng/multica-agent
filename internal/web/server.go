@@ -37,6 +37,7 @@ type Server struct {
 	cfg             Config
 	digest          PasswordDigest
 	cert            tls.Certificate
+	verifyPassword  func(string) bool
 	sessions        *sessionManager
 	store           *Store
 	stateErr        error
@@ -115,6 +116,7 @@ func New(cfg Config) (*Server, error) {
 		cfg:             cfg,
 		digest:          digest,
 		cert:            cert,
+		verifyPassword:  digest.Verify,
 		sessions:        newSessionManager(cfg.SessionIdle, cfg.SessionMax, cfg.PreSessionTTL, cfg.LoginWindow, cfg.LoginMaxAttempts, cfg.Now),
 		store:           NewStore(cfg.StateFile, cfg.MasterKeyFile, cfg.Now),
 		loginTmpl:       loginTmpl,
@@ -405,7 +407,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if allowed, retryAfter := s.sessions.loginAllowed(ip); !allowed {
+	attempt, allowed, retryAfter := s.sessions.beginLoginAttempt(ip)
+	if !allowed {
 		seconds := int(math.Ceil(retryAfter.Seconds()))
 		if seconds < 1 {
 			seconds = 1
@@ -418,22 +421,27 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if len(password) > maximumPasswordBytes {
 		password = ""
 	}
-	if !s.digest.Verify(password) {
-		s.sessions.recordLoginFailure(ip)
+	if !s.verifyPassword(password) {
+		s.sessions.finishLoginFailure(attempt)
 		s.renderLogin(w, r, http.StatusUnauthorized, preCSRF, "管理凭据不正确，请重新输入。")
 		return
 	}
-	s.sessions.resetLoginFailures(ip)
+	id, csrf, exchanged, err := s.sessions.exchangePreSession(preCookie.Value)
+	if err != nil {
+		s.sessions.cancelLoginAttempt(attempt)
+		writeTextError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if !exchanged {
+		s.sessions.cancelLoginAttempt(attempt)
+		writeTextError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	s.sessions.finishLoginSuccess(attempt)
 	// Rotation: a new login always destroys any previous session and issues a
 	// fresh 256-bit session ID plus a new bound CSRF token.
 	if existing, err := r.Cookie(sessionCookieName); err == nil {
 		s.sessions.deleteSession(existing.Value)
-	}
-	s.sessions.consumePreSession(preCookie.Value)
-	id, csrf, err := s.sessions.createSession()
-	if err != nil {
-		writeTextError(w, http.StatusInternalServerError, "internal error")
-		return
 	}
 	_ = csrf
 	setSessionCookie(w, id, int(s.cfg.SessionMax/time.Second))
