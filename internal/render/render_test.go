@@ -1941,10 +1941,21 @@ func TestDSHMCPSubblockParseFailureDoesNotOverwrite(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code %d: %s", code, stderr)
 	}
+	lineWarning, ok := warningLineContaining(stderr, "refusing")
+	if !ok {
+		t.Fatalf("expected structured refusal warning for unparseable MCP sub-block, got %q", stderr)
+	}
+	expectedLine := lineOfText(t, original, "name: *mcp-name")
+	if locationNeedle := fmt.Sprintf("%s:%d:", globalPath, expectedLine); !strings.Contains(lineWarning, locationNeedle) {
+		t.Errorf("warning %q missing file/use line %q", lineWarning, locationNeedle)
+	}
+	if !strings.Contains(lineWarning, "key insert[id=mcp-magpie-web-search].name:") {
+		t.Errorf("warning %q missing indexed key path", lineWarning)
+	}
 	for _, part := range []string{"warning", "magpie-web-search", "insert[id=mcp-magpie-web-search]", "alias", "remove", "leaving DSH profile unchanged"} {
 		needle := strings.ToLower(part)
-		if !strings.Contains(strings.ToLower(stderr), needle) {
-			t.Fatalf("expected structured refusal warning containing %q for unparseable MCP sub-block, got %q", part, stderr)
+		if !strings.Contains(strings.ToLower(lineWarning), needle) {
+			t.Fatalf("expected structured refusal warning containing %q for unparseable MCP sub-block, got %q", part, lineWarning)
 		}
 	}
 	rendered := readFile(t, globalPath)

@@ -1,6 +1,7 @@
 package render
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -752,6 +753,7 @@ func TestDSHUnifiedPreWriteValidation(t *testing.T) {
         api: openai-completions
         models:
           - id: user/keep
+          - id: ` + testDefault + `
 ` + defaultBlock + `- insert:
     - id: mcp-magpie-web-search
       name: '@deepseek-ai/dsh-mcp-client'
@@ -791,6 +793,9 @@ func TestDSHUnifiedPreWriteValidation(t *testing.T) {
 		name         string
 		apiKey       string
 		profileText  string
+		lineNeedle   string
+		lineNth      int
+		expectedPath string
 		warningParts []string
 		forbidden    []string
 	}{
@@ -798,18 +803,24 @@ func TestDSHUnifiedPreWriteValidation(t *testing.T) {
 			name:         "default model flow config refused even when value matches",
 			apiKey:       testKey,
 			profileText:  baseProfile("- id: agent-default-model\n  config: {provider: magpie, model: " + testDefault + "}\n"),
+			lineNeedle:   "  config: {provider: magpie",
+			expectedPath: "id=agent-default-model.config",
 			warningParts: []string{"agent-default-model", "config", "flow", "move", "rerun"},
 		},
 		{
 			name:         "MCP flow internal comment precedes semantic unchanged",
 			apiKey:       "",
 			profileText:  baseProfile("- id: agent-default-model\n  config:\n    provider: magpie\n    model: " + testDefault + "\n"),
+			lineNeedle:   "      config: {serverName: magpie-web-search",
+			expectedPath: "insert[id=mcp-magpie-web-search].config",
 			warningParts: []string{"mcp-magpie-web-search", "config", "comment", "block style", "rerun"},
 		},
 		{
 			name:         "MCP flow internal comment precedes credential conflict",
 			apiKey:       "",
 			profileText:  baseProfile("- id: agent-default-model\n  config:\n    provider: magpie\n    model: " + testDefault + "\n"),
+			lineNeedle:   "      config: {serverName: magpie-web-search",
+			expectedPath: "insert[id=mcp-magpie-web-search].config",
 			warningParts: []string{"mcp-magpie-web-search", "comment", "block style", "rerun"},
 			forbidden:    []string{"DSH MCP item"},
 		},
@@ -817,12 +828,18 @@ func TestDSHUnifiedPreWriteValidation(t *testing.T) {
 			name:         "duplicate direct llm-pi-ai ownership refused",
 			apiKey:       testKey,
 			profileText:  baseProfile("- id: agent-default-model\n  config:\n    provider: magpie\n    model: old-default\n") + "- id: llm-pi-ai\n  config:\n    providers:\n      magpie:\n        baseURL: https://old.example\n        models:\n          - id: user/dup\n          - id: user/dup\n",
+			lineNeedle:   "id: llm-pi-ai",
+			lineNth:      2,
+			expectedPath: "id=llm-pi-ai",
 			warningParts: []string{"llm-pi-ai", "duplicate", "single", "rerun"},
 		},
 		{
 			name:         "duplicate managed MCP ownership refused",
 			apiKey:       testKey,
 			profileText:  baseProfile("- id: agent-default-model\n  config:\n    provider: magpie\n    model: old-default\n")[:0] + duplicateMCPProfile(),
+			lineNeedle:   "    - id: mcp-magpie-web-search",
+			lineNth:      2,
+			expectedPath: "insert[id=mcp-magpie-web-search]",
 			warningParts: []string{"mcp-magpie-web-search", "duplicate", "single", "rerun"},
 		},
 	}
@@ -838,7 +855,7 @@ func TestDSHUnifiedPreWriteValidation(t *testing.T) {
 					"    - id: mcp-magpie-web-search\n" +
 					"      name: '@deepseek-ai/dsh-mcp-client'\n" +
 					"      config: {serverName: magpie-web-search, # keep inline comment\n" +
-					"        transport: streamable-http, url: " + testServer.URL + WebSearchPath + "}\n"
+					"        transport: streamable-http, url: " + testServer.URL + WebSearchPath + ", failOnStartupError: false}\n"
 			}
 			if testCase.name == "MCP flow internal comment precedes credential conflict" {
 				profileText = strings.Replace(profileText, "baseURL: https://old.example", "baseURL: "+testServer.URL, 1)
@@ -860,6 +877,17 @@ func TestDSHUnifiedPreWriteValidation(t *testing.T) {
 			line, ok := warningLineContaining(stderr, "refusing")
 			if !ok {
 				t.Fatalf("expected structured refusal warning, got %q", stderr)
+			}
+			nth := testCase.lineNth
+			if nth < 1 {
+				nth = 1
+			}
+			expectedLine := lineOfNthText(t, profileText, testCase.lineNeedle, nth)
+			if locationNeedle := fmt.Sprintf("%s:%d:", profilePath, expectedLine); !strings.Contains(line, locationNeedle) {
+				t.Errorf("warning %q missing file/use line %q", line, locationNeedle)
+			}
+			if pathNeedle := "key " + testCase.expectedPath + ":"; !strings.Contains(line, pathNeedle) {
+				t.Errorf("warning %q missing key path %q", line, pathNeedle)
 			}
 			for _, part := range testCase.warningParts {
 				if !strings.Contains(strings.ToLower(line), strings.ToLower(part)) {
@@ -925,6 +953,7 @@ func TestDSHMCPFlowItemInternalCommentRefusedBeforeConflict(t *testing.T) {
         api: openai-completions
         models:
           - id: user/keep
+          - id: ` + testDefault + `
 - id: agent-default-model
   config:
     provider: magpie
@@ -944,6 +973,13 @@ func TestDSHMCPFlowItemInternalCommentRefusedBeforeConflict(t *testing.T) {
 	line, ok := warningLineContaining(stderr, "refusing")
 	if !ok {
 		t.Fatalf("expected structured refusal warning, got %q", stderr)
+	}
+	expectedLine := lineOfText(t, profileText, "    - {id: mcp-magpie-web-search")
+	if locationNeedle := fmt.Sprintf("%s:%d:", profilePath, expectedLine); !strings.Contains(line, locationNeedle) {
+		t.Errorf("warning %q missing file/use line %q", line, locationNeedle)
+	}
+	if !strings.Contains(line, "key insert[id=mcp-magpie-web-search].config:") {
+		t.Errorf("warning %q missing indexed key path", line)
 	}
 	for _, part := range []string{"mcp-magpie-web-search", "config", "comment", "block style", "rerun"} {
 		if !strings.Contains(strings.ToLower(line), strings.ToLower(part)) {

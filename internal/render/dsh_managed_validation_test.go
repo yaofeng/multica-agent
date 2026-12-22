@@ -76,11 +76,6 @@ func setupDSHRefusalFixture(t *testing.T, profileText string) (string, string, m
 	if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
-	globalText := "# global comment\n- insert:\n    - id: mcp-user\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: user-mcp\n        transport: streamable-http\n        url: https://user.example/mcp\n"
-	if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	otherDir := filepath.Join(home, ".dsh", "profiles", "other")
 	if err := os.MkdirAll(otherDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -142,6 +137,47 @@ func assertDSHSnapshotUnchanged(t *testing.T, home string, before map[string]sna
 	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("DSH candidate group changed after refusal:\nbefore=%#v\nafter=%#v", before, after)
 	}
+	if _, existed := before["cordis.patch.yml"]; !existed {
+		if _, err := os.Lstat(filepath.Join(home, ".dsh", "cordis.patch.yml")); !os.IsNotExist(err) {
+			t.Fatalf("missing global DSH patch was created after refusal (lstat err=%v)", err)
+		}
+	}
+}
+
+func countYAMLInsertMCPItems(t *testing.T, path, server string) int {
+	t.Helper()
+	value := loadYAMLFile(t, path)
+	list, _ := value.([]any)
+	count := 0
+	for _, rawEntry := range list {
+		entry, ok := rawEntry.(*Map)
+		if !ok {
+			continue
+		}
+		insertValue, ok := entry.Get("insert")
+		if !ok {
+			continue
+		}
+		items, ok := insertValue.([]any)
+		if !ok {
+			continue
+		}
+		for _, rawItem := range items {
+			item, ok := rawItem.(*Map)
+			if !ok {
+				continue
+			}
+			configValue, _ := item.Get("config")
+			configMap, _ := configValue.(*Map)
+			if configMap == nil {
+				continue
+			}
+			if name, ok := configMap.GetString("serverName"); ok && name == server {
+				count++
+			}
+		}
+	}
+	return count
 }
 
 func TestDSHMCPItemAliasRefusedBlockAndFlow(t *testing.T) {
@@ -1674,5 +1710,97 @@ func TestDSHManagedScopeReferenceWarningsBlockAndFlow(t *testing.T) {
 				runDSHRefusalCase(t, profileText, tc.lineNeedle, append([]string{tc.path}, tc.parts...))
 			})
 		}
+	}
+}
+
+func TestDSHTopLevelDuplicateDefaultModelReportsBothPositions(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			var profileText string
+			if style == "block" {
+				profileText = `# duplicate default entry
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: magpie
+    model: old-default
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: magpie
+    model: old-default
+`
+			} else {
+				profileText = `# duplicate default entry
+- {id: agent-default-model, name: '@deepseek-ai/dsh-agent-default-model', config: {provider: magpie, model: old-default}}
+- {id: agent-default-model, name: '@deepseek-ai/dsh-agent-default-model', config: {provider: magpie, model: old-default}}
+`
+			}
+			firstLine := lineOfNthText(t, profileText, "id: agent-default-model", 1)
+			secondLine := lineOfNthText(t, profileText, "id: agent-default-model", 2)
+			home, profilePath, before := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			assertDSHRefusalUnchanged(t, home, stderr, profilePath, secondLine, []string{
+				"id=agent-default-model", "duplicate", fmt.Sprintf("lines %d and %d", firstLine, secondLine), "single", "rerun",
+			})
+			assertDSHSnapshotUnchanged(t, home, before)
+			assertOtherToolsRendered(t, home)
+		})
+	}
+}
+
+func TestDSHMultipleProfilesManageSameMCPServerWithoutGlobalDuplicate(t *testing.T) {
+	insertItem := func(style, url string) string {
+		if style == "flow" {
+			return "- insert:\n    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: " + url + "}}\n"
+		}
+		return "- insert:\n    - id: mcp-magpie-web-search\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: magpie-web-search\n        transport: streamable-http\n        url: " + url + "\n"
+	}
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			home, profilePath, _ := setupDSHRefusalFixture(t, dshBaseProfileWith(insertItem(style, "https://old.example/mcp/magpie/web-search")))
+			otherPath := filepath.Join(home, ".dsh", "profiles", "other", "cordis.patch.yml")
+			if err := os.WriteFile(otherPath, []byte(dshBaseProfileWith(insertItem(style, "https://old.example/mcp/magpie/web-search"))), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+			globalText := "# global comment\n- insert:\n    - id: mcp-user\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: user-mcp\n        transport: streamable-http\n        url: https://user.example/mcp\n"
+			if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("multi-profile same-service MCP render refused: %s", stderr)
+			}
+			for _, path := range []string{profilePath, otherPath} {
+				entries := yamlEntries(t, path)
+				requireString(t, entries["llm-pi-ai"], "config.providers.magpie.baseURL", testServer.URL, "profile provider updated")
+				if count := countYAMLInsertMCPItems(t, path, "magpie-web-search"); count != 1 {
+					t.Fatalf("profile %s has %d web-search MCP items, want 1:\n%s", path, count, readFile(t, path))
+				}
+				item := yamlInsertItems(t, path)["magpie-web-search"]
+				requireString(t, item, "config.url", testServer.URL+WebSearchPath, "profile MCP url updated")
+			}
+			if count := countYAMLInsertMCPItems(t, globalPath, "magpie-web-search"); count != 0 {
+				t.Fatalf("global patch gained %d duplicate web-search MCP items:\n%s", count, readFile(t, globalPath))
+			}
+			if count := countYAMLInsertMCPItems(t, globalPath, "user-mcp"); count != 1 {
+				t.Fatalf("global patch user MCP item lost or duplicated:\n%s", readFile(t, globalPath))
+			}
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("multi-profile same-service MCP render is not idempotent")
+			}
+		})
 	}
 }

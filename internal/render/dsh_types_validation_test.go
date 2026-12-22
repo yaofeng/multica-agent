@@ -2,6 +2,8 @@ package render
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -559,16 +561,16 @@ func dshProviderFieldsProfile(style string, overrides [][2]string) string {
 			}
 			if key == "models" {
 				lines := strings.Split(raw, "\n")
-				filtered := lines[:0]
-				for index, line := range lines {
-					if strings.HasPrefix(strings.TrimSpace(line), "models:") {
+				filtered := make([]string, 0, len(lines))
+				for index := 0; index < len(lines); index++ {
+					if strings.HasPrefix(strings.TrimSpace(lines[index]), "models:") {
 						// drop models line and indented item lines
 						for index+1 < len(lines) && strings.HasPrefix(lines[index+1], "          -") {
 							index++
 						}
 						continue
 					}
-					filtered = append(filtered, line)
+					filtered = append(filtered, lines[index])
 				}
 				raw = strings.Join(filtered, "\n")
 			}
@@ -743,10 +745,15 @@ func TestDSHProviderHeadersApiKeySupportedBlockAndFlow(t *testing.T) {
 				t.Fatalf("supported provider fields refused: %s", stderr)
 			}
 			rendered := readFile(t, profilePath)
-			for _, preserved := range []string{"X-Custom", "ENV_VAR_NAME", "process.env.CUSTOM", "retryPolicy"} {
+			for _, preserved := range []string{"X-Custom", "ENV_VAR_NAME", "process.env.CUSTOM", "retryPolicy", "apiKey: !!js 'process.env.OLD_KEY'"} {
 				if !strings.Contains(rendered, preserved) {
 					t.Errorf("supported provider field %q lost:\n%s", preserved, rendered)
 				}
+			}
+			entries := yamlEntries(t, profilePath)
+			apiKeyValue := valueAt(t, entries["llm-pi-ai"], "config.providers.magpie.apiKey")
+			if expr, ok := apiKeyValue.(JsExpr); !ok || string(expr) != "process.env.OLD_KEY" {
+				t.Errorf("apiKey scalar !!js expression = %#v, want JsExpr(process.env.OLD_KEY)", apiKeyValue)
 			}
 			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
 			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
@@ -1876,5 +1883,96 @@ func TestDSHMCPFailOnStartupErrorExplicitBoolValueValidated(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDSHProviderEmptyModelsListFilledAndIdempotentBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			profileText := dshProviderFieldsProfile(style, [][2]string{{"models", "[]"}})
+			home, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("empty models list was refused: %s", stderr)
+			}
+			entries := yamlEntries(t, profilePath)
+			magpie := valueAt(t, entries["llm-pi-ai"], "config.providers.magpie")
+			requireString(t, magpie, "baseURL", testServer.URL, "baseURL updated")
+			modelsValue, ok := magpie.(*Map)
+			if !ok {
+				t.Fatalf("magpie provider = %#v", magpie)
+			}
+			models, ok := valueAt(t, modelsValue, "models").([]any)
+			if !ok || len(models) == 0 {
+				t.Fatalf("empty models list was not filled: %#v\n%s", models, readFile(t, profilePath))
+			}
+			ids := dshModelIDs(t, home)
+			for _, modelID := range []string{testDefault, "group/glm-5.3-flash"} {
+				if !ids[modelID] {
+					t.Errorf("filled models missing %q: %v\n%s", modelID, ids, readFile(t, profilePath))
+				}
+			}
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if strings.Contains(secondStderr, "refusing") {
+				t.Fatalf("second render refused filled models: %s", secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("filled empty models render is not idempotent")
+			}
+		})
+	}
+}
+
+func TestDSHDuplicateModelsRefusedWhenUpstreamModelsEmptyBlockAndFlow(t *testing.T) {
+	for _, upstream := range []string{"[]", `{"data":[]}`} {
+		t.Run("upstream="+upstream, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				if request.URL.Path != "/v1/models" {
+					writer.WriteHeader(http.StatusNotFound)
+					return
+				}
+				writer.Header().Set("Content-Type", "application/json")
+				_, _ = writer.Write([]byte(upstream))
+			}))
+			defer server.Close()
+			for _, style := range []string{"flow", "block"} {
+				t.Run(style, func(t *testing.T) {
+					flowItems := "{id: user/dup, label: one}, {id: user/dup, label: two}"
+					blockItems := "          - id: user/dup\n            label: one\n          - id: user/dup\n            label: two\n"
+					profileText := dshModelsListProfile(style, flowItems, blockItems) + "- insert:\n    - id: mcp-magpie-web-search\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: magpie-web-search\n        transport: streamable-http\n        url: https://old.example/mcp/magpie/web-search\n"
+					home, profilePath, before := setupDSHRefusalFixture(t, profileText)
+					stderr, code := renderConfigStderr(t, server.URL)
+					if code != 0 {
+						t.Fatalf("exit code %d: %s", code, stderr)
+					}
+					if !strings.Contains(strings.ToLower(stderr), "was empty") {
+						t.Fatalf("expected empty upstream model list warning, got %q", stderr)
+					}
+					lineNeedle := "models:"
+					if style == "block" {
+						lineNeedle = "- id: user/dup"
+					}
+					line := lineOfText(t, profileText, lineNeedle)
+					if style == "block" {
+						line = lineOfNthText(t, profileText, lineNeedle, 2)
+					}
+					assertDSHRefusalUnchanged(t, home, stderr, profilePath, line, []string{
+						"config.providers.magpie.models[1]", "duplicate", "user/dup", "indices 0 and 1", "remove or rename", "rerun",
+					})
+					assertDSHSnapshotUnchanged(t, home, before)
+					cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+					requireString(t, cfg, "model_providers.magpie.base_url", server.URL+"/v1", "Codex rendered after duplicate refusal")
+					settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+					requireString(t, settings, "env.ANTHROPIC_BASE_URL", server.URL, "Claude rendered after duplicate refusal")
+				})
+			}
+		})
 	}
 }
