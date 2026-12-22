@@ -1095,3 +1095,200 @@ func TestDSHTopLevelDuplicateManagedIDReportsBothPositions(t *testing.T) {
 		})
 	}
 }
+
+func TestDSHDuplicateMappingKeyReportsBothPositions(t *testing.T) {
+	profileText := `# duplicate mapping key
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        baseURL: https://other.example
+        api: openai-completions
+        models:
+          - id: user/keep
+`
+	first := lineOfNthText(t, profileText, "baseURL:", 1)
+	second := lineOfNthText(t, profileText, "baseURL:", 2)
+	runDSHRefusalCaseAtLine(t, profileText, second, []string{
+		"[0].config.providers.magpie.baseURL", "duplicate", fmt.Sprintf("lines %d and %d", first, second), "remove or rename", "rerun",
+	})
+}
+
+func TestDSHUnownedTopLevelAnchorRefusedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			profileText := dshBaseProfileWith("")
+			if style == "block" {
+				profileText = `- &plain-entry
+  id: holder
+  payload: keep
+` + profileText
+			} else {
+				profileText = `- &plain-entry {id: holder, payload: keep}
+` + profileText
+			}
+			runDSHRefusalCase(t, profileText, "&plain-entry", []string{"anchor", "[0]", "remove", "rerun"})
+		})
+	}
+}
+
+func TestDSHOwnershipKeyAnchorsRefusedBlockAndFlow(t *testing.T) {
+	providerBody := `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  &cfg config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+`
+	providerFlowBody := `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  &cfg config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}
+`
+	defaultBody := `- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  &cfg config:
+    provider: magpie
+    model: old-default
+`
+	mcpBody := `- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      &cfg config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`
+	mcpFlowBody := `- insert:
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', &cfg config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+`
+	for _, style := range []string{"block", "flow"} {
+		t.Run("provider config key/"+style, func(t *testing.T) {
+			profileText := providerBody
+			if style == "flow" {
+				profileText = providerFlowBody
+			}
+			runDSHRefusalCase(t, profileText, "&cfg config:", []string{"config", "anchor", "remove", "rerun"})
+		})
+		t.Run("default config key/"+style, func(t *testing.T) {
+			runDSHRefusalCase(t, defaultBody, "&cfg config:", []string{"config", "anchor", "remove", "rerun"})
+		})
+		t.Run("MCP config key/"+style, func(t *testing.T) {
+			profileText := dshBaseProfileWith(mcpBody)
+			if style == "flow" {
+				profileText = dshBaseProfileWith(mcpFlowBody)
+			}
+			runDSHRefusalCase(t, profileText, "&cfg config:", []string{"config", "anchor", "remove", "rerun"})
+		})
+	}
+}
+
+func TestDSHOwnershipAliasKeysRefusedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run("provider alias config key/"+style, func(t *testing.T) {
+			profileText := `- id: holder
+  payload: &cfg-key config
+- id: llm-pi-ai
+  *cfg-key:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+`
+			if style == "flow" {
+				profileText = `- {id: holder, payload: &cfg-key config}
+- {id: llm-pi-ai, *cfg-key: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}
+`
+			}
+			runDSHRefusalCase(t, profileText, "*cfg-key:", []string{"[1].config", "alias", "remove", "direct"})
+		})
+		t.Run("MCP alias config key/"+style, func(t *testing.T) {
+			profileText := dshBaseProfileWith(`- id: holder
+  payload: &cfg-key config
+- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      *cfg-key:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`)
+			lineNeedle := "*cfg-key:"
+			if style == "flow" {
+				profileText = dshBaseProfileWith(`- id: holder
+  payload: &cfg-key config
+- insert:
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', *cfg-key: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+`)
+				lineNeedle = "- {id: holder"
+			}
+			if style == "flow" {
+				// Find the line containing the tagged alias key in the flow item.
+				lineNeedle = "mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', *cfg-key:"
+			}
+			runDSHRefusalCase(t, profileText, lineNeedle, []string{"config", "alias", "remove", "direct"})
+		})
+	}
+}
+
+func TestDSHMCPGlobalDuplicateMappingKeyReportsBothPositionsBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			home, profilePath, _ := setupDSHRefusalFixture(t, dshBaseProfileWith(""))
+			globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+			var globalText string
+			if style == "block" {
+				globalText = `# global duplicate key
+- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+        url: https://other.example/mcp/magpie/web-search
+`
+			} else {
+				globalText = `# global duplicate key
+- insert:
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search, url: https://other.example/mcp/magpie/web-search}}
+`
+			}
+			if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			before := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			first := lineOfNthText(t, globalText, "url:", 1)
+			second := lineOfNthText(t, globalText, "url:", 2)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			lineWarning, ok := warningLineContaining(stderr, "refusing")
+			if !ok {
+				t.Fatalf("expected refusal warning, got %q", stderr)
+			}
+			if !strings.Contains(lineWarning, fmt.Sprintf("%s:%d:", globalPath, second)) {
+				t.Errorf("warning %q missing global file/line %d", lineWarning, second)
+			}
+			lower := strings.ToLower(lineWarning)
+			for _, part := range []string{"[0].insert[0].config.url", "duplicate", fmt.Sprintf("lines %d and %d", first, second), "remove or rename", "rerun"} {
+				if !strings.Contains(lower, strings.ToLower(part)) {
+					t.Errorf("warning %q missing %q", lineWarning, part)
+				}
+			}
+			assertDSHSnapshotUnchanged(t, home, before)
+			assertOtherToolsRendered(t, home)
+			_ = profilePath
+		})
+	}
+}

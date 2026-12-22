@@ -76,6 +76,22 @@ func findDSHAnchorOrAlias(node *yaml.Node, path string) (int, string, string, bo
 	if node.Kind == yaml.MappingNode {
 		for index := 0; index+1 < len(node.Content); index += 2 {
 			keyNode := node.Content[index]
+			keyText := keyNode.Value
+			if keyNode.Kind == yaml.AliasNode {
+				if target := followYAMLNodeAlias(keyNode); target != nil && target.Value != "" {
+					keyText = target.Value
+				}
+			}
+			keyPath := path
+			if keyText != "" {
+				keyPath = dshNodePathChild(path, keyText)
+			}
+			if keyNode.Kind == yaml.AliasNode {
+				return keyNode.Line, keyPath, "cross-boundary YAML alias is not allowed as a mapping key in managed DSH configuration", true
+			}
+			if keyNode.Anchor != "" {
+				return keyNode.Line, keyPath, "YAML anchor is not allowed on a mapping key in managed DSH configuration", true
+			}
 			if keyNode.Value == "<<" {
 				return keyNode.Line, path, "YAML merge key \"<<\" determines managed ownership ambiguously", true
 			}
@@ -235,6 +251,9 @@ func locateDSHProviderPlan(lines []string, entry yamlEntrySpan) (*dshProviderPla
 	plan.configSpan = configSpan
 	plan.configNode = configNode
 	configPath := "config"
+	if failure := validateDSHMappingKeyReferences(configNode, configPath); failure != nil {
+		return nil, failure
+	}
 	if configNode.Kind == yaml.AliasNode {
 		return nil, &dshLayoutError{
 			line:        maxLine(configNode.Line, configSpan.keyLine+1),
@@ -305,6 +324,9 @@ func locateDSHProviderPlan(lines []string, entry yamlEntrySpan) (*dshProviderPla
 	plan.providersSpan = providersSpan
 	plan.providersNode = providersNode
 	providersPath := "config.providers"
+	if failure := validateDSHMappingKeyReferences(providersNode, providersPath); failure != nil {
+		return nil, failure
+	}
 	if providersNode.Kind == yaml.AliasNode {
 		return nil, &dshLayoutError{
 			line:        maxLine(providersNode.Line, providersSpan.keyLine+1),
@@ -835,42 +857,57 @@ func ensureCommentsPreserved(originalText, newText string) error {
 	return nil
 }
 
-func findDuplicateYAMLKey(node *yaml.Node, prefix string) (string, int, string, bool) {
+func findDuplicateYAMLKey(node *yaml.Node, prefix string) (string, int, int, string, bool) {
 	if node == nil {
-		return "", 0, "", false
+		return "", 0, 0, "", false
 	}
 	switch node.Kind {
 	case yaml.DocumentNode:
 		for _, child := range node.Content {
-			if path, line, key, ok := findDuplicateYAMLKey(child, prefix); ok {
-				return path, line, key, ok
+			if path, firstLine, secondLine, key, ok := findDuplicateYAMLKey(child, prefix); ok {
+				return path, firstLine, secondLine, key, ok
 			}
 		}
 	case yaml.MappingNode:
-		seen := make(map[string]bool)
+		seen := make(map[string]int)
 		for index := 0; index+1 < len(node.Content); index += 2 {
 			keyNode := node.Content[index]
 			valueNode := node.Content[index+1]
-			childPath := keyNode.Value
-			if prefix != "" {
-				childPath = prefix + "." + keyNode.Value
+			childPath := dshNodePathChild(prefix, keyNode.Value)
+			if firstLine, exists := seen[keyNode.Value]; exists {
+				return childPath, firstLine, keyNode.Line, keyNode.Value, true
 			}
-			if seen[keyNode.Value] {
-				return childPath, keyNode.Line, keyNode.Value, true
-			}
-			seen[keyNode.Value] = true
-			if path, line, key, ok := findDuplicateYAMLKey(valueNode, childPath); ok {
-				return path, line, key, ok
+			seen[keyNode.Value] = keyNode.Line
+			if path, firstLine, secondLine, key, ok := findDuplicateYAMLKey(valueNode, childPath); ok {
+				return path, firstLine, secondLine, key, ok
 			}
 		}
 	case yaml.SequenceNode:
-		for _, child := range node.Content {
-			if path, line, key, ok := findDuplicateYAMLKey(child, prefix); ok {
-				return path, line, key, ok
+		for index, child := range node.Content {
+			childPath := fmt.Sprintf("%s[%d]", prefix, index)
+			if path, firstLine, secondLine, key, ok := findDuplicateYAMLKey(child, childPath); ok {
+				return path, firstLine, secondLine, key, ok
 			}
 		}
 	}
-	return "", 0, "", false
+	return "", 0, 0, "", false
+}
+
+func dshDuplicateMappingKeyFailure(text string) *dshLayoutError {
+	root, err := parseYAMLNode(text)
+	if err != nil || root == nil {
+		return nil
+	}
+	keyPath, firstLine, secondLine, keyName, ok := findDuplicateYAMLKey(root, "")
+	if !ok {
+		return nil
+	}
+	return &dshLayoutError{
+		line:        maxLine(secondLine, 1),
+		path:        keyPath,
+		reason:      fmt.Sprintf("duplicate mapping key %q at lines %d and %d", keyName, firstLine, secondLine),
+		remediation: "remove or rename the duplicate key and rerun",
+	}
 }
 
 func dshProviderModelsLine(lines []string, span yamlEntrySpan) int {

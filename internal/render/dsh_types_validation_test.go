@@ -1695,3 +1695,61 @@ func TestDSHNonScalarJSRefusedBlockAndFlow(t *testing.T) {
 		})
 	}
 }
+
+func TestDSHUnsupportedYAMLTagsAndNonStringKeysRefusedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run("provider timestamp/"+style, func(t *testing.T) {
+			profileText := dshProviderFieldsProfile(style, [][2]string{{"retryPolicy", "!!timestamp 2020-01-01"}})
+			runDSHRefusalCase(t, profileText, "retryPolicy:", []string{
+				"config.providers.magpie.retryPolicy", "tag", "!!timestamp", "scalar", "rerun",
+			})
+		})
+		t.Run("MCP binary/"+style, func(t *testing.T) {
+			profileText := dshMCPProfileWithFields(style, [][2]string{
+				{"url", "https://old.example/mcp/magpie/web-search"},
+				{"transport", "streamable-http"},
+				{"timeoutMs", "!!binary SGVsbG8="},
+			})
+			runDSHRefusalCase(t, profileText, "timeoutMs:", []string{
+				"[2].insert[0].config.timeoutMs", "tag", "!!binary", "scalar", "rerun",
+			})
+		})
+		t.Run("provider non-string mapping key/"+style, func(t *testing.T) {
+			profileText := dshProviderFieldsProfile(style, [][2]string{{"retryPolicy", "{1: keep}"}})
+			runDSHRefusalCase(t, profileText, "retryPolicy:", []string{
+				"config.providers.magpie.retryPolicy", "mapping key", "string", "scalar", "rerun",
+			})
+		})
+	}
+}
+
+func TestDSHMCPServerNameFilledWhenOnlyIDMatchesBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			profileText := dshMCPProfileConfigRaw(style, "{transport: streamable-http, url: https://old.example/mcp/magpie/web-search, timeoutMs: 1500}")
+			home, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("id-only MCP item with existing config refused: %s", stderr)
+			}
+			item := yamlInsertItems(t, profilePath)["magpie-web-search"]
+			if item == nil {
+				t.Fatalf("managed MCP item missing:\n%s", readFile(t, profilePath))
+			}
+			requireString(t, item, "config.serverName", "magpie-web-search", "serverName filled")
+			requireString(t, item, "config.url", testServer.URL+WebSearchPath, "url updated")
+			requireNumber(t, item, "config.timeoutMs", 1500, "custom field preserved")
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("serverName fill render is not idempotent")
+			}
+		})
+	}
+}

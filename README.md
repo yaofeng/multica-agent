@@ -318,27 +318,39 @@ DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在�
 （provider、默认模型、MCP 与全局补充一并停止，所有 DSH 文件保持原样），其他工具
 继续渲染；警告包含文件、行号、键路径、原因和修复建议。
 
-| 支持的布局 | 说明 |
+| 支持的形式 | 说明 |
 | --- | --- |
-| `config.providers.magpie` 键值独占一行或连续整行 | 支持块式 provider、独占行的单行流式 provider，以及块式 provider 下的块式或**同一行**流式 `models`；混合字段可保留，内容变化时改写为规范块式 |
-| 默认模型直接受管键 | `agent-default-model` 的 `config` 与 `config.model` 独占一行/连续整行；空值或非映射 `config` 不展开，非空流式 `config` 拒写 |
-| 四个受管 MCP 各自独立的序列项 | `insert` 列表中的独立条目，支持块式、单行流式及混合写法；内联流式写法内嵌注释或边界歧义时拒写 |
-| 缺少父层且有独立插入点 | 可补齐缺失的 `config` / `providers` / `magpie` / 默认项 |
-| 父层为空且独占整行 | 空值、`null`、`{}` 可展开为块式父层 |
+| patch 文件形态 | 文件缺失、空文、仅注释、`[]` 或单文档映射项序列；空文按空列表处理；顶层 `id` 为字符串或缺失，直接 `insert` 为映射项序列或缺失（`insert: []` 可补） |
+| 受管顶层条目 | 直接 `id: llm-pi-ai` 或直接 `id: agent-default-model` 的块式顶层条目；只读取直接路径 `config.providers.magpie` 与默认项直接 `config` |
+| 默认模型归属 | 仅 `config.provider: magpie` 时更新默认模型；明确指向其他 provider 时原样保留；整个默认项缺失且需要时可创建 |
+| MCP 归属 | `insert[]` 中直接 `id: mcp-S` 与直接 `config.serverName: S` 一致时原位更新；恰有一个命中且另一键不存在时补缺失标识（仅 ID 命中且 `config` 缺失时可补 `config`）；`S` 仅 `magpie-web-search`、`magpie-image-gen`、`magpie-vision`、`magpie-hub`，按解码后字符串精确匹配、区分大小写 |
+| 无关项与同名数据 | 直接标识都缺失或已提供的标识均不命中，或只在描述、注释、`providers.other.magpie`、`config.custom.model` 等普通数据出现同名值时保持原样；未命中且无 `config` 的普通 `insert` 项保持原样；不按 URL、插件名或前缀猜归属 |
+| 受管插件名 | `name` 缺失，或分别为 `@deepseek-ai/dsh-llm-pi-ai`、`@deepseek-ai/dsh-agent-default-model`、`@deepseek-ai/dsh-mcp-client` |
+| llm 父层与 provider 字段 | `config`/`providers`/`magpie` 为映射、缺失或独占行的空值、`null`、`{}`（可补或展开，不把字符串、布尔、数值、序列当空对象）；块式 provider、独占行的单行流式 provider，以及块式 provider 下的块式或同一行流式 `models` 支持，内容变化时改写为规范块式；`baseURL`/`api`/`apiKeyEnv` 为字符串或缺失，`apiKey` 为字符串或标量 `!!js` 或缺失 |
+| provider 两处头表 | `headers` 与 `env_http_headers` 为映射或缺失；普通头值（含 `Authorization`）允许字符串或标量 `!!js`；`env_http_headers` 值只收环境变量名字符串 |
+| `models` | 缺失、`[]` 或一维序列；项为字符串或含直接字符串 `id` 的映射且可混排；保留字符串原引号和自定义字段；模型映射的 `contextWindow`/`maxTokens` 为非负整数，`input` 为字符串序列，三者可缺（允许 0 和空列表）；按解码后 ID 把字符串模型与映射 `id` 合并查重 |
+| 默认项自身 | 已有默认项的 `config` 为映射，直接 `provider` 为字符串；指向 `magpie` 时 `model` 为字符串或缺失；整个默认项缺失可按需创建 |
+| MCP `config` 与字段 | 按上述归属规则，`config` 为映射，或仅 ID 命中时缺失（`{}` 可补）；`config.url`/`config.transport` 为字符串，`config.failOnStartupError` 为布尔，均可缺；`config.apiKeyEnv` 为环境变量名字符串或缺失 |
+| MCP 头表 | `config.headers` 为映射或缺失；普通头值（含 `Authorization`）允许字符串或标量 `!!js`；未命中且没有 `config` 的普通项保持原样 |
+| 整行边界与无损保留 | 受管字段支持块式、单行流式及混合写法；保留块内注释、自定义字段和请求头、API 未返回模型、字符串模型原引号、标量 `!!js` 标签与表达式；`retryPolicy`、自定义头、超时等清单外可保留扩展不因未列名而拒写 |
 
-改写只允许改排版，不能丢内容：保留块内注释文字、自定义字段和请求头、API 未返回的
-模型、字符串模型原有引号，以及标量上的 `!!js` 标签和表达式；受管范围之外的流式写法
-不影响支持。
-
-| 拒写的布局 | 处理方式 |
+| 拒写的形式 | 处理方式 |
 | --- | --- |
-| 非空流式父容器（如 `providers: {magpie: ..., other: ...}` 或 `config: {...}` 与其它字段同行） | 不拆整个父容器；告警并提示把 `magpie` 移到独立行 |
-| 块式 provider 下跨行的流式 `models` 序列（如 `models: [\n ...]`） | 拒写并保持不变；提示把流式 `models` 序列放在同一行，或改成块式模型项 |
-| 默认模型 `config` 使用非空流式映射 | 拒写并保持不变；提示把 `config.provider` 与 `config.model` 各自写在独立行的块式映射中 |
-| 跨边界锚点/别名、依赖 `<<` 合并键决定归属 | 拒写并提示移除锚点、别名或合并键 |
-| 无法可靠界定范围（不完整/歧义边界、受管条目与其它内容同行） | 拒写；提示改为独占整行的块式布局 |
-| 无法无损保留注释（如内联受管值内部嵌套注释） | 拒写；提示改为块式或移除内嵌注释 |
-| 重复映射键、重复受管归属/模型 ID、结构歧义，或回读校验不一致 | 拒写整个 DSH 候选组并保持所有 DSH 文件不变 |
+| 重复归属/重复键 | 同文件直接受管顶层 ID 出现两次、重复映射键、同一文件多个 `insert` 项指向同一 `S`（含不同 insert 列表或不同标识写法）、合并查重后模型 ID 重复；指出两处位置或下标，保留一个定义 |
+| 冲突归属 | `id` 与 `config.serverName` 同时存在且至少一个命中、另一个指向不同服务（含用户自定义值）时，指出两个路径，要求对应同一 `S`；禁止按遍历顺序选取 |
+| 归属键异常 | 归属键存在但为动态表达式、非字符串、空白值，或容器形状使直接路径无法判明；不可退回另一个标识或跳过该项 |
+| 引用与合并 | 顶层整项、`insert` 整项或列表、归属路径任一级键或值使用别名、锚点、YAML 合并键（在筛选 ID 前检查）；受管替换范围内任意深度（模型项、头值、自定义子树、链式引用、合并列表或块内外互引）出现上述构造；要求改为独立直接声明，普通自定义嵌套数据可保留 |
+| 插件名冲突 | 受管 ID 或服务名与显式插件名冲突，或受管 `name` 非字符串/空白；先核对插件，禁止覆盖其他插件名 |
+| patch 结构 | 多文档、非序列根、`insert` 为单对象/空值/标量、`insert` 序列项为标量或子列表；要求改成一个文档且根与 `insert` 都为映射项列表 |
+| 非空流式父容器与边界 | `providers: {magpie: ..., other: ...}`、`config: {...}` 与其它字段同行等非空流式父容器；块式 provider 下跨行的流式 `models` 序列；默认模型 `config` 使用非空流式映射；无法可靠界定范围、受管条目与其它内容同行；无法无损保留注释（如内联受管值内部嵌套注释） |
+| llm 父层类型错误 | `config`/`providers`/`magpie` 为字符串、布尔、数值、序列等非映射类型；未在允许集合中的类型均拒写 |
+| provider 字段类型错误 | `baseURL`/`api`/`apiKeyEnv` 非字符串、空白或动态表达式（`apiKeyEnv` 还须是环境变量名）；`apiKey` 非字符串且非标量 `!!js`；`headers`/`env_http_headers` 非映射、值非允许标量、环境变量头非变量名、同一头表内头名忽略大小写重复或值为集合 |
+| `models` 类型错误 | `models` 为映射（含 `{}`、`{local: {label: keep}}`）、`null` 或任意标量；模型项为空映射、缺直接字符串 `id`、仅嵌套 ID、非字符串/空白 ID、子列表或其他标量；`contextWindow`/`maxTokens` 非非负整数（负数、引号数字、浮点、布尔、`null`、序列/映射、`!!js`），`input` 非字符串序列或项为空/非字符串/动态等 |
+| 默认项类型错误 | 已有默认项缺 `config`，或 `config` 为空/`null`/标量/列表；`config.provider` 缺失、空或非字符串/动态；指向 `magpie` 时 `config.model` 非字符串/空白/`null`/容器/动态；不静默切换或推断归属 |
+| MCP `config` 类型错误 | `insert` 项的 `config` 显式为 `null`、其他标量或列表（无法检查 `serverName` 时也不判为缺失）；受管 MCP `config` 非映射；`config.url`/`config.transport` 非字符串/空白/容器/动态；`config.failOnStartupError` 非布尔（字符串 `"false"` 和数字 `0` 均不属于布尔）；`config.apiKeyEnv` 非环境变量名字符串 |
+| MCP 头表类型错误 | `config.headers` 非映射；头值非字符串且非标量 `!!js`（集合、`null`、数字、布尔等）；同一头表内头名忽略大小写重复；头名为非字符串或空白 |
+| 标签与无法无损保留的扩展 | 未知 YAML 标签、非标量 `!!js`、其他无法无损保留的扩展；告警报告期望形状和实际类型，涉及凭据时不打印值；可保留扩展（`retryPolicy`、自定义头、超时等）不因未列名而拒写 |
+| 统一拒写断言 | 任一受管文件拒绝时首轮即拒写整个 DSH 候选组（provider、默认模型、MCP 与全局补充一并停止，所有 DSH 文件路径、字节和 mtime 保持不变），全局不补不新建，Codex 与 Claude 继续渲染；告警包含文件、使用行、带下标的键路径、原因和改法；在凭据冲突和目标已相同条件下同样先执行上述拒写检查，回读校验不一致也整组拒写 |
 
 - 模型列表来自 `$MAGPIE_BASE_URL/v1/models`，按 id 合并：同名模型更新
   context window、max tokens、输入模态；新模型追加；**不删除**已有模型，

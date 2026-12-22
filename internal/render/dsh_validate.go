@@ -92,10 +92,12 @@ func isUnknownYAMLTag(node *yaml.Node) bool {
 	if isJsTag(node.Tag) || isJsTag(node.ShortTag()) {
 		return false
 	}
-	if strings.HasPrefix(node.Tag, "tag:yaml.org,2002:") || strings.HasPrefix(node.Tag, "!!") {
+	switch node.ShortTag() {
+	case "", "!!str", "!!int", "!!float", "!!bool", "!!null", "!!map", "!!seq", "!!merge":
 		return false
+	default:
+		return true
 	}
-	return true
 }
 
 type yamlEffectiveLookup struct {
@@ -273,6 +275,9 @@ func analyzeDSHMCPItem(rawItem *yaml.Node, entryIndex, itemIndex int) dshMCPItem
 		return dshMCPItemCheck{}
 	}
 	fallbackPath := fmt.Sprintf("[%d].insert[%d]", entryIndex, itemIndex)
+	if failure := validateDSHMappingKeyReferences(item, fallbackPath); failure != nil {
+		return dshMCPItemCheck{fallbackErr: failure}
+	}
 	idField := readDSHOwnershipField(item, "id", "a non-empty string scalar")
 	idServer := ""
 	if idField.present && !idField.invalid {
@@ -482,6 +487,9 @@ func validateDSHManagedOwnership(lines []string, root *yaml.Node) *dshLayoutErro
 		if rawTop.Kind != yaml.MappingNode {
 			continue
 		}
+		if failure := validateDSHMappingKeyReferences(rawTop, fmt.Sprintf("[%d]", topIndex)); failure != nil {
+			return failure
+		}
 		mergeLine, hasMerge := yamlMappingHasDirectMergeKey(rawTop)
 
 		var managedID string
@@ -608,13 +616,23 @@ func validateDSHManagedOwnership(lines []string, root *yaml.Node) *dshLayoutErro
 				}
 				seenIDs[managedID] = maxLine(idLine, topStartLine)
 			}
-		} else if hasMerge {
-			recordFallback(&dshLayoutError{
-				line:        maxLine(mergeLine, topStartLine),
-				path:        fmt.Sprintf("[%d].<<", topIndex),
-				reason:      "YAML merge key \"<<\" is not allowed in a top-level patch entry",
-				remediation: "remove the merge key and spell out the entry explicitly, then rerun",
-			})
+		} else {
+			if hasMerge {
+				recordFallback(&dshLayoutError{
+					line:        maxLine(mergeLine, topStartLine),
+					path:        fmt.Sprintf("[%d].<<", topIndex),
+					reason:      "YAML merge key \"<<\" is not allowed in a top-level patch entry",
+					remediation: "remove the merge key and spell out the entry explicitly, then rerun",
+				})
+			}
+			if rawTop.Anchor != "" && !yamlAnchorIsReferenced(root, rawTop.Anchor, rawTop) {
+				recordFallback(&dshLayoutError{
+					line:        maxLine(rawTop.Line, topStartLine),
+					path:        fmt.Sprintf("[%d]", topIndex),
+					reason:      "YAML anchor is not allowed on a top-level patch entry",
+					remediation: "remove the anchor and write the entry directly, then rerun",
+				})
+			}
 		}
 
 		if !hasInsert || insertFound.viaMerge || (insertFound.node != nil && insertFound.node.Kind == yaml.AliasNode) {
@@ -1298,6 +1316,12 @@ func duplicateModelIDDetails(models any) (string, int, int, bool) {
 }
 
 func validateDSHDefaultModelEntry(entry *yaml.Node, startLine int) *dshLayoutError {
+	if failure := validateDSHMappingKeyReferences(entry, fmt.Sprintf("[%d]", entry.Line)); failure != nil {
+		if failure.line < startLine {
+			failure.line = startLine
+		}
+		return failure
+	}
 	configNode, hasConfig := yamlMappingLookup(entry, "config")
 	if !hasConfig {
 		return &dshLayoutError{
@@ -1347,6 +1371,9 @@ func validateDSHDefaultModelEntry(entry *yaml.Node, startLine int) *dshLayoutErr
 			reason:      "YAML merge key \"<<\" makes direct config ownership ambiguous",
 			remediation: "remove merge keys and spell out direct config.provider and config.model explicitly, then rerun",
 		}
+	}
+	if failure := validateDSHMappingKeyReferences(configNode, "id=agent-default-model.config"); failure != nil {
+		return failure
 	}
 	providerNode, hasProvider := yamlMappingLookup(configNode, "provider")
 	providerLine := maxLine(yamlMappingKeyNodeLine(configNode, "provider"), configLine)
@@ -1589,6 +1616,69 @@ func validateDSHMCPItemTypesAll(lines []string, root *yaml.Node) *dshLayoutError
 	return nil
 }
 
+func yamlAnchorIsReferenced(node *yaml.Node, anchor string, target *yaml.Node) bool {
+	if node == nil || anchor == "" {
+		return false
+	}
+	if node.Kind == yaml.AliasNode {
+		return node.Alias == target || (node.Alias != nil && node.Alias.Anchor == anchor)
+	}
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, child := range node.Content {
+			if yamlAnchorIsReferenced(child, anchor, target) {
+				return true
+			}
+		}
+	case yaml.MappingNode:
+		for index := 0; index+1 < len(node.Content); index += 2 {
+			if yamlAnchorIsReferenced(node.Content[index], anchor, target) || yamlAnchorIsReferenced(node.Content[index+1], anchor, target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateDSHMappingKeyReferences(mapping *yaml.Node, basePath string) *dshLayoutError {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return nil
+	}
+	for index := 0; index+1 < len(mapping.Content); index += 2 {
+		keyNode := mapping.Content[index]
+		if keyNode == nil {
+			continue
+		}
+		keyText := keyNode.Value
+		if keyNode.Kind == yaml.AliasNode {
+			if target := followYAMLNodeAlias(keyNode); target != nil && target.Value != "" {
+				keyText = target.Value
+			}
+		}
+		keyPath := basePath
+		if keyText != "" {
+			keyPath = dshNodePathChild(basePath, keyText)
+		}
+		if keyNode.Kind == yaml.AliasNode {
+			return &dshLayoutError{
+				line:        maxLine(keyNode.Line, 1),
+				path:        keyPath,
+				reason:      "cross-boundary YAML alias is not allowed as a mapping key in managed DSH configuration",
+				remediation: "remove the alias and write the mapping key directly, then rerun",
+			}
+		}
+		if keyNode.Anchor != "" {
+			return &dshLayoutError{
+				line:        maxLine(keyNode.Line, 1),
+				path:        keyPath,
+				reason:      "YAML anchor is not allowed on a mapping key in managed DSH configuration",
+				remediation: "remove the anchor from the mapping key and rerun",
+			}
+		}
+	}
+	return nil
+}
+
 func dshNodePathChild(base, key string) string {
 	if base == "" {
 		return key
@@ -1621,6 +1711,16 @@ func findUnknownYAMLTagFailure(node *yaml.Node, path string) *dshLayoutError {
 			keyPath := dshNodePathChild(path, keyNode.Value)
 			if failure := findUnknownYAMLTagFailure(keyNode, keyPath); failure != nil {
 				return failure
+			}
+			isMergeKey := keyNode != nil && (keyNode.ShortTag() == "!!merge" || keyNode.Value == "<<")
+			if !isMergeKey && (keyNode == nil || keyNode.Kind != yaml.ScalarNode || keyNode.ShortTag() != "!!str" || !yamlScalarTextNonEmpty(keyNode.Value)) {
+				line := maxLine(keyNode.Line, 1)
+				return &dshLayoutError{
+					line:        line,
+					path:        keyPath,
+					reason:      fmt.Sprintf("mapping key must be a non-empty string scalar (got %s); non-string YAML mapping keys cannot be preserved losslessly", dshOwnershipNodeKindDescription(keyNode)),
+					remediation: "rewrite the mapping key as a non-empty string scalar and rerun",
+				}
 			}
 			if failure := findUnknownYAMLTagFailure(valueNode, keyPath); failure != nil {
 				return failure

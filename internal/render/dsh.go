@@ -531,17 +531,8 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 		if failure := dshPatchRootFailure(text); failure != nil {
 			return refuse(failure)
 		}
-		if strings.Contains(parseErr.Error(), "duplicate mapping key") {
-			if root, nodeErr := parseYAMLNode(text); nodeErr == nil {
-				if keyPath, line, keyName, ok := findDuplicateYAMLKey(root, ""); ok {
-					return refuse(&dshLayoutError{
-						line:        line,
-						path:        keyPath,
-						reason:      fmt.Sprintf("duplicate mapping key %q", keyName),
-						remediation: "remove or rename the duplicate key and rerun",
-					})
-				}
-			}
+		if failure := dshDuplicateMappingKeyFailure(text); failure != nil {
+			return refuse(failure)
 		}
 		if failure := dshNonScalarJSFailure(text); failure != nil {
 			return refuse(failure)
@@ -1673,6 +1664,10 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 	}
 	if _, err := ensurePatchList(text); err != nil {
 		if failure := dshPatchRootFailure(text); failure != nil {
+			r.warnDSHLayoutRefusal(path, failure)
+			return fail()
+		}
+		if failure := dshDuplicateMappingKeyFailure(text); failure != nil {
 			r.warnDSHLayoutRefusal(path, failure)
 			return fail()
 		}
