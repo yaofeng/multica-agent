@@ -1118,7 +1118,7 @@ s.close()
 PY
 )"
 fi
-URL="https://127.0.0.1:${WEB_PORT}/"
+URL="https://127.0.0.1:${WEB_PORT}"
 # The admin server accepts only loopback Host/SNI and the certificate carries
 # loopback SANs, so tests always send 127.0.0.1 as Host/SNI while connecting to
 # the address Compose actually published (WEB_BIND_ADDR). This supports a LAN
