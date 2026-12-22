@@ -152,6 +152,9 @@ grep -Fq 'web_master' "$ROOT/.env.example" || fail ".env.example must describe t
 grep -Fq 'web-init' "$ROOT/.env.example" || fail ".env.example must document explicit web-init recovery"
 grep -Fq -- '--rotate-admin-password' "$ROOT/.env.example" || fail ".env.example must document explicit password rotation"
 grep -Fq 'multica_pat' "$ROOT/.env.example" || fail ".env.example must document the optional multica_pat injection point"
+grep -Fq 'data/web-host/.web-init.lock' "$ROOT/.env.example" || fail ".env.example must list the regular .web-init.lock exemption"
+grep -Fq 'pre-existing' "$ROOT/.env.example" || fail ".env.example must describe pre-existing foreign-owned directory handling"
+grep -Fq 'non-1000 host user' "$ROOT/.env.example" || fail ".env.example must describe non-1000 host user first-time directory creation"
 
 README="$ROOT/README.md"
 grep -Fq 'web-init' "$README" || fail "README must document web-init"
@@ -180,6 +183,8 @@ grep -Fq 'socat' "$README" || fail "README must document the local loopback forw
 grep -Fq 'data/web-host/.web-init.lock' "$README" || fail "README must document the deployment-local web-init lock"
 grep -Fq '只读降级' "$README" || fail "README must document serve read-only degradation"
 grep -Fq '不读取也不解析' "$README" || fail "README must state web-init does not parse the state snapshot"
+grep -Fq '仅在“只有口令、缺少摘要”' "$README" || fail "README must scope generated-password format validation to the digest-fill branch"
+grep -Fq '成对存在时不做生成' "$README" || fail "README must state a complete password/digest pair is verified by digest"
 grep -Fq '它只准备口令所在' "$README" || fail "README must state rotation only prepares password/digest directories"
 grep -Fq '不是产品配置项' "$README" || fail "README must state WEB_BIND_ADDR is test-scripts-only"
 grep -Fq -- '--log-driver none' "$ROOT/tests/e2e-web-a.sh" || fail "e2e password readers must use --log-driver none"
