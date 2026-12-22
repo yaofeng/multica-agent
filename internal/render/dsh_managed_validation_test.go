@@ -272,6 +272,52 @@ func TestDSHProviderModelsTypeRefusedBlockAndFlow(t *testing.T) {
 	}
 }
 
+func TestDSHLayoutRefusalDoesNotCreateMissingGlobalPatch(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			var insert string
+			if style == "block" {
+				insert = `- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-vision
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`
+			} else {
+				insert = `- insert:
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-vision, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+`
+			}
+			profileText := dshBaseProfileWith(insert)
+			home, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+			removeDSHGlobalFixture(t, home)
+			globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+			if _, err := os.Lstat(globalPath); !os.IsNotExist(err) {
+				t.Fatalf("global DSH patch exists before baseline: %v", err)
+			}
+			before := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			if _, exists := before["cordis.patch.yml"]; exists {
+				t.Fatal("baseline snapshot unexpectedly contains the global DSH patch")
+			}
+			serverNameLine := lineOfText(t, profileText, "serverName: magpie-vision")
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			assertDSHRefusalUnchanged(t, home, stderr, profilePath, serverNameLine, []string{
+				"insert[id=mcp-magpie-web-search].config.serverName", "conflict", "rerun",
+			})
+			assertDSHSnapshotUnchanged(t, home, before)
+			if _, err := os.Lstat(globalPath); !os.IsNotExist(err) {
+				t.Fatalf("missing global DSH patch was created after layout refusal: %v", err)
+			}
+			assertOtherToolsRendered(t, home)
+		})
+	}
+}
+
 func TestDSHMCPConflictingIdentifiersRefusedBlockAndFlow(t *testing.T) {
 	for _, style := range []string{"block", "flow"} {
 		t.Run(style, func(t *testing.T) {
