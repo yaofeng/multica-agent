@@ -194,7 +194,11 @@ func (m *sessionManager) pruneLocked(now time.Time) {
 	}
 	for ip, record := range m.attempts {
 		if now.Sub(record.windowStart) >= m.loginWindow {
-			delete(m.attempts, ip)
+			record.failures = 0
+			record.windowStart = now
+			if record.inFlight == 0 {
+				delete(m.attempts, ip)
+			}
 		}
 	}
 }
@@ -232,15 +236,22 @@ func (m *sessionManager) finishLoginFailure(reservation *loginAttemptReservation
 	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if reservation.record != nil && reservation.record.inFlight > 0 {
-		reservation.record.inFlight--
-	}
-	current := m.attempts[reservation.ip]
-	if current != nil && now.Sub(current.windowStart) < m.loginWindow {
-		current.failures++
+	record := reservation.record
+	if record == nil {
 		return
 	}
-	m.attempts[reservation.ip] = &loginAttemptRecord{windowStart: now, failures: 1}
+	// Keep every reservation on the peer's current record. In particular, a
+	// window expiry resets only the failure count and window start; slots that
+	// are still being verified stay counted until each request settles.
+	if record.inFlight > 0 {
+		record.inFlight--
+	}
+	if now.Sub(record.windowStart) >= m.loginWindow {
+		record.failures = 0
+		record.windowStart = now
+	}
+	record.failures++
+	m.attempts[reservation.ip] = record
 }
 
 func (m *sessionManager) finishLoginSuccess(reservation *loginAttemptReservation) {
@@ -249,13 +260,20 @@ func (m *sessionManager) finishLoginSuccess(reservation *loginAttemptReservation
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if reservation.record != nil && reservation.record.inFlight > 0 {
-		reservation.record.inFlight--
+	record := reservation.record
+	if record == nil {
+		return
 	}
-	// A successful login clears the peer's failure window. Other in-flight
-	// requests stay reserved on their own records and count as failures if
-	// they later settle as failed attempts.
-	delete(m.attempts, reservation.ip)
+	if record.inFlight > 0 {
+		record.inFlight--
+	}
+	// A successful login releases only its own reservation and clears the
+	// peer's failures. Other in-flight requests remain reserved on the same
+	// record; the record is removed only once nothing is left on it.
+	record.failures = 0
+	if current := m.attempts[reservation.ip]; current == record && record.inFlight == 0 {
+		delete(m.attempts, reservation.ip)
+	}
 }
 
 func (m *sessionManager) cancelLoginAttempt(reservation *loginAttemptReservation) {
@@ -264,10 +282,14 @@ func (m *sessionManager) cancelLoginAttempt(reservation *loginAttemptReservation
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if reservation.record != nil && reservation.record.inFlight > 0 {
-		reservation.record.inFlight--
+	record := reservation.record
+	if record == nil {
+		return
 	}
-	if current := m.attempts[reservation.ip]; current == reservation.record && current.failures == 0 && current.inFlight == 0 {
+	if record.inFlight > 0 {
+		record.inFlight--
+	}
+	if current := m.attempts[reservation.ip]; current == record && record.failures == 0 && record.inFlight == 0 {
 		delete(m.attempts, reservation.ip)
 	}
 }

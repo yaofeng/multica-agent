@@ -189,3 +189,181 @@ func TestLoginRateLimitCountsInFlightAdmissions(t *testing.T) {
 		t.Fatal("cancelled in-flight attempts did not release their slots")
 	}
 }
+
+func TestLoginSuccessKeepsOtherInFlightReservations(t *testing.T) {
+	clock := &testClock{t: time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)}
+	manager := newSessionManager(30*time.Minute, 8*time.Hour, 30*time.Minute, time.Minute, 3, clock.Now)
+	ip := "192.0.2.30"
+	first, allowed, _ := manager.beginLoginAttempt(ip)
+	if !allowed {
+		t.Fatal("first reservation unexpectedly denied")
+	}
+	second, allowed, _ := manager.beginLoginAttempt(ip)
+	if !allowed {
+		t.Fatal("second reservation unexpectedly denied")
+	}
+	third, allowed, _ := manager.beginLoginAttempt(ip)
+	if !allowed {
+		t.Fatal("third reservation unexpectedly denied")
+	}
+	record := manager.attempts[ip]
+	if first.record != record || second.record != record || third.record != record {
+		t.Fatal("concurrent reservations did not share one attempt record")
+	}
+
+	// The successful login releases only its own slot and clears failures.
+	manager.finishLoginSuccess(first)
+	if got := manager.attempts[ip]; got != record {
+		t.Fatal("success removed the shared record while other reservations are in flight")
+	}
+	if record.inFlight != 2 || record.failures != 0 {
+		t.Fatalf("after success: inFlight=%d failures=%d, want 2 and 0", record.inFlight, record.failures)
+	}
+
+	// Two reservations remain active, so exactly one more admission fits and
+	// the next request must be rejected: the per-peer concurrent cap holds.
+	fourth, allowed, _ := manager.beginLoginAttempt(ip)
+	if !allowed {
+		t.Fatal("one free slot was not admitted after a success released its reservation")
+	}
+	if fifth, allowed, _ := manager.beginLoginAttempt(ip); allowed {
+		t.Fatal("concurrent admissions exceeded the cap after a success overlapped in-flight attempts")
+	} else if fifth != nil {
+		t.Fatal("denied concurrent admission returned a reservation")
+	}
+
+	// Settling the remaining reservations must update the same record.
+	manager.finishLoginFailure(second)
+	if record.inFlight != 2 || record.failures != 1 {
+		t.Fatalf("after one failed overlap: inFlight=%d failures=%d, want 2 and 1", record.inFlight, record.failures)
+	}
+	manager.cancelLoginAttempt(fourth)
+	if record.inFlight != 1 || record.failures != 1 {
+		t.Fatalf("after cancelled overlap: inFlight=%d failures=%d, want 1 and 1", record.inFlight, record.failures)
+	}
+	manager.finishLoginFailure(third)
+	if got := manager.attempts[ip]; got != record {
+		t.Fatal("attempt record was replaced while settling reservations")
+	}
+	if record.inFlight != 0 || record.failures != 2 {
+		t.Fatalf("after all overlaps settled: inFlight=%d failures=%d, want 0 and 2", record.inFlight, record.failures)
+	}
+
+	// The record now has failures but no reservations: it must remain until a
+	// success clears the failures.
+	next, allowed, _ := manager.beginLoginAttempt(ip)
+	if !allowed {
+		t.Fatal("attempt below the failure limit was denied")
+	}
+	manager.finishLoginSuccess(next)
+	if _, exists := manager.attempts[ip]; exists {
+		t.Fatal("record with zero failures and zero in-flight reservations was retained after success")
+	}
+}
+
+func TestLoginWindowExpiryKeepsInFlightReservations(t *testing.T) {
+	clock := &testClock{t: time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)}
+	manager := newSessionManager(30*time.Minute, 8*time.Hour, 30*time.Minute, time.Minute, 3, clock.Now)
+	ip := "192.0.2.31"
+	for i := 0; i < 2; i++ {
+		reservation, allowed, _ := manager.beginLoginAttempt(ip)
+		if !allowed {
+			t.Fatalf("failure reservation %d unexpectedly denied", i+1)
+		}
+		manager.finishLoginFailure(reservation)
+	}
+	inFlight, allowed, _ := manager.beginLoginAttempt(ip)
+	if !allowed {
+		t.Fatal("third attempt unexpectedly denied before the window expired")
+	}
+	record := manager.attempts[ip]
+	clock.Advance(time.Minute + time.Second)
+	expiredAt := clock.Now()
+
+	// Pruning an expired window clears failures and restarts the window, but
+	// keeps the record because one reservation is still in flight. That slot
+	// still counts against the cap, so only two new admissions are possible.
+	firstNew, allowed, _ := manager.beginLoginAttempt(ip)
+	if !allowed {
+		t.Fatal("attempt after window expiry was denied despite free capacity")
+	}
+	if got := manager.attempts[ip]; got != record {
+		t.Fatal("prune replaced a record that still had an in-flight reservation")
+	}
+	if record.failures != 0 || !record.windowStart.Equal(expiredAt) {
+		t.Fatalf("after expiry prune: failures=%d windowStart=%s, want 0 and %s", record.failures, record.windowStart, expiredAt)
+	}
+	if record.inFlight != 2 {
+		t.Fatalf("after expiry prune: inFlight=%d, want 2", record.inFlight)
+	}
+	secondNew, allowed, _ := manager.beginLoginAttempt(ip)
+	if !allowed {
+		t.Fatal("second post-expiry admission unexpectedly denied")
+	}
+	if thirdNew, allowed, _ := manager.beginLoginAttempt(ip); allowed {
+		t.Fatal("window expiry allowed concurrent admissions to exceed the cap")
+	} else if thirdNew != nil {
+		t.Fatal("denied post-expiry admission returned a reservation")
+	}
+
+	// Releasing one reservation after expiry keeps the record, clears the
+	// success's failures, and restores exactly one admission slot.
+	manager.finishLoginSuccess(inFlight)
+	if got := manager.attempts[ip]; got != record {
+		t.Fatal("success after expiry pruned a still-active record")
+	}
+	if record.inFlight != 2 || record.failures != 0 {
+		t.Fatalf("after post-expiry success: inFlight=%d failures=%d, want 2 and 0", record.inFlight, record.failures)
+	}
+	if _, allowed, _ := manager.beginLoginAttempt(ip); !allowed {
+		t.Fatal("success did not release exactly its own post-expiry reservation")
+	}
+	if _, allowed, _ := manager.beginLoginAttempt(ip); allowed {
+		t.Fatal("post-expiry success released more slots than its own reservation")
+	}
+	manager.finishLoginFailure(firstNew)
+	if record.inFlight != 2 || record.failures != 1 {
+		t.Fatalf("after post-expiry failure: inFlight=%d failures=%d, want 2 and 1", record.inFlight, record.failures)
+	}
+	if _, allowed, _ := manager.beginLoginAttempt(ip); allowed {
+		t.Fatal("post-expiry failure was not counted on the shared record")
+	}
+	manager.cancelLoginAttempt(secondNew)
+	if got := manager.attempts[ip]; got != record {
+		t.Fatal("cancelling a post-expiry reservation replaced the shared record")
+	}
+}
+
+func TestLoginFailureAfterWindowExpiryKeepsSharedRecord(t *testing.T) {
+	clock := &testClock{t: time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)}
+	manager := newSessionManager(30*time.Minute, 8*time.Hour, 30*time.Minute, time.Minute, 2, clock.Now)
+	ip := "192.0.2.32"
+	first, allowed, _ := manager.beginLoginAttempt(ip)
+	if !allowed {
+		t.Fatal("first reservation unexpectedly denied")
+	}
+	record := manager.attempts[ip]
+	second, allowed, _ := manager.beginLoginAttempt(ip)
+	if !allowed {
+		t.Fatal("second reservation unexpectedly denied")
+	}
+	clock.Advance(time.Minute + time.Second)
+	expiredAt := clock.Now()
+	manager.finishLoginFailure(first)
+	if got := manager.attempts[ip]; got != record {
+		t.Fatal("failure after window expiry replaced the shared record")
+	}
+	if record.inFlight != 1 || record.failures != 1 || !record.windowStart.Equal(expiredAt) {
+		t.Fatalf("after expired failure: inFlight=%d failures=%d windowStart=%s, want 1, 1, %s", record.inFlight, record.failures, record.windowStart, expiredAt)
+	}
+	if _, allowed, _ := manager.beginLoginAttempt(ip); allowed {
+		t.Fatal("expired failure did not reserve capacity while its peer stayed in flight")
+	}
+	manager.finishLoginSuccess(second)
+	if _, exists := manager.attempts[ip]; exists {
+		t.Fatal("fully settled success record was retained")
+	}
+	if record.inFlight != 0 || record.failures != 0 {
+		t.Fatalf("after clearing expired failure: inFlight=%d failures=%d, want 0 and 0", record.inFlight, record.failures)
+	}
+}
