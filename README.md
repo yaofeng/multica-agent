@@ -56,13 +56,18 @@ Multica runtime。首次启动时完成 Multica 登录。
 | 内容 | 位置 | 说明 |
 | --- | --- | --- |
 | Ubuntu `.deb` | `offline/debs/` | 在临时 `ubuntu:24.04` 容器里按基础镜像解析依赖，走 USTC 镜像 |
-| Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9 |
+| Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9；版本锁定在 `scripts/versions.env` |
 | claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制 |
 | Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64` |
 | GitHub CLI | `offline/gh/gh_*.deb` | 官方 release Debian 包，构建时由 apt 本地安装；默认 2.107.0（`GH_VERSION` 可改） |
 | DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
-| Go 工具链 1.27.5 | `offline/go/go1.27.5.linux-amd64.tar.gz` | 官方 linux-amd64 tarball，prepare 时校验固定 SHA-256（复用缓存也校验） |
-| Go vendor | `offline/vendor/` | 在临时 `ubuntu:24.04` 容器里按 go.mod/go.sum 执行 `go mod download && go mod verify && go mod vendor`；依赖或 Go 源码变化会自动重建 |
+| Go 工具链 1.27.5 | `offline/go/go1.27.5.linux-amd64.tar.gz` | 官方 linux-amd64 tarball，版本与 SHA-256 锁定在 `scripts/versions.env`（复用缓存也校验） |
+| Go vendor | `offline/vendor/` | 在临时 `ubuntu:24.04` 容器里按 go.mod/go.sum 执行 `go mod download && go mod verify && go mod vendor`；依赖或 `cmd/`、`internal/` 下 Go 源码变化会自动重建 |
+
+Go 与 Node 版本统一锁定在 `scripts/versions.env`，由 `scripts/prepare.sh`、`Dockerfile`、
+`start.sh` 和 `tests/verify-image.sh` 共用；不能用环境变量覆盖（否则 Dockerfile
+`COPY` 的固定 tarball 路径会与实际下载文件不一致）。升级工具链时修改该文件后执行
+`./scripts/prepare.sh --force`。
 
 ### 2. 配置 token
 
@@ -230,8 +235,8 @@ DSH 的模型来自内置的 `deepseek-official` provider，需要 `DEEPSEEK_API
 `DEEPSEEK_BASE_URL`。
 
 配置了 `MAGPIE_*`（见下一节）时不需要这段：启动脚本会把 `magpie` provider
-和默认模型写进 profile，并在没有用户自建 `agent-default-model` 时把默认模型
-指向 Magpie。
+和默认模型写进 profile；`agent-default-model` 缺失或原本指向 `magpie` 时会更新，
+用户为其他 provider 设置的默认值保持不变。
 
 ```bash
 docker compose run --rm runtime dsh --profile multica --list-models
@@ -263,30 +268,56 @@ MAGPIE_API_KEY=sk-magpie-...
 MAGPIE_DEFAULT_MODEL=group/deepseek-v4.1-flash
 ```
 
-`MAGPIE_DEFAULT_MODEL` 是三个工具默认选中的模型：渲染器会把它写进 DSH 的
-`agent-default-model`、Codex 的 `model`/`model_provider`，以及 Claude Code 的
-`ANTHROPIC_*` 别名。
+`MAGPIE_DEFAULT_MODEL` 是渲染器希望三个工具默认选中的模型：会写进 DSH 的
+`agent-default-model`（仅当该项缺失或原本指向 `magpie`；其他 provider 的默认项
+保留原值）、Codex 的 `model`/`model_provider`，以及 Claude Code 的 `ANTHROPIC_*`
+别名。
 
 ### 写入位置与语义
 
 | 工具 | 模型 | MCP |
 | --- | --- | --- |
-| DSH | `~/.dsh/profiles/<profile>/cordis.patch.yml` 里 `llm-pi-ai` 的 `magpie` provider；以及 `agent-default-model` | `~/.dsh/cordis.patch.yml` 的 `insert` 条目 |
+| DSH | `~/.dsh/profiles/<profile>/cordis.patch.yml` 里 `llm-pi-ai` 的 `magpie` provider；以及 `agent-default-model` | 已有匹配条目在 profile / 全局 `cordis.patch.yml` 原位更新；缺失的四个条目追加到 `~/.dsh/cordis.patch.yml` 的 `insert` |
 | Codex | `~/.codex/config.toml` 的 `[model_providers.magpie]` + `model_catalog_json` 指向的 `models.json` | `[mcp_servers.magpie-web-search]`、`[mcp_servers.magpie-image-gen]`、`[mcp_servers.magpie-vision]`、`[mcp_servers.magpie-hub]` |
 | Claude Code | `~/.claude/settings.json` 的 `env.ANTHROPIC_*` | `~/.claude.json` 的 `mcpServers` |
 
 - **只增改 Magpie 自己的条目**：同名 provider / MCP 条目会被更新；用户自己的
   provider、模型、MCP server、其他 settings 字段以及文件里的注释都保留。
+  DSH 中其他 provider 及其默认项保持不变；DSH 已存在的 Magpie MCP 条目（包括
+  profile 的 `cordis.patch.yml` 里的条目）原位更新，四个 MCP 条目中缺失的那些
+  才追加到全局 `~/.dsh/cordis.patch.yml`。局部块解析失败时跳过该块并告警，不会
+  按空对象覆盖。
 - 模型列表来自 `$MAGPIE_BASE_URL/v1/models`，按 id 合并：同名模型更新
   context window、max tokens、输入模态；新模型追加；**不删除**已有模型，
   所以用户手工加在 `magpie` provider 下的模型也会保留。
 - 连续启动结果一致；内容没有变化时不重写文件（mtime 也不变）。
-- `MAGPIE_DEFAULT_MODEL` 不在模型列表里时仍会加入（只告警），保证默认模型可用。
+- `MAGPIE_DEFAULT_MODEL` 不在模型列表里时仍会写入配置（只告警），但渲染器不会
+  校验网关是否实际提供该模型，**不保证默认模型可用**。
 - 拉取模型列表失败时只告警；provider / MCP / Claude 别名仍按 env 渲染，
-  `MAGPIE_DEFAULT_MODEL` 仍可用。
-- 所有写文件都是临时文件 + 原子替换；任一工具渲染失败只会打印警告，容器继续启动。
-- `MAGPIE_BASE_URL` 拒绝 userinfo、query、fragment、歧义路径和 `/me` 端点；
-  Codex 的 `model_catalog_json` 必须位于 `CODEX_HOME` 内，并拒绝符号链接。
+  `MAGPIE_DEFAULT_MODEL` 仍会写入但未经校验，同样不保证可用。
+- 所有写文件都先检查路径和类型（拒绝符号链接、目录等非普通文件目标和父目录链接），
+  在同目录用独占临时文件写入后原子替换；写入失败与内容未变化分别返回，未变化时
+  不重写（mtime 也不变）。DSH 扫描 profile 时跳过符号链接的 profiles 目录、profile
+  目录和 patch 文件。任一工具渲染失败只会打印警告，容器继续启动。
+- Codex 写入前先校验 `config.toml` 与 `models.json` 候选；已有 `models.json`
+  损坏、不是对象或合并不合法时只跳过 Codex（其他工具继续）并告警；目录文件缺失
+  且无法取得内置模板时降级为只写 TOML 并告警。TOML 按解析后的键路径/值区间修改，
+  保留注释、点式键和子表，并回读确认非受管字段未变。
+- `MAGPIE_BASE_URL` 必须是绝对 `http`/`https` URL，允许带路径前缀（末尾 `/v1`
+  会自动去掉；旧 `render-config` 不额外拒绝 `/me` 或完整接口路径，后续 Web 入口
+  会拒绝完整接口地址）；拒绝 userinfo、query、fragment、重复 `/`、`.`/`..` 等
+  歧义路径。Codex 的 `model_catalog_json` 必须位于 `CODEX_HOME` 内，并拒绝符号链接。
+- 旧 `render-config` 拉取 `/v1/models` 时遵循标准环境代理
+  （`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），10 秒超时，强制 TLS ≥ 1.2，不跟随
+  HTTP 重定向（3xx 按拉取失败告警）；响应不完整或 JSON 后有多余数据会被拒绝并
+  告警。旧入口不强制 8 MiB 响应上限（可选配置），Web 入口强制 8 MiB。
+- **无 `MAGPIE_API_KEY` 时**：DSH/Claude 仍渲染 MCP 条目，但省略或移除受管的
+  `Authorization` 头（用户自定义头保留）；Codex 保留同地址的手写 `http_headers`
+  和 provider 明文 `experimental_bearer_token`，只移除受管环境变量引用
+  （`env_key`、`bearer_token_env_var`）。若地址变化会携带已有凭据（Codex provider
+  明文 token、MCP 凭据头、Claude 已有 token），对应项跳过更新并告警。旧
+  `render-config` 不主动清理同址用户手写凭据；显式清理只由后续 Web 在确认仍是
+  受管副本且地址匹配时执行。
 
 ### Claude Code 与另外两个工具的差异
 
@@ -333,6 +364,9 @@ library（`multica skill ...` / 按 agent 绑定）管理，容器启动不会�
 ```bash
 go test ./...   # 需要 Go 1.27.5
 
+# 构建脚本/版本锁静态检查（不需要 Docker 或离线素材）
+tests/test-build-config.sh
+
 # entrypoint 的 GH_TOKEN -> ~/.config/gh/hosts.yml：隔离 HOME + stub gh，无需网络
 tests/test-entrypoint-gh-auth.sh
 
@@ -353,7 +387,9 @@ tests/verify-image.sh
 
 `verify-image.sh` 会从 Dockerfile 的 `verify-helper` 构建阶段导出 Go 验证辅助程序
 并复制进隔离容器（不进入运行镜像）；`--refresh-models` 的裁剪逻辑也在该辅助程序
-里实现，不再需要 Python。
+里实现，不再需要 Python。即使使用 `--no-build`，脚本仍需要 `offline/go/` 和
+`offline/vendor/` 来通过 Dockerfile 构建阶段导出 helper（脚本会在启动容器前检查
+并在缺失时提示先运行 `./scripts/prepare.sh`）；`--no-build` 只是复用已有的运行镜像。
 
 > 修改 Go 依赖（`go.mod`/`go.sum`）或 Go 源码后，请重新执行
 > `./scripts/prepare.sh` 以重建 `offline/vendor/`（脚本会自动检测变化）；
