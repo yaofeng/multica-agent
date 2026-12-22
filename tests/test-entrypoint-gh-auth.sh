@@ -85,6 +85,29 @@ exit 0
 STUB
 chmod +x "$STUB_TOOLS/multica"
 
+cat >"$STUB_TOOLS/tini" <<'STUB'
+#!/usr/bin/env bash
+# Minimal tini stub: drop "--" and exec the supervised command.
+if [ "${1:-}" = "--" ]; then shift; fi
+exec "$@"
+STUB
+chmod +x "$STUB_TOOLS/tini"
+
+cat >"$STUB_TOOLS/runtime-manager" <<'STUB'
+#!/usr/bin/env bash
+case "${1:-}" in
+    runtime-gate)
+        shift
+        while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+        if [ "${1:-}" = "--" ]; then shift; fi
+        export MULTICA_RUNTIME_GATED=1
+        exec "$@"
+        ;;
+    *) exit 0 ;;
+esac
+STUB
+chmod +x "$STUB_TOOLS/runtime-manager"
+
 for tool in claude codex dsh pnpm; do
     cat >"$STUB_TOOLS/$tool" <<STUB
 #!/usr/bin/env bash

@@ -165,6 +165,15 @@ else
     fail "tini could not run runtime-manager web-init --help"
 fi
 
+echo "==> Checking the image Multica CLI version"
+MULTICA_CLI_VERSION_OUT="$(docker exec -u ubuntu "$NAME" multica --version 2>/dev/null | head -n 1 || true)"
+MULTICA_CLI_VERSION="$(printf '%s\n' "$MULTICA_CLI_VERSION_OUT" | awk '{print $2}')"
+case " 0.17.1 " in
+    *" ${MULTICA_CLI_VERSION:-missing} "*) ;;
+    *) fail "image Multica CLI version '${MULTICA_CLI_VERSION:-missing}' is not in the verified list (0.17.1)" ;;
+esac
+echo "PASS: image Multica CLI version ${MULTICA_CLI_VERSION} is in the verified list (0.17.1)"
+
 docker exec -u ubuntu "$NAME" sh -c \
     'rm -rf /tmp/multica-web-verify && mkdir -p \
         /tmp/multica-web-verify/data/multica \

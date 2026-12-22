@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{.CSRF}}">
+<title>Multica · Multica Runtime</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header>
+<strong>Multica Runtime</strong><span class="tag">本机</span>
+<form method="post" action="/logout" class="end logout-form">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<button type="submit">退出管理 ↗</button>
+</form>
+</header>
+<nav aria-label="主导航">
+<a href="/">概览</a>
+<a href="/multica" aria-current="page">Multica</a>
+<a href="/magpie">Magpie</a>
+<a href="/sync">工具同步</a>
+</nav>
+<main id="multica-page" data-multica-status="{{.View.Status.State}}">
+<div class="row"><h2>Multica 连接</h2><small class="end">profile {{.View.Profile}}（固定，仅展示）</small></div>
+
+<article class="status-card" data-status-state="{{.View.Status.State}}">
+<div class="row"><h3 class="end0">当前状态</h3><span class="status-badge status-{{.View.Status.State}} end">{{.View.Status.Label}}</span></div>
+<p class="status-line">{{.View.Status.Label}}</p>
+{{if .View.Status.Reason}}<p class="muted">原因：{{.View.Status.Reason}}</p>{{end}}
+{{if .View.Status.Failure}}<p class="muted">失败分类：{{.View.Status.Failure.Class}} · {{.View.Status.Failure.Reason}} {{.View.Status.Failure.NextStep}}</p>{{end}}
+{{if .View.Status.NextStep}}<p class="muted">下一步：{{.View.Status.NextStep}}</p>{{end}}
+{{if .View.Status.LockHeld}}<div class="warn">另一个入口持有运行锁；当前不会登录、不会启动 daemon、不会修改凭据。</div>{{else if .View.Status.LockMessage}}<p class="muted">{{.View.Status.LockMessage}}</p>{{end}}
+{{if .View.Status.ManualRecovery}}<div class="warn">需人工恢复：{{.View.Status.BlockedReason}}。{{.View.Status.RecoveryAction}}</div>{{end}}
+{{if .View.InheritedNote}}<p class="muted" id="inherited-note">{{.View.InheritedNote}}</p>{{end}}
+{{if .View.Version.Reason}}<p class="muted">登录入口说明：{{.View.Version.Reason}}{{if .View.Version.Note}}（{{.View.Version.Note}}）{{end}}</p>{{end}}
+<p class="muted">模式：{{if eq .View.Status.Mode "takeover"}}Web 接管{{else if eq .View.Status.Mode "disabled"}}已停用{{else}}继承外部配置{{end}} · daemon {{.View.Daemon.Label}}{{if .View.Version.Verified}} · CLI {{.View.Version.Version}} 已验证{{end}}</p>
+</article>
+
+<div class="grid multica-cards">
+<article id="effective-card">
+<h3>当前生效</h3>
+<strong>{{if .View.Effective.Active}}{{.View.Effective.Source}}{{else}}未生效{{end}}</strong>
+{{if .View.Effective.Target}}<p>目标 <code>{{.View.Effective.Target}}</code></p>{{end}}
+{{if .View.Effective.CredentialID}}<p>凭据版本：<code>{{.View.Effective.CredentialID}}</code>（v{{.View.Effective.CredentialVersion}}）</p>{{end}}
+{{if .View.Effective.Detail}}<p class="muted">{{.View.Effective.Detail}}</p>{{end}}
+<p class="muted">profile {{.View.Effective.Profile}}</p>
+{{if eq .View.Status.Mode "inherited"}}
+<p class="muted">继承来源（只显示配置状态）：</p>
+<ul class="plain-list">
+<li>profile 登录：<b>{{index .View.SourcesView "profile_login"}}</b></li>
+<li>MULTICA_TOKEN：<b>{{index .View.SourcesView "env_token"}}</b></li>
+<li>{{index .View.SourcesView "secret_file_label"}}：<b>{{index .View.SourcesView "secret_file"}}</b></li>
+</ul>
+{{end}}
+</article>
+
+<article id="saved-card">
+<h3>已保存 · 来源</h3>
+<strong>{{if .View.Saved.Configured}}{{.View.Saved.Source}}{{else}}未配置{{end}}</strong>
+{{if .View.Saved.Target}}<p>目标 <code>{{.View.Saved.Target}}</code></p>{{end}}
+{{if .View.Saved.CredentialVersion}}<p>凭据版本：v{{.View.Saved.CredentialVersion}}</p>{{end}}
+<p>凭据：<b>{{.View.Saved.Credential}}</b></p>
+<p class="muted">profile {{.View.Saved.Profile}}</p>
+</article>
+
+<article id="edit-card">
+<h3>本次编辑</h3>
+<form id="connection-form" autocomplete="off" data-dirty="false">
+<label for="multica-target">服务根地址（仅 HTTPS 根地址）</label>
+<input class="field-input" id="multica-target" name="target" type="url" value="{{.View.Saved.Target}}" placeholder="https://multica.ai" autocomplete="off">
+<label for="multica-pat">PAT</label>
+<input class="field-input" id="multica-pat" name="pat" type="password" value="" autocomplete="new-password" placeholder="{{if .View.Saved.Configured}}留空表示不修改{{else}}请输入 PAT{{end}}">
+<p class="muted">PAT 输入框始终为空；留空表示不修改。页面和接口只显示已配置 / 未配置。</p>
+<div id="connection-preview" class="notice" hidden></div>
+<div id="connection-error" class="error" role="alert" hidden></div>
+<p class="muted">保存即接管：不会登录、不会启动 daemon，也不会改写宿主 .env。</p>
+<footer>
+<button type="button" id="connection-discard">放弃修改</button>
+<button type="submit" id="connection-save" class="primary">保存连接</button>
+</footer>
+</form>
+<p class="muted" id="dirty-hint" hidden>有未保存的修改。请先保存或放弃；草稿不能用于登录。</p>
+</article>
+</div>
+
+{{if .View.ProfileCleanup}}{{if .View.ProfileCleanup.Pending}}
+<article id="cleanup-card">
+<h3>profile 清理收尾</h3>
+<p class="warn">{{.View.ProfileCleanup.Message}}</p>
+<p class="muted">profile：{{.View.ProfileCleanup.Profile}}</p>
+<button type="button" id="cleanup-retry">重试清理 profile 登录</button>
+<div id="cleanup-error" class="error" role="alert" hidden></div>
+</article>
+{{end}}{{end}}
+
+<article id="actions-card">
+<h3>连接操作</h3>
+<div class="row">
+<button type="button" id="open-login" class="primary" {{if not .View.Status.VersionVerified}}disabled{{end}}>执行登录…</button>
+<button type="button" id="open-clear">清除凭据…</button>
+<button type="button" id="open-restore">恢复外部配置…</button>
+</div>
+{{if not .View.Status.VersionVerified}}<p class="muted">{{.View.Version.Reason}}（{{.View.Version.Note}}）；未验证版本会禁用登录入口，旧入口不受影响。</p>{{end}}
+{{if .View.AllowedTargetsSet}}<p class="muted">部署者核准目标：{{range .View.AllowedTargets}}<code>{{.}}</code> {{end}}</p>{{end}}
+<div id="action-error" class="error" role="alert" hidden></div>
+<div id="action-status" class="notice" role="status" aria-live="polite" hidden></div>
+</article>
+
+<article id="login-card">
+<h3>登录结果</h3>
+<div id="login-steps" data-operation-id="">
+<p class="muted" id="login-empty">尚未开始登录。</p>
+<ol id="step-list" class="step-list"></ol>
+</div>
+<div class="row">
+<button type="button" id="retry-step-1">重试步骤 1 · 登录</button>
+<button type="button" id="retry-step-2">重试步骤 2 · 查询工作区</button>
+<button type="button" id="retry-step-3">重试步骤 3 · 启动 daemon</button>
+</div>
+<p class="muted">步骤 1 成功会保留；步骤 2、3 可分别重试。</p>
+</article>
+
+<article id="workspace-card">
+<h3>工作区</h3>
+<p>默认工作区：<strong id="workspace-current">{{if .View.Workspaces.Current}}{{.View.Workspaces.Current}}{{else}}未设置{{end}}</strong>{{if .View.DefaultWorkspace}} <span class="muted">（{{.View.DefaultWorkspace}}）</span>{{end}}</p>
+{{if .View.Workspaces.SpecifiedUnavailable}}<div class="warn" id="workspace-hint">指定的工作区不可用：{{.View.Workspaces.Specified}}；请重新选择。</div>{{end}}
+{{if .View.Workspaces.Message}}<p class="muted" id="workspace-message">{{.View.Workspaces.Message}}</p>{{end}}
+{{if .View.Workspaces.Options}}
+<label for="workspace-select">选择默认工作区</label>
+<select id="workspace-select" class="field-input">
+<option value="">请选择工作区</option>
+{{range .View.Workspaces.Options}}<option value="{{.Value}}">{{.Value}}{{if .Name}} · {{.Name}}{{end}}</option>{{end}}
+</select>
+{{end}}
+<div class="row">
+<button type="button" id="workspace-query">重新查询工作区</button>
+<button type="button" id="workspace-change">更改默认工作区…</button>
+</div>
+<p class="muted">默认工作区不限制 daemon 注册范围；指定值优先，唯一工作区自动选中，多个可留空。</p>
+<div id="workspace-error" class="error" role="alert" hidden></div>
+</article>
+
+<article id="daemon-card">
+<h3>daemon</h3>
+<p>状态：<strong>{{.View.Daemon.Label}}</strong> <span class="muted">{{.View.Daemon.Detail}}</span></p>
+{{if .View.Daemon.StatusSummary}}<p>摘要：{{.View.Daemon.StatusSummary}}{{if .View.Daemon.Workspaces}} · 工作区 {{.View.Daemon.Workspaces}}{{end}}{{if .View.Daemon.Version}} · 版本 {{.View.Daemon.Version}}{{end}}{{if .View.Daemon.Device}} · 设备 {{.View.Daemon.Device}}{{end}}</p>{{end}}
+{{if .View.Daemon.LastExit}}<p class="warn">{{.View.Daemon.LastExit}}</p>{{end}}
+{{if .View.DaemonImpact}}<p class="muted">{{.View.DaemonImpact}}</p>{{end}}
+<div class="row">
+<button type="button" id="daemon-start">启动 daemon</button>
+<button type="button" id="daemon-restart">重启 daemon…</button>
+<button type="button" id="daemon-stop">停止 daemon…</button>
+</div>
+<div id="daemon-error" class="error" role="alert" hidden></div>
+</article>
+
+<article id="last-login-card">
+<h3>最近登录</h3>
+{{if .View.LastLogin}}<p><strong>{{.View.LastLogin.Status}}</strong> · {{.View.LastLogin.At}}</p><p class="muted">{{.View.LastLogin.Detail}}</p>{{else}}<p class="muted">暂无记录</p>{{end}}
+</article>
+
+<dialog id="confirm-dialog" class="modal">
+<form method="dialog" id="confirm-form">
+<h3 id="confirm-title">请确认</h3>
+<div id="confirm-body"></div>
+<div id="confirm-warning" class="warn" hidden></div>
+<label id="confirm-check-wrap" hidden><input type="checkbox" id="confirm-check"> 我确认中断正在运行的 daemon（默认取消）</label>
+<footer>
+<button type="button" id="confirm-cancel">取消</button>
+<button type="button" id="confirm-ok" class="primary">确认</button>
+</footer>
+</form>
+</dialog>
+
+<div id="dirty-dialog" class="modal" hidden>
+<div class="modal-box">
+<h3>有未保存的修改</h3>
+<p>当前编辑尚未保存。保存后才能执行登录；也可以放弃修改。</p>
+<footer>
+<button type="button" id="dirty-discard">放弃修改</button>
+<button type="button" id="dirty-save" class="primary">保存连接</button>
+</footer>
+</div>
+</div>
+</main>
+</body>
+</html>

@@ -173,13 +173,38 @@ if is_web_mode; then
     exec tini -- runtime-manager serve
 fi
 
-# Render Magpie's model list and MCP tools into dsh, Codex and Claude Code.
-# Idempotent and non-fatal: without MAGPIE_BASE_URL it does nothing, and a
-# failed render must never keep the container from starting.
-if [ -n "${MAGPIE_BASE_URL:-}" ]; then
-    log "Rendering Magpie model and MCP configuration"
-    if ! /usr/local/bin/runtime-manager render-config; then
-        warn "Magpie configuration rendering failed; continuing with the existing configuration."
+# Legacy login/workspace/daemon paths run behind the shared runtime gate so
+# the Web owner and legacy entry cannot race on runtime.lock. tini stays PID 1
+# (reaping orphaned descendants); the gate acquires runtime.lock first, then
+# reads the per-service pending journal/marker and renders Magpie inside that
+# lock before deciding Multica login/daemon. Custom commands use the gate's
+# render-only mode under the same lock (lock contention only skips rendering
+# with a warning; the custom command still executes).
+needs_gate=0
+case "$cmd" in
+    daemon|login|shell) needs_gate=1 ;;
+    bash) [ "$#" -le 1 ] && needs_gate=1 ;;
+esac
+if [ "$needs_gate" = "1" ] && [ "${MULTICA_RUNTIME_GATED:-}" != "1" ]; then
+    blocked_exit=1
+    [ "$cmd" = "daemon" ] && blocked_exit=0
+    self="${BASH_SOURCE[0]:-$0}"
+    render_args=()
+    if [ -n "${MAGPIE_BASE_URL:-}" ]; then
+        rm_path="$(command -v runtime-manager || true)"
+        [ -n "$rm_path" ] && render_args=(--render-command "$rm_path")
+    fi
+    exec tini -- runtime-manager runtime-gate --blocked-exit-code "$blocked_exit" \
+        --service multica --profile "$PROFILE" ${render_args[@]+"${render_args[@]}"} -- "$self" "$@"
+fi
+
+# Custom commands render Magpie only through the lock-aware render-only gate;
+# blocked/failed rendering never blocks the command itself.
+if [ "$needs_gate" = "0" ] && [ "${MULTICA_RUNTIME_GATED:-}" != "1" ] && [ -n "${MAGPIE_BASE_URL:-}" ]; then
+    rm_path="$(command -v runtime-manager || true)"
+    if [ -n "$rm_path" ]; then
+        runtime-manager runtime-gate --render-only --service magpie --profile "$PROFILE" \
+            --render-command "$rm_path" || true
     fi
 fi
 

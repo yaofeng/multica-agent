@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Synthetic Multica CLI used only by tests (never copied into the image).
+# It logs no token values, speaks the configured HTTP(S)_PROXY through a real
+# CONNECT tunnel for login, and writes a minimal isolated profile.
+set -u
+
+log() {
+    if [ -n "${FAKE_MULTICA_LOG:-}" ]; then
+        printf '%s\n' "$*" >>"$FAKE_MULTICA_LOG"
+    fi
+}
+
+if [ "${1:-}" = "--version" ]; then
+    echo "multica 0.17.1 (commit: synthetic-fake)"
+    exit 0
+fi
+
+profile="main"
+sub=""
+value=""
+rest=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --profile)
+            profile="${2:-main}"
+            shift 2
+            continue
+            ;;
+        daemon|workspace|login)
+            if [ -z "$sub" ]; then
+                sub="$1"
+            fi
+            shift
+            continue
+            ;;
+        *)
+            if [ -n "$sub" ] && [ -z "$value" ] && [ "$1" != "--output" ] && [ "$1" != "json" ] && [ "$1" != "start" ] && [ "$1" != "--foreground" ] && [ "$1" != "--no-auto-update" ] && [ "$1" != "--workspaces-root" ] && [ "$1" != "--workspaces-dir" ] && [ "$1" != "--device-name" ] && [ "$1" != "--token" ]; then
+                value="$1"
+            fi
+            rest+=("$1")
+            shift
+            ;;
+    esac
+done
+
+case "${FAKE_MULTICA_LOG:-}" in
+    "") : ;;
+esac
+debug="${MULTICA_DEBUG:+yes}"
+debug="${debug:-no}"
+proxy="${HTTPS_PROXY:-${HTTP_PROXY:-}}"
+ws_id="${MULTICA_WORKSPACE_ID:+yes}"
+token_env="no"
+[ -n "${MULTICA_TOKEN:-}" ] && token_env=yes
+[ -n "${MULTICA_TOKEN_FILE:-}" ] && token_env=yes
+log "sub=${sub} proxy=$([ -n "$proxy" ] && echo yes || echo no) debug=$debug workspace_id=$ws_id token_env=$token_env server=${MULTICA_SERVER_URL:-} args=$(printf '%s ' "${rest[@]:-}")"
+
+if [ "$sub" = "login" ]; then
+    pat="$(cat)"
+    [ -n "$pat" ] || exit 2
+    [ -n "$proxy" ] || exit 2
+    target="${MULTICA_SERVER_URL:-}"
+    [ -n "$target" ] || exit 2
+    python3 - "$proxy" "$target" <<'PY'
+import socket
+import sys
+import urllib.parse
+
+proxy = urllib.parse.urlparse(sys.argv[1])
+target = urllib.parse.urlparse(sys.argv[2])
+host = target.hostname or ""
+port = target.port or (443 if target.scheme == "https" else 80)
+if proxy.hostname is None:
+    sys.exit(1)
+try:
+    sock = socket.create_connection((proxy.hostname, proxy.port or 80), timeout=5)
+    sock.settimeout(5)
+    req = ("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n" % (host, port, host, port)).encode()
+    sock.sendall(req)
+    line = b""
+    while not line.endswith(b"\n"):
+        chunk = sock.recv(1)
+        if not chunk:
+            break
+        line += chunk
+    sock.close()
+    if b" 200 " not in line:
+        sys.exit(2)
+except Exception:
+    sys.exit(3)
+PY
+    rc=$?
+    [ "$rc" = 0 ] || exit "$rc"
+    mkdir -p "$HOME/.multica/profiles/$profile" || exit 2
+    python3 - "$HOME/.multica/profiles/$profile/config.json" "$pat" "${MULTICA_SERVER_URL:-}" <<'PY'
+import json
+import os
+import sys
+path, pat, server = sys.argv[1], sys.argv[2], sys.argv[3]
+data = {"token": pat, "server_url": server, "user": "synthetic-user"}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(data, fh)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+    exit 0
+fi
+
+if [ "$sub" = "workspace" ]; then
+    if [ "${rest[0]:-}" = "list" ]; then
+        if [ "${FAKE_WORKSPACE_FAIL:-0}" = 1 ]; then
+            echo "No server configured. Run 'multica setup' first." >&2
+            exit 1
+        fi
+        if [ -n "${FAKE_WORKSPACE_LIST:-}" ]; then
+            printf '%s\n' "$FAKE_WORKSPACE_LIST"
+        else
+            printf '%s\n' '{"workspaces":[]}'
+        fi
+        exit 0
+    fi
+    if [ "${rest[0]:-}" = "switch" ]; then
+        [ "${FAKE_WORKSPACE_FAIL:-0}" = 1 ] && exit 1
+        log "workspace_switch=${rest[1]:-}"
+        exit 0
+    fi
+    exit 2
+fi
+
+if [ "$sub" = "daemon" ]; then
+    action="${rest[0]:-}"
+    case "$action" in
+        start)
+            if [ "${FAKE_DAEMON_EXIT:-0}" = 1 ]; then
+                (sleep 30) &
+                echo "$!" >"${FAKE_MULTICA_LOG:-/tmp/fake-multica}.grandchild"
+                exit 1
+            fi
+            touch "${FAKE_DAEMON_RUNNING:-/tmp/fake-multica.running}"
+            trap 'rm -f "${FAKE_DAEMON_RUNNING:-/tmp/fake-multica.running}"; exit 0' TERM INT
+            while :; do sleep 1; done
+            ;;
+        status)
+            if [ -f "${FAKE_DAEMON_RUNNING:-/tmp/fake-multica.running}" ]; then
+                echo '{"status":"running","profile":"main","known_profiles":["main"],"extra_ignored":"x"}'
+                exit 0
+            fi
+            echo '{"known_profiles":[],"profile":"main","status":"unknown_profile"}'
+            exit 1
+            ;;
+        stop|restart)
+            log "forbidden_daemon_action=$action"
+            exit 2
+            ;;
+        *) exit 2 ;;
+    esac
+fi
+
+exit 2

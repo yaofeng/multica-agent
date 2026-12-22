@@ -1,0 +1,530 @@
+package web
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+const confirmTokenTTL = 5 * time.Minute
+
+var (
+	ErrOperationConflict = errors.New("另一个运行写操作正在进行；请稍后重试。")
+	ErrConnectionChanged = errors.New("连接已变更，需重新确认。")
+)
+
+// ConfirmBinding binds a one-time confirmation token to the session, action,
+// payload, server-resolved current mode, state revision and (for daemon
+// operations) current daemon instance.
+type ConfirmBinding struct {
+	SessionID      string
+	Action         string
+	Payload        string
+	Mode           string
+	Revision       int64
+	DaemonInstance uint64
+}
+
+type ConfirmConsumeResult int
+
+const (
+	ConfirmOK ConfirmConsumeResult = iota
+	ConfirmInvalid
+	ConfirmStale
+)
+
+type confirmToken struct {
+	binding   ConfirmBinding
+	expiresAt time.Time
+}
+
+type ConfirmManager struct {
+	mu     sync.Mutex
+	now    func() time.Time
+	tokens map[string]confirmToken
+}
+
+func NewConfirmManager(now func() time.Time) *ConfirmManager {
+	if now == nil {
+		now = time.Now
+	}
+	return &ConfirmManager{now: now, tokens: make(map[string]confirmToken)}
+}
+
+func (m *ConfirmManager) Issue(binding ConfirmBinding) (string, error) {
+	if binding.SessionID == "" || binding.Action == "" {
+		return "", errors.New("session and action required")
+	}
+	token, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	m.pruneLocked(now)
+	m.tokens[token] = confirmToken{binding: binding, expiresAt: now.Add(confirmTokenTTL)}
+	return token, nil
+}
+
+func (m *ConfirmManager) pruneLocked(now time.Time) {
+	for token, record := range m.tokens {
+		if !now.Before(record.expiresAt) {
+			delete(m.tokens, token)
+		}
+	}
+}
+
+// Consume atomically validates and deletes a one-time confirmation token.
+// A stale binding (same session/action/payload but changed mode, revision or
+// daemon instance) returns ConfirmStale and deletes the token so the caller
+// must reconfirm. Any session/action/payload mismatch is ConfirmInvalid.
+func (m *ConfirmManager) Consume(token string, binding ConfirmBinding) ConfirmConsumeResult {
+	if token == "" || binding.SessionID == "" {
+		return ConfirmInvalid
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneLocked(m.now())
+	record, ok := m.tokens[token]
+	if !ok {
+		return ConfirmInvalid
+	}
+	if record.binding.SessionID != binding.SessionID ||
+		record.binding.Action != binding.Action ||
+		record.binding.Payload != binding.Payload {
+		return ConfirmInvalid
+	}
+	delete(m.tokens, token)
+	if record.binding.Mode != binding.Mode ||
+		record.binding.Revision != binding.Revision ||
+		record.binding.DaemonInstance != binding.DaemonInstance {
+		return ConfirmStale
+	}
+	return ConfirmOK
+}
+
+func (m *ConfirmManager) Cancel(sessionID, token string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	record, ok := m.tokens[token]
+	if ok && record.binding.SessionID == sessionID {
+		delete(m.tokens, token)
+	}
+}
+
+func (m *ConfirmManager) DeleteSession(sessionID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for token, record := range m.tokens {
+		if record.binding.SessionID == sessionID {
+			delete(m.tokens, token)
+		}
+	}
+}
+
+type OperationStep struct {
+	Step    int          `json:"step"`
+	Name    string       `json:"name"`
+	Status  string       `json:"status"`
+	Detail  string       `json:"detail,omitempty"`
+	Failure *FailureInfo `json:"failure,omitempty"`
+	At      string       `json:"at,omitempty"`
+}
+
+type Operation struct {
+	ID        string          `json:"id"`
+	Kind      string          `json:"kind"`
+	Status    string          `json:"status"`
+	Steps     []OperationStep `json:"steps"`
+	Message   string          `json:"message,omitempty"`
+	CreatedAt string          `json:"created_at"`
+	UpdatedAt string          `json:"updated_at"`
+	SessionID string          `json:"-"`
+}
+
+type OperationManager struct {
+	mu           sync.Mutex
+	now          func() time.Time
+	controller   *RuntimeController
+	operations   map[string]*Operation
+	loginRunning bool
+	latestLogin  string
+}
+
+func NewOperationManager(controller *RuntimeController) *OperationManager {
+	return &OperationManager{
+		now:        controller.cfg.Now,
+		controller: controller,
+		operations: make(map[string]*Operation),
+	}
+}
+
+func (m *OperationManager) snapshotOperation(id, sessionID string) (Operation, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	op, ok := m.operations[id]
+	if !ok || op.SessionID == "" || op.SessionID != sessionID {
+		return Operation{}, false
+	}
+	copied := *op
+	copied.Steps = append([]OperationStep(nil), op.Steps...)
+	return copied, true
+}
+
+func (m *OperationManager) updateOperation(id string, fn func(*Operation)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if op, ok := m.operations[id]; ok {
+		fn(op)
+		op.UpdatedAt = m.now().UTC().Format(time.RFC3339Nano)
+	}
+}
+
+func (m *OperationManager) LatestLogin() *Operation {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.latestLogin == "" {
+		return nil
+	}
+	op, ok := m.operations[m.latestLogin]
+	if !ok {
+		return nil
+	}
+	copied := *op
+	copied.Steps = append([]OperationStep(nil), op.Steps...)
+	return &copied
+}
+
+func (m *OperationManager) ClearResults() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.latestLogin = ""
+}
+
+func (m *OperationManager) newOperationLocked(kind, sessionID string) (*Operation, error) {
+	id, err := randomToken()
+	if err != nil {
+		return nil, err
+	}
+	now := m.now().UTC().Format(time.RFC3339Nano)
+	op := &Operation{ID: id, Kind: kind, Status: "running", CreatedAt: now, UpdatedAt: now, SessionID: sessionID}
+	m.operations[id] = op
+	return op, nil
+}
+
+func (c *RuntimeController) beginWrite() (func(), error) {
+	if err := c.canOperate(); err != nil {
+		return nil, err
+	}
+	if !c.opMu.TryLock() {
+		return nil, ErrOperationConflict
+	}
+	return c.opMu.Unlock, nil
+}
+
+// StartLoginOwned starts the asynchronous three-step login while the caller
+// already holds opMu through a successful ConfirmManager.Consume. On success
+// the released callback is invoked by the login goroutine after the operation
+// becomes terminal; on error the caller still owns the lock.
+func (m *OperationManager) StartLoginOwned(sessionID string, interruptDaemon, onlyStep1 bool, release func()) (*Operation, error) {
+	c := m.controller
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return nil, errors.New("状态存储只读，无法登录。")
+	}
+	mode := snapshot.Connections.Multica.Mode
+	if mode == "" {
+		mode = ConnectionModeInherited
+	}
+	if mode != ConnectionModeTakeover {
+		return nil, errors.New("仅接管模式可从 Web 发起登录。")
+	}
+	saved := snapshot.Connections.Multica.Saved
+	if saved == nil {
+		return nil, errors.New("请先保存连接。")
+	}
+	pat, err := c.store.GetCredential(saved.CredentialField, ServiceMultica, saved.Target, saved.CredentialVersion)
+	if err != nil {
+		return nil, errors.New("已保存的 PAT 不可用，请重新保存连接。")
+	}
+	m.mu.Lock()
+	if m.loginRunning {
+		m.mu.Unlock()
+		return nil, errors.New("已有登录操作正在进行，请稍后重试。")
+	}
+	m.loginRunning = true
+	m.mu.Unlock()
+	op, err := func() (*Operation, error) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		op, err := m.newOperationLocked("login", sessionID)
+		if err != nil {
+			return nil, err
+		}
+		if onlyStep1 {
+			op.Steps = []OperationStep{{Step: 1, Name: "登录并写入 profile", Status: "pending"}}
+		} else {
+			op.Steps = []OperationStep{
+				{Step: 1, Name: "登录并写入 profile", Status: "pending"},
+				{Step: 2, Name: "查询工作区", Status: "pending"},
+				{Step: 3, Name: "启动 daemon", Status: "pending"},
+			}
+		}
+		m.latestLogin = op.ID
+		return op, nil
+	}()
+	if err != nil {
+		m.mu.Lock()
+		m.loginRunning = false
+		m.mu.Unlock()
+		return nil, err
+	}
+	copied := *op
+	copied.Steps = append([]OperationStep(nil), op.Steps...)
+	go m.runLogin(op.ID, saved.Target, string(pat), interruptDaemon, onlyStep1, snapshot.Revision, mode, release)
+	return &copied, nil
+}
+
+func (m *OperationManager) setStep(opID string, step int, status, detail string, failure *FailureInfo) {
+	m.updateOperation(opID, func(op *Operation) {
+		for i := range op.Steps {
+			if op.Steps[i].Step == step {
+				op.Steps[i].Status = status
+				op.Steps[i].Detail = detail
+				op.Steps[i].Failure = failure
+				op.Steps[i].At = m.now().UTC().Format(time.RFC3339Nano)
+			}
+		}
+	})
+}
+
+func (m *OperationManager) finishLogin(opID string, status, message string) {
+	m.updateOperation(opID, func(op *Operation) {
+		op.Status = status
+		op.Message = message
+	})
+	m.mu.Lock()
+	m.loginRunning = false
+	m.mu.Unlock()
+}
+
+func (m *OperationManager) recordLoginFailure(failure *FailureInfo) {
+	if failure == nil {
+		return
+	}
+	now := m.now().UTC().Format(time.RFC3339Nano)
+	_ = m.controller.store.PutLastLogin(&ResultSummary{At: now, Status: "失败", Detail: failure.Class})
+}
+
+func isConnectionChanged(info *FailureInfo) bool {
+	return info != nil && info.Reason == "连接已变更，需重新确认。"
+}
+
+func (m *OperationManager) failConflict(opID string, stepCount int) {
+	if stepCount < 1 {
+		stepCount = 1
+	}
+	info := connectionChangedFailure()
+	for step := 1; step <= stepCount; step++ {
+		m.setStep(opID, step, "failed", info.Reason, info)
+	}
+	m.finishLogin(opID, "conflict", info.Reason)
+}
+
+func (m *OperationManager) runLogin(opID string, target CredentialTarget, pat string, interruptDaemon, onlyStep1 bool, expectedRevision int64, expectedMode string, release func()) {
+	defer release()
+	c := m.controller
+	guard := func() error {
+		snapshot, err := c.store.Snapshot()
+		if err != nil {
+			return err
+		}
+		mode := snapshot.Connections.Multica.Mode
+		if mode == "" {
+			mode = ConnectionModeInherited
+		}
+		if snapshot.Revision != expectedRevision || mode != expectedMode {
+			return ErrConnectionChanged
+		}
+		return nil
+	}
+	refreshRevision := func() {
+		if snapshot, err := c.store.Snapshot(); err == nil {
+			expectedRevision = snapshot.Revision
+		}
+	}
+	if interruptDaemon && c.daemon.Running() {
+		if err := guard(); err != nil {
+			m.failConflict(opID, 3)
+			return
+		}
+		_ = c.daemon.Stop(c.cfg.DaemonStopGrace)
+	}
+	// Step 1: explicit login always invokes the CLI even when the profile
+	// already contains a token.
+	m.setStep(opID, 1, "running", "", nil)
+	if failure := c.loginStep1(ConnectionModeTakeover, target, pat, guard); failure != nil {
+		if isConnectionChanged(failure) || errors.Is(guard(), ErrConnectionChanged) {
+			m.failConflict(opID, 3)
+			return
+		}
+		m.recordLoginFailure(failure)
+		m.setStep(opID, 1, "failed", failure.Reason, failure)
+		if !onlyStep1 {
+			m.setStep(opID, 2, "skipped", "等待步骤 1 成功", nil)
+			m.setStep(opID, 3, "skipped", "等待步骤 1 成功", nil)
+		}
+		m.finishLogin(opID, "failed", "登录未完成；已保留原有 profile 配置。")
+		return
+	}
+	m.setStep(opID, 1, "success", "登录成功，profile 已更新", nil)
+	refreshRevision()
+	if onlyStep1 {
+		m.finishLogin(opID, "success", "登录步骤已完成。")
+		return
+	}
+	if err := guard(); err != nil {
+		m.failConflict(opID, 3)
+		return
+	}
+	// Step 2: workspace query is independently retryable.
+	m.setStep(opID, 2, "running", "", nil)
+	ws := c.queryAndSelectWorkspacesLocked(true, guard)
+	if ws.Failure != nil {
+		if isConnectionChanged(ws.Failure) {
+			m.failConflict(opID, 3)
+			return
+		}
+		m.setStep(opID, 2, "failed", ws.Failure.Reason, ws.Failure)
+	} else if ws.NeedsReselect {
+		m.setStep(opID, 2, "needs_reselect", ws.Message, nil)
+	} else {
+		m.setStep(opID, 2, "success", ws.Message, nil)
+	}
+	refreshRevision()
+	if err := guard(); err != nil {
+		m.failConflict(opID, 3)
+		return
+	}
+	// Step 3: start daemon. Step 2 failure does not undo step 1.
+	m.setStep(opID, 3, "running", "", nil)
+	if c.daemon.Running() {
+		// Login was applied without interrupting the old daemon process. The
+		// page enters 待重启; restart requires its own confirmation token.
+		m.setStep(opID, 3, "needs_restart", "daemon 仍在使用旧登录运行；请确认后重启 daemon。", nil)
+		m.finishLogin(opID, "success", "登录已成功；daemon 仍在运行旧登录，进入待重启。")
+		return
+	}
+	if err := guard(); err != nil {
+		m.failConflict(opID, 3)
+		return
+	}
+	if err := c.startDaemonOwnedLocked(); err != nil {
+		if errors.Is(err, ErrConnectionChanged) || errors.Is(err, ErrRevisionChanged) {
+			m.failConflict(opID, 3)
+			return
+		}
+		info := FailureInfo{Class: FailureUnknown, Reason: sanitizeStepText(err.Error()), NextStep: "请检查 daemon 状态后单独重试启动。"}
+		if last := c.daemon.StatusView().Failure; last != nil {
+			info = *last
+		}
+		m.setStep(opID, 3, "failed", info.Reason, &info)
+		m.finishLogin(opID, "failed", "登录已成功并保留；daemon 启动失败，可单独重试。")
+		return
+	}
+	m.setStep(opID, 3, "success", "daemon 已启动", nil)
+	if ws.Failure != nil {
+		m.finishLogin(opID, "failed", "登录步骤已成功并保留；工作区查询失败，可单独重试。")
+		return
+	}
+	m.finishLogin(opID, "success", "登录、工作区查询与 daemon 启动已完成。")
+}
+
+// startDaemonOwned enforces mode/profile eligibility before starting the
+// owned child process.
+func (c *RuntimeController) startDaemonOwned() error {
+	release, err := c.beginWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return c.startDaemonOwnedLocked()
+}
+
+func (c *RuntimeController) startDaemonOwnedLocked() error {
+	if err := c.canOperate(); err != nil {
+		return errors.New("当前不能启动 daemon：" + runtimeBlockedMessage(err, c.lockErr))
+	}
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return errors.New("状态存储只读，无法启动 daemon。")
+	}
+	mode := snapshot.Connections.Multica.Mode
+	if mode == "" {
+		mode = ConnectionModeInherited
+	}
+	if mode == ConnectionModeDisabled {
+		return errors.New("Multica 已停用，不能启动 daemon。")
+	}
+	profile := NormalizeRuntimeProfile(c.cfg.Profile)
+	profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
+	var target CredentialTarget
+	if mode == ConnectionModeTakeover {
+		effective := c.effectiveRecord(snapshot, profileCfg)
+		if effective == nil {
+			return errors.New("profile 登录与已保存版本不一致，请先完成登录。")
+		}
+		target = effective.Target
+	} else if !profileCfg.HasLogin() {
+		return errors.New("profile 尚无可用登录，请先完成启动时登录。")
+	}
+	return c.daemon.Start(mode, target, c.loginFingerprint(snapshot, profileCfg, mode))
+}
+
+func (c *RuntimeController) restartDaemonOwned() error {
+	release, err := c.beginWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return c.restartDaemonOwnedLocked()
+}
+
+func (c *RuntimeController) restartDaemonOwnedLocked() error {
+	if err := c.stopDaemonOwnedLocked(); err != nil {
+		return err
+	}
+	return c.startDaemonOwnedLocked()
+}
+
+func (c *RuntimeController) stopDaemonOwned() error {
+	release, err := c.beginWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return c.stopDaemonOwnedLocked()
+}
+
+func (c *RuntimeController) stopDaemonOwnedLocked() error {
+	if c.daemon == nil || !c.daemon.Running() {
+		return nil
+	}
+	return c.daemon.Stop(c.cfg.DaemonStopGrace)
+}
+
+func (c *RuntimeController) refreshStartupError() string {
+	if c.lockErr != nil {
+		return runtimeBlockedMessage(nil, c.lockErr)
+	}
+	if err := c.recoveryErr(); err != nil {
+		return runtimeBlockedMessage(err, nil)
+	}
+	return ""
+}
+
+var _ = fmt.Sprintf
+var _ = strings.TrimSpace

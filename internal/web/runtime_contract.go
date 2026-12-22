@@ -60,6 +60,8 @@ const (
 	RuntimeContractDirName       = "web-runtime"
 	RuntimeTakeoverMarkerName    = "takeover.json"
 	RuntimeLockFileName          = "runtime.lock"
+	RuntimeModePendingName       = "mode.pending"
+	RuntimeProfileCleanupName    = "profile.cleanup"
 	RuntimeContractOwner         = "multica-web"
 	RuntimeTakeoverMarkerVersion = 2
 
@@ -70,11 +72,14 @@ const (
 	// The optional business PAT injection point. The Web Compose overlay
 	// mounts ./secrets/web as the whole /run/secrets directory read-only, so a
 	// host file ./secrets/web/multica_pat appears as /run/secrets/multica_pat
-	// and existing sibling secrets keep working. Web initialization and
-	// startup never require, create, read or rewrite this file; a Web
-	// deployment without a business PAT still starts and serves. Existing
-	// bind-mount semantics (mounting over an image directory shadows files in
-	// the image) are documented by Docker:
+	// and existing sibling secrets keep working. web-init and first-start
+	// initialization still never require, create or rewrite this file, and a
+	// Web deployment without a business PAT still starts and serves. In
+	// inherited mode the Web service reads the optional file only to report
+	// 已配置/未配置 and to perform the same inherited startup login; the value
+	// is used in memory and never copied into state.json. Existing bind-mount
+	// semantics (mounting over an image directory shadows files in the image)
+	// are documented by Docker:
 	// https://docs.docker.com/engine/storage/bind-mounts/#bind-mounting-over-existing-data
 	RuntimePATSecretName = "multica_pat"
 	RuntimePATSecretPath = "/run/secrets/multica_pat"
@@ -106,9 +111,11 @@ type TakeoverMarker struct {
 }
 
 type RuntimeContractPaths struct {
-	Dir    string
-	Marker string
-	Lock   string
+	Dir     string
+	Marker  string
+	Lock    string
+	Pending string
+	Cleanup string
 }
 
 // RuntimeContractForHome returns the contract paths underneath the runtime
@@ -116,9 +123,11 @@ type RuntimeContractPaths struct {
 func RuntimeContractForHome(home string) RuntimeContractPaths {
 	dir := filepath.Join(home, ".multica", RuntimeContractDirName)
 	return RuntimeContractPaths{
-		Dir:    dir,
-		Marker: filepath.Join(dir, RuntimeTakeoverMarkerName),
-		Lock:   filepath.Join(dir, RuntimeLockFileName),
+		Dir:     dir,
+		Marker:  filepath.Join(dir, RuntimeTakeoverMarkerName),
+		Lock:    filepath.Join(dir, RuntimeLockFileName),
+		Pending: filepath.Join(dir, RuntimeModePendingName),
+		Cleanup: filepath.Join(dir, RuntimeProfileCleanupName),
 	}
 }
 

@@ -1,0 +1,857 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+)
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.max <= 0 {
+		b.max = 64 * 1024
+	}
+	remaining := b.max - b.buf.Len()
+	if remaining > 0 {
+		if len(p) > remaining {
+			b.buf.Write(p[:remaining])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+type cliRunResult struct {
+	Stdout   []byte
+	Stderr   []byte
+	ExitCode int
+	Err      error
+	TimedOut bool
+}
+
+func multicaCLIPath(cfg Config) (string, error) {
+	if strings.TrimSpace(cfg.MulticaCLI) != "" {
+		return cfg.MulticaCLI, nil
+	}
+	path, err := cfg.LookPath("multica")
+	if err != nil || strings.TrimSpace(path) == "" {
+		return "", errors.New("multica CLI unavailable")
+	}
+	return path, nil
+}
+
+// runMulticaCLI runs one bounded Multica command with an explicit environment.
+// Output stays in memory for classification only and is never logged, stored
+// or returned to callers of the higher-level operations.
+func runMulticaCLI(cfg Config, env []string, timeout time.Duration, args ...string) cliRunResult {
+	cfg = cfg.withDefaults()
+	path, err := multicaCLIPath(cfg)
+	if err != nil {
+		return cliRunResult{Err: err}
+	}
+	if timeout <= 0 {
+		timeout = cfg.LoginTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.Command(path, args...)
+	cmd.Env = env
+	stdout := &limitedBuffer{}
+	stderr := &limitedBuffer{}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Kill the entire child process group on timeout so no helper survives.
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	err = cmd.Run()
+	result := cliRunResult{Stdout: stdout.buf.Bytes(), Stderr: stderr.buf.Bytes(), Err: err}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		result.TimedOut = true
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			result.ExitCode = exitErr.ExitCode()
+		}
+	}
+	return result
+}
+
+func sanitizedLoginEnvironment(cfg Config, home string) []string {
+	base := cfg.Environ()
+	if base == nil {
+		base = os.Environ()
+	}
+	filtered := filterEnvironment(base, map[string]bool{
+		"MULTICA_TOKEN":        true,
+		"MULTICA_TOKEN_FILE":   true,
+		"MULTICA_DEBUG":        true,
+		"MULTICA_WORKSPACE_ID": true,
+	})
+	filtered = filterEnvironment(filtered, map[string]bool{"HOME": true, "MULTICA_SERVER_URL": true})
+	filtered = append(filtered, "HOME="+home)
+	return filtered
+}
+
+func normalizedTargetRoot(target CredentialTarget) string {
+	return target.String()
+}
+
+type LoginPreview struct {
+	Target            string `json:"target"`
+	Profile           string `json:"profile"`
+	CredentialSource  string `json:"credential_source"`
+	DaemonRunning     bool   `json:"daemon_running"`
+	NeedsInterrupt    bool   `json:"needs_interrupt_confirmation"`
+	Impact            string `json:"impact"`
+	AlreadyConfigured bool   `json:"profile_already_configured"`
+}
+
+func (c *RuntimeController) loginPreview() (LoginPreview, error) {
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return LoginPreview{}, err
+	}
+	if snapshot.Connections.Multica.Mode != ConnectionModeTakeover {
+		return LoginPreview{}, errors.New("仅接管模式可从 Web 发起登录；继承模式请在外部配置。")
+	}
+	saved := snapshot.Connections.Multica.Saved
+	if saved == nil {
+		return LoginPreview{}, errors.New("请先保存连接。")
+	}
+	profile := NormalizeRuntimeProfile(c.cfg.Profile)
+	profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
+	preview := LoginPreview{
+		Target:            saved.Target.String(),
+		Profile:           profile,
+		CredentialSource:  "Web 已保存 PAT（加密保存）",
+		DaemonRunning:     c.daemon.Running(),
+		AlreadyConfigured: profileCfg.HasLogin(),
+		Impact:            "登录成功后更新 profile 登录字段并写入最近登录记录；不修改其他 profile 字段与权限。",
+	}
+	if preview.DaemonRunning {
+		preview.NeedsInterrupt = true
+		preview.Impact += " 运行中的 daemon 将被中断；需要单独确认后才能继续。"
+	}
+	return preview, nil
+}
+
+// loginStep1 performs login + profile readback + atomic merge. It is the only
+// path that invokes the Multica login CLI from the Web service.
+func (c *RuntimeController) loginStep1(mode string, target CredentialTarget, pat string, guard func() error) *FailureInfo {
+	profile := NormalizeRuntimeProfile(c.cfg.Profile)
+	gate := c.versionGate()
+	if !gate.Verified {
+		info := failureForClass(FailureCLI)
+		if gate.Reason != "" {
+			info.Reason = gate.Reason
+		}
+		return &info
+	}
+	return c.loginExec(mode, target, pat, "", profile, guard)
+}
+
+func connectionChangedFailure() *FailureInfo {
+	return &FailureInfo{
+		Class:    FailureUnknown,
+		Reason:   "连接已变更，需重新确认。",
+		NextStep: "请刷新页面后重新发起登录，未写回 profile 也未启动 daemon。",
+	}
+}
+
+func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat string, tempHome, profile string, guard func() error) *FailureInfo {
+	gate := c.versionGate()
+	if !gate.Verified {
+		info := failureForClass(FailureCLI)
+		if gate.Reason != "" {
+			info.Reason = gate.Reason
+		}
+		return &info
+	}
+	if targetFailure := checkTargetBeforeLogin(c.cfg, target); targetFailure != nil {
+		return targetFailure
+	}
+	if tempHome == "" {
+		var mkErr error
+		tempHome, mkErr = os.MkdirTemp(c.cfg.TempRoot, "multica-web-login-")
+		if mkErr != nil {
+			info := failureForClass(FailureUnknown)
+			info.Reason = "无法创建隔离的登录目录。"
+			return &info
+		}
+		_ = os.Chmod(tempHome, 0o700)
+		defer os.RemoveAll(tempHome)
+	}
+	path, err := multicaCLIPath(c.cfg)
+	if err != nil {
+		info := failureForClass(FailureCLI)
+		return &info
+	}
+	proxy, proxyErr := startLoginEgressProxy(c.cfg, target)
+	if proxyErr != nil {
+		info := failureForClass(FailureUnknown)
+		info.Reason = "无法启动登录出口代理，未执行登录。"
+		return &info
+	}
+	defer proxy.Close()
+	env := sanitizedLoginEnvironment(c.cfg, tempHome)
+	env = append(env, "MULTICA_SERVER_URL="+normalizedTargetRoot(target))
+	env = applyLoginProxyEnvironment(env, proxy.URL())
+	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.LoginTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--profile", profile, "login", "--token")
+	cmd.Env = env
+	cmd.Stdin = strings.NewReader(pat + "\n")
+	stdout := &limitedBuffer{}
+	stderr := &limitedBuffer{}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	err = cmd.Run()
+	var ctxErr error
+	if ctx.Err() != nil {
+		ctxErr = ctx.Err()
+	}
+	if errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		info := classifyCLIError(err, stderr.buf.Bytes(), context.DeadlineExceeded, false)
+		return &info
+	}
+	if rejectClass := proxy.RejectClass(); rejectClass != "" {
+		info := failureForClass(rejectClass)
+		if rejectClass == FailureNetwork {
+			info.Reason = "目标域名解析或连接失败，已由登录出口代理拒绝。"
+		} else {
+			info.Reason = "登录子进程尝试连接未经核准的目标，已被出口代理拒绝。"
+		}
+		return &info
+	}
+	if err != nil || ctxErr != nil {
+		info := classifyCLIError(err, stderr.buf.Bytes(), ctxErr, false)
+		return &info
+	}
+	if !proxy.HadTunnel() {
+		info := failureForClass(FailureCLI)
+		info.Reason = "CLI 未通过核准的出口代理访问目标，版本未通过验证，未提交登录。"
+		info.NextStep = "请确认容器内 Multica CLI 版本遵守代理环境变量后重试。"
+		return &info
+	}
+	isolatedCfg, readErr := readProfileConfig(tempHome, profile)
+	if readErr != nil || !isolatedCfg.HasLogin() || !tokenMatches(isolatedCfg.Token, pat) {
+		info := failureForClass(FailureWriteVerification)
+		info.Reason = "登录命令未写入可校验的 profile。"
+		return &info
+	}
+	if verifyErr := verifyReadbackFields(isolatedCfg, target); verifyErr != nil {
+		info := failureForClass(FailureWriteVerification)
+		info.Reason = verifyErr.Error()
+		return &info
+	}
+	if guard != nil {
+		if gerr := guard(); gerr != nil {
+			return connectionChangedFailure()
+		}
+	}
+	// Merge only login fields from the readback into the real profile,
+	// preserving unrelated fields and the real file permissions.
+	if err := mergeLoginFields(c.cfg.Home, profile, isolatedCfg, target); err != nil {
+		info := failureForClass(FailureWriteVerification)
+		info.Reason = "无法安全更新真实 profile 配置。"
+		return &info
+	}
+	realCfg, realErr := readProfileConfig(c.cfg.Home, profile)
+	if realErr != nil || !realCfg.HasLogin() || !tokenMatches(realCfg.Token, pat) {
+		info := failureForClass(FailureWriteVerification)
+		info.Reason = "真实 profile 回读校验失败。"
+		return &info
+	}
+	if guard != nil {
+		if gerr := guard(); gerr != nil {
+			return connectionChangedFailure()
+		}
+	}
+	now := c.cfg.Now().UTC().Format(time.RFC3339Nano)
+	if mode == ConnectionModeTakeover {
+		if err := c.store.Update(func(state *State) error {
+			saved := state.Connections.Multica.Saved
+			if saved == nil {
+				return errors.New("saved connection missing")
+			}
+			effective := copyConnectionRecord(saved)
+			effective.RecordedAt = now
+			state.Connections.Multica.Effective = effective
+			state.LastLogin = &ResultSummary{At: now, Status: "成功", Detail: fmt.Sprintf("登录成功 · profile %s 已更新", profile)}
+			return nil
+		}); err != nil {
+			info := FailureInfo{Class: FailureUnknown, Reason: "登录成功但状态保存失败。", NextStep: "请检查状态存储后重试。"}
+			return &info
+		}
+	} else {
+		_ = c.store.PutLastLogin(&ResultSummary{At: now, Status: "成功", Detail: fmt.Sprintf("登录成功 · profile %s 已更新", profile)})
+	}
+	return nil
+}
+
+// Closed merge rules: every top-level field written by the CLI in the
+// isolated HOME must appear in exactly one of these lists. Unknown fields are
+// rejected without touching the real profile.
+var loginFieldMergeAllowlist = map[string]bool{
+	"token": true, "server_url": true,
+}
+
+var loginFieldKnownNotMerged = map[string]bool{
+	"user": true, "user_id": true, "username": true, "email": true, "name": true,
+	"workspace": true, "workspace_id": true, "workspaces": true,
+	"daemon": true, "daemon_id": true, "device": true, "device_name": true,
+	"runtime": true, "runtime_id": true, "profile": true,
+	"created_at": true, "updated_at": true,
+}
+
+func verifyReadbackFields(isolated ProfileConfig, target CredentialTarget) error {
+	for field := range isolated.Raw {
+		if !loginFieldMergeAllowlist[field] && !loginFieldKnownNotMerged[field] {
+			return errors.New("profile 含有合并清单与已知不合并清单之外的字段，未提交。")
+		}
+	}
+	raw, ok := isolated.Raw["server_url"]
+	if !ok {
+		return errors.New("profile 缺少可核对的 server_url 字段，未提交。")
+	}
+	var serverURL string
+	if err := json.Unmarshal(raw, &serverURL); err != nil {
+		return errors.New("profile 服务地址字段无法核对，未提交。")
+	}
+	parsed, err := ParseCredentialTarget(serverURL)
+	if err != nil || parsed != target {
+		return errors.New("profile 记录的服务地址与规范目标不一致，未提交。")
+	}
+	return nil
+}
+
+func mergeLoginFields(home, profile string, isolated ProfileConfig, target CredentialTarget) error {
+	path, err := profileConfigPath(home, profile)
+	if err != nil {
+		return err
+	}
+	if err := ensurePrivateDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	mode := os.FileMode(0o600)
+	fields := map[string]json.RawMessage{}
+	info, statErr := os.Lstat(path)
+	if statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return errors.New("profile config is not a regular file")
+		}
+		mode = info.Mode().Perm()
+		raw, readErr := readLimitedFile(path, maximumStateBytes)
+		if readErr != nil {
+			return readErr
+		}
+		parsed, parseErr := parseJSONObject(raw)
+		if parseErr != nil {
+			return errors.New("profile config invalid")
+		}
+		fields = parsed
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+	// Only allowlisted login fields are copied from the isolated readback.
+	for field, raw := range isolated.Raw {
+		if loginFieldMergeAllowlist[field] {
+			fields[field] = raw
+		}
+	}
+	_ = target
+	if _, ok := fields["token"]; !ok {
+		return errors.New("login readback missing token")
+	}
+	updated, err := marshalJSONObject(fields)
+	if err != nil {
+		return err
+	}
+	return writePrivateFileAtomicMode(path, updated, mode)
+}
+
+type WorkspaceOption struct {
+	ID    string `json:"id,omitempty"`
+	Slug  string `json:"slug,omitempty"`
+	Name  string `json:"name,omitempty"`
+	Value string `json:"value"`
+}
+
+type workspaceState struct {
+	Options              []WorkspaceOption `json:"options"`
+	Specified            string            `json:"specified,omitempty"`
+	SpecifiedUnavailable bool              `json:"specified_unavailable"`
+	Message              string            `json:"message,omitempty"`
+	Queried              bool              `json:"queried"`
+}
+
+func (c *RuntimeController) workspaceView() workspaceState {
+	c.workspaceMu.Lock()
+	defer c.workspaceMu.Unlock()
+	out := c.workspaces
+	out.Options = append([]WorkspaceOption(nil), c.workspaces.Options...)
+	return out
+}
+
+func (c *RuntimeController) setWorkspaceState(state workspaceState) {
+	c.workspaceMu.Lock()
+	defer c.workspaceMu.Unlock()
+	c.workspaces = state
+}
+
+func workspaceCLIEnv(cfg Config, mode string, target CredentialTarget) []string {
+	base := cfg.Environ()
+	if base == nil {
+		base = os.Environ()
+	}
+	if mode != ConnectionModeTakeover {
+		return append([]string(nil), base...)
+	}
+	filtered := filterEnvironment(base, map[string]bool{
+		"MULTICA_TOKEN": true, "MULTICA_TOKEN_FILE": true, "MULTICA_SERVER_URL": true,
+		"MULTICA_WORKSPACE_ID": true,
+	})
+	if target.Scheme == "https" {
+		filtered = append(filtered, "MULTICA_SERVER_URL="+target.String())
+	}
+	return filtered
+}
+
+// parseWorkspaceList extracts workspace objects recursively (the CLI wraps the
+// list in an object) and keeps only id/slug/name fields. Duplicate values are
+// collapsed.
+func parseWorkspaceList(data []byte) ([]WorkspaceOption, error) {
+	var root any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return nil, errors.New("workspace list JSON invalid")
+	}
+	seen := map[string]bool{}
+	var options []WorkspaceOption
+	var walk func(value any)
+	walk = func(value any) {
+		switch typed := value.(type) {
+		case map[string]any:
+			opt := WorkspaceOption{}
+			if v, ok := typed["id"].(string); ok {
+				opt.ID = sanitizeStatusText(v)
+			}
+			if v, ok := typed["slug"].(string); ok {
+				opt.Slug = sanitizeStatusText(v)
+			}
+			if v, ok := typed["name"].(string); ok {
+				opt.Name = sanitizeStatusText(v)
+			}
+			if opt.Slug != "" {
+				opt.Value = opt.Slug
+			} else if opt.ID != "" {
+				opt.Value = opt.ID
+			}
+			if opt.Value != "" && !seen[opt.Value] {
+				seen[opt.Value] = true
+				options = append(options, opt)
+			}
+			for _, child := range typed {
+				walk(child)
+			}
+		case []any:
+			for _, child := range typed {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+	return options, nil
+}
+
+func matchWorkspace(options []WorkspaceOption, specified string) (WorkspaceOption, bool) {
+	for _, option := range options {
+		if option.ID == specified || option.Slug == specified || option.Name == specified || option.Value == specified {
+			return option, true
+		}
+	}
+	return WorkspaceOption{}, false
+}
+
+type workspaceQueryResult struct {
+	Failure       *FailureInfo
+	Message       string
+	NeedsReselect bool
+}
+
+// queryAndSelectWorkspaces is step 2: query workspaces, apply specified value
+// if available, auto-select exactly one, leave multiple unset, and display the
+// zero-workspace message. Failures are independent from step 1.
+func (c *RuntimeController) queryAndSelectWorkspaces(doSwitch bool) workspaceQueryResult {
+	release, err := c.beginWrite()
+	if err != nil {
+		info := FailureInfo{Class: FailureUnknown, Reason: runtimeBlockedMessage(err, c.lockErr), NextStep: "请稍后重试。"}
+		if errors.Is(err, ErrOperationConflict) {
+			info.Reason = err.Error()
+		}
+		return workspaceQueryResult{Failure: &info, Message: info.Reason}
+	}
+	defer release()
+	return c.queryAndSelectWorkspacesLocked(doSwitch, nil)
+}
+
+func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard func() error) workspaceQueryResult {
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		info := FailureInfo{Class: FailureUnknown, Reason: "无法读取状态存储。", NextStep: "请检查状态存储后重试。"}
+		return workspaceQueryResult{Failure: &info}
+	}
+	mode := snapshot.Connections.Multica.Mode
+	if mode == "" {
+		mode = ConnectionModeInherited
+	}
+	profile := NormalizeRuntimeProfile(c.cfg.Profile)
+	profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
+	var target CredentialTarget
+	if mode == ConnectionModeTakeover {
+		effective := c.effectiveRecord(snapshot, profileCfg)
+		if effective == nil {
+			info := failureForClass(FailureCredentialRejected)
+			info.Reason = "接管态尚无已生效的登录，请先完成登录。"
+			info.NextStep = "请先执行登录后查询工作区。"
+			c.setWorkspaceState(workspaceState{})
+			return workspaceQueryResult{Failure: &info, Message: "待登录，无法查询工作区"}
+		}
+		target = effective.Target
+	} else {
+		inheritedTarget, parseErr := ValidateInheritedServerURL(c.cfg.ServerURL)
+		if parseErr != nil {
+			info := FailureInfo{Class: FailureNetwork, Reason: parseErr.Error(), NextStep: "请检查部署者的 MULTICA_SERVER_URL。"}
+			return workspaceQueryResult{Failure: &info, Message: parseErr.Error()}
+		}
+		target = inheritedTarget
+	}
+	specified := snapshot.Runtime.DefaultWorkspace
+	if specified == "" {
+		specified = c.cfg.DefaultWorkspace
+	}
+	path, err := multicaCLIPath(c.cfg)
+	if err != nil {
+		info := failureForClass(FailureCLI)
+		return workspaceQueryResult{Failure: &info}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.WorkspaceTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--profile", profile, "workspace", "list", "--output", "json")
+	cmd.Env = workspaceCLIEnv(c.cfg, mode, target)
+	stdout := &limitedBuffer{}
+	stderr := &limitedBuffer{}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	runErr := cmd.Run()
+	var ctxErr error
+	if ctx.Err() != nil {
+		ctxErr = ctx.Err()
+	}
+	if runErr != nil || ctxErr != nil {
+		info := classifyCLIError(runErr, stderr.buf.Bytes(), ctxErr, false)
+		c.setWorkspaceState(workspaceState{Specified: specified, Message: "工作区查询失败，请重试。"})
+		return workspaceQueryResult{Failure: &info, Message: "工作区查询失败"}
+	}
+	options, parseErr := parseWorkspaceList(stdout.buf.Bytes())
+	if parseErr != nil {
+		info := FailureInfo{Class: FailureUnknown, Reason: "工作区列表无法解析。", NextStep: "请重试查询工作区。"}
+		c.setWorkspaceState(workspaceState{Specified: specified, Message: "工作区列表无法解析"})
+		return workspaceQueryResult{Failure: &info, Message: "工作区列表无法解析"}
+	}
+	state := workspaceState{Options: options, Specified: specified, Queried: true}
+	var result workspaceQueryResult
+	conflictResult := func() workspaceQueryResult {
+		info := connectionChangedFailure()
+		c.setWorkspaceState(workspaceState{Options: options, Specified: specified, Queried: true, Message: info.Reason})
+		return workspaceQueryResult{Failure: info, Message: info.Reason}
+	}
+	selectAndPersist := func(option WorkspaceOption) (workspaceQueryResult, bool) {
+		if guard != nil {
+			if gerr := guard(); gerr != nil {
+				r := conflictResult()
+				return r, false
+			}
+		}
+		if switchErr := c.switchWorkspaceCLI(mode, target, option.Value); switchErr != nil {
+			c.setWorkspaceState(workspaceState{Options: options, Specified: specified, Message: "工作区切换失败，请重试。"})
+			info := FailureInfo{Class: FailureUnknown, Reason: "工作区切换失败。", NextStep: "请重试选择工作区。"}
+			return workspaceQueryResult{Failure: &info, Message: "工作区切换失败"}, false
+		}
+		if guard != nil {
+			if gerr := guard(); gerr != nil {
+				r := conflictResult()
+				return r, false
+			}
+		}
+		if persistErr := c.store.UpdateWithKeyIfRevision(snapshot.Revision, func(_ []byte, st *State) error {
+			st.Runtime.DefaultWorkspace = option.Value
+			return nil
+		}); persistErr != nil {
+			if errors.Is(persistErr, ErrRevisionChanged) {
+				r := conflictResult()
+				return r, false
+			}
+			c.setWorkspaceState(workspaceState{Options: options, Specified: specified, Message: "工作区选择保存失败，请重试。"})
+			info := FailureInfo{Class: FailureUnknown, Reason: "工作区选择保存失败。", NextStep: "请重试选择工作区。"}
+			return workspaceQueryResult{Failure: &info, Message: "工作区选择保存失败"}, false
+		}
+		return workspaceQueryResult{}, true
+	}
+	switch {
+	case len(options) == 0:
+		result.Message = "已登录，暂无可访问工作区"
+		state.Message = result.Message
+	case specified != "":
+		option, ok := matchWorkspace(options, specified)
+		if !ok {
+			state.SpecifiedUnavailable = true
+			state.Message = fmt.Sprintf("指定的工作区不可用：%s；请重新选择。", specified)
+			result.Message = state.Message
+			result.NeedsReselect = true
+		} else if doSwitch {
+			if conflict, ok := selectAndPersist(option); !ok {
+				return conflict
+			}
+			state.Specified = option.Value
+			state.Message = "已选择工作区：" + option.Value
+			result.Message = state.Message
+		}
+	case len(options) == 1:
+		option := options[0]
+		if doSwitch {
+			if conflict, ok := selectAndPersist(option); !ok {
+				return conflict
+			}
+			state.Specified = option.Value
+			state.Message = "已自动选择唯一工作区：" + option.Value
+			result.Message = state.Message
+		}
+	default:
+		state.Message = "存在多个工作区，默认工作区可以留空；请按需选择。"
+		result.Message = state.Message
+	}
+	c.setWorkspaceState(state)
+	return result
+}
+
+func (c *RuntimeController) switchWorkspaceCLI(mode string, target CredentialTarget, value string) error {
+	path, err := multicaCLIPath(c.cfg)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.WorkspaceTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--profile", NormalizeRuntimeProfile(c.cfg.Profile), "workspace", "switch", value)
+	cmd.Env = workspaceCLIEnv(c.cfg, mode, target)
+	out := &limitedBuffer{}
+	errOut := &limitedBuffer{}
+	cmd.Stdout = out
+	cmd.Stderr = errOut
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	if err := cmd.Run(); err != nil || ctx.Err() != nil {
+		return errors.New("workspace switch failed")
+	}
+	return nil
+}
+
+// WorkspaceChangePreview shows old/new before a manual workspace change takes
+// effect after confirmation.
+type WorkspaceChangePreview struct {
+	Old     string `json:"old"`
+	New     string `json:"new"`
+	Changed bool   `json:"changed"`
+}
+
+func (c *RuntimeController) previewWorkspaceChange(newValue string) (WorkspaceChangePreview, error) {
+	newValue = strings.TrimSpace(newValue)
+	if newValue == "" {
+		return WorkspaceChangePreview{}, errors.New("请选择工作区。")
+	}
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return WorkspaceChangePreview{}, err
+	}
+	old := snapshot.Runtime.DefaultWorkspace
+	if old == "" {
+		old = c.cfg.DefaultWorkspace
+	}
+	state := c.workspaceView()
+	if state.Queried && len(state.Options) > 0 {
+		if _, ok := matchWorkspace(state.Options, newValue); !ok {
+			return WorkspaceChangePreview{}, errors.New("该工作区不在当前可访问列表中。")
+		}
+	}
+	return WorkspaceChangePreview{Old: old, New: newValue, Changed: old != newValue}, nil
+}
+
+// changeWorkspace executes the confirmed manual change and persists it only
+// after success, keeping the old value on failure.
+func (c *RuntimeController) changeWorkspace(newValue string) error {
+	release, err := c.beginWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
+	preview, err := c.previewWorkspaceChange(newValue)
+	if err != nil {
+		return err
+	}
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return err
+	}
+	mode := snapshot.Connections.Multica.Mode
+	if mode == "" {
+		mode = ConnectionModeInherited
+	}
+	profile := NormalizeRuntimeProfile(c.cfg.Profile)
+	profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
+	var target CredentialTarget
+	if mode == ConnectionModeTakeover {
+		effective := c.effectiveRecord(snapshot, profileCfg)
+		if effective == nil {
+			return errors.New("接管态尚无已生效登录，不能切换工作区。")
+		}
+		target = effective.Target
+	} else {
+		inheritedTarget, parseErr := ValidateInheritedServerURL(c.cfg.ServerURL)
+		if parseErr != nil {
+			return parseErr
+		}
+		target = inheritedTarget
+	}
+	if err := c.switchWorkspaceCLI(mode, target, newValue); err != nil {
+		info := failureForClass(FailureUnknown)
+		return fmt.Errorf("%s", info.Reason)
+	}
+	if err := c.store.UpdateWithKeyIfRevision(snapshot.Revision, func(_ []byte, st *State) error {
+		st.Runtime.DefaultWorkspace = newValue
+		return nil
+	}); err != nil {
+		if errors.Is(err, ErrRevisionChanged) {
+			return errors.New("连接已变更，需重新确认。")
+		}
+		return err
+	}
+	c.workspaceMu.Lock()
+	c.workspaces.Specified = newValue
+	c.workspaces.SpecifiedUnavailable = false
+	c.workspaces.Message = "默认工作区已更新：" + preview.Old + " → " + preview.New
+	c.workspaceMu.Unlock()
+	return nil
+}
+
+// startupAuto implements the Web startup mode behavior. It holds the single
+// runtime write mutex, and runs from the runtime supervisor independently of
+// whether the admin listener came up.
+func (c *RuntimeController) startupAuto() {
+	release, err := c.beginWrite()
+	if err != nil {
+		return
+	}
+	defer release()
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return
+	}
+	mode := snapshot.Connections.Multica.Mode
+	if mode == "" {
+		mode = ConnectionModeInherited
+	}
+	switch mode {
+	case ConnectionModeDisabled:
+		return
+	case ConnectionModeInherited:
+		profile := NormalizeRuntimeProfile(c.cfg.Profile)
+		profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
+		token, _, ok := inheritedToken(c.cfg, profileCfg)
+		if !ok {
+			return
+		}
+		target, err := ValidateInheritedServerURL(c.cfg.ServerURL)
+		if err != nil {
+			return
+		}
+		if !profileCfg.HasLogin() {
+			if info := c.loginExec(ConnectionModeInherited, target, token, "", profile, nil); info != nil {
+				now := c.cfg.Now().UTC().Format(time.RFC3339Nano)
+				_ = c.store.PutLastLogin(&ResultSummary{At: now, Status: "失败", Detail: info.Class})
+				return
+			}
+		}
+		c.queryAndSelectWorkspacesLocked(true, nil)
+		after, snapErr := c.store.Snapshot()
+		if snapErr != nil {
+			return
+		}
+		updatedProfile, _ := readProfileConfig(c.cfg.Home, profile)
+		// Inherited daemon keeps the old entry environment; target is unused
+		// by daemonEnvironment in inherited mode.
+		if err := c.daemon.Start(ConnectionModeInherited, CredentialTarget{}, c.loginFingerprint(after, updatedProfile, ConnectionModeInherited)); err != nil {
+			return
+		}
+	case ConnectionModeTakeover:
+		profile := NormalizeRuntimeProfile(c.cfg.Profile)
+		profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
+		effective := c.effectiveRecord(snapshot, profileCfg)
+		if effective == nil {
+			return
+		}
+		_ = c.daemon.Start(ConnectionModeTakeover, effective.Target, c.loginFingerprint(snapshot, profileCfg, ConnectionModeTakeover))
+	}
+}
+
+func sanitizeStepText(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := strings.TrimSpace(b.String())
+	if runes := []rune(out); len(runes) > 200 {
+		return string(runes[:200])
+	}
+	return out
+}

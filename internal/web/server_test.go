@@ -761,7 +761,9 @@ func TestNewKeepsAdminAvailableWhenStateIsReadOnly(t *testing.T) {
 func TestResponseDoesNotCachePlaceholderPages(t *testing.T) {
 	srv, _ := newTestServer(t)
 	session, _ := loginSession(t, srv)
-	for _, path := range []string{"/multica", "/magpie", "/sync"} {
+	// /multica is now the real connection/login page; only Magpie and tool
+	// sync remain placeholders in this segment.
+	for _, path := range []string{"/magpie", "/sync"} {
 		rec := performRequest(srv, http.MethodGet, path, nil, nil, session)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s status = %d", path, rec.Code)
@@ -770,6 +772,14 @@ func TestResponseDoesNotCachePlaceholderPages(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), "尚未开放") {
 			t.Fatalf("%s placeholder content missing", path)
 		}
+	}
+	multica := performRequest(srv, http.MethodGet, "/multica", nil, nil, session)
+	if multica.Code != http.StatusOK {
+		t.Fatalf("/multica status = %d", multica.Code)
+	}
+	assertSecurityHeaders(t, multica, "/multica")
+	if !strings.Contains(multica.Body.String(), "Multica 连接") || strings.Contains(multica.Body.String(), "尚未开放") {
+		t.Fatal("/multica did not render the real connection page")
 	}
 	// Cross-origin scripted GET is rejected as well.
 	cross := performRequest(srv, http.MethodGet, "/api/overview", nil, map[string]string{"Origin": "https://evil.example"}, session)

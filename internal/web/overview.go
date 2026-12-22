@@ -42,22 +42,98 @@ type StateOverview struct {
 }
 
 type Overview struct {
-	State            StateOverview `json:"state"`
-	GeneratedAt      string        `json:"generated_at"`
-	UpdatedLabel     string        `json:"updated_label"`
-	Hostname         string        `json:"hostname"`
-	OS               string        `json:"os"`
-	Arch             string        `json:"arch"`
-	User             string        `json:"user"`
-	Uptime           string        `json:"uptime"`
-	Workdir          string        `json:"workdir"`
-	Device           string        `json:"device"`
-	Profile          string        `json:"profile"`
-	DefaultWorkspace string        `json:"default_workspace"`
-	Mounts           []MountStatus `json:"mounts"`
-	WritableMounts   int           `json:"writable_mounts"`
-	TotalMounts      int           `json:"total_mounts"`
-	CLIs             []CLIInfo     `json:"clis"`
+	State            StateOverview    `json:"state"`
+	GeneratedAt      string           `json:"generated_at"`
+	UpdatedLabel     string           `json:"updated_label"`
+	Hostname         string           `json:"hostname"`
+	OS               string           `json:"os"`
+	Arch             string           `json:"arch"`
+	User             string           `json:"user"`
+	Uptime           string           `json:"uptime"`
+	Workdir          string           `json:"workdir"`
+	Device           string           `json:"device"`
+	Profile          string           `json:"profile"`
+	DefaultWorkspace string           `json:"default_workspace"`
+	Mounts           []MountStatus    `json:"mounts"`
+	WritableMounts   int              `json:"writable_mounts"`
+	TotalMounts      int              `json:"total_mounts"`
+	CLIs             []CLIInfo        `json:"clis"`
+	Multica          *OverviewMultica `json:"multica,omitempty"`
+}
+
+type OverviewNotice struct {
+	Priority string `json:"priority"`
+	Message  string `json:"message,omitempty"`
+	Action   string `json:"action,omitempty"`
+	Href     string `json:"href,omitempty"`
+}
+
+type OverviewMultica struct {
+	State            string          `json:"state"`
+	Label            string          `json:"label"`
+	Mode             string          `json:"mode,omitempty"`
+	DaemonState      string          `json:"daemon_state"`
+	DaemonLabel      string          `json:"daemon_label"`
+	DaemonRunning    bool            `json:"daemon_running"`
+	DaemonDetail     string          `json:"daemon_detail,omitempty"`
+	DaemonFailure    *FailureInfo    `json:"daemon_failure,omitempty"`
+	LastLogin        *ResultSummary  `json:"last_login,omitempty"`
+	DefaultWorkspace string          `json:"default_workspace,omitempty"`
+	EffectiveTarget  string          `json:"effective_target,omitempty"`
+	EffectiveSource  string          `json:"effective_source,omitempty"`
+	Notice           *OverviewNotice `json:"notice,omitempty"`
+}
+
+func overviewNoticeFor(view MulticaPageView) *OverviewNotice {
+	switch {
+	case view.Status.State == MulticaStateRecovery:
+		return &OverviewNotice{Priority: "需人工恢复", Message: view.Status.Reason, Action: "查看恢复步骤", Href: "/multica"}
+	case view.Status.State == MulticaStateDisabled:
+		return &OverviewNotice{Priority: "已停用", Message: "Multica 已在 Web 管理台停用。", Action: "查看 Multica", Href: "/multica"}
+	case view.Status.State == MulticaStateDaemonError || (view.LastLogin != nil && view.LastLogin.Status == "失败"):
+		message := "daemon 未在运行。"
+		if view.Status.Failure != nil {
+			message = view.Status.Failure.Class + " · " + view.Status.Failure.Reason
+		} else if view.LastLogin != nil && view.LastLogin.Status == "失败" {
+			message = "最近一次登录失败（" + view.LastLogin.Detail + "）。"
+		}
+		return &OverviewNotice{Priority: "登录或 daemon 异常", Message: message, Action: "查看并重试", Href: "/multica"}
+	case view.Status.State == MulticaStateNeedLogin:
+		return &OverviewNotice{Priority: "待登录", Message: "Multica 尚未登录。", Action: "前往登录", Href: "/multica"}
+	case view.Status.State == MulticaStateRestart:
+		return &OverviewNotice{Priority: "待重启", Message: "登录已更新，daemon 仍在使用旧登录运行。", Action: "查看待重启", Href: "/multica"}
+	default:
+		return &OverviewNotice{Priority: "运行正常", Message: "Multica daemon 正在运行。", Action: "查看详情", Href: "/multica"}
+	}
+}
+
+func applyRuntimeOverview(overview *Overview, view MulticaPageView) {
+	summary := &OverviewMultica{
+		State: view.Status.State, Label: view.Status.Label, Mode: view.Status.Mode,
+		DaemonState: view.Daemon.State, DaemonLabel: view.Daemon.Label,
+		DaemonRunning: view.Daemon.Running, DaemonDetail: view.Daemon.Detail,
+		DaemonFailure: view.Daemon.Failure, LastLogin: view.LastLogin,
+		DefaultWorkspace: view.DefaultWorkspace,
+		EffectiveTarget:  view.Effective.Target, EffectiveSource: view.Effective.Source,
+		Notice: overviewNoticeFor(view),
+	}
+	overview.Multica = summary
+	if view.DefaultWorkspace != "" {
+		overview.DefaultWorkspace = view.DefaultWorkspace
+	}
+}
+
+func (s *Server) collectOverview(full bool) Overview {
+	var overview Overview
+	if full {
+		overview = CollectOverviewWithState(s.cfg, s.stateErr)
+	} else {
+		overview = CollectOverviewShellWithState(s.cfg, s.stateErr)
+	}
+	if s.runtime != nil {
+		applyRuntimeOverview(&overview, s.runtime.buildPageView(false))
+	}
+	return overview
 }
 
 var cliNames = []string{"multica", "claude", "codex", "dsh"}

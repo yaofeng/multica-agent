@@ -1,0 +1,468 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode"
+)
+
+// DaemonStatusView contains only child liveness and sanitized summary fields.
+// Raw CLI output and raw errors are never stored or displayed.
+type DaemonStatusView struct {
+	Running       bool         `json:"running"`
+	Owned         bool         `json:"owned"`
+	State         string       `json:"state"`
+	Label         string       `json:"label"`
+	Detail        string       `json:"detail,omitempty"`
+	LastExit      string       `json:"last_exit,omitempty"`
+	Version       string       `json:"version,omitempty"`
+	Device        string       `json:"device,omitempty"`
+	StatusSummary string       `json:"status_summary,omitempty"`
+	Workspaces    int          `json:"workspaces,omitempty"`
+	StartedAt     string       `json:"started_at,omitempty"`
+	QueriedAt     string       `json:"queried_at,omitempty"`
+	Failure       *FailureInfo `json:"failure,omitempty"`
+	StartedFor    string       `json:"started_for,omitempty"`
+}
+
+// DaemonRunner owns at most one daemon child started by this Go process.
+type DaemonRunner struct {
+	cfg             Config
+	mu              sync.Mutex
+	cmd             *exec.Cmd
+	pid             int
+	done            chan struct{}
+	startedAt       time.Time
+	intentionalStop bool
+	lastExit        string
+	lastStarted     string
+	startedFor      string
+	lastFailure     *FailureInfo
+	pendingErr      error
+	contextMode     string
+	contextTarget   CredentialTarget
+	instance        uint64
+}
+
+func NewDaemonRunner(cfg Config) *DaemonRunner {
+	return &DaemonRunner{cfg: cfg.withDefaults()}
+}
+
+func (d *DaemonRunner) commandPath() (string, error) {
+	if strings.TrimSpace(d.cfg.MulticaCLI) != "" {
+		return d.cfg.MulticaCLI, nil
+	}
+	path, err := d.cfg.LookPath("multica")
+	if err != nil || strings.TrimSpace(path) == "" {
+		return "", errors.New("multica CLI unavailable")
+	}
+	return path, nil
+}
+
+func (d *DaemonRunner) daemonArgs() []string {
+	return []string{
+		"--profile", NormalizeRuntimeProfile(d.cfg.Profile),
+		"daemon", "start", "--foreground", "--no-auto-update",
+		"--workspaces-root", d.cfg.WorkspacesRoot,
+		"--device-name", d.cfg.DeviceName,
+	}
+}
+
+// daemonEnvironment keeps the inherited container environment for inherited
+// mode. In takeover mode it removes inherited Multica credential variables and
+// explicitly forces MULTICA_SERVER_URL to the effective target. A Web-applied
+// PAT is never present in any environment.
+func daemonEnvironment(cfg Config, mode string, target CredentialTarget) []string {
+	env := cfg.Environ()
+	if env == nil {
+		env = os.Environ()
+	}
+	if mode == ConnectionModeTakeover || mode == ConnectionModeDisabled {
+		env = filterEnvironment(env, map[string]bool{
+			"MULTICA_TOKEN":        true,
+			"MULTICA_TOKEN_FILE":   true,
+			"MULTICA_SERVER_URL":   true,
+			"MULTICA_WORKSPACE_ID": true,
+		})
+	}
+	if mode == ConnectionModeTakeover && target.Scheme == "https" {
+		env = append(env, "MULTICA_SERVER_URL="+target.String())
+	}
+	return env
+}
+
+func (d *DaemonRunner) SetContext(mode string, target CredentialTarget) {
+	d.mu.Lock()
+	d.contextMode = mode
+	d.contextTarget = target
+	d.mu.Unlock()
+}
+
+func (d *DaemonRunner) Instance() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cmd == nil {
+		return 0
+	}
+	select {
+	case <-d.done:
+		return 0
+	default:
+		return d.instance
+	}
+}
+
+func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cmd != nil {
+		select {
+		case <-d.done:
+			d.cmd = nil
+		default:
+			return errors.New("daemon 已在运行。")
+		}
+	}
+	if mode == ConnectionModeDisabled {
+		return errors.New("Multica 已停用，不能启动 daemon。")
+	}
+	path, err := d.commandPath()
+	if err != nil {
+		failure := failureForClass(FailureCLI)
+		failure.Reason = "Multica CLI 缺失，无法启动 daemon。"
+		failure.NextStep = "请检查容器内的 Multica CLI 后重试。"
+		d.lastExit = failure.Reason
+		d.lastFailure = &failure
+		d.pendingErr = errors.New(failure.Reason)
+		return d.pendingErr
+	}
+	d.contextMode = mode
+	d.contextTarget = target
+	cmd := exec.Command(path, d.daemonArgs()...)
+	cmd.Env = daemonEnvironment(d.cfg, mode, target)
+	// Direct, unbuffered passthrough to the container streams; output is never
+	// parsed, persisted or included in errors.
+	cmd.Stdout = d.cfg.Stdout
+	cmd.Stderr = d.cfg.Stderr
+	cmd.Stdin = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// If the daemon main process exits while a grandchild still holds the
+	// inherited output pipes, Wait must not block on pipe EOF: cleanup of the
+	// whole process group has to happen before exit is recorded or a restart
+	// is allowed.
+	cmd.WaitDelay = 150 * time.Millisecond
+	if err := cmd.Start(); err != nil {
+		d.lastExit = "daemon 启动失败；请检查 CLI 后重试。"
+		failure := failureForClass(FailureCLI)
+		failure.Reason = "daemon 启动失败，CLI 可能缺失或不可执行。"
+		failure.NextStep = "请检查 CLI 后单独重试启动 daemon。"
+		d.lastFailure = &failure
+		d.pendingErr = errors.New("daemon 启动失败，请重试。")
+		return d.pendingErr
+	}
+	done := make(chan struct{})
+	d.cmd = cmd
+	d.pid = cmd.Process.Pid
+	d.done = done
+	d.startedAt = d.cfg.Now()
+	d.lastStarted = d.startedAt.UTC().Format(time.RFC3339Nano)
+	d.intentionalStop = false
+	d.pendingErr = nil
+	d.lastExit = ""
+	d.lastFailure = nil
+	d.startedFor = startedFor
+	d.instance++
+	grace := d.cfg.DaemonStartGrace
+	pid := cmd.Process.Pid
+	go func(cmd *exec.Cmd, done chan struct{}, pid int) {
+		err := cmd.Wait()
+		// Clear the entire process group before recording exit or closing
+		// done, so a restart can never overlap a lingering grandchild from
+		// the previous daemon generation.
+		cleanupProcessGroup(pid)
+		d.mu.Lock()
+		if d.cmd == cmd {
+			if !d.intentionalStop {
+				if err != nil {
+					d.lastExit = "daemon 异常退出；可在管理台单独重试启动。"
+				} else {
+					d.lastExit = "daemon 已退出；可在管理台单独重试启动。"
+				}
+				failure := failureForClass(FailureUnknown)
+				failure.Reason = d.lastExit
+				failure.NextStep = "请在管理台单独重试启动 daemon。"
+				d.lastFailure = &failure
+			}
+			d.cmd = nil
+			d.pid = 0
+			d.startedFor = ""
+		}
+		d.mu.Unlock()
+		close(done)
+	}(cmd, done, pid)
+	if grace > 0 {
+		select {
+		case <-done:
+			// The child exited within the start grace window.
+			if d.pendingErr != nil {
+				return d.pendingErr
+			}
+			if d.lastExit == "" {
+				d.lastExit = "daemon 启动后立即退出；请重试。"
+			}
+			if d.lastFailure == nil {
+				failure := failureForClass(FailureUnknown)
+				failure.Reason = d.lastExit
+				failure.NextStep = "请查看 daemon 状态后单独重试启动。"
+				d.lastFailure = &failure
+			}
+			return errors.New("daemon 启动后立即退出，请重试。")
+		case <-time.After(grace):
+		}
+	}
+	return nil
+}
+
+func (d *DaemonRunner) Running() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cmd == nil {
+		return false
+	}
+	select {
+	case <-d.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// Stop terminates only the child process started by this runner. It waits for
+// the configured grace period and then kills that exact child.
+func (d *DaemonRunner) Stop(grace time.Duration) error {
+	d.mu.Lock()
+	cmd := d.cmd
+	done := d.done
+	if cmd == nil || cmd.Process == nil {
+		d.mu.Unlock()
+		return nil
+	}
+	select {
+	case <-done:
+		d.mu.Unlock()
+		return nil
+	default:
+	}
+	d.intentionalStop = true
+	pid := cmd.Process.Pid
+	d.mu.Unlock()
+	if grace <= 0 {
+		grace = DefaultDaemonStopGrace
+	}
+	// The child was started in its own process group (Setpgid). Signal the
+	// whole group so task processes cannot outlive the daemon.
+	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+	}
+	select {
+	case <-done:
+		return nil
+	case <-time.After(grace):
+	}
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+		_ = cmd.Process.Signal(syscall.SIGKILL)
+	}
+	select {
+	case <-done:
+		return nil
+	case <-time.After(time.Second):
+		return errors.New("daemon 子进程未在宽限期内退出。")
+	}
+}
+
+func cleanupProcessGroup(pid int) {
+	if pid <= 0 {
+		return
+	}
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+		if err == syscall.ESRCH {
+			return
+		}
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(-pid, 0); err == syscall.ESRCH {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func sanitizeStatusText(raw string) string {
+	raw = strings.TrimSpace(raw)
+	var builder strings.Builder
+	for _, r := range raw {
+		if r == '\n' || r == '\r' || r == '\t' {
+			r = ' '
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		builder.WriteRune(r)
+	}
+	out := strings.TrimSpace(builder.String())
+	runes := []rune(out)
+	if len(runes) > 80 {
+		return string(runes[:80])
+	}
+	return out
+}
+
+// StatusView returns liveness plus a sanitized `daemon status --output json`
+// summary. Only an explicit allowlist of scalar fields is extracted.
+func (d *DaemonRunner) StatusView() DaemonStatusView {
+	d.mu.Lock()
+	running := d.cmd != nil
+	started := d.startedAt
+	lastExit := d.lastExit
+	lastStarted := d.lastStarted
+	startedFor := d.startedFor
+	contextMode := d.contextMode
+	contextTarget := d.contextTarget
+	var lastFailure *FailureInfo
+	if d.lastFailure != nil {
+		copied := *d.lastFailure
+		lastFailure = &copied
+	}
+	d.mu.Unlock()
+	if running {
+		select {
+		case <-d.done:
+			running = false
+		default:
+		}
+	}
+	view := DaemonStatusView{
+		Running:    running,
+		Owned:      running,
+		LastExit:   lastExit,
+		StartedAt:  lastStarted,
+		QueriedAt:  d.cfg.Now().UTC().Format(time.RFC3339Nano),
+		Failure:    lastFailure,
+		StartedFor: startedFor,
+	}
+	if running {
+		view.State = "running"
+		view.Label = "运行中"
+		view.Detail = "由当前管理服务启动并持有"
+		_ = started
+	} else {
+		view.State = "stopped"
+		view.Label = "未运行"
+		if lastExit != "" {
+			view.Detail = lastExit
+		} else {
+			view.Detail = "尚未由当前管理服务启动"
+		}
+	}
+	if !running {
+		return view
+	}
+	if contextMode == "" {
+		contextMode = ConnectionModeInherited
+	}
+	summary, ok := d.queryStatus(contextMode, contextTarget)
+	if !ok {
+		view.StatusSummary = "daemon 状态查询暂不可用"
+		return view
+	}
+	view.Version = summary.Version
+	view.Device = summary.Device
+	view.Workspaces = summary.Workspaces
+	view.StatusSummary = summary.Status
+	if view.StatusSummary == "" {
+		view.StatusSummary = "daemon 状态已返回"
+	}
+	return view
+}
+
+type sanitizedDaemonStatus struct {
+	Status     string
+	Version    string
+	Device     string
+	Workspaces int
+}
+
+func (d *DaemonRunner) queryStatus(mode string, target CredentialTarget) (sanitizedDaemonStatus, bool) {
+	path, err := d.commandPath()
+	if err != nil {
+		return sanitizedDaemonStatus{}, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), d.cfg.StatusTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--profile", NormalizeRuntimeProfile(d.cfg.Profile), "daemon", "status", "--output", "json")
+	cmd.Env = daemonEnvironment(d.cfg, mode, target)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = nil
+	_ = cmd.Run()
+	if ctx.Err() != nil {
+		return sanitizedDaemonStatus{}, false
+	}
+	// Exit code 1 still carries valid JSON for unknown_profile, so JSON
+	// validity is checked after the timeout only; unknown fields are ignored
+	// and never echoed.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(stdout.Bytes(), &fields); err != nil {
+		return sanitizedDaemonStatus{}, false
+	}
+	if fields == nil {
+		return sanitizedDaemonStatus{}, false
+	}
+	result := sanitizedDaemonStatus{}
+	if raw, ok := fields["status"]; ok {
+		_ = json.Unmarshal(raw, &result.Status)
+	}
+	if result.Status == "" {
+		if raw, ok := fields["state"]; ok {
+			var stateText string
+			if json.Unmarshal(raw, &stateText) == nil {
+				result.Status = stateText
+			}
+		}
+	}
+	if raw, ok := fields["version"]; ok {
+		_ = json.Unmarshal(raw, &result.Version)
+	}
+	for _, key := range []string{"device_name", "device"} {
+		if raw, ok := fields[key]; ok && result.Device == "" {
+			_ = json.Unmarshal(raw, &result.Device)
+		}
+	}
+	for _, key := range []string{"workspaces"} {
+		if raw, ok := fields[key]; ok {
+			var list []json.RawMessage
+			if err := json.Unmarshal(raw, &list); err == nil {
+				result.Workspaces = len(list)
+			}
+		}
+	}
+	if raw, ok := fields["workspace_count"]; ok && result.Workspaces == 0 {
+		_ = json.Unmarshal(raw, &result.Workspaces)
+	}
+	result.Status = sanitizeStatusText(result.Status)
+	result.Version = sanitizeStatusText(result.Version)
+	result.Device = sanitizeStatusText(result.Device)
+	if result.Workspaces < 0 || result.Workspaces > 100000 {
+		result.Workspaces = 0
+	}
+	return result, true
+}

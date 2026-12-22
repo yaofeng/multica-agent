@@ -48,6 +48,7 @@ var (
 	ErrCredentialBinding   = errors.New("credential binding mismatch")
 	ErrCredentialImmutable = errors.New("credential version is immutable")
 	ErrCredentialMissing   = errors.New("credential unavailable")
+	ErrRevisionChanged     = errors.New("state revision changed; reconfirm required")
 	credentialFieldRE      = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 )
 
@@ -277,7 +278,8 @@ type ResultSummary struct {
 }
 
 type RuntimeState struct {
-	LastStartedAt string `json:"last_started_at,omitempty"`
+	LastStartedAt    string `json:"last_started_at,omitempty"`
+	DefaultWorkspace string `json:"default_workspace,omitempty"`
 }
 
 type State struct {
@@ -651,6 +653,77 @@ func (s *Store) Snapshot() (State, error) {
 		return State{}, err
 	}
 	return snapshot, nil
+}
+
+// UpdateWithKey runs fn under the snapshot lock after verifying the master key
+// and snapshot integrity, then atomically writes the resulting snapshot. fn
+// receives the decrypted master key so callers can seal credentials in the same
+// snapshot update. On any error nothing is written.
+func (s *Store) UpdateWithKey(fn func(key []byte, state *State) error) error {
+	return s.updateWithKeyIfRevision(0, fn)
+}
+
+// UpdateWithKeyIfRevision commits only when the stored snapshot is still at
+// expectedRevision; otherwise it returns ErrRevisionChanged without writing.
+func (s *Store) UpdateWithKeyIfRevision(expectedRevision int64, fn func(key []byte, state *State) error) error {
+	if expectedRevision <= 0 {
+		return errors.New("expected revision must be positive")
+	}
+	return s.updateWithKeyIfRevision(expectedRevision, fn)
+}
+
+func (s *Store) updateWithKeyIfRevision(expectedRevision int64, fn func(key []byte, state *State) error) error {
+	return s.withLocked(func(key []byte) error {
+		state, err := s.readStateLocked(key)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: state file missing", ErrStateUnavailable)
+			}
+			return err
+		}
+		if expectedRevision > 0 && state.Revision != expectedRevision {
+			return ErrRevisionChanged
+		}
+		if err := fn(key, state); err != nil {
+			return err
+		}
+		if err := validateServiceConnection(ServiceMultica, state.Connections.Multica, state.Credentials); err != nil {
+			return fmt.Errorf("%w: %w", ErrStateCorrupt, err)
+		}
+		if err := validateServiceConnection(ServiceMagpie, state.Connections.Magpie, state.Credentials); err != nil {
+			return fmt.Errorf("%w: %w", ErrStateCorrupt, err)
+		}
+		state.Revision++
+		state.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
+		return s.writeStateLocked(state)
+	})
+}
+
+// Update runs a snapshot mutation without needing the master key directly.
+func (s *Store) Update(fn func(state *State) error) error {
+	return s.UpdateWithKey(func(_ []byte, state *State) error { return fn(state) })
+}
+
+// PutLastLogin persists a sanitized login result summary. A nil summary clears
+// the record.
+func (s *Store) PutLastLogin(summary *ResultSummary) error {
+	return s.Update(func(state *State) error {
+		if summary == nil {
+			state.LastLogin = nil
+			return nil
+		}
+		copied := *summary
+		state.LastLogin = &copied
+		return nil
+	})
+}
+
+// PutDefaultWorkspace persists the confirmed default workspace choice.
+func (s *Store) PutDefaultWorkspace(workspace string) error {
+	return s.Update(func(state *State) error {
+		state.Runtime.DefaultWorkspace = workspace
+		return nil
+	})
 }
 
 // PutCredential seals a synthetic or user-supplied credential under its

@@ -28,6 +28,9 @@ services:
       MULTICA_PROFILE: ${MULTICA_PROFILE:-main}
       # Personal access token: https://multica.ai/settings?tab=tokens
       MULTICA_TOKEN: ${MULTICA_TOKEN:-}
+      # Optional override for the third inherited token file source; empty
+      # uses /run/secrets/multica_pat inside the container.
+      MULTICA_TOKEN_FILE: ${MULTICA_TOKEN_FILE:-}
       # Optional workspace slug; auto-detected when there is exactly one.
       MULTICA_WORKSPACE: ${MULTICA_WORKSPACE:-}
       MULTICA_WORKSPACES_ROOT: ${MULTICA_WORKSPACES_ROOT:-/workspace/.multica-runs}

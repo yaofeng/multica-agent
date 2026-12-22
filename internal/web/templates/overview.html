@@ -30,10 +30,15 @@
 <a class="button-link primary end" href="#state-store">{{.Overview.State.PrimaryAction}} →</a>
 </div>
 {{end}}
-<div class="notice">Multica 登录、daemon 与工具同步将在后续版本接入；当前仅提供只读概览。</div>
+{{if and .Overview.Multica .Overview.Multica.Notice}}
+<div class="notice row priority" data-notice-priority="{{.Overview.Multica.Notice.Priority}}" role="status">
+<div><b>{{.Overview.Multica.Notice.Priority}}</b> · {{.Overview.Multica.Notice.Message}}</div>
+<a class="button-link end" href="{{.Overview.Multica.Notice.Href}}">{{.Overview.Multica.Notice.Action}} →</a>
+</div>
+{{end}}
 <div class="grid overview-cards">
-<article><small>daemon</small><br><strong>未启动</strong><p>设备 {{.Overview.Device}} · profile {{.Overview.Profile}}</p></article>
-<article><small>最近登录</small><br><strong>暂无记录</strong><p>{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}</p></article>
+<article><small>daemon</small><br><strong>{{if .Overview.Multica}}{{if .Overview.Multica.DaemonRunning}}运行中{{else if eq .Overview.Multica.DaemonState "daemon_error"}}daemon 异常{{else}}未启动{{end}}{{else}}未启动{{end}}</strong><p>设备 {{.Overview.Device}} · profile {{.Overview.Profile}}{{if .Overview.Multica.DaemonDetail}} · {{.Overview.Multica.DaemonDetail}}{{end}}</p></article>
+<article><small>最近登录</small><br><strong>{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.Status}}{{else}}暂无记录{{end}}{{else}}暂无记录{{end}}</strong><p>{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.At}} · {{.Overview.Multica.LastLogin.Detail}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}</p></article>
 <article><small>最近同步</small><br><strong>尚未同步</strong><p>暂无记录 · 未选择工具</p></article>
 </div>
 {{if eq .Overview.State.Status "read_only"}}

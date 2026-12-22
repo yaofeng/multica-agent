@@ -184,8 +184,85 @@ cp .env.example .env
    口令、重建摘要或重新生成 state 主密钥；常规启动也从不写口令或摘要；
 3. 跳过强制 `multica login`，`docker compose up -d` 启动服务并跟随日志。入口在
    Web 模式下只清理空环境变量、初始化 gh，然后由 `tini` 托管
-   `runtime-manager serve`；A 段只提供管理入口和只读概览，不渲染工具配置也不启动
-   daemon。
+   `runtime-manager serve`；Web 管理台提供概览、Multica 连接/登录/工作区/daemon
+   与运行锁/接管标记，不渲染工具配置；Magpie 渲染与工具同步仍由后续段接入。
+
+**运行锁、状态与入口门禁**：Web 启动时先以非阻塞内核 flock 获取
+`~/.multica/web-runtime/runtime.lock`，拿到锁后才读取 pending、标记与 state，并持有到
+退出；锁不可用时页面只读且不读取/改写状态，所有写入（保存、清除、恢复、登录、工作区
+查询/切换、daemon 启停/重启）都以 409 拒绝并说明原因。旧入口
+`daemon`/`login`/`shell`/无参数 `bash` 通过 `tini -- runtime-manager runtime-gate ...`
+运行：gate 同样先抢同一把锁，再在锁内读取 `mode.pending`、`takeover.json` 与 profile
+后决定；被拦截时 `daemon` 以 0 退出、`login`/`shell`/无参数 `bash` 以 1 退出，并说明
+「已接管」或「已停用」。Magpie 渲染在锁内且只在 Magpie 模式为继承时、先于 Multica
+判定执行（Multica 接管/停用且锁空闲时仍先渲染 Magpie 再阻止 Multica）；锁被占用时
+不渲染并告警；自定义命令（包括带参数的 `bash`）通过 render-only 路径在锁忙时跳过
+渲染、告警后仍照常执行。所有运行写操作共享同一写互斥锁，一次只允许一个。
+
+- 六种入口状态：`待登录`、`运行中`、`待重启`（登录已更新而 daemon 仍在使用旧登录
+  运行）、`daemon 异常`（登录与生效记录相符或外部登录可用，但 daemon 未运行/启动
+  失败/异常退出，列出失败分类并可单独重试）、`已停用`、`需人工恢复`（标记损坏、
+  pending 无法收敛、锁不可用或状态只读）。锁定被占用时顶部状态行之外再显示「另一个
+  入口持有运行锁」；概览通知优先级为需人工恢复 → 已停用 → 登录或 daemon 异常 → 待
+  登录 → 待重启 → 运行正常。
+- 模式切换与凭据事务使用严格校验的 `mode.pending`（版本 2）：记录服务、基线修订号、
+  目标修订号、完整目标连接快照（只引用已先密封保存的凭据版本，不含明文）以及可选
+  cleanup 摘要。写入顺序为 pending → 标记（仅模式变化时；保留另一服务模式）→
+  `state.json`（带绝对修订号守卫）→ 删除 pending。启动时在锁内、在 `Store.Start`
+  记录启动时间之前先比较当前修订号恢复：等于基线则视为未提交，继续写目标标记/状态并
+  完成清理；等于目标则视为已提交，只补齐标记/清理；标记与目标不符、修订号不匹配、
+  解析/校验失败、只读或损坏一律进入需人工恢复，绝不自动回滚。同模式保存（改地址/
+  PAT）不改标记；清除先提交已停用状态，再按 `profile.cleanup` 记录（只保存 PAT 摘要
+  与目标摘要，不含明文）幂等地删除 profile 登录字段，失败时页面如实显示未完成并可
+  重试，profile 已变化则拒绝删除并保留记录。恢复外部配置后页面提示：旧入口要等 Web
+  管理服务停止并释放运行锁后才恢复可用。
+- 继承模式展示 profile 登录、`MULTICA_TOKEN`、第三来源（设置了 `MULTICA_TOKEN_FILE`
+  时使用该实际文件，否则 `/run/secrets/multica_pat`）的已配置/未配置与真实文件路径；
+  token 值只用于启动自动登录和状态展示，绝不复制到 `state.json`。Web 启动自动登录
+  （继承模式按旧入口顺序：profile → `MULTICA_TOKEN` → token 文件；接管模式仅当实际
+  profile 的 token 与 server_url 和已存不可变版本匹配时才视为生效并自动启动
+  daemon，否则待登录；停用模式不登录不启动）以及工作区选择、daemon 启动，都由独立
+  于管理监听的运行时内核完成：缺少证书或管理摘要时监听关闭但运行时仍启动并按模式
+  运行。锁占用/标记损坏/状态只读时不登录不启动并保留管理页供重试。
+- 服务地址只接受 HTTPS 根地址；主机是回环字面量（`127.0.0.1`、`::1`）或正好
+  `localhost` 的目标一律拒绝（即使列入 `MULTICA_WEB_ALLOWED_TARGETS`），因为 Web
+  出口代理无法约束直连回环；其余默认只允许公网目标，部署者可用
+  `MULTICA_WEB_ALLOWED_TARGETS` 逐字列出非公网目标。预览/保存归一化并显示前后地址，
+  解析失败允许保存/预览；地址变化必须重新输入 PAT，旧 PAT 不会发往新目标；保存即
+  接管但不登录、不启动 daemon，也不写宿主 `.env`。清除凭据进入已停用且不自动停止
+  运行中的 daemon；可选同时删除 profile 登录，仅在它仍与 Web 下发版本一致时允许
+  （提交后清理幂等可重试）。
+- 登录固定执行 `multica --profile <p> login --token`（PAT 仅 stdin，隔离 HOME；环境
+  清理继承凭据变量、`MULTICA_SERVER_URL`、`MULTICA_DEBUG`、`MULTICA_WORKSPACE_ID`
+  与全部代理/`NO_PROXY` 变量，设置规范 `MULTICA_SERVER_URL`，有界超时）。登录子进程
+  的 HTTP(S) 出口只经过一个仅存在于登录期间的 `127.0.0.1` 回环 CONNECT 代理：只
+  接受规范目标的精确主机+端口、自行解析并校验地址后按解析地址拨号，其他目标、明文
+  HTTP、解析失败、非公网未核准或回环结果都被拒绝（新增本地分类「目标未获核准」）；
+  解析失败/不允许在启动 CLI 前就拒绝，绝不把 PAT 交给 CLI；CLI 成功但没有经该代理
+  建到规范目标的隧道不提交并归「CLI 缺失或版本未验证」。只合并封闭清单中的登录
+  字段（`token`、`server_url`；其余字段必须在已知不合并清单中，未知字段、服务地址
+  不匹配或回读不符归「写入核对未通过」且原 profile 逐字节/权限不变；CLI 默认不输出
+  debug 细节，分类主要由本地信息决定）。登录结果三步独立报告（登录写 profile、查询
+  工作区、启动 daemon），每步提交前再次核对修订号/模式，变化则标记「连接已变更，需
+  重新确认」、不写回 profile、不启动 daemon；前一步成功会保留。工作区按指定值优先、
+  唯一自动选中、多个可留空、零个显示「已登录，暂无可访问工作区」，指定值不可用时
+  提示并重新选择；手动切换先预览旧/新并确认。确认令牌一次性、绑定会话/动作/载荷/
+  服务端解析模式/当前状态修订号（daemon 操作还绑定当前 daemon 实例）、过期/取消/
+  登出/重启失效；执行时在写互斥锁内复核并消费，修订号或 daemon 实例变化返回 409
+  要求重新确认。接管态工作区与 daemon 命令环境去掉继承凭据变量、`MULTICA_SERVER_URL`
+  与 `MULTICA_WORKSPACE_ID`，并强制 `MULTICA_SERVER_URL` 为生效目标；生效记录从实际
+  profile 的 token 与 server_url 对照已存版本推导（优先 Effective，崩溃后匹配 Saved
+  也识别为生效）。daemon 仅由 Go 持有
+  `daemon start --foreground --no-auto-update --workspaces-root ... --device-name ...`
+  子进程，绝不调用 CLI 自带的 `daemon stop`/`daemon restart`；输出直通容器流，状态
+  来自子进程存活与对 `daemon status --output json` 白名单字段（`status`、`profile`、
+  `known_profiles` 等，容忍未知键且不输出）的宽容解析；主进程提前退出时先清理整个
+  子进程组再记录退出/允许重启；停止/重启需一次性确认令牌，超时后杀死整个进程组；
+  管理服务停止/容器退出先停止自己启动的 daemon（关闭等待上限 7 秒，总退出小于 10
+  秒；界面停止/重启的宽限仍为 10 秒）。版本门禁取 `--version` 第一行第二个字段，
+  `tests/verify-image.sh` 报告并核对镜像 CLI 版本列表（当前 `0.17.1`，待远程验证锁定）。
+- 最近登录记录保存在 `state.json` 的 `last_login`，重建后保留；保存新地址或新 PAT
+  不会清掉最近一次已完成的登录记录，只清空内存中的步骤结果和工作区列表。
 
 `web-init` 负责**检查已有文件**并对管理口令与摘要执行**单向恢复**，对已有证书、
 主密钥和状态只读不覆盖，只在首次初始化或下列允许的补齐范围内生成缺失产物。它
@@ -387,7 +464,9 @@ Web 覆盖层把 `./secrets/web` 整目录只读挂载到 `/run/secrets`，因�
 PAT 文件放在宿主 `./secrets/web/multica_pat` 即暴露为
 `/run/secrets/multica_pat`，与旁边的摘要、主密钥共存（整个目录挂载会覆盖镜像
 内原路径，见 Docker bind mount 文档）。`web-init`、首次初始化判定和常规 Web
-启动都不要求、不创建、不读取也不改写该 PAT，Web 管理台没有业务 PAT 也能启动。
+启动都不要求、不创建、不改写该 PAT，Web 管理台没有业务 PAT 也能启动；继承模式下
+Web 会读取该文件用于展示已配置/未配置并执行启动自动登录，但不会把 PAT 复制进
+`state.json`。
 只有普通文件（非符号链接）的 `multica_pat` 才按可选文件忽略；同名目录、符号链接
 或其他特殊文件会被当作已有部署内容，不会触发自动 `web-init`，拒绝时点名该条目
 且不删除或改写它。
@@ -774,6 +853,9 @@ tests/test-entrypoint-gh-auth.sh --live
 
 # Web 模式入口分支：tini + runtime-manager serve、gh 初始化、旧模式不变
 tests/test-entrypoint-web.sh
+
+# B 段 Web 连接/登录/工作区/daemon/旧入口门禁（需要 Docker，临时目录挂载）
+IMAGE=multica-runtime:ppy56-candidate tests/e2e-web-b.sh
 ```
 
 Go 测试使用临时 `HOME`、`httptest` 模拟网关和固定夹具，不会读写宿主真实的
@@ -839,6 +921,11 @@ override，不是产品配置项：
 ```bash
 IMAGE=multica-runtime:ppy56-candidate tests/e2e-web-a.sh
 ```
+
+B 段场景使用 `tests/e2e-web-b.sh`（配合 `tests/fake-multica`；该假 CLI 只存在于测试
+仓库，绝不复制进镜像）。脚本在隔离容器内用桩非回环地址目标运行连接预览/保存、
+经出口代理 CONNECT 隧道的登录、profile 合并、工作区/daemon 步骤、改地址重输 PAT、
+清除不停止 daemon、恢复与旧入口被运行锁阻止，并核对日志不含合成 PAT。
 
 `e2e-web-a.sh` 的夹具说明：镜像以 UID 1000 运行，临时目录里的 Web 叶子目录和
 口令备份目录由一次性 root 容器 `chown 1000:1000` 并设为 0700，因此“目录

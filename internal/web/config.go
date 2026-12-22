@@ -1,12 +1,14 @@
 // Package web implements the local Multica Runtime administration service.
-// Milestone 2 segment A provides only the admin entry point and overview; later
-// segments add Multica/Magpie connections, login/daemon and tool sync on top of
-// the same server, session, CSRF and state primitives.
+// It provides the admin entry point, overview, Multica connection/login/
+// workspace/daemon management and the shared runtime lock/takeover gate;
+// Magpie rendering and tool sync remain for later segments on the same server,
+// session, CSRF and state primitives.
 package web
 
 import (
 	"context"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +29,12 @@ const (
 	DefaultLoginWindow      = time.Minute
 	DefaultLoginMaxAttempts = 5
 	DefaultCLIProbeTimeout  = 2 * time.Second
+	DefaultServerURL        = "https://multica.ai"
+	DefaultLoginTimeout     = 60 * time.Second
+	DefaultWorkspaceTimeout = 30 * time.Second
+	DefaultStatusTimeout    = 10 * time.Second
+	DefaultDaemonStopGrace  = 10 * time.Second
+	DefaultDaemonStartGrace = 500 * time.Millisecond
 )
 
 // Config holds all paths, timeouts and injectable dependencies of the web
@@ -44,6 +52,16 @@ type Config struct {
 	DeviceName       string
 	DefaultWorkspace string
 	WorkspacesRoot   string
+	ServerURL        string
+	AllowedTargets   []string
+	MulticaCLI       string
+	PATSecretFile    string
+	TempRoot         string
+
+	Env           func(string) string
+	Environ       func() []string
+	ResolveHostIP func(host string) ([]string, error)
+	DialProxy     func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	SessionIdle      time.Duration
 	SessionMax       time.Duration
@@ -51,6 +69,11 @@ type Config struct {
 	LoginWindow      time.Duration
 	LoginMaxAttempts int
 	CLIProbeTimeout  time.Duration
+	LoginTimeout     time.Duration
+	WorkspaceTimeout time.Duration
+	StatusTimeout    time.Duration
+	DaemonStopGrace  time.Duration
+	DaemonStartGrace time.Duration
 
 	Now       func() time.Time
 	StartedAt time.Time
@@ -146,6 +169,23 @@ func LoadConfig() Config {
 	if workspacesRoot == "" {
 		workspacesRoot = "/workspace/.multica-runs"
 	}
+	serverURL := envValue("MULTICA_SERVER_URL")
+	if serverURL == "" {
+		serverURL = DefaultServerURL
+	}
+	patSecret := envValue("MULTICA_TOKEN_FILE")
+	if patSecret == "" {
+		patSecret = RuntimePATSecretPath
+	}
+	cliPath := envValue("MULTICA_CLI_PATH")
+	var allowedTargets []string
+	if raw := envValue("MULTICA_WEB_ALLOWED_TARGETS"); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				allowedTargets = append(allowedTargets, trimmed)
+			}
+		}
+	}
 	now := time.Now
 	return Config{
 		ListenAddr:       listen,
@@ -160,12 +200,23 @@ func LoadConfig() Config {
 		DeviceName:       device,
 		DefaultWorkspace: envValue("MULTICA_WORKSPACE"),
 		WorkspacesRoot:   workspacesRoot,
+		ServerURL:        serverURL,
+		AllowedTargets:   allowedTargets,
+		MulticaCLI:       cliPath,
+		PATSecretFile:    patSecret,
+		Env:              os.Getenv,
+		Environ:          os.Environ,
 		SessionIdle:      envBoundedDuration("MULTICA_WEB_SESSION_IDLE", DefaultSessionIdle, DefaultSessionIdle),
 		SessionMax:       envBoundedDuration("MULTICA_WEB_SESSION_MAX", DefaultSessionMax, DefaultSessionMax),
 		PreSessionTTL:    envDuration("MULTICA_WEB_PRE_SESSION_TTL", DefaultPreSessionTTL),
 		LoginWindow:      DefaultLoginWindow,
 		LoginMaxAttempts: DefaultLoginMaxAttempts,
 		CLIProbeTimeout:  envDuration("MULTICA_WEB_CLI_TIMEOUT", DefaultCLIProbeTimeout),
+		LoginTimeout:     envDuration("MULTICA_WEB_LOGIN_TIMEOUT", DefaultLoginTimeout),
+		WorkspaceTimeout: envDuration("MULTICA_WEB_WORKSPACE_TIMEOUT", DefaultWorkspaceTimeout),
+		StatusTimeout:    envDuration("MULTICA_WEB_STATUS_TIMEOUT", DefaultStatusTimeout),
+		DaemonStopGrace:  envDuration("MULTICA_WEB_DAEMON_STOP_GRACE", DefaultDaemonStopGrace),
+		DaemonStartGrace: envDuration("MULTICA_WEB_DAEMON_START_GRACE", DefaultDaemonStartGrace),
 		Now:              now,
 		StartedAt:        now(),
 		Stdout:           os.Stdout,
@@ -209,6 +260,12 @@ func (c Config) withDefaults() Config {
 	if c.WorkspacesRoot == "" {
 		c.WorkspacesRoot = filepath.Join(c.Home, "workspace", ".multica-runs")
 	}
+	if c.ServerURL == "" {
+		c.ServerURL = DefaultServerURL
+	}
+	if c.PATSecretFile == "" {
+		c.PATSecretFile = RuntimePATSecretPath
+	}
 	if c.SessionIdle <= 0 {
 		c.SessionIdle = DefaultSessionIdle
 	}
@@ -226,6 +283,27 @@ func (c Config) withDefaults() Config {
 	}
 	if c.CLIProbeTimeout <= 0 {
 		c.CLIProbeTimeout = DefaultCLIProbeTimeout
+	}
+	if c.LoginTimeout <= 0 {
+		c.LoginTimeout = DefaultLoginTimeout
+	}
+	if c.WorkspaceTimeout <= 0 {
+		c.WorkspaceTimeout = DefaultWorkspaceTimeout
+	}
+	if c.StatusTimeout <= 0 {
+		c.StatusTimeout = DefaultStatusTimeout
+	}
+	if c.DaemonStopGrace <= 0 {
+		c.DaemonStopGrace = DefaultDaemonStopGrace
+	}
+	if c.DaemonStartGrace <= 0 {
+		c.DaemonStartGrace = DefaultDaemonStartGrace
+	}
+	if c.Env == nil {
+		c.Env = os.Getenv
+	}
+	if c.Environ == nil {
+		c.Environ = os.Environ
 	}
 	if c.Now == nil {
 		c.Now = time.Now

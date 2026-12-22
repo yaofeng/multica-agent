@@ -16,6 +16,8 @@ services:
       # The product overlay fixes the container listener; only the loopback
       # host publish port (MULTICA_WEB_PORT) is configurable.
       MULTICA_WEB_LISTEN: ":8443"
+      # Exact allowlist for non-public HTTPS targets (empty = public only).
+      MULTICA_WEB_ALLOWED_TARGETS: "${MULTICA_WEB_ALLOWED_TARGETS:-}"
     ports:
       # Loopback-only host port; it may differ from the fixed container port.
       - "127.0.0.1:${MULTICA_WEB_PORT:-18443}:8443"
@@ -29,7 +31,9 @@ services:
       # Entire secrets directory read-only: web_admin_digest, web_master and
       # the optional business PAT multica_pat (exposed at
       # /run/secrets/multica_pat). Web never requires, creates or rewrites the
-      # PAT. The password original is never mounted.
+      # PAT; inherited mode may read it to report configured state and run the
+      # inherited startup login without copying it into state.json. The
+      # password original is never mounted.
       - type: bind
         source: ./secrets/web
         target: /run/secrets

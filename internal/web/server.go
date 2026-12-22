@@ -41,9 +41,12 @@ type Server struct {
 	sessions        *sessionManager
 	store           *Store
 	stateErr        error
+	runtime         *RuntimeController
+	confirm         *ConfirmManager
 	loginTmpl       *template.Template
 	overviewTmpl    *template.Template
 	placeholderTmpl *template.Template
+	multicaTmpl     *template.Template
 	handler         http.Handler
 }
 
@@ -112,25 +115,68 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	multicaTmpl, err := parsePageTemplate("multica")
+	if err != nil {
+		return nil, err
+	}
+	store, runtime, stateErr := newRuntimeCore(cfg)
 	s := &Server{
 		cfg:             cfg,
 		digest:          digest,
 		cert:            cert,
 		verifyPassword:  digest.Verify,
 		sessions:        newSessionManager(cfg.SessionIdle, cfg.SessionMax, cfg.PreSessionTTL, cfg.LoginWindow, cfg.LoginMaxAttempts, cfg.Now),
-		store:           NewStore(cfg.StateFile, cfg.MasterKeyFile, cfg.Now),
+		store:           store,
+		stateErr:        stateErr,
+		runtime:         runtime,
 		loginTmpl:       loginTmpl,
 		overviewTmpl:    overviewTmpl,
 		placeholderTmpl: placeholderTmpl,
-	}
-	if err := s.store.Start(); err != nil {
-		s.stateErr = err
-		fmt.Fprintf(cfg.Stderr, "[web] state store read-only: %v\n", err)
-	} else {
-		fmt.Fprintf(cfg.Stderr, "[web] state store ready\n")
+		multicaTmpl:     multicaTmpl,
+		confirm:         NewConfirmManager(cfg.Now),
 	}
 	s.handler = s.buildHandler()
 	return s, nil
+}
+
+// newRuntimeCore acquires runtime.lock before reading state.json/pending/marker.
+// If the lock is unavailable the controller is read-only and never writes
+// state.json; state reads are skipped when a state-store error occurred.
+func newRuntimeCore(cfg Config) (*Store, *RuntimeController, error) {
+	cfg = cfg.withDefaults()
+	lock, lockErr := AcquireRuntimeLock(cfg.Home)
+	if lockErr != nil {
+		fmt.Fprintf(cfg.Stderr, "[web] runtime lock unavailable: another entry or error\n")
+	}
+	store := NewStore(cfg.StateFile, cfg.MasterKeyFile, cfg.Now)
+	runtime := newRuntimeController(cfg, store, lock, lockErr)
+	var stateErr error
+	if lockErr == nil {
+		var preErr error
+		if _, statErr := os.Stat(cfg.StateFile); statErr == nil {
+			preErr = runtime.recoverPendingBeforeStart()
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			preErr = statErr
+		}
+		if preErr != nil {
+			runtime.setRecovery(preErr)
+		} else if err := store.Start(); err != nil {
+			stateErr = err
+			fmt.Fprintf(cfg.Stderr, "[web] state store read-only: %v\n", err)
+		} else {
+			fmt.Fprintf(cfg.Stderr, "[web] state store ready\n")
+		}
+	}
+	runtime.initializeRuntime(stateErr)
+	return store, runtime, stateErr
+}
+
+// Close stops the owned daemon child (before the admin process exits) and
+// releases the runtime lock. It is safe to call more than once.
+func (s *Server) Close() {
+	if s.runtime != nil {
+		s.runtime.close()
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -144,7 +190,29 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /logout", s.handleLogout)
 	mux.HandleFunc("GET /api/overview", s.handleOverviewAPI)
 	mux.HandleFunc("GET /api/overview/cli/{name}", s.handleOverviewCLIAPI)
-	mux.HandleFunc("GET /multica", s.handlePlaceholder("Multica", "multica"))
+	mux.HandleFunc("GET /multica", s.handleMulticaPage)
+	mux.HandleFunc("GET /api/multica", s.handleMulticaAPI)
+	mux.HandleFunc("POST /api/multica/connection/preview", s.handleConnectionPreview)
+	mux.HandleFunc("POST /api/multica/connection/save", s.handleConnectionSave)
+	mux.HandleFunc("POST /api/multica/connection/clear/preview", s.handleClearPreview)
+	mux.HandleFunc("POST /api/multica/connection/clear/confirm", s.handleClearConfirm)
+	mux.HandleFunc("POST /api/multica/connection/clear", s.handleClear)
+	mux.HandleFunc("POST /api/multica/connection/restore/confirm", s.handleRestoreConfirm)
+	mux.HandleFunc("POST /api/multica/connection/restore", s.handleRestore)
+	mux.HandleFunc("POST /api/multica/connection/cleanup/retry", s.handleCleanupRetry)
+	mux.HandleFunc("POST /api/multica/login/confirm", s.handleLoginConfirm)
+	mux.HandleFunc("POST /api/multica/login", s.handleLoginStart)
+	mux.HandleFunc("POST /api/multica/login/retry/1", s.handleLoginStart)
+	mux.HandleFunc("POST /api/multica/confirm/cancel", s.handleConfirmCancel)
+	mux.HandleFunc("GET /api/multica/operations/{id}", s.handleOperationGet)
+	mux.HandleFunc("POST /api/multica/workspaces/query", s.handleWorkspacesQuery)
+	mux.HandleFunc("POST /api/multica/workspaces/preview", s.handleWorkspacePreview)
+	mux.HandleFunc("POST /api/multica/workspaces/change", s.handleWorkspaceChange)
+	mux.HandleFunc("POST /api/multica/daemon/start", s.handleDaemonStart)
+	mux.HandleFunc("POST /api/multica/daemon/stop/prepare", s.handleDaemonStopPrepare)
+	mux.HandleFunc("POST /api/multica/daemon/stop", s.handleDaemonStop)
+	mux.HandleFunc("POST /api/multica/daemon/restart/prepare", s.handleDaemonRestartPrepare)
+	mux.HandleFunc("POST /api/multica/daemon/restart", s.handleDaemonRestart)
 	mux.HandleFunc("GET /magpie", s.handlePlaceholder("Magpie", "magpie"))
 	mux.HandleFunc("GET /sync", s.handlePlaceholder("工具同步", "sync"))
 	staticFS, err := fs.Sub(webAssets, "static")
@@ -368,7 +436,7 @@ func (s *Server) renderLogin(w http.ResponseWriter, r *http.Request, status int,
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if session, ok := s.sessionFromRequest(r); ok {
 		s.renderTemplate(w, http.StatusOK, s.overviewTmpl, overviewPageData{
-			Overview: CollectOverviewShellWithState(s.cfg, s.stateErr),
+			Overview: s.collectOverview(false),
 			CSRF:     session.csrfToken,
 		})
 		return
@@ -443,6 +511,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// fresh 256-bit session ID plus a new bound CSRF token.
 	if existing, err := r.Cookie(sessionCookieName); err == nil {
 		s.sessions.deleteSession(existing.Value)
+		s.confirm.DeleteSession(existing.Value)
 	}
 	_ = csrf
 	setSessionCookie(w, id, int(s.cfg.SessionMax/time.Second))
@@ -475,6 +544,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.sessions.deleteSession(session.id)
+	s.confirm.DeleteSession(session.id)
 	s.clearCookie(w, sessionCookieName)
 	s.clearCookie(w, preSessionCookieName)
 	w.Header().Set("Location", "/")
@@ -491,7 +561,7 @@ func (s *Server) handleOverviewAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(CollectOverviewWithState(s.cfg, s.stateErr))
+	_ = json.NewEncoder(w).Encode(s.collectOverview(true))
 }
 
 func (s *Server) handleOverviewCLIAPI(w http.ResponseWriter, r *http.Request) {
@@ -557,7 +627,7 @@ func (s *Server) ServeContext(ctx context.Context) error {
 	go func() {
 		select {
 		case <-ctx.Done():
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			_ = server.Shutdown(shutdownCtx)
 		case <-done:
@@ -572,19 +642,36 @@ func (s *Server) ServeContext(ctx context.Context) error {
 	return err
 }
 
-// serveWithContext opens only the admin listener; tool rendering, login and
-// daemon management are integrated in later milestone-2 segments. When the
+// serveWithContext runs the admin listener plus Multica connection/login/
+// daemon management (with the shared runtime lock) and bounded daemon
+// shutdown. Magpie rendering and tool sync stay for later segments. When the
 // certificate or password digest is missing/invalid the listener stays closed
-// (a log line is written) while the process remains alive so a later segment's
-// daemon is never blocked.
+// (a log line is written) while the process remains alive so daemon shutdown
+// and retry guidance remain available.
 func serveWithContext(ctx context.Context, cfg Config) int {
 	cfg = cfg.withDefaults()
 	srv, err := New(cfg)
 	if err != nil {
 		fmt.Fprintf(cfg.Stderr, "[web] admin listener disabled: %v\n", err)
+		// Supervision does not depend on the admin listener: login/daemon
+		// startup runs from the runtime lock, marker and state snapshot only.
+		_, runtime, _ := newRuntimeCore(cfg)
+		go runtime.startupAuto()
 		<-ctx.Done()
+		runtime.close()
 		return 0
 	}
+	go srv.runtime.startupAuto()
+	stopDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			srv.Close()
+		case <-stopDone:
+		}
+	}()
+	defer close(stopDone)
+	defer srv.Close()
 	if err := srv.ServeContext(ctx); err != nil {
 		fmt.Fprintf(cfg.Stderr, "[web] admin server error: %v\n", err)
 		return 1

@@ -1,0 +1,1160 @@
+package web
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	MulticaStateNeedLogin   = "need_login"
+	MulticaStateRunning     = "running"
+	MulticaStateRestart     = "need_restart"
+	MulticaStateDaemonError = "daemon_error"
+	MulticaStateDisabled    = "disabled"
+	MulticaStateRecovery    = "manual_recovery"
+)
+
+type MulticaStatusView struct {
+	State           string       `json:"state"`
+	Label           string       `json:"label"`
+	Reason          string       `json:"reason,omitempty"`
+	NextStep        string       `json:"next_step,omitempty"`
+	LockHeld        bool         `json:"lock_held"`
+	LockMessage     string       `json:"lock_message,omitempty"`
+	ManualRecovery  bool         `json:"manual_recovery"`
+	RecoveryAction  string       `json:"recovery_action,omitempty"`
+	Mode            string       `json:"mode"`
+	Blocked         bool         `json:"blocked"`
+	BlockedReason   string       `json:"blocked_reason,omitempty"`
+	DaemonRunning   bool         `json:"daemon_running"`
+	VersionVerified bool         `json:"version_verified"`
+	Version         string       `json:"version,omitempty"`
+	VersionReason   string       `json:"version_reason,omitempty"`
+	VersionNote     string       `json:"version_note,omitempty"`
+	Failure         *FailureInfo `json:"failure,omitempty"`
+}
+
+type MulticaSavedView struct {
+	Configured        bool   `json:"configured"`
+	Source            string `json:"source"`
+	Target            string `json:"target,omitempty"`
+	TargetRaw         string `json:"target_raw,omitempty"`
+	Profile           string `json:"profile"`
+	Credential        string `json:"credential"` // 已配置 / 未配置 only
+	CredentialVersion int64  `json:"credential_version,omitempty"`
+}
+
+type MulticaEffectiveView struct {
+	Active            bool   `json:"active"`
+	Source            string `json:"source"`
+	SourceKey         string `json:"source_key"`
+	Target            string `json:"target,omitempty"`
+	Profile           string `json:"profile"`
+	Detail            string `json:"detail,omitempty"`
+	CredentialVersion int64  `json:"credential_version,omitempty"`
+	CredentialID      string `json:"credential_id,omitempty"`
+}
+
+type WorkspaceView struct {
+	Current              string            `json:"current"`
+	Default              string            `json:"default,omitempty"`
+	Source               string            `json:"source,omitempty"`
+	Available            bool              `json:"available"`
+	Options              []WorkspaceOption `json:"options,omitempty"`
+	Specified            string            `json:"specified,omitempty"`
+	SpecifiedUnavailable bool              `json:"specified_unavailable"`
+	Message              string            `json:"message,omitempty"`
+	Queried              bool              `json:"queried"`
+}
+
+type MulticaPageView struct {
+	Status            MulticaStatusView    `json:"status"`
+	Profile           string               `json:"profile"`
+	ProfileFixed      bool                 `json:"profile_fixed"`
+	Saved             MulticaSavedView     `json:"saved"`
+	Effective         MulticaEffectiveView `json:"effective"`
+	Sources           ExternalSources      `json:"sources"`
+	SourcesView       map[string]string    `json:"sources_view"`
+	Daemon            DaemonStatusView     `json:"daemon"`
+	LastLogin         *ResultSummary       `json:"last_login,omitempty"`
+	DefaultWorkspace  string               `json:"default_workspace,omitempty"`
+	Workspaces        WorkspaceView        `json:"workspaces"`
+	Version           VersionGate          `json:"version"`
+	AllowedTargets    []string             `json:"allowed_targets"`
+	AllowedTargetsSet bool                 `json:"allowed_targets_set"`
+	StateError        string               `json:"state_error,omitempty"`
+	DaemonImpact      string               `json:"daemon_impact,omitempty"`
+	InheritedNote     string               `json:"inherited_note,omitempty"`
+	ProfileCleanup    *ProfileCleanupView  `json:"profile_cleanup,omitempty"`
+}
+
+type ProfileCleanupView struct {
+	Pending   bool   `json:"pending"`
+	Profile   string `json:"profile,omitempty"`
+	Message   string `json:"message,omitempty"`
+	Retryable bool   `json:"retryable"`
+}
+
+type RuntimeController struct {
+	cfg       Config
+	store     *Store
+	lock      *RuntimeLock
+	lockErr   error
+	mu        sync.Mutex
+	opMu      sync.Mutex
+	recovery  error
+	stateErr  error
+	daemon    *DaemonRunner
+	ops       *OperationManager
+	version   VersionGate
+	versionAt time.Time
+
+	workspaceMu  sync.Mutex
+	workspaces   workspaceState
+	shutdownOnce sync.Once
+	shutdownDone chan struct{}
+}
+
+func newRuntimeController(cfg Config, store *Store, lock *RuntimeLock, lockErr error) *RuntimeController {
+	cfg = cfg.withDefaults()
+	controller := &RuntimeController{
+		cfg:          cfg,
+		store:        store,
+		lock:         lock,
+		lockErr:      lockErr,
+		daemon:       NewDaemonRunner(cfg),
+		shutdownDone: make(chan struct{}),
+	}
+	controller.ops = NewOperationManager(controller)
+	return controller
+}
+
+func runtimeBlockedMessage(err error, lockErr error) string {
+	if errors.Is(lockErr, ErrRuntimeLockBusy) {
+		return "另一个入口持有运行锁"
+	}
+	if errors.Is(err, ErrRuntimeMarkerCorrupt) {
+		return "运行标记损坏"
+	}
+	if errors.Is(err, ErrRuntimeTransitionPending) {
+		return "模式切换尚未完成"
+	}
+	if errors.Is(err, ErrRuntimeStateMismatch) {
+		return "运行标记与状态不一致"
+	}
+	if errors.Is(err, ErrStateUnavailable) || errors.Is(err, ErrStateKey) || errors.Is(err, ErrStateDecrypt) || errors.Is(err, ErrStateCorrupt) {
+		return "状态存储只读"
+	}
+	return ""
+}
+
+func (c *RuntimeController) setRecovery(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.recovery = err
+}
+
+func (c *RuntimeController) recoveryErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.recovery
+}
+
+// recoverPendingBeforeStart reconciles a Multica pending transaction before
+// Store.Start records the new startup timestamp and bumps the state revision.
+// Pending revisions compare logical connection-state revisions; bumping first
+// would make a baseline crash look already committed (or a committed crash
+// match neither revision).
+func (c *RuntimeController) recoverPendingBeforeStart() error {
+	paths := RuntimeContractForHome(c.cfg.Home)
+	pending, exists, err := LoadRuntimeModePending(paths.Pending)
+	if err != nil {
+		return err
+	}
+	if !exists || pending.Service != ServiceMultica {
+		return nil
+	}
+	return c.reconcilePendingLocked(pending)
+}
+
+// initializeRuntime reconciles pending transactions and checks marker/state
+// agreement. It runs only after the runtime lock is held (or lock acquisition
+// failed, in which case the controller stays read-only and reads no marker).
+func (c *RuntimeController) initializeRuntime(stateErr error) {
+	c.stateErr = stateErr
+	if stateErr != nil {
+		c.setRecovery(stateErr)
+		return
+	}
+	if c.lockErr != nil {
+		if !errors.Is(c.lockErr, ErrRuntimeLockBusy) {
+			c.setRecovery(c.lockErr)
+		}
+		return
+	}
+	if c.recoveryErr() != nil {
+		return
+	}
+	paths := RuntimeContractForHome(c.cfg.Home)
+	pending, exists, err := LoadRuntimeModePending(paths.Pending)
+	if err != nil {
+		c.setRecovery(err)
+		return
+	}
+	if exists {
+		if pending.Service != ServiceMultica {
+			c.setRecovery(fmt.Errorf("%w: pending belongs to %s", ErrRuntimeTransitionPending, pending.Service))
+			return
+		}
+		if err := c.reconcilePendingLocked(pending); err != nil {
+			c.setRecovery(err)
+			return
+		}
+	}
+	marker, markerExists, err := LoadTakeoverMarker(paths.Marker)
+	if err != nil {
+		c.setRecovery(err)
+		return
+	}
+	if markerExists && marker.Profile != NormalizeRuntimeProfile(c.cfg.Profile) {
+		c.setRecovery(fmt.Errorf("%w: marker profile does not match fixed profile", ErrRuntimeStateMismatch))
+		return
+	}
+	markerMode, err := RuntimeServiceMode(marker, markerExists, ServiceMultica)
+	if err != nil {
+		c.setRecovery(err)
+		return
+	}
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		c.setRecovery(err)
+		return
+	}
+	stateMode := snapshot.Connections.Multica.Mode
+	if stateMode == "" {
+		stateMode = ConnectionModeInherited
+	}
+	if markerMode != stateMode {
+		c.setRecovery(fmt.Errorf("%w: marker mode %s state mode %s", ErrRuntimeStateMismatch, markerMode, stateMode))
+		return
+	}
+	// A committed clear may have left a repeatable profile cleanup record.
+	if cleanup, ok, loadErr := LoadRuntimeProfileCleanup(paths.Cleanup); loadErr != nil {
+		c.setRecovery(loadErr)
+		return
+	} else if ok {
+		_ = c.runProfileCleanup(cleanup)
+	}
+}
+
+func serviceConnectionEqual(a, b ServiceConnectionState) bool {
+	return a.Mode == b.Mode && connectionRecordEqual(a.Saved, b.Saved) && connectionRecordEqual(a.Effective, b.Effective)
+}
+
+func connectionRecordEqual(a, b *ConnectionRecord) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func stateConnectionForService(state *State, service string) ServiceConnectionState {
+	if service == ServiceMultica {
+		return state.Connections.Multica
+	}
+	return state.Connections.Magpie
+}
+
+func (c *RuntimeController) applyPendingState(pending RuntimeModePending, expectedRevision int64) error {
+	return c.store.UpdateWithKeyIfRevision(expectedRevision, func(_ []byte, state *State) error {
+		target := copyServiceConnection(pending.Snapshot)
+		if pending.Service == ServiceMultica {
+			state.Connections.Multica = target
+			if pending.DeleteCredentials {
+				deleteMulticaPATCredentials(state)
+			}
+		} else {
+			state.Connections.Magpie = target
+		}
+		return nil
+	})
+}
+
+func pendingCleanupRecord(cleanup *RuntimePendingCleanup) RuntimeProfileCleanup {
+	return RuntimeProfileCleanup{
+		Version: 1, Service: ServiceMultica, Profile: cleanup.Profile,
+		TokenDigest: cleanup.TokenDigest, RequestedAt: cleanup.RequestedAt,
+	}
+}
+
+func (c *RuntimeController) finishCommittedPending(pending RuntimeModePending) error {
+	paths := RuntimeContractForHome(c.cfg.Home)
+	if pending.Cleanup != nil {
+		record := pendingCleanupRecord(pending.Cleanup)
+		if err := WriteRuntimeProfileCleanup(paths.Cleanup, record); err != nil {
+			return err
+		}
+	}
+	if err := RemoveRuntimeModePending(paths.Pending); err != nil {
+		return err
+	}
+	if pending.Cleanup != nil {
+		// The state commit is already durable. A failed cleanup stays in
+		// profile.cleanup and can be retried from the page.
+		_ = c.runProfileCleanup(pendingCleanupRecord(pending.Cleanup))
+	}
+	return nil
+}
+
+// reconcilePendingLocked applies the version 2 pending transaction after the
+// runtime lock is held. It never rolls back: state revision equal to baseline
+// is forward-filled to the target snapshot; revision equal to target is
+// already committed and only marker/cleanup remainder is finished.
+func (c *RuntimeController) reconcilePendingLocked(pending RuntimeModePending) error {
+	paths := RuntimeContractForHome(c.cfg.Home)
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return err
+	}
+	switch snapshot.Revision {
+	case pending.BaselineRevision:
+		if err := validateConnectionRecord(pending.Service, pending.Snapshot.Saved, snapshot.Credentials); err != nil {
+			return fmt.Errorf("%w: pending snapshot credential unavailable: %v", ErrRuntimeMarkerCorrupt, err)
+		}
+		if err := validateConnectionRecord(pending.Service, pending.Snapshot.Effective, snapshot.Credentials); err != nil {
+			return fmt.Errorf("%w: pending snapshot credential unavailable: %v", ErrRuntimeMarkerCorrupt, err)
+		}
+		marker, exists, markerErr := LoadTakeoverMarker(paths.Marker)
+		if markerErr != nil {
+			return markerErr
+		}
+		if exists && marker.Profile != NormalizeRuntimeProfile(c.cfg.Profile) {
+			return fmt.Errorf("%w: marker profile does not match fixed profile", ErrRuntimeStateMismatch)
+		}
+		if _, err := WriteTakeoverMarkerForService(paths.Marker, marker, exists, c.cfg.Profile, pending.Service, pending.Mode); err != nil {
+			return err
+		}
+		if err := c.applyPendingState(pending, pending.BaselineRevision); err != nil {
+			return err
+		}
+		return c.finishCommittedPending(pending)
+	case pending.TargetRevision:
+		marker, exists, markerErr := LoadTakeoverMarker(paths.Marker)
+		if markerErr != nil {
+			return markerErr
+		}
+		markerMode, markerModeErr := RuntimeServiceMode(marker, exists, pending.Service)
+		if markerModeErr != nil {
+			return markerModeErr
+		}
+		if markerMode != pending.Mode {
+			return fmt.Errorf("%w: committed pending marker mode %s does not match target %s", ErrRuntimeStateMismatch, markerMode, pending.Mode)
+		}
+		current := stateConnectionForService(&snapshot, pending.Service)
+		if !serviceConnectionEqual(current, pending.Snapshot) {
+			return fmt.Errorf("%w: committed pending snapshot does not match state", ErrRuntimeStateMismatch)
+		}
+		return c.finishCommittedPending(pending)
+	default:
+		return fmt.Errorf("%w: pending revision %d matches neither baseline %d nor target %d", ErrRuntimeStateMismatch, snapshot.Revision, pending.BaselineRevision, pending.TargetRevision)
+	}
+}
+
+// commitPendingLocked writes pending, updates the marker only when the mode
+// changed, commits the target snapshot with an absolute revision guard, and
+// removes pending only after the state commit succeeds.
+func (c *RuntimeController) commitPendingLocked(pending RuntimeModePending, markerChanged bool) error {
+	paths := RuntimeContractForHome(c.cfg.Home)
+	if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+		return err
+	}
+	if markerChanged {
+		existing, exists, err := LoadTakeoverMarker(paths.Marker)
+		if err != nil {
+			return err
+		}
+		if _, err := WriteTakeoverMarkerForService(paths.Marker, existing, exists, c.cfg.Profile, ServiceMultica, pending.Mode); err != nil {
+			return err
+		}
+	}
+	if err := c.applyPendingState(pending, pending.BaselineRevision); err != nil {
+		return err
+	}
+	if pending.Cleanup != nil {
+		if err := WriteRuntimeProfileCleanup(paths.Cleanup, pendingCleanupRecord(pending.Cleanup)); err != nil {
+			return err
+		}
+	}
+	if err := RemoveRuntimeModePending(paths.Pending); err != nil {
+		return err
+	}
+	if pending.Cleanup != nil {
+		_ = c.runProfileCleanup(pendingCleanupRecord(pending.Cleanup))
+	}
+	return nil
+}
+
+func (c *RuntimeController) mode() string {
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return ConnectionModeInherited
+	}
+	if snapshot.Connections.Multica.Mode == "" {
+		return ConnectionModeInherited
+	}
+	return snapshot.Connections.Multica.Mode
+}
+
+func (c *RuntimeController) canOperate() error {
+	if c.lockErr != nil {
+		return c.lockErr
+	}
+	if err := c.recoveryErr(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// SaveConnectionInput is the validated save form.
+type SaveConnectionInput struct {
+	Target string
+	PAT    string
+}
+
+type SavePreview struct {
+	NormalizedBefore string `json:"normalized_before"`
+	NormalizedAfter  string `json:"normalized_after"`
+	AddressChanged   bool   `json:"address_changed"`
+	RequiresPAT      bool   `json:"requires_pat"`
+	TargetValid      bool   `json:"target_valid"`
+	Error            string `json:"error,omitempty"`
+}
+
+func (c *RuntimeController) previewSave(rawTarget string, state *State) SavePreview {
+	after, err := ValidateMulticaTarget(c.cfg, rawTarget)
+	preview := SavePreview{}
+	if err != nil {
+		preview.Error = err.Error()
+		return preview
+	}
+	preview.TargetValid = true
+	preview.NormalizedAfter = after.String()
+	preview.NormalizedBefore = preview.NormalizedAfter
+	preview.AddressChanged = false
+	preview.RequiresPAT = true
+	if state != nil && state.Connections.Multica.Saved != nil {
+		before := state.Connections.Multica.Saved.Target
+		preview.NormalizedBefore = before.String()
+		preview.AddressChanged = before != after
+		preview.RequiresPAT = preview.AddressChanged || state.Connections.Multica.Saved.CredentialField == ""
+	}
+	return preview
+}
+
+// saveConnection validates and atomically stores the connection as takeover.
+// It never invokes Multica CLI and never writes the host .env. Credentials are
+// sealed into state before the pending transaction is written; the pending
+// snapshot references them by immutable field/version.
+func (c *RuntimeController) saveConnection(input SaveConnectionInput) error {
+	release, err := c.beginWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return c.saveConnectionLocked(input)
+}
+
+func (c *RuntimeController) saveConnectionLocked(input SaveConnectionInput) error {
+	target, err := ValidateMulticaTarget(c.cfg, input.Target)
+	if err != nil {
+		return err
+	}
+	patInput := strings.TrimRight(input.PAT, "\r\n")
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return err
+	}
+	saved := snapshot.Connections.Multica.Saved
+	addressChanged := saved != nil && saved.Target != target
+	haveSavedCredential := saved != nil && saved.CredentialField != "" && saved.CredentialVersion > 0
+	if addressChanged && patInput == "" {
+		return errors.New("地址已变化，请重新输入 PAT；旧 PAT 不会发送到新目标。")
+	}
+	if patInput == "" && !haveSavedCredential {
+		return errors.New("请填写 PAT。")
+	}
+	var newPAT []byte
+	if patInput != "" {
+		normalized, normErr := normalizePAT(patInput)
+		if normErr != nil {
+			return normErr
+		}
+		newPAT = []byte(normalized)
+	}
+	clearResults := saved == nil || saved.Target != target || patInput != ""
+	now := c.cfg.Now().UTC().Format(time.RFC3339Nano)
+	profile := NormalizeRuntimeProfile(c.cfg.Profile)
+	mode := snapshot.Connections.Multica.Mode
+	if mode == "" {
+		mode = ConnectionModeInherited
+	}
+	var savedRecord *ConnectionRecord
+	if patInput != "" {
+		version := nextMulticaPATVersion(&snapshot)
+		if err := c.store.PutCredential(ServiceMultica, "pat", target, version, newPAT); err != nil {
+			return err
+		}
+		savedRecord = &ConnectionRecord{
+			Target: target, Profile: profile,
+			CredentialField: "pat", CredentialVersion: version, RecordedAt: now,
+		}
+		snapshot, err = c.store.Snapshot()
+		if err != nil {
+			return err
+		}
+	} else {
+		savedRecord = copyConnectionRecord(saved)
+		if savedRecord == nil {
+			return errors.New("请填写 PAT。")
+		}
+		savedRecord.RecordedAt = now
+		savedRecord.Profile = profile
+	}
+	targetConn := copyServiceConnection(snapshot.Connections.Multica)
+	targetConn.Mode = ConnectionModeTakeover
+	targetConn.Saved = savedRecord
+	// Effective is intentionally preserved: the page must keep showing the
+	// current effective login (and its credential version) until a new login
+	// completes, even when it differs from the newly saved target/PAT.
+	baseline := snapshot.Revision
+	pending := RuntimeModePending{
+		Version: RuntimeModePendingVersion, Service: ServiceMultica,
+		BaselineRevision: baseline, TargetRevision: baseline + 1,
+		Mode: ConnectionModeTakeover, Snapshot: targetConn,
+	}
+	paths := RuntimeContractForHome(c.cfg.Home)
+	if err := RemoveRuntimeProfileCleanup(paths.Cleanup); err != nil {
+		return err
+	}
+	if err := c.commitPendingLocked(pending, mode != ConnectionModeTakeover); err != nil {
+		return err
+	}
+	if clearResults {
+		if c.ops != nil {
+			c.ops.ClearResults()
+		}
+		c.setWorkspaceState(workspaceState{})
+	}
+	return nil
+}
+
+func nextMulticaPATVersion(state *State) int64 {
+	maxVersion := int64(0)
+	for _, envelope := range state.Credentials {
+		if envelope.Field == "pat" && envelope.Service == ServiceMultica && envelope.Version > maxVersion {
+			maxVersion = envelope.Version
+		}
+	}
+	return maxVersion + 1
+}
+
+// restoreExternal returns Multica to inherited mode and removes Web-owned
+// connection records; the existing profile and external secrets are untouched.
+func (c *RuntimeController) restoreExternal() error {
+	release, err := c.beginWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return c.restoreExternalLocked()
+}
+
+func (c *RuntimeController) restoreExternalLocked() error {
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return err
+	}
+	mode := snapshot.Connections.Multica.Mode
+	if mode == "" {
+		mode = ConnectionModeInherited
+	}
+	paths := RuntimeContractForHome(c.cfg.Home)
+	if err := RemoveRuntimeProfileCleanup(paths.Cleanup); err != nil {
+		return err
+	}
+	baseline := snapshot.Revision
+	pending := RuntimeModePending{
+		Version: RuntimeModePendingVersion, Service: ServiceMultica,
+		BaselineRevision: baseline, TargetRevision: baseline + 1,
+		Mode:              ConnectionModeInherited,
+		Snapshot:          ServiceConnectionState{Mode: ConnectionModeInherited},
+		DeleteCredentials: true,
+	}
+	if err := c.commitPendingLocked(pending, mode != ConnectionModeInherited); err != nil {
+		return err
+	}
+	c.setWorkspaceState(workspaceState{})
+	if c.ops != nil {
+		c.ops.ClearResults()
+	}
+	return nil
+}
+
+func deleteMulticaPATCredentials(state *State) {
+	for id, envelope := range state.Credentials {
+		if envelope.Service == ServiceMultica && envelope.Field == "pat" {
+			delete(state.Credentials, id)
+		}
+	}
+}
+
+// ClearPreview describes the second confirmation dialog: affected profiles,
+// daemon state, whether profile login removal is allowed.
+type ClearPreview struct {
+	Profiles          []string `json:"profiles"`
+	ProfileLogin      bool     `json:"profile_login"`
+	ProfileMatchesWeb bool     `json:"profile_matches_web"`
+	DaemonRunning     bool     `json:"daemon_running"`
+	DaemonImpact      string   `json:"daemon_impact"`
+	ExternalCopies    string   `json:"external_copies"`
+}
+
+func (c *RuntimeController) clearPreview() (ClearPreview, error) {
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return ClearPreview{}, err
+	}
+	profileCfg, _ := readProfileConfig(c.cfg.Home, NormalizeRuntimeProfile(c.cfg.Profile))
+	preview := ClearPreview{
+		Profiles:          []string{NormalizeRuntimeProfile(c.cfg.Profile)},
+		ProfileLogin:      profileCfg.HasLogin(),
+		ProfileMatchesWeb: c.profileMatchesSaved(snapshot, profileCfg),
+		DaemonRunning:     c.daemon.Running(),
+		ExternalCopies:    "其他位置（环境变量、其他文件或主机副本）的凭据不会被本机清除；本地清除不会吊销远端 token。",
+	}
+	if preview.DaemonRunning {
+		preview.DaemonImpact = "daemon 当前正在运行；清除凭据不会自动停止它。"
+	} else {
+		preview.DaemonImpact = "daemon 当前未运行。"
+	}
+	return preview, nil
+}
+
+func (c *RuntimeController) connectionRecordMatchesProfile(record *ConnectionRecord, profileCfg ProfileConfig) bool {
+	if record == nil || record.CredentialField == "" || record.CredentialVersion <= 0 || !profileCfg.HasLogin() {
+		return false
+	}
+	profileTarget, err := ParseCredentialTarget(profileCfg.ServerURL)
+	if err != nil || profileTarget != record.Target {
+		return false
+	}
+	pat, err := c.store.GetCredential(record.CredentialField, ServiceMultica, record.Target, record.CredentialVersion)
+	if err != nil {
+		return false
+	}
+	return tokenMatches(profileCfg.Token, string(pat))
+}
+
+func (c *RuntimeController) profileMatchesSaved(snapshot State, profileCfg ProfileConfig) bool {
+	return c.connectionRecordMatchesProfile(snapshot.Connections.Multica.Saved, profileCfg)
+}
+
+// effectiveRecord derives the effective login from the actual profile content,
+// checked in memory against stored immutable credential versions and targets.
+// The explicit Effective record is preferred; if a crash wrote the profile but
+// not Effective, a profile matching Saved is recognized as already effective.
+func (c *RuntimeController) effectiveRecord(snapshot State, profileCfg ProfileConfig) *ConnectionRecord {
+	if snapshot.Connections.Multica.Mode != ConnectionModeTakeover {
+		return nil
+	}
+	if c.connectionRecordMatchesProfile(snapshot.Connections.Multica.Effective, profileCfg) {
+		return copyConnectionRecord(snapshot.Connections.Multica.Effective)
+	}
+	if c.connectionRecordMatchesProfile(snapshot.Connections.Multica.Saved, profileCfg) {
+		return copyConnectionRecord(snapshot.Connections.Multica.Saved)
+	}
+	return nil
+}
+
+func (c *RuntimeController) profileLoginMatchesEffective(snapshot State, profileCfg ProfileConfig) bool {
+	return c.effectiveRecord(snapshot, profileCfg) != nil
+}
+
+// clearCredentials disables Multica. Optionally removes the profile login only
+// when it still matches the Web-applied saved PAT and target. It never stops a
+// running daemon and never revokes remote tokens. The profile cleanup happens
+// after the durable state commit and is repeatable via profile.cleanup.
+func (c *RuntimeController) clearCredentials(removeProfileLogin bool) error {
+	release, err := c.beginWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return c.clearCredentialsLocked(removeProfileLogin)
+}
+
+func profileCleanupDigest(token string, target CredentialTarget) string {
+	sum := sha256.Sum256([]byte(token + "|" + target.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *RuntimeController) clearCredentialsLocked(removeProfileLogin bool) error {
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return err
+	}
+	profile := NormalizeRuntimeProfile(c.cfg.Profile)
+	profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
+	var cleanup *RuntimePendingCleanup
+	if removeProfileLogin {
+		if !c.profileMatchesSaved(snapshot, profileCfg) {
+			return errors.New("profile 登录与 Web 下发版本不一致，未删除 profile 登录。")
+		}
+		pat, credErr := c.store.GetCredential(snapshot.Connections.Multica.Saved.CredentialField, ServiceMultica,
+			snapshot.Connections.Multica.Saved.Target, snapshot.Connections.Multica.Saved.CredentialVersion)
+		if credErr != nil {
+			return errors.New("无法核对 Web 下发版本，未执行清除。")
+		}
+		cleanup = &RuntimePendingCleanup{
+			Profile: profile, TokenDigest: profileCleanupDigest(string(pat), snapshot.Connections.Multica.Saved.Target),
+			RequestedAt: c.cfg.Now().UTC().Format(time.RFC3339Nano),
+		}
+	}
+	mode := snapshot.Connections.Multica.Mode
+	if mode == "" {
+		mode = ConnectionModeInherited
+	}
+	baseline := snapshot.Revision
+	pending := RuntimeModePending{
+		Version: RuntimeModePendingVersion, Service: ServiceMultica,
+		BaselineRevision: baseline, TargetRevision: baseline + 1,
+		Mode:              ConnectionModeDisabled,
+		Snapshot:          ServiceConnectionState{Mode: ConnectionModeDisabled},
+		DeleteCredentials: true, Cleanup: cleanup,
+	}
+	if err := c.commitPendingLocked(pending, mode != ConnectionModeDisabled); err != nil {
+		return err
+	}
+	c.setWorkspaceState(workspaceState{})
+	if c.ops != nil {
+		c.ops.ClearResults()
+	}
+	return nil
+}
+
+func (c *RuntimeController) runProfileCleanup(record RuntimeProfileCleanup) error {
+	path, err := profileConfigPath(c.cfg.Home, record.Profile)
+	if err != nil {
+		return err
+	}
+	if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+		return RemoveRuntimeProfileCleanup(RuntimeContractForHome(c.cfg.Home).Cleanup)
+	}
+	profileCfg, err := readProfileConfig(c.cfg.Home, record.Profile)
+	if err != nil {
+		return err
+	}
+	if !profileCfg.HasLogin() {
+		return RemoveRuntimeProfileCleanup(RuntimeContractForHome(c.cfg.Home).Cleanup)
+	}
+	target, parseErr := ParseCredentialTarget(profileCfg.ServerURL)
+	if parseErr != nil || profileCleanupDigest(profileCfg.Token, target) != record.TokenDigest {
+		return errors.New("profile 登录已变化，与 Web 下发版本不一致，未删除 profile 登录；可人工核对后重试。")
+	}
+	if err := removeProfileLoginFields(path); err != nil {
+		return err
+	}
+	after, afterErr := readProfileConfig(c.cfg.Home, record.Profile)
+	if afterErr != nil || after.HasLogin() {
+		return errors.New("profile 登录清理未完成，请重试。")
+	}
+	return RemoveRuntimeProfileCleanup(RuntimeContractForHome(c.cfg.Home).Cleanup)
+}
+
+func (c *RuntimeController) retryProfileCleanup() error {
+	release, err := c.beginWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
+	paths := RuntimeContractForHome(c.cfg.Home)
+	record, ok, err := LoadRuntimeProfileCleanup(paths.Cleanup)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	return c.runProfileCleanup(record)
+}
+
+// removeProfileLoginFields removes only login fields, keeping other profile
+// fields and file permissions intact.
+func removeProfileLoginFields(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return errors.New("profile config is not a regular file")
+	}
+	raw, err := readLimitedFile(path, maximumStateBytes)
+	if err != nil {
+		return err
+	}
+	fields, err := parseJSONObject(raw)
+	if err != nil {
+		return errors.New("profile config is invalid")
+	}
+	for _, key := range []string{"token", "server_url", "user_id", "user", "email", "username", "name"} {
+		delete(fields, key)
+	}
+	updated, err := marshalJSONObject(fields)
+	if err != nil {
+		return err
+	}
+	return writePrivateFileAtomicMode(path, updated, info.Mode().Perm())
+}
+
+// pageView computes the five-state status and all card data. No CLI is run and
+// no secret or PAT value is ever placed in the result.
+func (c *RuntimeController) pageView() MulticaPageView { return c.buildPageView(true) }
+
+func (c *RuntimeController) buildPageView(probeVersion bool) MulticaPageView {
+	cfg := c.cfg
+	profile := NormalizeRuntimeProfile(cfg.Profile)
+	view := MulticaPageView{Profile: profile, ProfileFixed: true}
+	view.AllowedTargets = append([]string(nil), cfg.AllowedTargets...)
+	view.AllowedTargetsSet = len(cfg.AllowedTargets) > 0
+	if probeVersion {
+		view.Version = c.versionGate()
+	} else {
+		c.mu.Lock()
+		view.Version = c.version
+		c.mu.Unlock()
+		if view.Version.Note == "" {
+			view.Version.Note = VerifiedMulticaCLIVersionsNote
+		}
+		if view.Version.Version == "" && view.Version.Reason == "" {
+			view.Version.Reason = "登录入口版本核对未在概览页执行。"
+		}
+	}
+	view.Status.VersionVerified = view.Version.Verified
+	view.Status.Version = view.Version.Version
+	view.Status.VersionReason = view.Version.Reason
+	view.Status.VersionNote = view.Version.Note
+	profileCfg, _ := readProfileConfig(cfg.Home, profile)
+	view.Sources = collectExternalSources(cfg, profileCfg)
+	view.SourcesView = map[string]string{
+		"profile_login":     maskStatus(view.Sources.ProfileLogin),
+		"env_token":         maskStatus(view.Sources.EnvToken),
+		"secret_file":       maskStatus(view.Sources.SecretFile),
+		"secret_file_label": sourceLabelFor(cfg, "secret_file"),
+	}
+	view.Saved = MulticaSavedView{
+		Profile: profile, Source: "无", Credential: "未配置",
+	}
+	view.Effective = MulticaEffectiveView{Profile: profile, Source: "无", SourceKey: "none"}
+	if err := c.lockErr; err != nil {
+		if errors.Is(err, ErrRuntimeLockBusy) {
+			view.Status.LockHeld = true
+			view.Status.LockMessage = "另一个入口持有运行锁；当前页面只读，不会登录、不会启动 daemon。"
+			view.Status.Blocked = true
+			view.Status.BlockedReason = "另一个入口持有运行锁"
+		} else {
+			view.Status.Blocked = true
+			view.Status.BlockedReason = "运行锁不可用"
+			view.Status.ManualRecovery = true
+			view.Status.RecoveryAction = "请检查 ~/.multica/web-runtime/runtime.lock 的权限与类型后重启服务。"
+		}
+	}
+	if err := c.recoveryErr(); err != nil {
+		message := runtimeBlockedMessage(err, nil)
+		if message == "" {
+			message = "运行状态需要人工恢复"
+		}
+		view.Status.Blocked = true
+		view.Status.BlockedReason = message
+		view.Status.ManualRecovery = true
+		view.Status.RecoveryAction = "请修复运行标记/状态存储，或恢复备份后重启服务。"
+	}
+	var snapshot State
+	var snapErr error
+	if c.stateErr != nil {
+		snapErr = c.stateErr
+	} else {
+		snapshot, snapErr = c.store.Snapshot()
+	}
+	if snapErr != nil {
+		c.daemon.SetContext(ConnectionModeInherited, CredentialTarget{})
+		view.Daemon = c.daemon.StatusView()
+		view.Status.DaemonRunning = view.Daemon.Running
+		view.StateError = "状态存储只读"
+		view.Status.Blocked = true
+		if view.Status.BlockedReason == "" {
+			view.Status.BlockedReason = "状态存储只读"
+		}
+		view.Status.ManualRecovery = true
+		view.Status.RecoveryAction = "请从备份恢复状态主密钥或状态快照后重启服务。"
+	} else {
+		saved := snapshot.Connections.Multica.Saved
+		if saved != nil {
+			view.Saved = MulticaSavedView{
+				Configured: true, Source: "Web 管理 · 重建后保留", Target: saved.Target.String(),
+				TargetRaw: saved.Target.String(), Profile: profile, Credential: "已配置",
+				CredentialVersion: saved.CredentialVersion,
+			}
+		}
+		view.DefaultWorkspace = snapshot.Runtime.DefaultWorkspace
+		if view.DefaultWorkspace == "" {
+			view.DefaultWorkspace = cfg.DefaultWorkspace
+		}
+		view.LastLogin = snapshot.LastLogin
+		mode := snapshot.Connections.Multica.Mode
+		if mode == "" {
+			mode = ConnectionModeInherited
+		}
+		view.Status.Mode = mode
+		var effective *ConnectionRecord
+		var daemonTarget CredentialTarget
+		if mode == ConnectionModeTakeover {
+			effective = c.effectiveRecord(snapshot, profileCfg)
+			if effective != nil {
+				daemonTarget = effective.Target
+				view.Effective = MulticaEffectiveView{
+					Active: true, Source: "Web 管理 · 重建后保留", SourceKey: "web",
+					Target: effective.Target.String(), Profile: profile,
+					CredentialVersion: effective.CredentialVersion,
+					CredentialID:      CredentialID(effective.CredentialField, effective.CredentialVersion),
+				}
+			}
+		} else if mode == ConnectionModeInherited {
+			if token, source, ok := inheritedToken(cfg, profileCfg); ok && token != "" {
+				view.Effective = MulticaEffectiveView{
+					Active: true, Source: sourceLabelFor(cfg, source), SourceKey: source,
+					Profile: profile, Detail: "继承外部配置，未复制到 state.json",
+				}
+			}
+			view.InheritedNote = "已恢复/处于继承外部配置模式：旧入口需等 Web 管理服务停止并释放运行锁后才会自动恢复使用。"
+		}
+		c.daemon.SetContext(mode, daemonTarget)
+		view.Daemon = c.daemon.StatusView()
+		view.Status.DaemonRunning = view.Daemon.Running
+		ws := c.workspaceView()
+		view.Workspaces = WorkspaceView{
+			Current: view.DefaultWorkspace, Default: view.DefaultWorkspace, Source: "默认工作区",
+			Available: view.DefaultWorkspace != "", Options: ws.Options, Specified: ws.Specified,
+			SpecifiedUnavailable: ws.SpecifiedUnavailable, Message: ws.Message, Queried: ws.Queried,
+		}
+		if view.Workspaces.Available {
+			view.Workspaces.Specified = view.DefaultWorkspace
+		}
+		if cleanup, ok, loadErr := LoadRuntimeProfileCleanup(RuntimeContractForHome(cfg.Home).Cleanup); loadErr == nil && ok {
+			view.ProfileCleanup = &ProfileCleanupView{
+				Pending: true, Profile: cleanup.Profile,
+				Message: "profile 登录清理尚未完成；可重试清理（不会影响已停用状态）。", Retryable: true,
+			}
+		}
+		c.fillStatus(&view, snapshot, profileCfg, mode)
+		if view.Status.State == MulticaStateDaemonError {
+			if view.Daemon.Failure != nil {
+				copied := *view.Daemon.Failure
+				view.Status.Failure = &copied
+			} else {
+				info := failureForClass(FailureUnknown)
+				info.Reason = "daemon 未在运行。"
+				info.NextStep = "请查看 daemon 状态后单独重试启动。"
+				view.Status.Failure = &info
+			}
+		}
+		_ = effective
+	}
+	if view.Status.State == "" {
+		c.fillRecoveryOrDisabled(&view)
+	}
+	if view.Daemon.Running && view.Status.Mode != ConnectionModeDisabled {
+		view.DaemonImpact = "停止操作只会结束 Web 自己启动的 daemon 子进程。"
+	}
+	return view
+}
+
+func (c *RuntimeController) fillRecoveryOrDisabled(view *MulticaPageView) {
+	if view.Status.ManualRecovery {
+		view.Status.State = MulticaStateRecovery
+		view.Status.Label = "需人工恢复"
+		view.Status.Reason = view.Status.BlockedReason
+		view.Status.NextStep = view.Status.RecoveryAction
+		return
+	}
+	if view.Status.Mode == ConnectionModeDisabled {
+		view.Status.State = MulticaStateDisabled
+		view.Status.Label = "已停用"
+		view.Status.NextStep = "如需恢复旧入口，执行「恢复外部配置」。"
+		return
+	}
+	view.Status.State = MulticaStateNeedLogin
+	view.Status.Label = "待登录"
+	view.Status.NextStep = "请保存连接并执行登录。"
+}
+
+func tokenFingerprint(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:8])
+}
+
+// loginFingerprint identifies the login a daemon child was started with so a
+// later login update can be shown as "待重启" while the old child still runs.
+func (c *RuntimeController) loginFingerprint(snapshot State, profileCfg ProfileConfig, mode string) string {
+	if mode == ConnectionModeTakeover {
+		effective := c.effectiveRecord(snapshot, profileCfg)
+		if effective == nil {
+			return ""
+		}
+		return fmt.Sprintf("takeover:%s:%d:%s", effective.CredentialField, effective.CredentialVersion, effective.Target.String())
+	}
+	if mode == ConnectionModeInherited {
+		if profileCfg.HasLogin() {
+			return "inherited:profile:" + tokenFingerprint(profileCfg.Token)
+		}
+		if token, source, ok := inheritedToken(c.cfg, profileCfg); ok {
+			return "inherited:" + source + ":" + tokenFingerprint(token)
+		}
+	}
+	return ""
+}
+
+func (c *RuntimeController) fillStatus(view *MulticaPageView, snapshot State, profileCfg ProfileConfig, mode string) {
+	if view.Status.ManualRecovery {
+		view.Status.State = MulticaStateRecovery
+		view.Status.Label = "需人工恢复"
+		view.Status.Reason = view.Status.BlockedReason
+		view.Status.NextStep = view.Status.RecoveryAction
+		return
+	}
+	if mode == ConnectionModeDisabled {
+		view.Status.State = MulticaStateDisabled
+		view.Status.Label = "已停用"
+		view.Status.NextStep = "不会登录或启动 daemon；可在确认后恢复外部配置。"
+		return
+	}
+	current := c.loginFingerprint(snapshot, profileCfg, mode)
+	if c.daemon.Running() {
+		if view.Daemon.StartedFor != "" && current != "" && view.Daemon.StartedFor != current {
+			view.Status.State = MulticaStateRestart
+			view.Status.Label = "待重启"
+			view.Status.Reason = "登录已更新，daemon 仍在使用旧登录运行。"
+			view.Status.NextStep = "请确认后重启 daemon，使新登录生效。"
+			return
+		}
+		view.Status.State = MulticaStateRunning
+		view.Status.Label = "运行中"
+		return
+	}
+	if mode == ConnectionModeTakeover {
+		if c.effectiveRecord(snapshot, profileCfg) == nil {
+			view.Status.State = MulticaStateNeedLogin
+			view.Status.Label = "待登录"
+			view.Status.NextStep = "请执行登录。"
+			return
+		}
+		// Profile matches the effective/stored version but daemon is not
+		// running: startup failure/abnormal exit is its own state.
+		view.Status.State = MulticaStateDaemonError
+		view.Status.Label = "daemon 异常"
+		view.Status.Reason = "登录已生效，但 daemon 未在运行。"
+		view.Status.NextStep = "请查看失败分类并单独重试启动 daemon。"
+		return
+	}
+	// Inherited mode.
+	if profileCfg.HasLogin() {
+		view.Status.State = MulticaStateDaemonError
+		view.Status.Label = "daemon 异常"
+		view.Status.Reason = "外部登录已可用，但 daemon 未在运行。"
+		view.Status.NextStep = "请查看失败分类并单独重试启动 daemon。"
+		return
+	}
+	view.Status.State = MulticaStateNeedLogin
+	view.Status.Label = "待登录"
+	if view.Effective.Active {
+		view.Status.NextStep = "继承凭据已配置；启动时自动登录与 daemon 尚未完成，可重试启动。"
+	} else {
+		view.Status.NextStep = "请配置 profile 登录、MULTICA_TOKEN 或 /run/secrets/multica_pat，或在 Web 保存连接。"
+	}
+}
+
+func (c *RuntimeController) versionGate() VersionGate {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.versionAt.IsZero() || c.cfg.Now().Sub(c.versionAt) > time.Minute {
+		c.version = probeMulticaVersion(c.cfg)
+		c.versionAt = c.cfg.Now()
+	}
+	return c.version
+}
+
+// refreshVersionGate forces a version probe (used at startup / retry).
+func (c *RuntimeController) refreshVersionGate() VersionGate {
+	c.mu.Lock()
+	c.versionAt = time.Time{}
+	c.mu.Unlock()
+	return c.versionGate()
+}
+
+func (c *RuntimeController) close() {
+	grace := c.cfg.DaemonStopGrace
+	// Leave margin inside Docker's default 10s stop timeout: Admin HTTP
+	// shutdown runs concurrently with this bounded daemon stop.
+	if grace <= 0 || grace > 7*time.Second {
+		grace = 7 * time.Second
+	}
+	c.shutdown(grace)
+}
+
+func (c *RuntimeController) shutdown(grace time.Duration) {
+	c.shutdownOnce.Do(func() {
+		if c.daemon != nil {
+			_ = c.daemon.Stop(grace)
+		}
+		if c.lock != nil {
+			_ = c.lock.Release()
+			c.lock = nil
+		}
+		close(c.shutdownDone)
+	})
+	<-c.shutdownDone
+}
+
+func parseJSONObject(raw []byte) (map[string]json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return nil, errors.New("not an object")
+	}
+	return fields, nil
+}
+
+func marshalJSONObject(fields map[string]json.RawMessage) ([]byte, error) {
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	return append(raw, '\n'), nil
+}
+
+func writePrivateFileAtomicMode(path string, data []byte, mode os.FileMode) error {
+	if err := writePrivateFileAtomic(path, data); err != nil {
+		return err
+	}
+	return os.Chmod(path, mode)
+}
+
+func filepathCleanJoin(base string, parts ...string) string {
+	return filepath.Join(append([]string{base}, parts...)...)
+}

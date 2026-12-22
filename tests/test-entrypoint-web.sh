@@ -49,6 +49,15 @@ cat >"$STUBS/runtime-manager" <<'STUB'
 printf 'runtime-manager' >>"$ENTRY_LOG"
 printf ' %q' "$@" >>"$ENTRY_LOG"
 printf '\n' >>"$ENTRY_LOG"
+case "${1:-}" in
+    runtime-gate)
+        shift
+        while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+        [ "${1:-}" = "--" ] && shift
+        export MULTICA_RUNTIME_GATED=1
+        exec "$@"
+        ;;
+esac
 {
     for name in MULTICA_TOKEN MULTICA_WORKSPACE GH_TOKEN DEEPSEEK_API_KEY \
                 DEEPSEEK_BASE_URL MAGPIE_BASE_URL MAGPIE_API_KEY MAGPIE_DEFAULT_MODEL; do
@@ -214,7 +223,9 @@ new_case off
 rc=0
 run_entrypoint "$TMP/off.log" MULTICA_WEB_MODE=0 -- daemon || rc=$?
 check "MULTICA_WEB_MODE=0 daemon exits 0" [ "$rc" -eq 0 ]
-check "no tini call when Web is disabled" log_lacks 'tini' "$ENTRY_LOG"
+# Old entry now runs through tini PID 1 + runtime-gate so orphans are reaped
+# and the shared runtime.lock is held for the daemon lifetime.
+check "old daemon re-enters through tini runtime-gate" grep -q '^tini -- runtime-manager runtime-gate ' "$ENTRY_LOG"
 check "daemon still starts when Web is disabled" log_has 'daemon start' "$CLI_LOG"
 
 new_case custom-off

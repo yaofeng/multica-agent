@@ -55,3 +55,17 @@ footer{justify-content:flex-end;border-top:1px solid #D8DFE8;padding-top:12px;ma
   button,.btn,.button-link{min-height:44px}
   footer button{flex:1 1 auto}
 }
+.status-badge{font-size:13px;font-weight:700;padding:3px 10px;border-radius:999px;background:#E7EFFF;color:#173F86}
+.status-badge.status-running{background:#E2F5EB;color:#096545}
+.status-badge.status-disabled{background:#E4E9F0;color:#52637A}
+.status-badge.status-manual_recovery{background:#FEECEC;color:#992727}
+.status-badge.status-need_login,.status-badge.status-need_restart{background:#FFF1D7;color:#804000}
+.status-line{font-size:20px;font-weight:700;margin:6px 0}
+.plain-list{margin:6px 0;padding-left:18px}
+.step-list{margin:8px 0;padding-left:20px}
+.modal{border:1px solid #D8DFE8;border-radius:8px;padding:18px;max-width:560px;width:calc(100% - 24px);background:#fff;color:#19283B}
+.modal::backdrop{background:rgba(16,32,54,.45)}
+.modal-box{position:fixed;inset:0;margin:auto;max-width:460px;height:max-content;border:1px solid #D8DFE8;border-radius:8px;padding:18px;background:#fff;z-index:20}
+#dirty-dialog{position:fixed;inset:0;background:rgba(16,32,54,.35);display:flex;align-items:center;justify-content:center;z-index:15}
+#dirty-dialog[hidden]{display:none!important}
+.status-card .end0{margin-left:0}

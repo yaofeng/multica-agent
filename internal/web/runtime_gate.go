@@ -1,0 +1,666 @@
+package web
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	RuntimeModePendingVersion = 2
+	maximumRuntimePendingLen  = 64 * 1024
+)
+
+var (
+	// ErrRuntimeLockBusy means another live process owns runtime.lock.
+	ErrRuntimeLockBusy = errors.New("runtime lock is held by another entry")
+	// ErrRuntimeTransitionPending means a mode change journal is still present.
+	ErrRuntimeTransitionPending = errors.New("runtime mode transition is pending")
+	// ErrRuntimeStateMismatch means takeover.json and state.json disagree
+	// without a pending journal. Manual recovery is required.
+	ErrRuntimeStateMismatch = errors.New("runtime marker and state disagree; manual recovery is required")
+)
+
+// RuntimePendingCleanup is the post-commit, repeatable profile cleanup record.
+// It stores only a digest of the Web-applied token, never the token itself.
+type RuntimePendingCleanup struct {
+	Profile     string `json:"profile"`
+	TokenDigest string `json:"token_digest"`
+	RequestedAt string `json:"requested_at,omitempty"`
+}
+
+func (c RuntimePendingCleanup) Validate() error {
+	if !validRuntimeProfile(c.Profile) {
+		return fmt.Errorf("%w: cleanup profile", ErrRuntimeMarkerCorrupt)
+	}
+	if len(c.TokenDigest) != 64 || strings.Trim(c.TokenDigest, "0123456789abcdef") != "" {
+		return fmt.Errorf("%w: cleanup token digest", ErrRuntimeMarkerCorrupt)
+	}
+	if c.RequestedAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, c.RequestedAt); err != nil {
+			return fmt.Errorf("%w: cleanup timestamp", ErrRuntimeMarkerCorrupt)
+		}
+	}
+	return nil
+}
+
+func validatePendingConnectionRecord(service string, record *ConnectionRecord) error {
+	if record == nil {
+		return nil
+	}
+	if err := record.Target.Validate(); err != nil {
+		return fmt.Errorf("%w: pending target", ErrRuntimeMarkerCorrupt)
+	}
+	if record.Profile != "" && !validRuntimeProfile(record.Profile) {
+		return fmt.Errorf("%w: pending record profile", ErrRuntimeMarkerCorrupt)
+	}
+	if record.RecordedAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, record.RecordedAt); err != nil {
+			return fmt.Errorf("%w: pending record timestamp", ErrRuntimeMarkerCorrupt)
+		}
+	}
+	if record.CredentialField == "" {
+		if record.CredentialVersion != 0 {
+			return fmt.Errorf("%w: pending credential version without field", ErrRuntimeMarkerCorrupt)
+		}
+		return nil
+	}
+	if !credentialFieldRE.MatchString(record.CredentialField) || record.CredentialVersion <= 0 {
+		return fmt.Errorf("%w: pending credential reference", ErrRuntimeMarkerCorrupt)
+	}
+	if service != ServiceMultica && service != ServiceMagpie {
+		return fmt.Errorf("%w: pending service", ErrRuntimeMarkerCorrupt)
+	}
+	return nil
+}
+
+func validatePendingSnapshot(pending RuntimeModePending) error {
+	if pending.Service != ServiceMultica && pending.Service != ServiceMagpie {
+		return fmt.Errorf("%w: pending service", ErrRuntimeMarkerCorrupt)
+	}
+	if pending.Snapshot.Mode != pending.Mode || !validRuntimeMode(pending.Mode) {
+		return fmt.Errorf("%w: pending snapshot mode", ErrRuntimeMarkerCorrupt)
+	}
+	if err := validatePendingConnectionRecord(pending.Service, pending.Snapshot.Saved); err != nil {
+		return err
+	}
+	if err := validatePendingConnectionRecord(pending.Service, pending.Snapshot.Effective); err != nil {
+		return err
+	}
+	return nil
+}
+
+// RuntimeModePending is the version 2 fail-closed transaction intent journal.
+// It records the owning service, the baseline and target state revisions and
+// the complete target connection snapshot (sealed credentials are stored
+// before the journal is written and referenced only by field/version).
+type RuntimeModePending struct {
+	Version           int                    `json:"version"`
+	Service           string                 `json:"service"`
+	BaselineRevision  int64                  `json:"baseline_revision"`
+	TargetRevision    int64                  `json:"target_revision"`
+	Mode              string                 `json:"mode"`
+	Snapshot          ServiceConnectionState `json:"snapshot"`
+	DeleteCredentials bool                   `json:"delete_credentials,omitempty"`
+	Cleanup           *RuntimePendingCleanup `json:"cleanup,omitempty"`
+}
+
+func (p RuntimeModePending) Validate() error {
+	if p.Version != RuntimeModePendingVersion {
+		return fmt.Errorf("%w: pending version %d unsupported", ErrRuntimeMarkerCorrupt, p.Version)
+	}
+	if err := validateRuntimeService(p.Service); err != nil {
+		return fmt.Errorf("%w: pending service", ErrRuntimeMarkerCorrupt)
+	}
+	if p.BaselineRevision < 1 || p.TargetRevision != p.BaselineRevision+1 {
+		return fmt.Errorf("%w: pending revisions", ErrRuntimeMarkerCorrupt)
+	}
+	if !validRuntimeMode(p.Mode) {
+		return fmt.Errorf("%w: pending mode", ErrRuntimeMarkerCorrupt)
+	}
+	if err := validatePendingSnapshot(p); err != nil {
+		return err
+	}
+	if p.Cleanup != nil {
+		if err := p.Cleanup.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ParseRuntimeModePending strictly parses mode.pending.
+func ParseRuntimeModePending(data []byte) (RuntimeModePending, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var pending RuntimeModePending
+	if err := decoder.Decode(&pending); err != nil {
+		return RuntimeModePending{}, fmt.Errorf("%w: pending parse: %v", ErrRuntimeMarkerCorrupt, err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return RuntimeModePending{}, fmt.Errorf("%w: pending trailing data", ErrRuntimeMarkerCorrupt)
+	}
+	if err := pending.Validate(); err != nil {
+		return RuntimeModePending{}, err
+	}
+	return pending, nil
+}
+
+func RuntimePendingPath(home string) string {
+	return RuntimeContractForHome(home).Pending
+}
+
+func LoadRuntimeModePending(path string) (pending RuntimeModePending, exists bool, err error) {
+	info, lstatErr := os.Lstat(path)
+	if lstatErr != nil {
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return RuntimeModePending{}, false, nil
+		}
+		return RuntimeModePending{}, false, fmt.Errorf("%w: pending: %v", ErrRuntimeMarkerCorrupt, lstatErr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return RuntimeModePending{}, true, fmt.Errorf("%w: pending is not a regular file", ErrRuntimeMarkerCorrupt)
+	}
+	raw, readErr := readLimitedFile(path, maximumRuntimePendingLen)
+	if readErr != nil {
+		return RuntimeModePending{}, true, fmt.Errorf("%w: pending: %v", ErrRuntimeMarkerCorrupt, readErr)
+	}
+	parsed, parseErr := ParseRuntimeModePending(raw)
+	if parseErr != nil {
+		return RuntimeModePending{}, true, parseErr
+	}
+	return parsed, true, nil
+}
+
+func WriteRuntimeModePending(path string, pending RuntimeModePending) error {
+	if err := pending.Validate(); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(pending)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return writePrivateFileAtomic(path, raw)
+}
+
+func RemoveRuntimeModePending(path string) error {
+	return removePrivateRegular(path, ErrRuntimeMarkerCorrupt, "pending")
+}
+
+func removePrivateRegular(path string, corrupt error, label string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", corrupt, label)
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// RuntimeProfileCleanup is the persisted, repeatable post-commit cleanup
+// record for removing Web-applied login fields from the real profile.
+type RuntimeProfileCleanup struct {
+	Version     int    `json:"version"`
+	Service     string `json:"service"`
+	Profile     string `json:"profile"`
+	TokenDigest string `json:"token_digest"`
+	RequestedAt string `json:"requested_at,omitempty"`
+}
+
+func (c RuntimeProfileCleanup) Validate() error {
+	if c.Version != 1 {
+		return fmt.Errorf("%w: cleanup version", ErrRuntimeMarkerCorrupt)
+	}
+	if c.Service != ServiceMultica {
+		return fmt.Errorf("%w: cleanup service", ErrRuntimeMarkerCorrupt)
+	}
+	return RuntimePendingCleanup{Profile: c.Profile, TokenDigest: c.TokenDigest, RequestedAt: c.RequestedAt}.Validate()
+}
+
+func LoadRuntimeProfileCleanup(path string) (RuntimeProfileCleanup, bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return RuntimeProfileCleanup{}, false, nil
+		}
+		return RuntimeProfileCleanup{}, false, fmt.Errorf("%w: cleanup: %v", ErrRuntimeMarkerCorrupt, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return RuntimeProfileCleanup{}, true, fmt.Errorf("%w: cleanup is not a regular file", ErrRuntimeMarkerCorrupt)
+	}
+	raw, err := readLimitedFile(path, maximumRuntimePendingLen)
+	if err != nil {
+		return RuntimeProfileCleanup{}, true, fmt.Errorf("%w: cleanup: %v", ErrRuntimeMarkerCorrupt, err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	var cleanup RuntimeProfileCleanup
+	if err := decoder.Decode(&cleanup); err != nil {
+		return RuntimeProfileCleanup{}, true, fmt.Errorf("%w: cleanup parse: %v", ErrRuntimeMarkerCorrupt, err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return RuntimeProfileCleanup{}, true, fmt.Errorf("%w: cleanup trailing data", ErrRuntimeMarkerCorrupt)
+	}
+	if err := cleanup.Validate(); err != nil {
+		return RuntimeProfileCleanup{}, true, err
+	}
+	return cleanup, true, nil
+}
+
+func WriteRuntimeProfileCleanup(path string, cleanup RuntimeProfileCleanup) error {
+	if err := cleanup.Validate(); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(cleanup)
+	if err != nil {
+		return err
+	}
+	return writePrivateFileAtomic(path, append(raw, '\n'))
+}
+
+func RemoveRuntimeProfileCleanup(path string) error {
+	return removePrivateRegular(path, ErrRuntimeMarkerCorrupt, "cleanup")
+}
+
+// WriteTakeoverMarkerForService atomically writes takeover.json for one
+// service while preserving the other service's existing mode. The profile is
+// only established when no marker exists; changing a marker's profile requires
+// manual recovery through Web.
+func WriteTakeoverMarkerForService(path string, existing TakeoverMarker, exists bool, profile, service, mode string) (TakeoverMarker, error) {
+	if err := validateRuntimeService(service); err != nil {
+		return TakeoverMarker{}, err
+	}
+	if !validRuntimeMode(mode) {
+		return TakeoverMarker{}, fmt.Errorf("invalid runtime mode %q", mode)
+	}
+	var marker TakeoverMarker
+	if exists {
+		if err := existing.Validate(); err != nil {
+			return TakeoverMarker{}, err
+		}
+		if existing.Profile != NormalizeRuntimeProfile(profile) {
+			return TakeoverMarker{}, fmt.Errorf("%w: marker profile %q does not match requested profile %q", ErrRuntimeStateMismatch, existing.Profile, NormalizeRuntimeProfile(profile))
+		}
+		marker = existing
+	} else {
+		marker = NewTakeoverMarker(NormalizeRuntimeProfile(profile))
+	}
+	if service == ServiceMultica {
+		marker.Services.Multica.Mode = mode
+	} else if service == ServiceMagpie {
+		marker.Services.Magpie.Mode = mode
+	}
+	if err := marker.Validate(); err != nil {
+		return TakeoverMarker{}, err
+	}
+	raw, err := json.Marshal(marker)
+	if err != nil {
+		return TakeoverMarker{}, err
+	}
+	raw = append(raw, '\n')
+	if err := writePrivateFileAtomic(path, raw); err != nil {
+		return TakeoverMarker{}, err
+	}
+	return marker, nil
+}
+
+// RuntimeLock owns the cross-process kernel flock on runtime.lock. The file
+// descriptor stays open for the lifetime of the owner.
+type RuntimeLock struct {
+	file *os.File
+	path string
+}
+
+func AcquireRuntimeLock(home string) (*RuntimeLock, error) {
+	paths := RuntimeContractForHome(home)
+	if err := ensurePrivateDir(paths.Dir); err != nil {
+		return nil, fmt.Errorf("runtime lock directory unavailable: %w", err)
+	}
+	if info, err := os.Lstat(paths.Lock); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("runtime lock path is not a regular file")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	file, err := os.OpenFile(paths.Lock, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if info, statErr := file.Stat(); statErr != nil || !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, fmt.Errorf("runtime lock path is not a regular file")
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, ErrRuntimeLockBusy
+		}
+		return nil, err
+	}
+	return &RuntimeLock{file: file, path: paths.Lock}, nil
+}
+
+func (l *RuntimeLock) Release() error {
+	if l == nil || l.file == nil {
+		return nil
+	}
+	file := l.file
+	l.file = nil
+	err := syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+// RuntimeGateOptions parameterize the legacy entry-point gate for one service.
+type RuntimeGateOptions struct {
+	Home               string
+	Service            string
+	Profile            string
+	Argv               []string
+	Stdin              io.Reader
+	Stdout             io.Writer
+	Stderr             io.Writer
+	BlockedExitCode    int
+	BlockedExitCodeSet bool
+	RenderCommand      string
+	RenderOnly         bool
+}
+
+func gateBlockedMessage(options RuntimeGateOptions, reason error, decision RuntimeStartupDecision) (string, string) {
+	next := "fix the deployment issue and retry."
+	switch {
+	case errors.Is(reason, ErrRuntimeLockBusy):
+		return "另一个入口持有运行锁，已阻止登录和 daemon 启动；请停止另一个入口后重试。", "stop the other entry, then retry."
+	case errors.Is(reason, ErrRuntimeTransitionPending):
+		return "模式切换尚未完成，已阻止登录和 daemon 启动；请回 Web 管理台刷新恢复。", "open the Web admin console and refresh to finish recovery."
+	case errors.Is(reason, ErrRuntimeMarkerCorrupt):
+		return "运行标记损坏，已阻止登录和 daemon 启动；请修复或恢复 takeover.json。", "repair or restore takeover.json, then retry."
+	}
+	if decision.ProfileConflict {
+		return fmt.Sprintf("运行 profile 与接管标记不一致，已阻止登录和 daemon 启动；%s", decision.Recovery), "restart with the profile recorded in takeover.json or recover in Web."
+	}
+	if decision.Mode == RuntimeModeTakeover {
+		return "Multica 已由 Web 接管，旧入口不登录也不启动 daemon；请在 Web 管理台操作或恢复外部配置。", "use the Web admin console, or restore external configuration there."
+	}
+	if decision.Mode == RuntimeModeDisabled {
+		return "Multica 已在 Web 管理台停用，旧入口不登录也不启动 daemon；请在 Web 管理台操作或恢复外部配置。", "use the Web admin console to restore external configuration."
+	}
+	return "旧入口被运行控制策略阻止；请检查运行标记与运行锁。", next
+}
+
+func runGateRender(options RuntimeGateOptions, marker TakeoverMarker, markerExists bool, pending RuntimeModePending, pendingExists bool, stderr io.Writer) {
+	if options.RenderCommand == "" {
+		return
+	}
+	if pendingExists && pending.Service == ServiceMagpie {
+		fmt.Fprintln(stderr, "multica-runtime: Magpie 模式切换尚未完成，跳过 Magpie 渲染。")
+		return
+	}
+	mode, err := RuntimeServiceMode(marker, markerExists, ServiceMagpie)
+	if err != nil {
+		fmt.Fprintln(stderr, "multica-runtime: 无法判定 Magpie 运行模式，跳过渲染。")
+		return
+	}
+	if mode != RuntimeModeInherited {
+		return
+	}
+	if options.Stdout != nil {
+		fmt.Fprintln(options.Stdout, "[multica-runtime] Rendering Magpie model and MCP configuration")
+	}
+	render := exec.Command(options.RenderCommand, "render-config")
+	render.Stdout = options.Stdout
+	render.Stderr = options.Stderr
+	render.Stdin = nil
+	if err := render.Run(); err != nil {
+		fmt.Fprintln(stderr, "[multica-runtime] Magpie configuration rendering failed; continuing with the existing configuration.")
+	}
+}
+
+// RunRuntimeGate is the legacy entry-point helper: it acquires runtime.lock
+// non-blocking before reading any pending journal or marker, and holds the
+// lock for the entire child lifetime. Magpie rendering runs inside that lock
+// for the Magpie mode only, before the Multica decision. Custom commands use
+// RenderOnly, where lock contention skips rendering with a warning and still
+// lets the caller execute the command.
+func RunRuntimeGate(options RuntimeGateOptions) int {
+	if len(options.Argv) == 0 && !options.RenderOnly {
+		fmt.Fprintln(options.Stderr, "runtime-gate: command is required")
+		return 2
+	}
+	if err := validateRuntimeService(options.Service); err != nil {
+		fmt.Fprintln(options.Stderr, "runtime-gate: unknown service")
+		return 2
+	}
+	profile := NormalizeRuntimeProfile(options.Profile)
+	paths := RuntimeContractForHome(options.Home)
+	blockedCode := 1
+	if options.BlockedExitCodeSet {
+		blockedCode = options.BlockedExitCode
+	}
+	lock, err := AcquireRuntimeLock(options.Home)
+	if err != nil {
+		if options.RenderOnly {
+			fmt.Fprintln(options.Stderr, "multica-runtime: 另一个入口持有运行锁，跳过 Magpie 渲染；自定义命令继续执行。")
+			return 0
+		}
+		decision := RuntimeStartupDecision{Service: options.Service, RequestedProfile: profile}
+		message, _ := gateBlockedMessage(options, err, decision)
+		fmt.Fprintln(options.Stderr, "multica-runtime: "+message)
+		return blockedCode
+	}
+	defer lock.Release()
+
+	pending, pendingExists, pendingErr := LoadRuntimeModePending(paths.Pending)
+	if pendingErr != nil {
+		if options.RenderOnly {
+			fmt.Fprintln(options.Stderr, "multica-runtime: 模式切换记录损坏，跳过 Magpie 渲染；自定义命令继续执行。")
+			return 0
+		}
+		message, _ := gateBlockedMessage(options, ErrRuntimeMarkerCorrupt, RuntimeStartupDecision{Service: options.Service, RequestedProfile: profile})
+		fmt.Fprintln(options.Stderr, "multica-runtime: "+message)
+		return blockedCode
+	}
+	marker, markerExists, markerErr := LoadTakeoverMarker(paths.Marker)
+	if markerErr != nil {
+		if options.RenderOnly {
+			fmt.Fprintln(options.Stderr, "multica-runtime: 运行标记损坏，跳过 Magpie 渲染；自定义命令继续执行。")
+			return 0
+		}
+		message, _ := gateBlockedMessage(options, ErrRuntimeMarkerCorrupt, RuntimeStartupDecision{Service: options.Service, RequestedProfile: profile})
+		fmt.Fprintln(options.Stderr, "multica-runtime: "+message)
+		return blockedCode
+	}
+	runGateRender(options, marker, markerExists, pending, pendingExists, options.Stderr)
+	if options.RenderOnly {
+		return 0
+	}
+	if pendingExists && pending.Service == options.Service {
+		message, _ := gateBlockedMessage(options, ErrRuntimeTransitionPending, RuntimeStartupDecision{Service: options.Service, RequestedProfile: profile})
+		fmt.Fprintln(options.Stderr, "multica-runtime: "+message)
+		return blockedCode
+	}
+	decision, decisionErr := RuntimeLegacyStartupDecision(marker, markerExists, options.Service, profile, false)
+	if decisionErr != nil {
+		message, _ := gateBlockedMessage(options, decisionErr, decision)
+		fmt.Fprintln(options.Stderr, "multica-runtime: "+message)
+		return blockedCode
+	}
+	if !decision.Allowed {
+		message, _ := gateBlockedMessage(options, nil, decision)
+		fmt.Fprintln(options.Stderr, "multica-runtime: "+message)
+		return blockedCode
+	}
+	command := exec.Command(options.Argv[0], options.Argv[1:]...)
+	command.Stdin = options.Stdin
+	command.Stdout = options.Stdout
+	command.Stderr = options.Stderr
+	command.Env = append(os.Environ(), "MULTICA_RUNTIME_GATED=1")
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := command.Start(); err != nil {
+		fmt.Fprintln(options.Stderr, "multica-runtime: 无法启动旧入口命令；请检查命令是否存在。")
+		return 1
+	}
+
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	doneForward := make(chan struct{})
+	var forwardWG sync.WaitGroup
+	forwardWG.Add(1)
+	go func() {
+		defer forwardWG.Done()
+		for {
+			select {
+			case sig := <-signals:
+				if command.Process != nil {
+					if killErr := syscall.Kill(-command.Process.Pid, sig.(syscall.Signal)); killErr != nil {
+						_ = command.Process.Signal(sig)
+					}
+				}
+			case <-doneForward:
+				return
+			}
+		}
+	}()
+	waitErr := command.Wait()
+	close(doneForward)
+	signal.Stop(signals)
+	forwardWG.Wait()
+	if waitErr == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		if code := exitErr.ExitCode(); code > 0 {
+			return code
+		}
+		return 1
+	}
+	return 1
+}
+
+func validGateService(service string) bool {
+	return service == ServiceMultica || service == ServiceMagpie
+}
+
+func parseGateArgs(args []string) (RuntimeGateOptions, error) {
+	options := RuntimeGateOptions{Service: ServiceMultica, BlockedExitCode: 1}
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		switch arg {
+		case "--blocked-exit-code":
+			if index+1 >= len(args) {
+				return RuntimeGateOptions{}, errors.New("--blocked-exit-code requires a value")
+			}
+			index++
+			var value int
+			if _, scanErr := fmt.Sscanf(args[index], "%d", &value); scanErr != nil || value < 0 || value > 255 {
+				return RuntimeGateOptions{}, errors.New("invalid --blocked-exit-code")
+			}
+			options.BlockedExitCode = value
+			options.BlockedExitCodeSet = true
+		case "--service":
+			if index+1 >= len(args) {
+				return RuntimeGateOptions{}, errors.New("--service requires a value")
+			}
+			index++
+			options.Service = args[index]
+		case "--profile":
+			if index+1 >= len(args) {
+				return RuntimeGateOptions{}, errors.New("--profile requires a value")
+			}
+			index++
+			options.Profile = args[index]
+		case "--render-command":
+			if index+1 >= len(args) {
+				return RuntimeGateOptions{}, errors.New("--render-command requires a value")
+			}
+			index++
+			options.RenderCommand = args[index]
+		case "--render-only":
+			options.RenderOnly = true
+		case "--":
+			options.Argv = append([]string(nil), args[index+1:]...)
+			return options, nil
+		case "-h", "--help":
+			return RuntimeGateOptions{}, errors.New("help")
+		default:
+			return RuntimeGateOptions{}, fmt.Errorf("unknown argument %q", arg)
+		}
+	}
+	return RuntimeGateOptions{}, errors.New("missing -- command")
+}
+
+// RunGate CLI entry point for runtime-manager runtime-gate.
+func RunGate(cfg Config, args []string) int {
+	options, err := parseGateArgs(args)
+	if err != nil {
+		if err.Error() == "help" {
+			fmt.Fprintln(cfg.Stdout, "usage: runtime-manager runtime-gate [--blocked-exit-code N] [--render-command PATH] [--render-only] --service multica|magpie --profile PROFILE -- COMMAND [ARG...]")
+			return 0
+		}
+		fmt.Fprintf(cfg.Stderr, "runtime-gate: %v\n", err)
+		return 2
+	}
+	if !validGateService(options.Service) {
+		fmt.Fprintln(cfg.Stderr, "runtime-gate: unknown service")
+		return 2
+	}
+	options.Home = cfg.Home
+	if options.Stdin == nil {
+		options.Stdin = os.Stdin
+	}
+	if options.Stdout == nil {
+		options.Stdout = cfg.Stdout
+	}
+	if options.Stderr == nil {
+		options.Stderr = cfg.Stderr
+	}
+	return RunRuntimeGate(options)
+}
+
+func runtimePendingExists(home string) bool {
+	info, err := os.Lstat(RuntimePendingPath(home))
+	return err == nil && info.Mode().IsRegular()
+}
+
+func runtimeModeSummary(home string) (TakeoverMarker, bool, error) {
+	paths := RuntimeContractForHome(home)
+	marker, exists, err := LoadTakeoverMarker(paths.Marker)
+	if err != nil {
+		return TakeoverMarker{}, true, err
+	}
+	return marker, exists, nil
+}
+
+func runtimeHomeJoin(home string, parts ...string) string {
+	all := append([]string{home}, parts...)
+	return filepath.Join(all...)
+}
+
+func runtimeTrimEnvToken(raw string) string {
+	return strings.TrimRight(raw, "\r\n")
+}
