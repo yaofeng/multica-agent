@@ -213,7 +213,11 @@ for path, want in [
 ]:
     if mode(path) != want:
         sys.exit(1)
-if sorted(os.listdir(root + "/host")) != ["admin-password.txt"]:
+if sorted(os.listdir(root + "/host")) != [".web-init.lock", "admin-password.txt"]:
+    sys.exit(1)
+lock_path = root + "/host/.web-init.lock"
+lock_mode = os.lstat(lock_path).st_mode
+if not stat.S_ISREG(lock_mode) or stat.S_IMODE(lock_mode) != 0o600:
     sys.exit(1)
 if sorted(os.listdir(root + "/secrets")) != ["web_admin_digest", "web_master"]:
     sys.exit(1)
@@ -260,7 +264,7 @@ if docker exec -u ubuntu "$NAME" sh -c '
         fi
         grep -q "restore the master key from backup" /tmp/multica-web-verify/snapshot-init.log || exit 2
         test -z "$(ls -A /tmp/multica-web-verify/snapshot-secrets)" || exit 3
-        test -z "$(ls -A /tmp/multica-web-verify/snapshot-host)" || exit 4
+        test "$(ls -A /tmp/multica-web-verify/snapshot-host)" = ".web-init.lock" || exit 4
         test -z "$(ls -A /tmp/multica-web-verify/snapshot-tls)" || exit 5
         test "$(cat /tmp/multica-web-verify/snapshot-state/state.json)" = "{\"version\":1}" || exit 6
     '; then
