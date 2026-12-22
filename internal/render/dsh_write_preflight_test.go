@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -442,8 +443,8 @@ func TestDSHPostPreflightWriteFailureUsesStructuredWarning(t *testing.T) {
 	cfg.Stdout = &stdout
 	cfg.Stderr = &stderr
 	renderer := NewRenderer(cfg)
-	renderer.dshWriteGroup = func(entries []fileTransactionEntry) (bool, error) {
-		return false, fmt.Errorf("cannot write %s: no space left on device", entries[0].path)
+	renderer.fileRename = func(oldName, newName string) error {
+		return fmt.Errorf("rename %s: %w", newName, syscall.ENOSPC)
 	}
 	before := takeSnapshot(t, filepath.Join(home, ".dsh"))
 	changed, err := renderer.renderDSH()
@@ -469,12 +470,116 @@ func TestDSHPostPreflightWriteFailureUsesStructuredWarning(t *testing.T) {
 		t.Errorf("warning %q missing indexed key path", warning)
 	}
 	lower := strings.ToLower(warning)
-	for _, part := range []string{"no space left on device", "writable", "rerun", "leaving dsh profile unchanged"} {
+	for _, part := range []string{"no space left on device", "free disk space", "rerun", "leaving dsh profile unchanged"} {
 		if !strings.Contains(lower, part) {
 			t.Errorf("warning %q missing %q", warning, part)
 		}
 	}
+	if strings.Contains(lower, "writable") {
+		t.Errorf("disk-full warning %q should suggest freeing disk space instead of writability", warning)
+	}
 	assertDSHSnapshotUnchanged(t, home, before)
+}
+
+func TestDSHWriteFailureReportsFailedTargetAndRollback(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, profilePath, globalPath string) func(oldName, newName string) error
+	}{
+		{
+			name: "rollback succeeds after second write fails",
+			setup: func(t *testing.T, profilePath, globalPath string) func(oldName, newName string) error {
+				return func(oldName, newName string) error {
+					if filepath.Clean(newName) == filepath.Clean(profilePath) {
+						return fmt.Errorf("injected rename failure")
+					}
+					return os.Rename(oldName, newName)
+				}
+			},
+		},
+		{
+			name: "rollback failure after second write fails",
+			setup: func(t *testing.T, profilePath, globalPath string) func(oldName, newName string) error {
+				return func(oldName, newName string) error {
+					cleanNew := filepath.Clean(newName)
+					if cleanNew == filepath.Clean(profilePath) {
+						return fmt.Errorf("injected rename failure")
+					}
+					if cleanNew == filepath.Clean(globalPath) && strings.Contains(filepath.Base(oldName), ".rollback.") {
+						return fmt.Errorf("injected rollback rename failure")
+					}
+					return os.Rename(oldName, newName)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := setupTest(t)
+			globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+			profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+			globalBefore := readFile(t, globalPath)
+			profileBefore := readFile(t, profilePath)
+			profileLine := lineOfText(t, profileBefore, "baseURL: https://old.example")
+			t.Setenv("MAGPIE_BASE_URL", testServer.URL)
+			cfg := LoadConfig()
+			var stdout, stderr bytes.Buffer
+			cfg.Stdout = &stdout
+			cfg.Stderr = &stderr
+			renderer := NewRenderer(cfg)
+			renderer.fileRename = tc.setup(t, profilePath, globalPath)
+			changed, err := renderer.renderDSH()
+			if err != nil {
+				t.Fatalf("renderDSH error: %v", err)
+			}
+			if changed {
+				t.Fatal("renderDSH reported changes after injected write failure")
+			}
+			text := stderr.String()
+			if got := countLinesContaining(text, "warning"); got != 1 {
+				t.Fatalf("expected exactly one structured warning, got %d: %q", got, text)
+			}
+			warning, ok := warningLineContaining(text, "warning")
+			if !ok {
+				t.Fatalf("expected structured write warning, got %q", text)
+			}
+			if !strings.Contains(warning, fmt.Sprintf("refusing %s:%d:", profilePath, profileLine)) {
+				t.Errorf("warning %q does not point at failed profile %s:%d", warning, profilePath, profileLine)
+			}
+			if !strings.Contains(warning, "key [0].config.providers.magpie.baseURL:") {
+				t.Errorf("warning %q missing failed key path", warning)
+			}
+			lower := strings.ToLower(warning)
+			if !strings.Contains(lower, "injected rename failure") {
+				t.Errorf("warning %q missing original system error", warning)
+			}
+			if strings.Contains(lower, "leaving dsh profile unchanged") {
+				t.Errorf("warning %q incorrectly ends with unchanged suffix", warning)
+			}
+			if got := readFile(t, profilePath); got != profileBefore {
+				t.Fatalf("failed profile target changed:\n%s", got)
+			}
+			if tc.name == "rollback succeeds after second write fails" {
+				for _, part := range []string{"rolled back", "content restored", "mtime not restored"} {
+					if !strings.Contains(lower, part) {
+						t.Errorf("warning %q missing rollback detail %q", warning, part)
+					}
+				}
+				if got := readFile(t, globalPath); got != globalBefore {
+					t.Fatalf("rolled back global patch content changed:\n%s", got)
+				}
+			} else {
+				for _, part := range []string{"rollback", "rollback failed", "not restored", "injected rollback rename failure", globalPath} {
+					if !strings.Contains(lower, strings.ToLower(part)) {
+						t.Errorf("warning %q missing rollback failure detail %q", warning, part)
+					}
+				}
+				if got := readFile(t, globalPath); got == globalBefore {
+					t.Fatal("global patch should remain changed after rollback failure")
+				}
+			}
+		})
+	}
 }
 
 func snapshotsEqual(first, second map[string]snapshotEntry) bool {

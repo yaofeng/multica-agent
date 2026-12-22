@@ -183,6 +183,44 @@ type stagedFileTransaction struct {
 	oldMode os.FileMode
 }
 
+type fileRollbackFailure struct {
+	path string
+	err  error
+}
+
+type fileGroupRollback struct {
+	attempted bool
+	failures  []fileRollbackFailure
+}
+
+type fileGroupWriteError struct {
+	failedPath string
+	cause      error
+	rollback   fileGroupRollback
+}
+
+func newFileGroupWriteError(path string, cause error) *fileGroupWriteError {
+	return &fileGroupWriteError{failedPath: path, cause: cause}
+}
+
+func (e *fileGroupWriteError) Error() string {
+	message := fmt.Sprintf("cannot write %s: %v", e.failedPath, e.cause)
+	if len(e.rollback.failures) > 0 {
+		parts := make([]string, 0, len(e.rollback.failures))
+		for _, failure := range e.rollback.failures {
+			parts = append(parts, fmt.Sprintf("%s: %v", failure.path, failure.err))
+		}
+		message += "; rollback failed for " + strings.Join(parts, "; ")
+	} else if e.rollback.attempted {
+		message += "; rolled back previously written files"
+	}
+	return message
+}
+
+func (e *fileGroupWriteError) Unwrap() error {
+	return e.cause
+}
+
 // stageFileGroup prepares every changed file in the group as a temporary file
 // next to its target without replacing any target. On any failure all staged
 // temporary files are removed and no target is touched.
@@ -198,7 +236,7 @@ func (r *Renderer) stageFileGroup(entries []fileTransactionEntry) ([]stagedFileT
 		cleanPath := filepath.Clean(entry.path)
 		if seen[cleanPath] {
 			removeStaged()
-			return nil, fmt.Errorf("cannot write %s: duplicate path in write group", entry.path)
+			return nil, newFileGroupWriteError(entry.path, fmt.Errorf("duplicate path in write group"))
 		}
 		seen[cleanPath] = true
 		targetInfo, err := os.Lstat(entry.path)
@@ -209,16 +247,16 @@ func (r *Renderer) stageFileGroup(entries []fileTransactionEntry) ([]stagedFileT
 		case err == nil:
 			if targetInfo.Mode()&os.ModeSymlink != 0 {
 				removeStaged()
-				return nil, fmt.Errorf("cannot write %s: refusing to write symlink", entry.path)
+				return nil, newFileGroupWriteError(entry.path, fmt.Errorf("refusing to write symlink"))
 			}
 			if !targetInfo.Mode().IsRegular() {
 				removeStaged()
-				return nil, fmt.Errorf("cannot write %s: refusing to write non-regular file", entry.path)
+				return nil, newFileGroupWriteError(entry.path, fmt.Errorf("refusing to write non-regular file"))
 			}
 			oldRaw, readErr := os.ReadFile(entry.path)
 			if readErr != nil {
 				removeStaged()
-				return nil, fmt.Errorf("cannot write %s: %v", entry.path, readErr)
+				return nil, newFileGroupWriteError(entry.path, readErr)
 			}
 			if string(oldRaw) == entry.text {
 				continue
@@ -229,24 +267,24 @@ func (r *Renderer) stageFileGroup(entries []fileTransactionEntry) ([]stagedFileT
 		case os.IsNotExist(err):
 		default:
 			removeStaged()
-			return nil, fmt.Errorf("cannot write %s: %v", entry.path, err)
+			return nil, newFileGroupWriteError(entry.path, err)
 		}
 		dir := filepath.Dir(entry.path)
 		if err := ensureSafeParentDir(dir); err != nil {
 			removeStaged()
-			return nil, fmt.Errorf("cannot write %s: %v", entry.path, err)
+			return nil, newFileGroupWriteError(entry.path, err)
 		}
 		tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(entry.path)+".tmp.*")
 		if err != nil {
 			removeStaged()
-			return nil, fmt.Errorf("cannot write %s: %v", entry.path, err)
+			return nil, newFileGroupWriteError(entry.path, err)
 		}
 		tmpName := tmpFile.Name()
 		fail := func(cause error) ([]stagedFileTransaction, error) {
 			_ = tmpFile.Close()
 			_ = os.Remove(tmpName)
 			removeStaged()
-			return nil, fmt.Errorf("cannot write %s: %v", entry.path, cause)
+			return nil, newFileGroupWriteError(entry.path, cause)
 		}
 		if _, err := tmpFile.WriteString(entry.text); err != nil {
 			return fail(err)
@@ -257,7 +295,7 @@ func (r *Renderer) stageFileGroup(entries []fileTransactionEntry) ([]stagedFileT
 		if err := tmpFile.Close(); err != nil {
 			_ = os.Remove(tmpName)
 			removeStaged()
-			return nil, fmt.Errorf("cannot write %s: %v", entry.path, err)
+			return nil, newFileGroupWriteError(entry.path, err)
 		}
 		staged = append(staged, stagedFileTransaction{
 			entry:   entry,
@@ -271,6 +309,13 @@ func (r *Renderer) stageFileGroup(entries []fileTransactionEntry) ([]stagedFileT
 }
 
 func restoreFileAtomically(path, text string, mode os.FileMode) error {
+	return restoreFileAtomicallyWithRename(path, text, mode, os.Rename)
+}
+
+func restoreFileAtomicallyWithRename(path, text string, mode os.FileMode, rename func(oldPath, newPath string) error) error {
+	if rename == nil {
+		rename = os.Rename
+	}
 	dir := filepath.Dir(path)
 	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".rollback.*")
 	if err != nil {
@@ -292,7 +337,7 @@ func restoreFileAtomically(path, text string, mode os.FileMode) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
@@ -307,29 +352,25 @@ func (r *Renderer) commitStagedFileGroup(staged []stagedFileTransaction, rename 
 		return false, nil
 	}
 	rollback := func(failedIndex int, cause error) (bool, error) {
-		rollbackErrors := make([]string, 0)
+		rollbackErrors := make([]fileRollbackFailure, 0)
 		for index := failedIndex; index < len(staged); index++ {
 			_ = os.Remove(staged[index].tmpName)
 		}
 		for index := failedIndex - 1; index >= 0; index-- {
 			item := staged[index]
 			if item.existed {
-				if err := restoreFileAtomically(item.entry.path, item.oldText, item.oldMode); err != nil {
-					rollbackErrors = append(rollbackErrors, fmt.Sprintf("%s: %v", item.entry.path, err))
+				if err := restoreFileAtomicallyWithRename(item.entry.path, item.oldText, item.oldMode, rename); err != nil {
+					rollbackErrors = append(rollbackErrors, fileRollbackFailure{path: item.entry.path, err: err})
 				}
 				continue
 			}
 			if err := os.Remove(item.entry.path); err != nil && !os.IsNotExist(err) {
-				rollbackErrors = append(rollbackErrors, fmt.Sprintf("%s: %v", item.entry.path, err))
+				rollbackErrors = append(rollbackErrors, fileRollbackFailure{path: item.entry.path, err: err})
 			}
 		}
-		message := fmt.Sprintf("cannot write %s: %v", staged[failedIndex].entry.path, cause)
-		if len(rollbackErrors) > 0 {
-			message += "; rollback failed for " + strings.Join(rollbackErrors, "; ")
-		} else if failedIndex > 0 {
-			message += "; rolled back previously written files"
-		}
-		return false, fmt.Errorf("%s", message)
+		writeErr := newFileGroupWriteError(staged[failedIndex].entry.path, cause)
+		writeErr.rollback = fileGroupRollback{attempted: failedIndex > 0, failures: rollbackErrors}
+		return false, writeErr
 	}
 	for index := range staged {
 		item := staged[index]
@@ -352,7 +393,11 @@ func (r *Renderer) writeFileGroup(entries []fileTransactionEntry) (bool, error) 
 	if err != nil {
 		return false, err
 	}
-	return r.commitStagedFileGroup(staged, os.Rename)
+	rename := r.fileRename
+	if rename == nil {
+		rename = os.Rename
+	}
+	return r.commitStagedFileGroup(staged, rename)
 }
 
 // ensureSafeParentDir checks the nearest existing parent path and creates

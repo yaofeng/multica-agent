@@ -2,6 +2,7 @@ package render
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -596,7 +597,10 @@ func dshMissingWriteLocation(line int, server string) dshWriteLocation {
 	return dshWriteLocation{line: line, path: "insert[id=mcp-" + server + "]"}
 }
 
-const dshWriteRefusalRemediation = "make the DSH file and its parent directory writable (remount read-write if it is a read-only mount) and rerun"
+const (
+	dshWriteRefusalRemediation = "make the DSH file and its parent directory writable (remount read-write if it is a read-only mount) and rerun"
+	dshDiskFullRemediation     = "free disk space and rerun"
+)
 
 func checkDSHWritePreflight(path string) error {
 	info, err := os.Lstat(path)
@@ -640,6 +644,10 @@ func checkDSHWritePreflight(path string) error {
 }
 
 func (r *Renderer) warnDSHWriteRefusal(path string, location dshWriteLocation, cause error) {
+	r.warnDSHWriteFailure(path, location, cause, fileGroupRollback{})
+}
+
+func (r *Renderer) warnDSHWriteFailure(path string, location dshWriteLocation, cause error, rollback fileGroupRollback) {
 	line := location.line
 	if line <= 0 {
 		line = 1
@@ -648,29 +656,67 @@ func (r *Renderer) warnDSHWriteRefusal(path string, location dshWriteLocation, c
 	if keyPath == "" {
 		keyPath = "insert[id=mcp-" + MCPServers[0].Name + "]"
 	}
-	reason := strings.TrimSpace(cause.Error())
+	rawReason := strings.TrimSpace(cause.Error())
+	reason := rawReason
 	if prefix := "cannot write " + path + ": "; strings.HasPrefix(reason, prefix) {
 		reason = strings.TrimPrefix(reason, prefix)
 	}
 	if reason == "" {
 		reason = "write failed"
 	}
-	r.warnf("refusing %s:%d: key %s: %s; %s; leaving DSH profile unchanged",
-		path, line, keyPath, reason, dshWriteRefusalRemediation)
+	remediation := dshWriteRefusalRemediation
+	if dshWriteCauseIsDiskFull(cause, rawReason) {
+		remediation = dshDiskFullRemediation
+	}
+	outcome := "leaving DSH profile unchanged"
+	if rollback.attempted && len(rollback.failures) > 0 {
+		details := make([]string, 0, len(rollback.failures))
+		unrecovered := make([]string, 0, len(rollback.failures))
+		for _, failure := range rollback.failures {
+			details = append(details, fmt.Sprintf("%s: %v", failure.path, failure.err))
+			unrecovered = append(unrecovered, failure.path)
+		}
+		outcome = "rollback incomplete; rollback failed for " + strings.Join(details, "; ") +
+			"; not restored: " + strings.Join(unrecovered, ", ")
+	} else if rollback.attempted {
+		outcome = "rolled back previously written files (content restored, mtime not restored)"
+	}
+	r.warnf("refusing %s:%d: key %s: %s; %s; %s",
+		path, line, keyPath, reason, remediation, outcome)
 	r.markDSHFileRefused(path)
 }
 
-func dshWriteFailureTarget(plans []dshWritePlan, cause error) (string, dshWriteLocation) {
-	message := cause.Error()
+func dshWriteCauseIsDiskFull(cause error, reason string) bool {
+	if errors.Is(cause, syscall.ENOSPC) {
+		return true
+	}
+	lower := strings.ToLower(reason)
+	return strings.Contains(lower, "no space left on device") || strings.Contains(lower, "enospc")
+}
+
+func dshWriteLocationForPath(plans []dshWritePlan, path string) (string, dshWriteLocation) {
+	cleanPath := filepath.Clean(path)
 	for _, plan := range plans {
-		if strings.Contains(message, plan.entry.path) {
+		if filepath.Clean(plan.entry.path) == cleanPath {
 			return plan.entry.path, plan.location
 		}
 	}
 	if len(plans) > 0 {
 		return plans[0].entry.path, plans[0].location
 	}
-	return "", dshWriteLocation{line: 1, path: "insert[id=mcp-" + MCPServers[0].Name + "]"}
+	return path, dshWriteLocation{line: 1, path: "insert[id=mcp-" + MCPServers[0].Name + "]"}
+}
+
+func dshWriteFailure(plans []dshWritePlan, err error) (string, dshWriteLocation, error, fileGroupRollback) {
+	var writeErr *fileGroupWriteError
+	if errors.As(err, &writeErr) {
+		path, location := dshWriteLocationForPath(plans, writeErr.failedPath)
+		return path, location, writeErr.cause, writeErr.rollback
+	}
+	if len(plans) > 0 {
+		return plans[0].entry.path, plans[0].location, err, fileGroupRollback{}
+	}
+	return "", dshWriteLocation{line: 1, path: "insert[id=mcp-" + MCPServers[0].Name + "]"}, err, fileGroupRollback{}
 }
 
 func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (bool, fileTransactionEntry, dshWriteLocation) {
@@ -1451,8 +1497,8 @@ func (r *Renderer) renderDSH() (bool, error) {
 	}
 	written, err := writeGroup(writes)
 	if err != nil {
-		failedPath, failedLocation := dshWriteFailureTarget(writePlans, err)
-		r.warnDSHWriteRefusal(failedPath, failedLocation, err)
+		failedPath, failedLocation, cause, rollback := dshWriteFailure(writePlans, err)
+		r.warnDSHWriteFailure(failedPath, failedLocation, cause, rollback)
 		for _, plan := range writePlans {
 			r.markDSHFileRefused(plan.entry.path)
 		}
