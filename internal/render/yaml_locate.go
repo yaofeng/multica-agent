@@ -181,6 +181,7 @@ type yamlMCPItemSpan struct {
 	start      int
 	end        int
 	indent     int
+	node       *yaml.Node
 	id         string
 	hasID      bool
 	serverName string
@@ -214,7 +215,7 @@ func yamlMCPItemSpans(lines []string, root *yaml.Node) []yamlMCPItemSpan {
 			if start < 0 || start >= len(lines) || start >= insertEnd {
 				continue
 			}
-			span := yamlMCPItemSpan{start: start, indent: leadingIndent(lines[start])}
+			span := yamlMCPItemSpan{start: start, indent: leadingIndent(lines[start]), node: item}
 			if id, ok := yamlDirectScalar(item, "id"); ok {
 				span.id = id
 				span.hasID = true

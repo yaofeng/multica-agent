@@ -380,6 +380,18 @@ func requireMissing(t *testing.T, root any, path string, label string) {
 	}
 }
 
+func requireEmptyTOMLMap(t *testing.T, root any, path string, label string) {
+	t.Helper()
+	value, ok := getPath(root, path)
+	if !ok {
+		return
+	}
+	mapping, ok := value.(map[string]any)
+	if !ok || len(mapping) != 0 {
+		t.Errorf("%s: expected %s absent or empty, got %#v", label, path, value)
+	}
+}
+
 func testToFloat(value any) (float64, bool) {
 	switch typed := value.(type) {
 	case int:
@@ -544,7 +556,7 @@ func TestRendersModelsAndMCPIntoAllTools(t *testing.T) {
 	for _, pair := range MCPServers {
 		requireString(t, config, "mcp_servers."+pair.Name+".url", testServer.URL+pair.Path, "codex MCP url")
 		requireString(t, config, "mcp_servers."+pair.Name+".bearer_token_env_var", "MAGPIE_API_KEY", "codex MCP env")
-		requireMissing(t, config, "mcp_servers."+pair.Name+".http_headers", "codex MCP headers")
+		requireEmptyTOMLMap(t, config, "mcp_servers."+pair.Name+".http_headers", "codex MCP headers")
 	}
 	requireString(t, config, "model", testDefault, "codex model")
 	requireString(t, config, "model_provider", "magpie", "codex model_provider")
@@ -810,7 +822,7 @@ func TestCodexTableCommentsAndUserKeysArePreserved(t *testing.T) {
 	requireNumber(t, cfg, "mcp_servers.magpie-hub.startup_timeout_sec", 17, "hub timeout")
 	requireMissing(t, cfg, "model_providers.magpie.experimental_bearer_token", "magpie token")
 	for _, server := range []string{"magpie-web-search", "magpie-hub"} {
-		requireMissing(t, cfg, "mcp_servers."+server+".http_headers", "web http headers")
+		requireEmptyTOMLMap(t, cfg, "mcp_servers."+server+".http_headers", "web http headers")
 	}
 }
 
@@ -3045,6 +3057,31 @@ func TestRenderSecondPassWritesNothing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	wholeInlineDuplicateSetup := func(t *testing.T, home string) {
+		profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+		text := `# user profile comment: keep me
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, customField: keep, models: [{id: group/deepseek-v4.1-flash, contextWindow: 1}, {id: group/deepseek-v4.1-flash, contextWindow: 2}]}
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+
+- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`
+		if err := os.WriteFile(profilePath, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	noKeyAddressChangeSetup := func(t *testing.T, home string) {
 		t.Setenv("MAGPIE_API_KEY", "")
 		codexPath := filepath.Join(home, ".codex", "config.toml")
@@ -3138,6 +3175,27 @@ func TestRenderSecondPassWritesNothing(t *testing.T) {
 				lower := strings.ToLower(stderr)
 				if !strings.Contains(lower, "warning") || (!strings.Contains(lower, "parse") && !strings.Contains(lower, "anchor") && !strings.Contains(lower, "alias")) {
 					t.Fatalf("expected anchored-model warning, got %q", stderr)
+				}
+				cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+				requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered in first round")
+				settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+				requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered in first round")
+			},
+		},
+		{
+			name:             "whole-inline provider duplicate model ids",
+			setup:            wholeInlineDuplicateSetup,
+			expectNoWarnings: false,
+			verifyFirst: func(t *testing.T, home, stderr string, before map[string]snapshotEntry) {
+				t.Helper()
+				if got := takeSnapshot(t, home)[profileRel]; got != before[profileRel] {
+					t.Fatalf("whole-inline duplicate-model profile changed in first round")
+				}
+				if count := countLinesContaining(stderr, "duplicate"); count != 1 {
+					t.Fatalf("expected one duplicate warning, got %d: %s", count, stderr)
+				}
+				if line, ok := warningLineContaining(stderr, "duplicate", profileRel, "config.providers.magpie"); !ok {
+					t.Fatalf("duplicate warning missing file or key path: %q (line %q)", stderr, line)
 				}
 				cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
 				requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered in first round")

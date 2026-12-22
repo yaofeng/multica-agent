@@ -547,12 +547,27 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 
 	originalData, parseErr := ensurePatchList(text)
 	if parseErr != nil {
-		r.warnf("cannot parse %s: %v", path, parseErr)
+		if strings.Contains(parseErr.Error(), "duplicate mapping key") {
+			if root, nodeErr := parseYAMLNode(text); nodeErr == nil {
+				if keyPath, line, keyName, ok := findDuplicateYAMLKey(root, ""); ok {
+					r.warnDSHLayoutRefusal(path, &dshLayoutError{
+						line:        line,
+						path:        keyPath,
+						reason:      fmt.Sprintf("duplicate mapping key %q", keyName),
+						remediation: "remove or rename the duplicate key and rerun",
+					})
+					return false, fileTransactionEntry{}
+				}
+			}
+		}
+		r.warnf("refusing %s: cannot parse YAML: %v; fix the YAML syntax and rerun; leaving DSH profile unchanged", path, parseErr)
+		r.markDSHFileRefused(path)
 		return false, fileTransactionEntry{}
 	}
 	root, nodeErr := parseYAMLNode(text)
 	if nodeErr != nil {
-		r.warnf("cannot parse %s: %v", path, nodeErr)
+		r.warnf("refusing %s: cannot parse YAML: %v; fix the YAML syntax and rerun; leaving DSH profile unchanged", path, nodeErr)
+		r.markDSHFileRefused(path)
 		return false, fileTransactionEntry{}
 	}
 	lines := splitLines(text)
@@ -567,7 +582,9 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 		}
 	}
 
-	changed := false
+	providerUpdated := false
+	providerCreated := false
+	var expectedProvider *Map
 	if providerIndex >= 0 {
 		span := spans[providerIndex]
 		var entry any
@@ -575,7 +592,31 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 			entry = originalData[span.index]
 		}
 		existing := providerMapFromEntry(entry)
+		modelsLine := dshProviderModelsLine(lines, span)
+		if duplicateID, duplicate := duplicateModelIDInProvider(existing); duplicate {
+			r.warnDSHLayoutRefusal(path, &dshLayoutError{
+				line:        modelsLine,
+				path:        "config.providers.magpie.models",
+				reason:      fmt.Sprintf("duplicate model id %q", duplicateID),
+				remediation: "remove or rename one of the duplicate model entries (string models and mapping id share one rule) and rerun",
+			})
+			return false, fileTransactionEntry{}
+		}
 		provider := r.buildProvider(existing)
+		if duplicateID, duplicate := duplicateModelIDInProvider(provider); duplicate {
+			r.warnDSHLayoutRefusal(path, &dshLayoutError{
+				line:        modelsLine,
+				path:        "config.providers.magpie.models",
+				reason:      fmt.Sprintf("duplicate model id %q after merging model metadata", duplicateID),
+				remediation: "fix the duplicate model entries or model list response and rerun",
+			})
+			return false, fileTransactionEntry{}
+		}
+		plan, layoutErr := locateDSHProviderPlan(lines, span)
+		if layoutErr != nil {
+			r.warnDSHLayoutRefusal(path, layoutErr)
+			return false, fileTransactionEntry{}
+		}
 		providerConflicted := false
 		if !existingBaseMatches(existing, r.cfg.BaseURL) {
 			if keys := dshProviderRetainedCredentialKeys(provider, r.cfg.APIKey != ""); len(keys) > 0 {
@@ -583,16 +624,21 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 				providerConflicted = true
 			}
 		}
-		if !providerConflicted {
-			updated, ok, updateErr := replaceMagpieBlock(lines, span, provider)
+		if !providerConflicted && !dshProviderSemanticEqual(existing, provider) {
+			updated, ok, updateErr := applyDSHProviderUpdate(lines, plan, span, provider)
 			if updateErr != nil {
-				r.warnf("cannot update the %s provider in %s: %v; leaving file unchanged", Provider, path, updateErr)
-				r.markDSHFileRefused(path)
+				r.warnDSHLayoutRefusal(path, &dshLayoutError{
+					line:        span.start + 1,
+					path:        "config.providers.magpie",
+					reason:      updateErr.Error(),
+					remediation: "write config.providers.magpie as a block mapping on its own line and rerun",
+				})
 				return false, fileTransactionEntry{}
 			}
 			if ok {
 				lines = updated
-				changed = true
+				providerUpdated = true
+				expectedProvider = deepCopyValue(provider).(*Map)
 			}
 		}
 	} else if create {
@@ -608,14 +654,19 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 			lines = append(lines, "")
 		}
 		lines = append(lines, newLines...)
-		changed = true
+		providerUpdated = true
+		providerCreated = true
+		expectedProvider = deepCopyValue(provider).(*Map)
 	}
 
+	defaultUpdated := false
+	defaultCreated := false
+	defaultIndex := -1
 	if manageDefault && r.cfg.DefaultModel != "" {
 		currentText := joinLines(lines)
 		currentData, err := ensurePatchList(currentText)
 		if err != nil {
-			r.warnf("refusing to write invalid YAML to %s: %v", path, err)
+			r.warnf("refusing to write invalid YAML to %s: %v; leaving DSH profile unchanged", path, err)
 			r.markDSHFileRefused(path)
 			return false, fileTransactionEntry{}
 		}
@@ -626,7 +677,6 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 			return false, fileTransactionEntry{}
 		}
 		spans := yamlTopLevelEntries(lines, currentRoot)
-		defaultIndex := -1
 		for spanIndex, span := range spans {
 			if span.hasID && span.id == "agent-default-model" {
 				defaultIndex = spanIndex
@@ -639,15 +689,21 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 				entry = currentData[span.index]
 			}
 			if entryProviderValue(entry) == Provider {
-				updated, ok, updateErr := r.updateAgentDefault(lines, span, r.cfg.DefaultModel)
-				if updateErr != nil {
-					r.warnf("cannot update agent-default-model in %s: %v; leaving file unchanged", path, updateErr)
-					r.markDSHFileRefused(path)
-					return false, fileTransactionEntry{}
-				}
-				if ok {
-					lines = updated
-					changed = true
+				if !entryDefaultModelMatches(entry, r.cfg.DefaultModel) {
+					updated, ok, updateErr := r.updateAgentDefault(lines, span, r.cfg.DefaultModel)
+					if updateErr != nil {
+						r.warnDSHLayoutRefusal(path, &dshLayoutError{
+							line:        span.start + 1,
+							path:        "id=agent-default-model.config.model",
+							reason:      updateErr.Error(),
+							remediation: "write direct config.model as a plain scalar on its own line and rerun",
+						})
+						return false, fileTransactionEntry{}
+					}
+					if ok {
+						lines = updated
+						defaultUpdated = true
+					}
 				}
 			}
 		} else {
@@ -661,21 +717,23 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 					"config", orderedMap("provider", Provider, "model", r.cfg.DefaultModel),
 				),
 			}, 0)...)
-			changed = true
+			defaultUpdated = true
+			defaultCreated = true
 		}
 	}
 
-	if !changed {
+	if !providerUpdated && !defaultUpdated {
 		return false, fileTransactionEntry{}
 	}
 	newText := joinLines(lines)
 	if _, err := ensurePatchList(newText); err != nil {
-		r.warnf("refusing to write invalid YAML to %s: %v", path, err)
+		r.warnf("refusing to write invalid YAML to %s: %v; leaving DSH profile unchanged", path, err)
 		r.markDSHFileRefused(path)
 		return false, fileTransactionEntry{}
 	}
-	if err := verifyDSHProfileCandidate(text, newText); err != nil {
-		r.warnf("refusing to write %s: %v", path, err)
+	expectedData := buildExpectedDSHProfile(originalData, providerIndex, providerUpdated, providerCreated, expectedProvider, defaultIndex, defaultUpdated, defaultCreated, r.cfg.DefaultModel)
+	if err := verifyDSHProfileCandidate(text, newText, expectedData); err != nil {
+		r.warnf("refusing to write %s: %v; leaving DSH profile unchanged", path, err)
 		r.markDSHFileRefused(path)
 		return false, fileTransactionEntry{}
 	}
@@ -687,120 +745,119 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 	return true, fileTransactionEntry{path: path, text: newText, newMode: 0o644}
 }
 
-func normalizeDSHProfileEntries(text string) ([]any, error) {
-	list, err := ensurePatchList(text)
-	if err != nil {
-		return nil, err
+func applyDSHProviderUpdate(lines []string, plan *dshProviderPlan, entry yamlEntrySpan, provider *Map) ([]string, bool, error) {
+	if plan == nil {
+		return lines, false, fmt.Errorf("missing validated provider layout")
 	}
-	out := make([]any, 0, len(list))
-	for _, raw := range list {
-		entry, ok := raw.(*Map)
-		if !ok {
-			out = append(out, deepCopyValue(raw))
-			continue
+	if !plan.hasConfig {
+		insertAt := yamlMappingChildInsertIndex(lines, plan.entryNode, entry.end, plan.entryIndent)
+		if insertAt < 0 {
+			insertAt = entry.start + 1
 		}
-		clone := entry.Clone()
-		id, _ := clone.GetString("id")
-		switch id {
-		case "llm-pi-ai":
-			if configValue, ok := clone.Get("config"); ok {
-				if config, ok := configValue.(*Map); ok {
-					if providersValue, ok := config.Get("providers"); ok {
-						if providers, ok := providersValue.(*Map); ok {
-							providers.Delete(Provider)
-						}
-					}
-				}
-			}
-		case "agent-default-model":
-			if configValue, ok := clone.Get("config"); ok {
-				if config, ok := configValue.(*Map); ok {
-					config.Delete("model")
-				}
-			}
-		}
-		out = append(out, clone)
+		block := dumpYAMLBlock(orderedMap("config", orderedMap("providers", orderedMap(Provider, provider))), plan.entryIndent)
+		return insertLinesAt(lines, insertAt, block), true, nil
 	}
-	return out, nil
+	if plan.configEmpty {
+		return yamlReplaceKeyLineWithBlock(lines, plan.configSpan.keyLine, plan.configSpan.indent, orderedMap("config", orderedMap("providers", orderedMap(Provider, provider)))), true, nil
+	}
+	if !plan.hasProviders {
+		insertAt := yamlMappingChildInsertIndex(lines, plan.configNode, plan.configSpan.endLine, plan.configChildIndent)
+		if insertAt < 0 {
+			insertAt = plan.configSpan.keyLine + 1
+		}
+		block := dumpYAMLBlock(orderedMap("providers", orderedMap(Provider, provider)), plan.configChildIndent)
+		return insertLinesAt(lines, insertAt, block), true, nil
+	}
+	if plan.providersEmpty {
+		return yamlReplaceKeyLineWithBlock(lines, plan.providersSpan.keyLine, plan.providersSpan.indent, orderedMap("providers", orderedMap(Provider, provider))), true, nil
+	}
+	if !plan.hasMagpie {
+		insertAt := yamlMappingChildInsertIndex(lines, plan.providersNode, plan.providersSpan.endLine, plan.providersChildIndent)
+		if insertAt < 0 {
+			insertAt = plan.providersSpan.keyLine + 1
+		}
+		block := dumpYAMLBlock(orderedMap(Provider, provider), plan.providersChildIndent)
+		return insertLinesAt(lines, insertAt, block), true, nil
+	}
+	if plan.magpieEmpty {
+		return yamlReplaceKeyLineWithBlock(lines, plan.magpieSpan.keyLine, plan.magpieSpan.indent, orderedMap(Provider, provider)), true, nil
+	}
+	if plan.magpieFlow {
+		rawTokens := yamlModelRawTokens(plan.magpieNode)
+		block := dumpDSHProviderEntry(plan.magpieSpan.indent, provider, rawTokens, plan.magpieComment)
+		return replaceLineRange(lines, plan.magpieSpan.keyLine, plan.magpieFlowEnd+1, block), true, nil
+	}
+	return replaceMagpieBlock(lines, entry, provider)
 }
 
-func isEmptyDSHParentValue(value any) bool {
-	if value == nil {
-		return true
-	}
-	if mapping, ok := value.(*Map); ok {
-		return mapping.Len() == 0
-	}
-	return false
-}
-
-// normalizeCreatedDSHParentLayers removes empty config/providers layers only
-// when those layers were absent or empty in the original entry and were
-// created solely to hold the managed magpie provider this pass.
-func normalizeCreatedDSHParentLayers(originalRaw, candidateRaw any) {
-	originalEntry, ok := originalRaw.(*Map)
+func entryDefaultModelMatches(entry any, model string) bool {
+	entryMap, ok := entry.(*Map)
 	if !ok {
-		return
+		return false
 	}
-	candidateEntry, ok := candidateRaw.(*Map)
+	configValue, ok := entryMap.Get("config")
 	if !ok {
-		return
+		return false
 	}
-	id, _ := originalEntry.GetString("id")
-	if id != "llm-pi-ai" {
-		return
+	configMap, ok := configValue.(*Map)
+	if !ok {
+		return false
 	}
-	originalConfig, originalHasConfig := originalEntry.Get("config")
-	candidateConfig, candidateHasConfig := candidateEntry.Get("config")
-	if !candidateHasConfig {
-		return
+	value, ok := configMap.Get("model")
+	if !ok {
+		return false
 	}
-	candidateConfigMap, candidateConfigIsMap := candidateConfig.(*Map)
-	if !candidateConfigIsMap {
-		return
-	}
-	if candidateProviders, candidateHasProviders := candidateConfigMap.Get("providers"); candidateHasProviders {
-		if candidateProvidersMap, ok := candidateProviders.(*Map); ok && candidateProvidersMap.Len() == 0 {
-			if !originalHasConfig {
-				candidateConfigMap.Delete("providers")
-			} else if originalConfigMap, originalIsMap := originalConfig.(*Map); originalIsMap {
-				originalProviders, originalHasProviders := originalConfigMap.Get("providers")
-				if !originalHasProviders {
-					candidateConfigMap.Delete("providers")
-				} else if isEmptyDSHParentValue(originalProviders) {
-					candidateConfigMap.Set("providers", deepCopyValue(originalProviders))
-				}
-			} else if isEmptyDSHParentValue(originalConfig) {
-				candidateConfigMap.Delete("providers")
-			}
-		}
-	}
-	if candidateConfigMap.Len() == 0 {
-		if !originalHasConfig {
-			candidateEntry.Delete("config")
-		} else if isEmptyDSHParentValue(originalConfig) {
-			candidateEntry.Set("config", deepCopyValue(originalConfig))
-		}
-	}
+	text, ok := value.(string)
+	return ok && text == model
 }
 
-func verifyDSHProfileCandidate(originalText, newText string) error {
-	original, err := normalizeDSHProfileEntries(originalText)
-	if err != nil {
-		return fmt.Errorf("cannot verify original DSH profile: %w", err)
+func buildExpectedDSHProfile(originalData []any, providerIndex int, providerUpdated, providerCreated bool, provider *Map, defaultIndex int, defaultUpdated, defaultCreated bool, defaultModel string) []any {
+	expected := make([]any, len(originalData))
+	for index := range originalData {
+		expected[index] = deepCopyValue(originalData[index])
 	}
-	candidate, err := normalizeDSHProfileEntries(newText)
+	if providerUpdated && !providerCreated && providerIndex >= 0 && providerIndex < len(expected) {
+		if entry, ok := expected[providerIndex].(*Map); ok && provider != nil {
+			expected[providerIndex] = expectedDSHProviderEntry(entry, provider)
+		}
+	}
+	if providerCreated && provider != nil {
+		expected = append(expected, orderedMap(
+			"id", "llm-pi-ai",
+			"name", "@deepseek-ai/dsh-llm-pi-ai",
+			"config", orderedMap("providers", orderedMap(Provider, deepCopyValue(provider))),
+		))
+	}
+	if defaultUpdated && !defaultCreated && defaultIndex >= 0 && defaultIndex < len(expected) {
+		if entry, ok := expected[defaultIndex].(*Map); ok {
+			expected[defaultIndex] = expectedDSHDefaultModelEntry(entry, defaultModel)
+		}
+	}
+	if defaultCreated {
+		expected = append(expected, orderedMap(
+			"id", "agent-default-model",
+			"name", "@deepseek-ai/dsh-agent-default-model",
+			"config", orderedMap("provider", Provider, "model", defaultModel),
+		))
+	}
+	return expected
+}
+
+func verifyDSHProfileCandidate(originalText, newText string, expectedData []any) error {
+	candidate, err := ensurePatchList(newText)
 	if err != nil {
 		return fmt.Errorf("cannot verify rendered DSH profile: %w", err)
 	}
-	if len(candidate) < len(original) {
-		return fmt.Errorf("rendered DSH profile dropped top-level entries")
+	if len(candidate) != len(expectedData) {
+		return fmt.Errorf("rendered DSH profile has %d top-level entries, want %d", len(candidate), len(expectedData))
 	}
-	for index := range original {
-		normalizeCreatedDSHParentLayers(original[index], candidate[index])
-		if !yamlValuesEqual(original[index], candidate[index]) {
-			return fmt.Errorf("rendered DSH profile changed non-managed entry %d", index+1)
+	for index := range expectedData {
+		if !yamlValuesEqualSemantic(expectedData[index], candidate[index]) {
+			return fmt.Errorf("rendered DSH profile changed content outside the expected managed fields at entry %d", index+1)
 		}
+	}
+	if err := ensureCommentsPreserved(originalText, newText); err != nil {
+		return fmt.Errorf("rendered DSH profile changed comments: %w", err)
 	}
 	return nil
 }
@@ -1092,58 +1149,6 @@ func isManagedMCPMap(item *Map) bool {
 	return false
 }
 
-func normalizeDSHMCPEntries(text string) ([]any, error) {
-	list, err := ensurePatchList(text)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]any, 0, len(list))
-	for _, raw := range list {
-		entry, ok := raw.(*Map)
-		if !ok {
-			out = append(out, deepCopyValue(raw))
-			continue
-		}
-		clone := entry.Clone()
-		if insertValue, ok := clone.Get("insert"); ok {
-			if items, ok := insertValue.([]any); ok {
-				kept := make([]any, 0, len(items))
-				for _, rawItem := range items {
-					if item, ok := rawItem.(*Map); ok && isManagedMCPMap(item) {
-						continue
-					}
-					kept = append(kept, deepCopyValue(rawItem))
-				}
-				if len(kept) == 0 {
-					clone.Delete("insert")
-				} else {
-					clone.Set("insert", kept)
-				}
-			}
-		}
-		if clone.Len() == 0 {
-			continue
-		}
-		out = append(out, clone)
-	}
-	return out, nil
-}
-
-func verifyDSHMCPCandidate(originalText, newText string) error {
-	original, err := normalizeDSHMCPEntries(originalText)
-	if err != nil {
-		return fmt.Errorf("cannot verify original DSH MCP file: %w", err)
-	}
-	candidate, err := normalizeDSHMCPEntries(newText)
-	if err != nil {
-		return fmt.Errorf("cannot verify rendered DSH MCP file: %w", err)
-	}
-	if !yamlValuesEqual(original, candidate) {
-		return fmt.Errorf("rendered YAML changed non-managed DSH entries")
-	}
-	return nil
-}
-
 func dshMCPItemPresent(text, server string) bool {
 	list, err := ensurePatchList(text)
 	if err != nil {
@@ -1171,56 +1176,164 @@ func dshMCPItemPresent(text, server string) bool {
 	return false
 }
 
+func managedMCPServerName(item *Map) string {
+	for _, server := range MCPServers {
+		if mapMCPMatchesServer(item, server.Name) {
+			return server.Name
+		}
+	}
+	return ""
+}
+
+func buildExpectedDSHMCPList(originalData []any, expected map[string]*Map) []any {
+	out := make([]any, 0, len(originalData))
+	for _, rawEntry := range originalData {
+		cloned := deepCopyValue(rawEntry)
+		entry, ok := cloned.(*Map)
+		if !ok {
+			out = append(out, cloned)
+			continue
+		}
+		insertValue, hasInsert := entry.Get("insert")
+		if !hasInsert {
+			out = append(out, entry)
+			continue
+		}
+		items, ok := insertValue.([]any)
+		if !ok {
+			out = append(out, entry)
+			continue
+		}
+		newItems := make([]any, 0, len(items))
+		for _, rawItem := range items {
+			item, ok := rawItem.(*Map)
+			if ok {
+				if serverName := managedMCPServerName(item); serverName != "" {
+					if desired, exists := expected[serverName]; exists && desired != nil {
+						newItems = append(newItems, deepCopyValue(desired))
+						continue
+					}
+				}
+			}
+			newItems = append(newItems, deepCopyValue(rawItem))
+		}
+		entry.Set("insert", newItems)
+		out = append(out, entry)
+	}
+	return out
+}
+
+func verifyDSHMCPCandidateExpected(originalText, newText string, expectedData []any) error {
+	candidate, err := ensurePatchList(newText)
+	if err != nil {
+		return fmt.Errorf("cannot verify rendered DSH MCP file: %w", err)
+	}
+	if len(candidate) != len(expectedData) {
+		return fmt.Errorf("rendered DSH MCP file has %d top-level entries, want %d", len(candidate), len(expectedData))
+	}
+	for index := range expectedData {
+		if !yamlValuesEqualSemantic(expectedData[index], candidate[index]) {
+			return fmt.Errorf("rendered DSH MCP file changed content outside the expected managed MCP items at entry %d", index+1)
+		}
+	}
+	if err := ensureCommentsPreserved(originalText, newText); err != nil {
+		return fmt.Errorf("rendered DSH MCP file changed comments: %w", err)
+	}
+	return nil
+}
+
+func verifyDSHMCPCandidate(originalText, newText string, expected map[string]*Map) error {
+	originalData, err := ensurePatchList(originalText)
+	if err != nil {
+		return fmt.Errorf("cannot verify original DSH MCP file: %w", err)
+	}
+	expectedData := buildExpectedDSHMCPList(originalData, expected)
+	return verifyDSHMCPCandidateExpected(originalText, newText, expectedData)
+}
+
+func managedMCPServerForSpan(span yamlMCPItemSpan) string {
+	for _, server := range MCPServers {
+		if (span.hasID && span.id == "mcp-"+server.Name) || (span.hasServer && span.serverName == server.Name) {
+			return server.Name
+		}
+	}
+	return ""
+}
+
+func mcpItemExactEnd(lines []string, span yamlMCPItemSpan) int {
+	if span.node != nil && span.node.Kind == yaml.MappingNode && span.node.Style&yaml.FlowStyle != 0 {
+		endLine, _, _, _, err := findDSHFlowMappingEnd(lines, span.node.Line-1, span.node.Column-1)
+		if err == nil && endLine >= span.start && endLine+1 <= len(lines) {
+			return endLine + 1
+		}
+	}
+	last := span.start + 1
+	for index := span.start + 1; index < span.end && index < len(lines); index++ {
+		line := lines[index]
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if leadingIndent(line) <= span.indent {
+			break
+		}
+		last = index + 1
+	}
+	return last
+}
+
 func (r *Renderer) prepareMCPInFile(path string) (map[string]bool, preparedMCPFile) {
-	found := make(map[string]bool)
-	file := preparedMCPFile{path: path}
 	exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
 	if pathErr != nil {
 		r.warnf("skipping DSH patch %s: %v", path, pathErr)
-		file.failed = true
-		file.exists = true
-		return found, file
+		return map[string]bool{}, preparedMCPFile{path: path, failed: true, exists: true}
 	}
 	if !exists {
-		return found, file
+		return map[string]bool{}, preparedMCPFile{path: path}
 	}
-	file.exists = true
 	text, err := readFileString(path)
 	if err != nil {
 		r.warnf("cannot read %s: %v", path, err)
-		file.failed = true
+		return map[string]bool{}, preparedMCPFile{path: path, failed: true, exists: true}
+	}
+	return r.prepareMCPInText(path, text, true)
+}
+
+func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]bool, preparedMCPFile) {
+	found := make(map[string]bool)
+	file := preparedMCPFile{path: path, text: text, exists: exists}
+	if !exists {
 		return found, file
 	}
 	if _, err := ensurePatchList(text); err != nil {
 		r.warnf("cannot parse %s: %v", path, err)
 		file.failed = true
-		file.exists = true
 		return found, file
 	}
 	root, err := parseYAMLNode(text)
 	if err != nil {
 		r.warnf("cannot parse %s: %v", path, err)
 		file.failed = true
-		file.exists = true
 		return found, file
 	}
 	lines := splitLines(text)
 	spans := yamlMCPItemSpans(lines, root)
 	changed := false
 	failed := false
+	expected := make(map[string]*Map)
 	for spanIndex := len(spans) - 1; spanIndex >= 0; spanIndex-- {
 		span := spans[spanIndex]
-		serverName := ""
-		for _, server := range MCPServers {
-			if (span.hasID && span.id == "mcp-"+server.Name) || (span.hasServer && span.serverName == server.Name) {
-				serverName = server.Name
-				break
-			}
-		}
+		serverName := managedMCPServerForSpan(span)
 		if serverName == "" {
 			continue
 		}
 		found[serverName] = true
+		if span.node != nil {
+			if line, _, reason, anchored := findDSHAnchorOrAlias(span.node, "mcp."+serverName); anchored {
+				r.warnf("cannot parse MCP item %s in %s:%d (%s); leaving it unchanged", serverName, path, maxLine(line, span.start+1), reason)
+				failed = true
+				continue
+			}
+		}
 		existing := parseItemBlock(lines, span.start, span.end, span.indent)
 		if existing == nil {
 			r.warnf("cannot parse MCP item %s in %s; leaving it unchanged", serverName, path)
@@ -1231,19 +1344,67 @@ func (r *Renderer) prepareMCPInFile(path string) (map[string]bool, preparedMCPFi
 		if dshMCPAddressChanged(existing, r.cfg.BaseURL+mcpPath(serverName)) {
 			if keys := dshMCPRetainedCredentialKeys(merged, r.cfg.APIKey != ""); len(keys) > 0 {
 				r.warnCredentialConflict("DSH MCP item "+serverName+" in "+path, "url", keys)
+				expected[serverName] = deepCopyValue(existing).(*Map)
 				continue
 			}
 		}
+		if yamlValuesEqualSemantic(existing, merged) {
+			expected[serverName] = deepCopyValue(existing).(*Map)
+			continue
+		}
 		patched, itemChanged, supported := patchMCPItemBlock(lines[span.start:span.end], span.indent, existing, merged)
-		if !supported {
-			r.warnf("cannot update MCP item %s in %s; leaving it unchanged", serverName, path)
+		if supported {
+			if itemChanged {
+				lines = replaceLineRange(lines, span.start, span.end, patched)
+				changed = true
+				expected[serverName] = deepCopyValue(merged).(*Map)
+			} else {
+				expected[serverName] = deepCopyValue(existing).(*Map)
+			}
+			continue
+		}
+		if span.node == nil || span.node.Kind != yaml.MappingNode {
+			r.warnf("cannot update MCP item %s in %s (unsupported YAML item layout); leaving it unchanged", serverName, path)
 			failed = true
 			continue
 		}
-		if itemChanged {
-			lines = replaceLineRange(lines, span.start, span.end, patched)
-			changed = true
+		if span.node.Style&yaml.FlowStyle != 0 {
+			endLine, _, internalComments, _, flowErr := findDSHFlowMappingEnd(lines, span.node.Line-1, span.node.Column-1)
+			if flowErr != nil {
+				r.warnf("cannot update MCP item %s in %s (%v); leaving it unchanged", serverName, path, flowErr)
+				failed = true
+				continue
+			}
+			if len(internalComments) > 0 {
+				r.warnf("cannot update MCP item %s in %s (inline MCP comments cannot be preserved losslessly); leaving it unchanged", serverName, path)
+				failed = true
+				continue
+			}
+			if endLine < span.start || endLine >= len(lines) {
+				r.warnf("cannot update MCP item %s in %s (flow item boundary is ambiguous); leaving it unchanged", serverName, path)
+				failed = true
+				continue
+			}
 		}
+		exactEnd := mcpItemExactEnd(lines, span)
+		if exactEnd <= span.start {
+			r.warnf("cannot update MCP item %s in %s (cannot locate item boundary); leaving it unchanged", serverName, path)
+			failed = true
+			continue
+		}
+		itemLines := lines[span.start:exactEnd]
+		rendered := dumpYAMLItems([]any{merged}, span.indent)
+		if rendered == nil {
+			r.warnf("cannot update MCP item %s in %s (cannot render block item); leaving it unchanged", serverName, path)
+			failed = true
+			continue
+		}
+		for _, comment := range yamlCommentTokens(strings.Join(itemLines, "\n")) {
+			rendered = append(rendered, strings.Repeat(" ", span.indent)+comment)
+		}
+		lines = replaceLineRange(lines, span.start, exactEnd, rendered)
+		changed = true
+		expected[serverName] = deepCopyValue(merged).(*Map)
 	}
 	if failed {
 		file.text = text
@@ -1258,14 +1419,14 @@ func (r *Renderer) prepareMCPInFile(path string) (map[string]bool, preparedMCPFi
 	}
 	newText := joinLines(lines)
 	if _, err := ensurePatchList(newText); err != nil {
-		r.warnf("refusing to write invalid YAML to %s: %v", path, err)
+		r.warnf("refusing to write invalid YAML to %s: %v; leaving it unchanged", path, err)
 		file.text = text
 		file.failed = true
 		file.exists = true
 		return found, file
 	}
-	if err := verifyDSHMCPCandidate(text, newText); err != nil {
-		r.warnf("refusing to write %s: %v", path, err)
+	if err := verifyDSHMCPCandidate(text, newText, expected); err != nil {
+		r.warnf("refusing to write %s: %v; leaving it unchanged", path, err)
 		file.text = text
 		file.failed = true
 		file.exists = true
@@ -1347,7 +1508,37 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 	if _, err := ensurePatchList(newText); err != nil {
 		return "", fmt.Errorf("refusing to write invalid YAML: %w", err)
 	}
-	if err := verifyDSHMCPCandidate(baseText, newText); err != nil {
+	baseData, err := ensurePatchList(baseText)
+	if err != nil {
+		return "", fmt.Errorf("cannot verify base DSH MCP file: %w", err)
+	}
+	expectedData := buildExpectedDSHMCPList(baseData, nil)
+	missingItems := make([]any, 0, len(missing))
+	for _, server := range missing {
+		missingItems = append(missingItems, r.mcpItem(server))
+	}
+	insertFound := false
+	for _, rawEntry := range expectedData {
+		entry, ok := rawEntry.(*Map)
+		if !ok {
+			continue
+		}
+		insertValue, hasInsert := entry.Get("insert")
+		if !hasInsert {
+			continue
+		}
+		insertFound = true
+		items, ok := insertValue.([]any)
+		if !ok {
+			return "", fmt.Errorf("direct insert block is not a YAML list (unsupported layout)")
+		}
+		entry.Set("insert", append(items, missingItems...))
+		break
+	}
+	if !insertFound {
+		expectedData = append(expectedData, orderedMap("insert", missingItems))
+	}
+	if err := verifyDSHMCPCandidateExpected(baseText, newText, expectedData); err != nil {
 		return "", err
 	}
 	for _, server := range missing {
@@ -1429,7 +1620,12 @@ func (r *Renderer) renderDSHMCP() (bool, error) {
 	globalRefused := false
 	for _, patch := range patchFiles {
 		if r.isDSHFileRefused(patch) {
-			if text, readErr := readFileString(patch); readErr == nil {
+			text, readErr := readFileString(patch)
+			if readErr != nil {
+				anyFailed = true
+			} else if _, parseErr := ensurePatchList(text); parseErr != nil {
+				anyFailed = true
+			} else {
 				for _, server := range MCPServers {
 					if dshMCPItemPresent(text, server.Name) {
 						found[server.Name] = true
