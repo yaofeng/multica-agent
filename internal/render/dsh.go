@@ -299,16 +299,21 @@ func replaceMagpieBlock(lines []string, start, end int, provider *Map) ([]string
 		providersEnd := blockEnd(lines, providers.index, end, providers.indent)
 		if magpie, ok := findKey(lines, providers.index+1, providersEnd, Provider, 0); ok {
 			rest := strings.TrimSpace(magpie.rest)
-			block := dumpYAMLBlock(orderedMap(Provider, provider), magpie.indent)
 			if rest != "" && !strings.HasPrefix(rest, "#") {
+				block := dumpYAMLBlock(orderedMap(Provider, provider), magpie.indent)
 				lines = replaceLineRange(lines, magpie.index, magpie.index+1, block)
-			} else {
-				magpieEnd := blockEnd(lines, magpie.index, providersEnd, magpie.indent)
-				for magpieEnd > magpie.index+1 && strings.TrimSpace(lines[magpieEnd-1]) == "" {
-					magpieEnd--
-				}
-				lines = replaceLineRange(lines, magpie.index, magpieEnd, block)
+				return lines, true
 			}
+			magpieEnd := blockEnd(lines, magpie.index, providersEnd, magpie.indent)
+			body := append([]string(nil), lines[magpie.index+1:magpieEnd]...)
+			var trailing []string
+			for len(body) > 0 && strings.TrimSpace(body[len(body)-1]) == "" {
+				trailing = append([]string{body[len(body)-1]}, trailing...)
+				body = body[:len(body)-1]
+			}
+			body = patchProviderBody(body, magpie.indent+2, provider)
+			body = append(body, trailing...)
+			lines = replaceLineRange(lines, magpie.index+1, magpieEnd, body)
 			return lines, true
 		}
 		block := dumpYAMLBlock(orderedMap(Provider, provider), providers.indent+2)
@@ -774,11 +779,23 @@ func (r *Renderer) updateMCPInFile(path string) (map[string]bool, bool) {
 					continue
 				}
 				existing := parseItemBlock(lines, item.start, item.end, itemIndent)
+				if existing == nil {
+					r.warnf("cannot parse MCP item %s in %s; leaving it unchanged", server.Name, path)
+					found[server.Name] = true
+					continue
+				}
 				merged := r.mergeMCPItem(existing, server.Name)
-				block := dumpYAMLItems([]any{merged}, itemIndent)
-				lines = replaceLineRange(lines, item.start, item.end, block)
+				patched, itemChanged, supported := patchMCPItemBlock(lines[item.start:item.end], itemIndent, existing, merged)
+				if !supported {
+					r.warnf("cannot update MCP item %s in %s; leaving it unchanged", server.Name, path)
+					found[server.Name] = true
+					continue
+				}
+				if itemChanged {
+					lines = replaceLineRange(lines, item.start, item.end, patched)
+					changed = true
+				}
 				found[server.Name] = true
-				changed = true
 			}
 		}
 	}

@@ -23,31 +23,44 @@ func parseYAML(text string) (any, error) {
 	if document.Kind == 0 {
 		return nil, nil
 	}
-	return nodeValue(&document)
+	return nodeValue(&document, make(map[*yaml.Node]bool))
 }
 
-func nodeValue(node *yaml.Node) (any, error) {
+func nodeValue(node *yaml.Node, active map[*yaml.Node]bool) (any, error) {
 	if node == nil {
 		return nil, nil
+	}
+	if active[node] {
+		return nil, fmt.Errorf("cyclic YAML alias")
+	}
+	active[node] = true
+	defer delete(active, node)
+	if node.Kind != yaml.ScalarNode && (isJsTag(node.Tag) || isJsTag(node.ShortTag())) {
+		return nil, fmt.Errorf("non-scalar JS tag %q is not supported", node.Tag)
 	}
 	switch node.Kind {
 	case yaml.DocumentNode:
 		if len(node.Content) == 0 {
 			return nil, nil
 		}
-		return nodeValue(node.Content[0])
+		return nodeValue(node.Content[0], active)
 	case yaml.AliasNode:
 		if node.Alias == nil {
-			return nil, nil
+			return nil, fmt.Errorf("YAML alias has no target")
 		}
-		return nodeValue(node.Alias)
+		return nodeValue(node.Alias, active)
 	case yaml.MappingNode:
 		out := NewMap()
+		seen := make(map[string]bool)
 		for index := 0; index+1 < len(node.Content); index += 2 {
 			keyNode := node.Content[index]
 			valueNode := node.Content[index+1]
 			key := keyNode.Value
-			value, err := nodeValue(valueNode)
+			if seen[key] {
+				return nil, fmt.Errorf("duplicate mapping key %q", key)
+			}
+			seen[key] = true
+			value, err := nodeValue(valueNode, active)
 			if err != nil {
 				return nil, err
 			}
@@ -57,7 +70,7 @@ func nodeValue(node *yaml.Node) (any, error) {
 	case yaml.SequenceNode:
 		out := make([]any, 0, len(node.Content))
 		for _, child := range node.Content {
-			value, err := nodeValue(child)
+			value, err := nodeValue(child, active)
 			if err != nil {
 				return nil, err
 			}

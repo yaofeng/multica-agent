@@ -1688,3 +1688,282 @@ func TestCodexMissingCatalogTemplateFailureStillRendersToml(t *testing.T) {
 	requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "provider rendered without catalog")
 	requireString(t, cfg, "mcp_servers.magpie-web-search.url", testServer.URL+"/mcp/magpie/web-search", "MCP rendered without catalog")
 }
+
+func TestParseYAMLRejectsDuplicateKeys(t *testing.T) {
+	cases := []string{
+		"a: 1\na: 2\n",
+		"root:\n  a: 1\n  a: 2\n",
+		"list:\n  - id: one\n    id: two\n",
+	}
+	for _, input := range cases {
+		if _, err := parseYAML(input); err == nil {
+			t.Errorf("parseYAML accepted duplicate mapping key in %q", input)
+		}
+	}
+}
+
+func TestParseYAMLRejectsNonScalarJsTag(t *testing.T) {
+	cases := []string{
+		"value: !!js [one, two]\n",
+		"value: !!js {nested: true}\n",
+	}
+	for _, input := range cases {
+		if _, err := parseYAML(input); err == nil {
+			t.Errorf("parseYAML accepted non-scalar JS tag in %q", input)
+		}
+	}
+	if value, err := parseYAML("value: !!js '() => 1'\n"); err != nil {
+		t.Fatalf("scalar JS tag rejected: %v", err)
+	} else if root, ok := value.(*Map); !ok {
+		t.Fatal("scalar JS document is not a map")
+	} else if expr, ok := valueAt(t, root, "value").(JsExpr); !ok || string(expr) != "() => 1" {
+		t.Fatalf("scalar JS tag = %#v", valueAt(t, root, "value"))
+	}
+}
+
+func TestParseYAMLRejectsCyclicAliases(t *testing.T) {
+	cases := []string{
+		"a: &a\n  self: *a\n",
+		"a: &a\n  - *a\n",
+	}
+	for _, input := range cases {
+		if _, err := parseYAML(input); err == nil {
+			t.Errorf("parseYAML accepted cyclic alias in %q", input)
+		}
+	}
+}
+
+func TestParseJSONOrderedRejectsDuplicateKeys(t *testing.T) {
+	cases := []string{
+		`{"a": 1, "a": 2}`,
+		`{"outer": {"x": 1, "x": 2}}`,
+	}
+	for _, input := range cases {
+		if _, err := parseJSONOrdered([]byte(input)); err == nil {
+			t.Errorf("parseJSONOrdered accepted duplicate key in %s", input)
+		}
+	}
+}
+
+func TestDSHPreservesCommentsInsideManagedProvider(t *testing.T) {
+	home := setupTest(t)
+	profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+	oldBlock := `      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/magpie-only-model
+            contextWindow: 4096
+          - id: group/deepseek-v4.1-flash
+            contextWindow: 1
+            maxTokens: 1
+        retryPolicy:`
+	newBlock := `      magpie:
+        # keep provider comment
+        apiKeyEnv: OLD_MAGPIE_KEY # keep apiKey comment
+        baseURL: https://old.example # keep baseURL comment
+        api: openai-completions
+        # keep models comment
+        models:
+          - id: user/magpie-only-model # keep model comment
+            # keep model inner comment
+            contextWindow: 4096 # keep context comment
+            customField: keep-model-custom
+          - id: group/deepseek-v4.1-flash
+            contextWindow: 1 # keep default context comment
+            maxTokens: 1
+        retryPolicy:`
+	text := readFile(t, profilePath)
+	if !strings.Contains(text, oldBlock) {
+		t.Fatal("profile fixture does not contain expected magpie block")
+	}
+	text = strings.Replace(text, oldBlock, newBlock, 1)
+	if err := os.WriteFile(profilePath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	rendered := readFile(t, profilePath)
+	for _, comment := range []string{
+		"# keep provider comment",
+		"# keep apiKey comment",
+		"# keep baseURL comment",
+		"# keep models comment",
+		"# keep model comment",
+		"# keep model inner comment",
+		"# keep context comment",
+		"# keep default context comment",
+	} {
+		if !strings.Contains(rendered, comment) {
+			t.Errorf("DSH provider lost comment %q:\n%s", comment, rendered)
+		}
+	}
+	if !strings.Contains(rendered, "customField: keep-model-custom") {
+		t.Errorf("DSH provider lost custom model field:\n%s", rendered)
+	}
+	entries := yamlEntries(t, profilePath)
+	magpie := valueAt(t, entries["llm-pi-ai"], "config.providers.magpie")
+	requireString(t, magpie, "baseURL", testServer.URL, "provider baseURL")
+	requireString(t, magpie, "apiKeyEnv", "MAGPIE_API_KEY", "provider apiKeyEnv")
+	requireNumber(t, magpie, "retryPolicy.maxRetries", 5, "provider custom retryPolicy")
+	modelsList, _ := valueAt(t, magpie, "models").([]any)
+	if len(modelsList) == 0 {
+		t.Fatal("no models rendered")
+	}
+	first, _ := modelsList[0].(*Map)
+	requireString(t, first, "id", testDefault, "default model first")
+	requireNumber(t, first, "contextWindow", 1048576, "default model context updated")
+	byID := make(map[string]*Map)
+	for _, raw := range modelsList {
+		if model, ok := raw.(*Map); ok {
+			if id, ok := model.GetString("id"); ok {
+				byID[id] = model
+			}
+		}
+	}
+	requireString(t, byID["user/magpie-only-model"], "customField", "keep-model-custom", "custom model field kept")
+	afterFirst := takeSnapshot(t, home)
+	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+		t.Fatalf("second exit code %d: %s", code, stderr)
+	}
+	if afterSecond := takeSnapshot(t, home); !reflect.DeepEqual(afterFirst, afterSecond) {
+		t.Fatal("DSH provider render is not idempotent")
+	}
+}
+
+func dshCommentsGlobalFixture() string {
+	return `# user global comment: keep me
+- insert:
+    - id: mcp-user
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-mcp
+        transport: streamable-http
+        url: https://user.example/mcp
+    - id: mcp-magpie-web-search
+      # keep mcp item comment
+      name: '@deepseek-ai/dsh-mcp-client' # keep name comment
+      config:
+        # keep config comment
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search # keep url comment
+        timeoutMs: 1500 # keep custom comment
+        headers:
+          # keep headers comment
+          Authorization: Bearer old-token # keep auth comment
+          X-Dsh-Custom: keep-dsh # keep custom header comment
+`
+}
+
+func TestDSHPreservesCommentsInsideMCPItems(t *testing.T) {
+	for _, withKey := range []bool{true, false} {
+		name := "without api key"
+		if withKey {
+			name = "with api key"
+		}
+		t.Run(name, func(t *testing.T) {
+			home := setupTest(t)
+			if !withKey {
+				t.Setenv("MAGPIE_API_KEY", "")
+			}
+			globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+			if err := os.WriteFile(globalPath, []byte(dshCommentsGlobalFixture()), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			rendered := readFile(t, globalPath)
+			for _, comment := range []string{
+				"# keep mcp item comment",
+				"# keep name comment",
+				"# keep config comment",
+				"# keep url comment",
+				"# keep custom comment",
+				"# keep headers comment",
+				"# keep custom header comment",
+			} {
+				if !strings.Contains(rendered, comment) {
+					t.Errorf("DSH MCP item lost comment %q:\n%s", comment, rendered)
+				}
+			}
+			if withKey && !strings.Contains(rendered, "# keep auth comment") {
+				t.Errorf("DSH MCP item lost replaced Authorization comment:\n%s", rendered)
+			}
+			servers := yamlInsertItems(t, globalPath)
+			item := servers["magpie-web-search"]
+			if item == nil {
+				t.Fatal("missing dsh web-search item")
+			}
+			requireString(t, item, "config.url", testServer.URL+"/mcp/magpie/web-search", "web-search URL")
+			requireNumber(t, item, "config.timeoutMs", 1500, "custom timeout kept")
+			requireString(t, item, "config.headers.X-Dsh-Custom", "keep-dsh", "custom header kept")
+			requireString(t, item, "config.serverName", "magpie-web-search", "server name kept")
+			if enabled, ok := valueAt(t, item, "config.failOnStartupError").(bool); !ok || enabled {
+				t.Errorf("failOnStartupError = %#v, want false", valueAt(t, item, "config.failOnStartupError"))
+			}
+			authValue, hasAuth := getPath(item, "config.headers.Authorization")
+			if withKey {
+				if expr, ok := authValue.(JsExpr); !ok || !strings.Contains(string(expr), "MAGPIE_API_KEY") {
+					t.Errorf("Authorization = %#v, want JsExpr", authValue)
+				}
+			} else if hasAuth {
+				t.Errorf("Authorization not removed without key: %#v", authValue)
+			}
+			afterFirst := takeSnapshot(t, home)
+			if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+				t.Fatalf("second exit code %d: %s", code, stderr)
+			}
+			if afterSecond := takeSnapshot(t, home); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("DSH MCP render is not idempotent")
+			}
+		})
+	}
+}
+
+func TestDSHMCPSubblockParseFailureDoesNotOverwrite(t *testing.T) {
+	home := setupTest(t)
+	globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+	original := `# user global comment: keep me
+- insert:
+    - id: mcp-user
+      name: &mcp-name '@deepseek-ai/dsh-mcp-client'
+      marker: &custom-marker keep-anchor
+      config:
+        serverName: user-mcp
+        transport: streamable-http
+        url: https://user.example/mcp
+    - id: mcp-magpie-web-search
+      name: *mcp-name
+      customTopLevel: *custom-marker
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+        # keep mcp comment
+`
+	if err := os.WriteFile(globalPath, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if !strings.Contains(strings.ToLower(stderr), "warning") || !strings.Contains(stderr, "magpie-web-search") || !strings.Contains(stderr, "leaving it unchanged") {
+		t.Fatalf("expected warning for unparseable MCP sub-block, got %q", stderr)
+	}
+	rendered := readFile(t, globalPath)
+	for _, snippet := range []string{
+		"name: *mcp-name",
+		"customTopLevel: *custom-marker",
+		"url: https://old.example/mcp/magpie/web-search",
+		"# keep mcp comment",
+	} {
+		if !strings.Contains(rendered, snippet) {
+			t.Errorf("unparseable MCP item was overwritten; missing %q:\n%s", snippet, rendered)
+		}
+	}
+}

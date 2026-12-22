@@ -90,6 +90,7 @@ func decodeJSONValue(decoder *json.Decoder) (any, error) {
 	switch delim {
 	case '{':
 		out := NewMap()
+		seen := make(map[string]bool)
 		for decoder.More() {
 			keyToken, err := decoder.Token()
 			if err != nil {
@@ -99,6 +100,10 @@ func decodeJSONValue(decoder *json.Decoder) (any, error) {
 			if !ok {
 				return nil, fmt.Errorf("invalid object key")
 			}
+			if seen[key] {
+				return nil, fmt.Errorf("duplicate object key %q", key)
+			}
+			seen[key] = true
 			value, err := decodeJSONValue(decoder)
 			if err != nil {
 				return nil, err

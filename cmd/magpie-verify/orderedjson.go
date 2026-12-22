@@ -92,6 +92,7 @@ func decodeOrderedValue(decoder *json.Decoder) (any, error) {
 	switch delim {
 	case '{':
 		out := newOrderedMap()
+		seen := make(map[string]bool)
 		for decoder.More() {
 			keyToken, err := decoder.Token()
 			if err != nil {
@@ -101,6 +102,10 @@ func decodeOrderedValue(decoder *json.Decoder) (any, error) {
 			if !ok {
 				return nil, fmt.Errorf("invalid object key")
 			}
+			if seen[key] {
+				return nil, fmt.Errorf("duplicate object key %q", key)
+			}
+			seen[key] = true
 			value, err := decodeOrderedValue(decoder)
 			if err != nil {
 				return nil, err
