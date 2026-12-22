@@ -543,6 +543,7 @@ fixture_secret_absent_from_files() {
     local rel
     for rel in "$@"; do args+=("/fixture/$rel"); done
     if ! out="$(fixture_python '
+import re
 import sys
 try:
     raw = open("/fixture/" + sys.argv[1], "rb").read().strip()
@@ -566,6 +567,18 @@ if compact_raw:
     compact_candidates.append(compact_raw)
 if len(pem_body) >= 16:
     compact_candidates.append(pem_body)
+ansi_pattern = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]")
+log_prefix_pattern = re.compile(rb"^[ \t]*[A-Za-z0-9][A-Za-z0-9_.-]{0,127}[ \t]*\|[ \t]?")
+def strip_log_prefixes(data):
+    # web-init logs and older Compose paths can prefix each line with
+    # "container-name | ". Strip that prefix per line before flattening so a
+    # multiline secret cannot hide behind prefixed log lines.
+    stripped = []
+    for line in data.splitlines(keepends=True):
+        clean = ansi_pattern.sub(b"", line)
+        match = log_prefix_pattern.match(clean)
+        stripped.append(clean[match.end():] if match else clean)
+    return b"".join(stripped)
 for path in sys.argv[2:]:
     try:
         data = open(path, "rb").read()
@@ -576,7 +589,8 @@ for path in sys.argv[2:]:
         print("bad")
         raise SystemExit(0)
     compact_data = b"".join(data.split())
-    if any(candidate in compact_data for candidate in compact_candidates):
+    prefixed_compact = b"".join(strip_log_prefixes(data).split())
+    if any(candidate in compact_data or candidate in prefixed_compact for candidate in compact_candidates):
         print("bad")
         raise SystemExit(0)
 print("ok")
@@ -1005,7 +1019,7 @@ wait_http_ready() {
 wait_log_contains() {
     local needle="$1" i
     for i in $(seq 1 120); do
-        if compose_cmd logs --no-color runtime 2>/dev/null | grep -Fq -- "$needle"; then
+        if compose_cmd logs --no-color --no-log-prefix runtime 2>/dev/null | grep -Fq -- "$needle"; then
             return 0
         fi
         sleep 0.5
@@ -1015,7 +1029,7 @@ wait_log_contains() {
 
 capture_logs() {
     local label="$1" tmp="$TMP/.capture-logs.tmp" rc=0
-    compose_cmd logs --no-color runtime >"$tmp" 2>&1 || rc=$?
+    compose_cmd logs --no-color --no-log-prefix runtime >"$tmp" 2>&1 || rc=$?
     {
         printf '\n===== logs: %s =====\n' "$label"
         if [ -f "$tmp" ]; then
@@ -1287,6 +1301,21 @@ else
 fi
 assert_eq "leak detector catches a flattened synthetic multiline PEM" "bad" \
     "$(fixture_secret_absent_from_files "moved/control-secret.pem" "moved/control-flattened.log")"
+prefixed_pem="multica-e2e-web-init-1  | -----BEGIN PRIVATE KEY-----
+multica-e2e-web-init-1  | U1lOVEhFVElDLVBFTS1MSU5FLUE=
+multica-e2e-web-init-1  | U1lOVEhFVElDLVBFTS1MSU5FLUI=
+multica-e2e-web-init-1  | -----END PRIVATE KEY-----"
+if printf '%s\n' "$prefixed_pem" | fixture_write_file "moved/control-prefixed.log" "600"; then
+    pass "synthetic per-line prefixed PEM log fixture written"
+else
+    fail "synthetic per-line prefixed PEM log fixture written"
+fi
+prefixed_pem_result="$(fixture_secret_absent_from_files "moved/control-secret.pem" "moved/control-prefixed.log")"
+assert_eq "leak detector catches a per-line prefixed synthetic multiline PEM" "bad" "$prefixed_pem_result"
+case "$prefixed_pem_result" in
+    *PRIVATE*|*U1lOVEh*|*-----BEGIN*) fail "prefixed PEM negative result does not echo PEM content" ;;
+    *) pass "prefixed PEM negative result does not echo PEM content" ;;
+esac
 missing_log_result="$(fixture_secret_absent_from_files "moved/control-secret.pem" "moved/missing-control.log")"
 case "$missing_log_result" in
     ERROR:read:*) pass "missing log file produces an explicit read error" ;;
@@ -1310,6 +1339,7 @@ else
 fi
 fixture_remove "moved/control-secret.pem" >/dev/null 2>&1 || true
 fixture_remove "moved/control-flattened.log" >/dev/null 2>&1 || true
+fixture_remove "moved/control-prefixed.log" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------------------
 # Non-Web Compose configuration must stay completely Web-free

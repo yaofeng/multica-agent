@@ -222,6 +222,9 @@ grep -Fq 'password-digest-mismatch' "$E2E_WEB" || fail "e2e-web-a.sh must cover 
 grep -Fq 'password-and-digest-missing' "$E2E_WEB" || fail "e2e-web-a.sh must cover both-missing initialized deployment"
 grep -Fq 'interrupted between the password and digest writes' "$E2E_WEB" || fail "e2e-web-a.sh must assert rotation guidance for interrupted writes"
 grep -Fq 'json_failure_summary' "$E2E_WEB" || fail "e2e-web-a.sh must sanitize JSON failure diagnostics"
+grep -Fq -- 'compose_cmd logs --no-color --no-log-prefix runtime' "$E2E_WEB" || fail "e2e-web-a.sh must capture logs without Compose per-line prefixes"
+grep -Fq 'strip_log_prefixes' "$E2E_WEB" || fail "e2e-web-a.sh leak checker must strip per-line log prefixes"
+grep -Fq 'control-prefixed.log' "$E2E_WEB" || fail "e2e-web-a.sh must include a per-line prefixed PEM negative control"
 grep -Fq 'cookie_attribute_summary' "$E2E_WEB" || fail "e2e-web-a.sh must not echo raw cookie headers on failure"
 if grep -Fq 'head -c' "$E2E_WEB"; then
     fail "e2e-web-a.sh must not print raw response snippets in failures"
