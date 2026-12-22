@@ -1292,3 +1292,133 @@ func TestDSHMCPGlobalDuplicateMappingKeyReportsBothPositionsBlockAndFlow(t *test
 		})
 	}
 }
+
+func TestDSHUnrelatedInsertItemInternalReferencesPreservedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			var profileText string
+			if style == "block" {
+				profileText = dshBaseProfileWith(`- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+        custom:
+          leaf: &own-extension
+            value: keep
+          copy: *own-extension
+`)
+			} else {
+				profileText = dshBaseProfileWith(`- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp, custom: {leaf: &own-extension {value: keep}, copy: *own-extension}}}
+`)
+			}
+			home, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("unrelated insert item internal references were refused: %s", stderr)
+			}
+			rendered := readFile(t, profilePath)
+			if !strings.Contains(rendered, "&own-extension") || !strings.Contains(rendered, "*own-extension") {
+				t.Fatalf("unrelated insert item references were not preserved:\n%s", rendered)
+			}
+			if !strings.Contains(rendered, "id: user-tool") {
+				t.Fatalf("unrelated insert item was not preserved:\n%s", rendered)
+			}
+			entries := yamlEntries(t, profilePath)
+			requireString(t, entries["llm-pi-ai"], "config.providers.magpie.baseURL", testServer.URL, "provider updated")
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("unrelated insert item render is not idempotent")
+			}
+		})
+	}
+}
+
+func TestDSHUnrelatedInsertItemCrossBoundaryReferencesRefusedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		for _, direction := range []string{"alias into managed", "managed references unrelated anchor"} {
+			t.Run(style+"/"+direction, func(t *testing.T) {
+				var profileText string
+				if direction == "alias into managed" {
+					if style == "block" {
+						profileText = `# managed top-level entry holds an anchor
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  custom:
+    note: &managed-note keep
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+        copy: *managed-note
+`
+					} else {
+						profileText = `- {id: llm-pi-ai, name: '@deepseek-ai/dsh-llm-pi-ai', custom: {note: &managed-note keep}, config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}}
+- {id: agent-default-model, config: {provider: magpie, model: old-default}}
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp, copy: *managed-note}}
+`
+					}
+					runDSHRefusalCase(t, profileText, "copy: *managed-note", []string{
+						"cross-boundary", "alias", "managed", "rerun",
+					})
+				} else {
+					if style == "block" {
+						profileText = dshBaseProfileWith(`- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+        custom:
+          leaf: &own-extension
+            value: keep
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+        headers:
+          X-Copy: *own-extension
+`)
+					} else {
+						profileText = dshBaseProfileWith(`- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp, custom: {leaf: &own-extension {value: keep}}}}
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search, headers: {X-Copy: *own-extension}}}
+`)
+					}
+					runDSHRefusalCase(t, profileText, "X-Copy: *own-extension", []string{
+						"alias", "managed", "remove", "rerun",
+					})
+				}
+			})
+		}
+	}
+}

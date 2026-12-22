@@ -272,7 +272,111 @@ type dshMCPItemCheck struct {
 	fallbackErr *dshLayoutError
 }
 
-func analyzeDSHMCPItem(rawItem *yaml.Node, entryIndex, itemIndex int) dshMCPItemCheck {
+type dshManagedScopeIndex struct {
+	nodes        map[*yaml.Node]bool
+	aliasTargets map[*yaml.Node]bool
+}
+
+func markYAMLNodeTree(node *yaml.Node, nodes map[*yaml.Node]bool) {
+	if node == nil || nodes[node] {
+		return
+	}
+	nodes[node] = true
+	for _, child := range node.Content {
+		markYAMLNodeTree(child, nodes)
+	}
+}
+
+func buildDSHManagedScopeIndex(root *yaml.Node) *dshManagedScopeIndex {
+	index := &dshManagedScopeIndex{
+		nodes:        make(map[*yaml.Node]bool),
+		aliasTargets: make(map[*yaml.Node]bool),
+	}
+	if root == nil || root.Kind != yaml.SequenceNode {
+		return index
+	}
+	for _, rawTop := range root.Content {
+		top := followYAMLNodeAlias(rawTop)
+		if top == nil || top.Kind != yaml.MappingNode {
+			continue
+		}
+		if quickTopLevelManagedID(top) != "" {
+			markYAMLNodeTree(top, index.nodes)
+		}
+		insertNode, hasInsert := yamlMappingLookup(top, "insert")
+		if !hasInsert {
+			continue
+		}
+		sequence := followYAMLNodeAlias(insertNode)
+		if sequence == nil || sequence.Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, rawItem := range sequence.Content {
+			if quickDSHMCPOwner(rawItem) != "" {
+				markYAMLNodeTree(rawItem, index.nodes)
+			}
+		}
+	}
+	for node := range index.nodes {
+		if node.Kind == yaml.AliasNode && node.Alias != nil {
+			index.aliasTargets[node.Alias] = true
+		}
+	}
+	return index
+}
+
+func dshUnrelatedReferenceFailure(node *yaml.Node, path string, scopes *dshManagedScopeIndex) *dshLayoutError {
+	if node == nil || scopes == nil {
+		return nil
+	}
+	displayPath := path
+	if displayPath == "" {
+		displayPath = "$"
+	}
+	if node.Kind == yaml.AliasNode && node.Alias != nil && scopes.nodes[node.Alias] {
+		return &dshLayoutError{
+			line:        maxLine(node.Line, 1),
+			path:        displayPath,
+			reason:      "cross-boundary YAML alias points into a managed DSH replacement scope; unrelated insert items may only reference data within their own extension",
+			remediation: "remove the cross-boundary alias or keep anchors and aliases inside the unrelated insert item, then rerun",
+		}
+	}
+	if node.Anchor != "" && scopes.aliasTargets[node] {
+		return &dshLayoutError{
+			line:        maxLine(node.Line, 1),
+			path:        displayPath,
+			reason:      "YAML anchor is referenced from a managed DSH replacement scope; cross-boundary references are not allowed",
+			remediation: "remove the cross-boundary reference or keep anchors and aliases inside the unrelated insert item, then rerun",
+		}
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		for index := 0; index+1 < len(node.Content); index += 2 {
+			keyNode := node.Content[index]
+			valueNode := node.Content[index+1]
+			keyPath := displayPath
+			if keyNode != nil && keyNode.Value != "" {
+				keyPath = dshNodePathChild(displayPath, keyNode.Value)
+			}
+			if failure := dshUnrelatedReferenceFailure(keyNode, keyPath, scopes); failure != nil {
+				return failure
+			}
+			if failure := dshUnrelatedReferenceFailure(valueNode, keyPath, scopes); failure != nil {
+				return failure
+			}
+		}
+	case yaml.SequenceNode:
+		for index, child := range node.Content {
+			childPath := fmt.Sprintf("%s[%d]", displayPath, index)
+			if failure := dshUnrelatedReferenceFailure(child, childPath, scopes); failure != nil {
+				return failure
+			}
+		}
+	}
+	return nil
+}
+
+func analyzeDSHMCPItem(rawItem *yaml.Node, entryIndex, itemIndex int, scopes *dshManagedScopeIndex) dshMCPItemCheck {
 	item := rawItem
 	if item == nil || item.Kind != yaml.MappingNode {
 		return dshMCPItemCheck{}
@@ -363,26 +467,19 @@ func analyzeDSHMCPItem(rawItem *yaml.Node, entryIndex, itemIndex int) dshMCPItem
 	ownershipIndirect := idField.alias || idField.anchor || idField.viaMerge ||
 		configAlias || configAnchor || configViaMerge ||
 		serverField.alias || serverField.anchor || serverField.viaMerge
-	if ownershipIndirect {
-		if owner != "" {
-			if line, path, reason, ok := findDSHAnchorOrAlias(rawItem, pathBase); ok {
-				return dshMCPItemCheck{owner: owner, managedErr: &dshLayoutError{
-					line:        maxLine(line, rawItem.Line),
-					path:        path,
-					reason:      reason,
-					remediation: "remove anchors, aliases, and merge keys from the managed MCP item, write it as a direct declaration, and rerun",
-				}}
-			}
-		} else {
-			failure := firstIndirectFailure(rawItem, fallbackPath, "remove anchors, aliases, and merge keys from insert items and rerun")
-			if failure != nil {
-				return dshMCPItemCheck{fallbackErr: failure}
-			}
+	if ownershipIndirect && owner != "" {
+		if line, path, reason, ok := findDSHAnchorOrAlias(rawItem, pathBase); ok {
+			return dshMCPItemCheck{owner: owner, managedErr: &dshLayoutError{
+				line:        maxLine(line, rawItem.Line),
+				path:        path,
+				reason:      reason,
+				remediation: "remove anchors, aliases, and merge keys from the managed MCP item, write it as a direct declaration, and rerun",
+			}}
 		}
 	}
 
 	if owner == "" {
-		if failure := firstIndirectFailure(rawItem, fallbackPath, "remove anchors, aliases, and merge keys from insert items and rerun"); failure != nil {
+		if failure := dshUnrelatedReferenceFailure(rawItem, fallbackPath, scopes); failure != nil {
 			return dshMCPItemCheck{fallbackErr: failure}
 		}
 		return dshMCPItemCheck{}
@@ -448,6 +545,7 @@ func validateDSHManagedOwnership(lines []string, root *yaml.Node) *dshLayoutErro
 	}
 	seenIDs := make(map[string]int)
 	seenMCP := make(map[string]int)
+	scopes := buildDSHManagedScopeIndex(root)
 	var fallback *dshLayoutError
 	recordFallback := func(failure *dshLayoutError) {
 		if fallback == nil && failure != nil {
@@ -689,7 +787,7 @@ func validateDSHManagedOwnership(lines []string, root *yaml.Node) *dshLayoutErro
 			if rawItem.Kind != yaml.MappingNode {
 				continue
 			}
-			check := analyzeDSHMCPItem(rawItem, topIndex, itemIndex)
+			check := analyzeDSHMCPItem(rawItem, topIndex, itemIndex, scopes)
 			if check.managedErr != nil {
 				return check.managedErr
 			}
