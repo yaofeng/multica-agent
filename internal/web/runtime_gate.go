@@ -520,6 +520,9 @@ type RuntimeGateOptions struct {
 	BlockedExitCodeSet bool
 	RenderCommand      string
 	RenderOnly         bool
+	// afterLock runs after runtime.lock is acquired and before pending journals
+	// or the marker are read. It is nil in production.
+	afterLock func()
 }
 
 func gateBlockedMessage(options RuntimeGateOptions, reason error, decision RuntimeStartupDecision) (string, string) {
@@ -605,6 +608,9 @@ func RunRuntimeGate(options RuntimeGateOptions) int {
 		return blockedCode
 	}
 	defer lock.Release()
+	if options.afterLock != nil {
+		options.afterLock()
+	}
 
 	pending, pendingExists, pendingErr := LoadRuntimeModePending(paths.Pending)
 	if pendingErr != nil {

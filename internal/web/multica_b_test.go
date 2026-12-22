@@ -132,6 +132,45 @@ func TestRuntimeGateReadsModesInsideLockAfterAcquire(t *testing.T) {
 	holder.Release()
 }
 
+func TestRuntimeGateReadsTakeoverMarkerAfterAcquiringLock(t *testing.T) {
+	home := t.TempDir()
+	paths := RuntimeContractForHome(home)
+	if _, err := WriteTakeoverMarkerForService(paths.Marker, TakeoverMarker{}, false, "main", ServiceMultica, RuntimeModeInherited); err != nil {
+		t.Fatal(err)
+	}
+	ran := filepath.Join(home, "ran")
+	injected := false
+	var stderr bytes.Buffer
+	code := RunRuntimeGate(RuntimeGateOptions{
+		Home: home, Service: ServiceMultica, Profile: "main",
+		Argv: []string{"/bin/sh", "-c", "touch " + ran}, Stderr: &stderr,
+		afterLock: func() {
+			if holder, err := AcquireRuntimeLock(home); err == nil {
+				holder.Release()
+				t.Errorf("runtime.lock was not held when afterLock ran")
+				return
+			}
+			if _, err := WriteTakeoverMarkerForService(paths.Marker, TakeoverMarker{}, false, "main", ServiceMultica, RuntimeModeTakeover); err != nil {
+				t.Errorf("write takeover marker after lock: %v", err)
+				return
+			}
+			injected = true
+		},
+	})
+	if !injected {
+		t.Fatal("afterLock hook did not run after runtime.lock was acquired")
+	}
+	if code == 0 {
+		t.Fatalf("gate allowed after takeover marker was written after lock acquisition; stderr=%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "已由 Web 接管") {
+		t.Fatalf("gate warning missing takeover reason: %s", stderr.String())
+	}
+	if _, err := os.Stat(ran); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("blocked command ran")
+	}
+}
+
 func TestRuntimeGateHoldsLockAndDoesNotRenderWhenBusy(t *testing.T) {
 	home := t.TempDir()
 	renderLog := filepath.Join(home, "render.log")

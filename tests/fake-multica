@@ -14,7 +14,8 @@
 #   FAKE_WORKSPACE_UNAUTH=1: workspace commands report not authenticated.
 #   FAKE_LOGIN_WORKSPACE_ID: workspace_id written by login (default
 #     ws-synthetic; set empty to omit it).
-#   FAKE_DAEMON_EXIT=1, FAKE_DAEMON_RUNNING.
+#   FAKE_DAEMON_EXIT=1, FAKE_DAEMON_RUNNING, FAKE_DAEMON_FAIL_FILE (when the
+#     file exists, daemon start fails without starting the loop).
 # Failures and redirects never write or modify the profile.
 set -u
 
@@ -56,7 +57,10 @@ done
 debug="${MULTICA_DEBUG:+yes}"
 debug="${debug:-no}"
 proxy="${HTTPS_PROXY:-${HTTP_PROXY:-}}"
-ws_id="${MULTICA_WORKSPACE_ID:+yes}"
+ws_id="no"
+if [ -n "${MULTICA_WORKSPACE_ID:-}" ]; then
+    ws_id="yes"
+fi
 token_env="no"
 [ -n "${MULTICA_TOKEN:-}" ] && token_env=yes
 [ -n "${MULTICA_TOKEN_FILE:-}" ] && token_env=yes
@@ -320,6 +324,9 @@ if [ "$sub" = "daemon" ]; then
     action="${rest[0]:-}"
     case "$action" in
         start)
+            if [ -n "${FAKE_DAEMON_FAIL_FILE:-}" ] && [ -f "${FAKE_DAEMON_FAIL_FILE:-}" ]; then
+                exit 1
+            fi
             if [ "${FAKE_DAEMON_EXIT:-0}" = 1 ]; then
                 (sleep 30) &
                 echo "$!" >"${FAKE_MULTICA_LOG:-/tmp/fake-multica}.grandchild"
