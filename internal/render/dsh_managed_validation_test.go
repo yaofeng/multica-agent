@@ -2768,3 +2768,265 @@ func TestDSHQuotedMergeLikeMappingDoesNotSupplyOwnership(t *testing.T) {
 		})
 	}
 }
+
+func TestDSHGlobalPatchPreservesUnmanagedDefaultModelReference(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			home := setupTest(t)
+			globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+			var globalText string
+			if style == "block" {
+				globalText = `# global patch default model is not managed this round
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: &global-default-model keep-global-model
+- insert:
+    - id: mcp-user
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-mcp
+        transport: streamable-http
+        url: https://user.example/mcp
+        copy: *global-default-model
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`
+			} else {
+				globalText = `# global patch default model is not managed this round
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}
+- {id: agent-default-model, config: {provider: magpie, model: &global-default-model keep-global-model}}
+- insert:
+    - {id: mcp-user, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-mcp, transport: streamable-http, url: https://user.example/mcp, copy: *global-default-model}}
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+`
+			}
+			if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("global default model reference was refused: %s", stderr)
+			}
+			rendered := readFile(t, globalPath)
+			for _, needle := range []string{"&global-default-model", "*global-default-model"} {
+				if !strings.Contains(rendered, needle) {
+					t.Fatalf("global patch lost %q:\n%s", needle, rendered)
+				}
+			}
+			entries := yamlEntries(t, globalPath)
+			requireString(t, entries["llm-pi-ai"], "config.providers.magpie.baseURL", testServer.URL, "global provider updated")
+			requireString(t, entries["agent-default-model"], "config.model", "keep-global-model", "global default model preserved")
+			items := yamlInsertItems(t, globalPath)
+			requireString(t, items["user-mcp"], "config.copy", "keep-global-model", "ordinary MCP reference preserved")
+			requireString(t, items["magpie-web-search"], "config.url", testServer.URL+WebSearchPath, "global managed MCP updated")
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("global unmanaged default model render is not idempotent")
+			}
+		})
+	}
+}
+
+func TestDSHMCPOnlyProfilePreservesProviderAndDefaultModelReferences(t *testing.T) {
+	packageCases := []struct {
+		name        string
+		packageJSON string
+	}{
+		{name: "no package json"},
+		{name: "package without base bundle", packageJSON: `{"dsh":{"profile":{"bundles":["@deepseek-ai/other-bundle"]}}}`},
+	}
+	for _, packageCase := range packageCases {
+		for _, style := range []string{"block", "flow"} {
+			t.Run(packageCase.name+"/"+style, func(t *testing.T) {
+				home := setupTest(t)
+				profileDir := filepath.Join(home, ".dsh", "profiles", "mcp-only")
+				if err := os.MkdirAll(profileDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if packageCase.packageJSON != "" {
+					if err := os.WriteFile(filepath.Join(profileDir, "package.json"), []byte(packageCase.packageJSON), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				profilePath := filepath.Join(profileDir, "cordis.patch.yml")
+				var profileText string
+				if style == "block" {
+					profileText = `# MCP-only profile keeps provider and default model anchors
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        custom:
+          note: &mcp-provider-note keep-provider
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: &mcp-default-model keep-default
+- insert:
+    - id: mcp-user
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-mcp
+        transport: streamable-http
+        url: https://user.example/mcp
+        providerCopy: *mcp-provider-note
+        modelCopy: *mcp-default-model
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`
+				} else {
+					profileText = `# MCP-only profile keeps provider and default model anchors
+- {id: llm-pi-ai, name: "@deepseek-ai/dsh-llm-pi-ai", config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, custom: {note: &mcp-provider-note keep-provider}, models: [{id: user/keep}]}}}}
+- {id: agent-default-model, config: {provider: magpie, model: &mcp-default-model keep-default}}
+- insert:
+    - {id: mcp-user, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-mcp, transport: streamable-http, url: https://user.example/mcp, providerCopy: *mcp-provider-note, modelCopy: *mcp-default-model}}
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+`
+				}
+				if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				stderr, code := renderConfigStderr(t, testServer.URL)
+				if code != 0 {
+					t.Fatalf("exit code %d: %s", code, stderr)
+				}
+				if strings.Contains(stderr, "refusing") {
+					t.Fatalf("MCP-only profile references were refused: %s", stderr)
+				}
+				rendered := readFile(t, profilePath)
+				for _, needle := range []string{"&mcp-provider-note", "*mcp-provider-note", "&mcp-default-model", "*mcp-default-model"} {
+					if !strings.Contains(rendered, needle) {
+						t.Fatalf("MCP-only profile lost %q:\n%s", needle, rendered)
+					}
+				}
+				entries := yamlEntries(t, profilePath)
+				requireString(t, entries["llm-pi-ai"], "config.providers.magpie.baseURL", "https://old.example", "MCP-only provider unchanged")
+				requireString(t, entries["agent-default-model"], "config.provider", "magpie", "MCP-only default provider unchanged")
+				requireString(t, entries["agent-default-model"], "config.model", "keep-default", "MCP-only default model unchanged")
+				items := yamlInsertItems(t, profilePath)
+				requireString(t, items["user-mcp"], "config.providerCopy", "keep-provider", "MCP-only ordinary provider reference preserved")
+				requireString(t, items["user-mcp"], "config.modelCopy", "keep-default", "MCP-only ordinary model reference preserved")
+				requireString(t, items["magpie-web-search"], "config.url", testServer.URL+WebSearchPath, "MCP-only managed MCP updated")
+				afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+				secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+				if secondCode != 0 {
+					t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+				}
+				if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+					t.Fatal("MCP-only profile render is not idempotent")
+				}
+			})
+		}
+	}
+}
+
+func TestDSHEligibleProfileWithoutConfiguredDefaultModelPreservesModelAnchor(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			home := setupTest(t)
+			t.Setenv("MAGPIE_DEFAULT_MODEL", "")
+			profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+			var profileText string
+			if style == "block" {
+				profileText = `# eligible profile keeps its default model when none is configured
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: &multica-default-model keep-default
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+        copy: *multica-default-model
+`
+			} else {
+				profileText = `# eligible profile keeps its default model when none is configured
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}
+- {id: agent-default-model, config: {provider: magpie, model: &multica-default-model keep-default}}
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp, copy: *multica-default-model}}
+`
+			}
+			if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("unmanaged default model reference was refused: %s", stderr)
+			}
+			rendered := readFile(t, profilePath)
+			for _, needle := range []string{"&multica-default-model", "*multica-default-model"} {
+				if !strings.Contains(rendered, needle) {
+					t.Fatalf("profile lost %q:\n%s", needle, rendered)
+				}
+			}
+			entries := yamlEntries(t, profilePath)
+			requireString(t, entries["llm-pi-ai"], "config.providers.magpie.baseURL", testServer.URL, "eligible provider updated")
+			requireString(t, entries["agent-default-model"], "config.model", "keep-default", "unmanaged default model preserved")
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("unconfigured default model render is not idempotent")
+			}
+		})
+	}
+}

@@ -719,7 +719,7 @@ func dshWriteFailure(plans []dshWritePlan, err error) (string, dshWriteLocation,
 	return "", dshWriteLocation{line: 1, path: "insert[id=mcp-" + MCPServers[0].Name + "]"}, err, fileGroupRollback{}
 }
 
-func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (bool, fileTransactionEntry, dshWriteLocation) {
+func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool, scope dshFileManagedScope) (bool, fileTransactionEntry, dshWriteLocation) {
 	exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
 	if pathErr != nil {
 		r.warnf("skipping DSH profile patch %s: %v", path, pathErr)
@@ -770,13 +770,13 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 	if failure := validateDSHPatchStructure(lines, root); failure != nil {
 		return refuse(failure)
 	}
-	if failure := validateDSHManagedOwnership(lines, root); failure != nil {
+	if failure := validateDSHManagedOwnership(lines, root, scope); failure != nil {
 		return refuse(failure)
 	}
 	if failure := validateDSHManagedPluginNames(lines, root); failure != nil {
 		return refuse(failure)
 	}
-	if failure := validateDSHDefaultModelTypes(lines, root); failure != nil {
+	if failure := validateDSHDefaultModelTypes(lines, root, scope); failure != nil {
 		return refuse(failure)
 	}
 	if failure := validateDSHMCPItemTypesAll(lines, root); failure != nil {
@@ -1178,6 +1178,18 @@ func readFileString(path string) (string, error) {
 	return string(raw), nil
 }
 
+func (r *Renderer) profileFileManagedScope(name, directory string) dshFileManagedScope {
+	eligible := r.profileIsEligible(name, directory)
+	return dshFileManagedScope{
+		providerManaged:     eligible,
+		defaultModelManaged: eligible && r.cfg.DefaultModel != "",
+	}
+}
+
+func dshGlobalFileManagedScope(exists bool) dshFileManagedScope {
+	return dshFileManagedScope{providerManaged: exists}
+}
+
 func (r *Renderer) profileIsEligible(name, directory string) bool {
 	if name == "multica" {
 		return true
@@ -1266,37 +1278,47 @@ func (r *Renderer) renderDSH() (bool, error) {
 	}
 	sort.Strings(names)
 
+	fileScopes := make(map[string]dshFileManagedScope, len(names)+1)
+	for _, name := range names {
+		path := filepath.Join(directories[name], "cordis.patch.yml")
+		fileScopes[filepath.Clean(path)] = r.profileFileManagedScope(name, directories[name])
+	}
+	globalPatch := filepath.Join(r.cfg.DshHome, "cordis.patch.yml")
+	globalExists, globalErr := checkSafePath(r.cfg.DshHome, globalPatch, controlledPathFile)
+	fileScopes[filepath.Clean(globalPatch)] = dshGlobalFileManagedScope(globalErr == nil && globalExists)
+
 	providerPlans := make(map[string]fileTransactionEntry)
 	providerLocations := make(map[string]dshWriteLocation)
 	for _, name := range names {
 		directory := directories[name]
-		if !r.profileIsEligible(name, directory) {
+		path := filepath.Join(directory, "cordis.patch.yml")
+		cleanPath := filepath.Clean(path)
+		scope := fileScopes[cleanPath]
+		if !scope.providerManaged {
 			continue
 		}
-		path := filepath.Join(directory, "cordis.patch.yml")
 		exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
 		if pathErr != nil {
 			r.warnf("skipping DSH profile patch %s: %v", path, pathErr)
 			continue
 		}
 		create := name == "multica" || exists
-		if planned, entry, location := r.updateProfilePatch(path, create, true); planned {
-			providerPlans[filepath.Clean(path)] = entry
-			providerLocations[filepath.Clean(path)] = location
+		if planned, entry, location := r.updateProfilePatch(path, create, true, scope); planned {
+			providerPlans[cleanPath] = entry
+			providerLocations[cleanPath] = location
 		}
 		if r.hasDSHRefusal() {
 			return false, nil
 		}
 	}
 
-	globalPatch := filepath.Join(r.cfg.DshHome, "cordis.patch.yml")
-	globalExists, globalErr := checkSafePath(r.cfg.DshHome, globalPatch, controlledPathFile)
 	if globalErr != nil {
 		r.warnf("skipping DSH profile patch %s: %v", globalPatch, globalErr)
 	} else if globalExists {
-		if planned, entry, location := r.updateProfilePatch(globalPatch, false, false); planned {
-			providerPlans[filepath.Clean(globalPatch)] = entry
-			providerLocations[filepath.Clean(globalPatch)] = location
+		cleanGlobal := filepath.Clean(globalPatch)
+		if planned, entry, location := r.updateProfilePatch(globalPatch, false, false, fileScopes[cleanGlobal]); planned {
+			providerPlans[cleanGlobal] = entry
+			providerLocations[cleanGlobal] = location
 		}
 		if r.hasDSHRefusal() {
 			return false, nil
@@ -1390,7 +1412,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 				exists = true
 			}
 		}
-		patchFound, file := r.prepareMCPInText(cleanPath, text, exists)
+		patchFound, file := r.prepareMCPInText(cleanPath, text, exists, fileScopes[cleanPath])
 		if file.changed {
 			if location, ok := providerLocations[cleanPath]; ok {
 				file.location = pickDSHWriteLocation(file.location, location)
@@ -1804,7 +1826,15 @@ func (r *Renderer) prepareMCPInFile(path string) (map[string]bool, preparedMCPFi
 		r.warnf("cannot read %s: %v", path, err)
 		return map[string]bool{}, preparedMCPFile{path: path, failed: true, exists: true}
 	}
-	return r.prepareMCPInText(path, text, true)
+	scope := dshFileManagedScope{}
+	cleanPath := filepath.Clean(path)
+	if cleanPath == filepath.Clean(filepath.Join(r.cfg.DshHome, "cordis.patch.yml")) {
+		scope = dshGlobalFileManagedScope(true)
+	} else if profilesRoot := filepath.Join(r.cfg.DshHome, "profiles"); filepath.Clean(filepath.Dir(filepath.Dir(path))) == filepath.Clean(profilesRoot) {
+		directory := filepath.Dir(path)
+		scope = r.profileFileManagedScope(filepath.Base(directory), directory)
+	}
+	return r.prepareMCPInText(path, text, true, scope)
 }
 
 func validateDSHManagedFlowNode(lines []string, node *yaml.Node, path string, fallbackLine int) *dshLayoutError {
@@ -1933,7 +1963,7 @@ func (r *Renderer) locateDSHMCPItemPlan(lines []string, span yamlMCPItemSpan, se
 	return plan, nil
 }
 
-func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]bool, preparedMCPFile) {
+func (r *Renderer) prepareMCPInText(path, text string, exists bool, scope dshFileManagedScope) (map[string]bool, preparedMCPFile) {
 	found := make(map[string]bool)
 	file := preparedMCPFile{path: path, text: text, exists: exists}
 	if !exists {
@@ -1986,7 +2016,7 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 		r.warnDSHLayoutRefusal(path, failure)
 		return fail()
 	}
-	if failure := validateDSHManagedOwnership(lines, root); failure != nil {
+	if failure := validateDSHManagedOwnership(lines, root, scope); failure != nil {
 		r.warnDSHLayoutRefusal(path, failure)
 		return fail()
 	}
@@ -1994,7 +2024,7 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 		r.warnDSHLayoutRefusal(path, failure)
 		return fail()
 	}
-	if failure := validateDSHDefaultModelTypes(lines, root); failure != nil {
+	if failure := validateDSHDefaultModelTypes(lines, root, scope); failure != nil {
 		r.warnDSHLayoutRefusal(path, failure)
 		return fail()
 	}

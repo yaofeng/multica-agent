@@ -281,6 +281,14 @@ type dshMCPItemCheck struct {
 	fallbackErr *dshLayoutError
 }
 
+// dshFileManagedScope records which managed fields this render pass may replace
+// in one DSH patch file. Provider and default-model replacement depend on the
+// file role; MCP items are managed in every existing patch file.
+type dshFileManagedScope struct {
+	providerManaged     bool
+	defaultModelManaged bool
+}
+
 type dshManagedScopeIndex struct {
 	nodes        map[*yaml.Node]bool
 	aliasTargets map[*yaml.Node]bool
@@ -311,14 +319,20 @@ func markYAMLMappingPairTree(mapping *yaml.Node, key string, nodes map[*yaml.Nod
 	return false
 }
 
-func markDSHManagedTopLevelScope(top *yaml.Node, nodes map[*yaml.Node]bool) {
+func markDSHManagedTopLevelScope(top *yaml.Node, nodes map[*yaml.Node]bool, scope dshFileManagedScope) {
 	managedID := quickTopLevelManagedID(top)
 	switch managedID {
 	case "llm-pi-ai":
+		if !scope.providerManaged {
+			return
+		}
 		configNode, _ := yamlMappingLookup(top, "config")
 		providersNode, _ := yamlMappingLookup(configNode, "providers")
 		markYAMLMappingPairTree(providersNode, Provider, nodes)
 	case "agent-default-model":
+		if !scope.defaultModelManaged {
+			return
+		}
 		configNode, _ := yamlMappingLookup(top, "config")
 		providerNode, _ := yamlMappingLookup(configNode, "provider")
 		if provider, ok := yamlScalarStringValue(providerNode); ok && provider == Provider {
@@ -327,7 +341,7 @@ func markDSHManagedTopLevelScope(top *yaml.Node, nodes map[*yaml.Node]bool) {
 	}
 }
 
-func buildDSHManagedScopeIndex(root *yaml.Node) *dshManagedScopeIndex {
+func buildDSHManagedScopeIndex(root *yaml.Node, scope dshFileManagedScope) *dshManagedScopeIndex {
 	index := &dshManagedScopeIndex{
 		nodes:        make(map[*yaml.Node]bool),
 		aliasTargets: make(map[*yaml.Node]bool),
@@ -340,7 +354,7 @@ func buildDSHManagedScopeIndex(root *yaml.Node) *dshManagedScopeIndex {
 		if top == nil || top.Kind != yaml.MappingNode {
 			continue
 		}
-		markDSHManagedTopLevelScope(top, index.nodes)
+		markDSHManagedTopLevelScope(top, index.nodes, scope)
 		insertNode, hasInsert := yamlMappingLookup(top, "insert")
 		if !hasInsert {
 			continue
@@ -667,13 +681,13 @@ func serverHint(owner string) string {
 	return owner
 }
 
-func validateDSHManagedOwnership(lines []string, root *yaml.Node) *dshLayoutError {
+func validateDSHManagedOwnership(lines []string, root *yaml.Node, scope dshFileManagedScope) *dshLayoutError {
 	if root == nil || root.Kind != yaml.SequenceNode {
 		return nil
 	}
 	seenIDs := make(map[string]int)
 	seenMCP := make(map[string]int)
-	scopes := buildDSHManagedScopeIndex(root)
+	scopes := buildDSHManagedScopeIndex(root, scope)
 	var fallback *dshLayoutError
 	recordFallback := func(failure *dshLayoutError) {
 		if fallback == nil && failure != nil {
@@ -1605,7 +1619,7 @@ func duplicateModelIDDetails(models any) (string, int, int, bool) {
 	return "", 0, 0, false
 }
 
-func validateDSHDefaultModelEntry(entry *yaml.Node, startLine int) *dshLayoutError {
+func validateDSHDefaultModelEntry(entry *yaml.Node, startLine int, scope dshFileManagedScope) *dshLayoutError {
 	if failure := validateDSHMappingKeyReferences(entry, fmt.Sprintf("[%d]", entry.Line)); failure != nil {
 		if failure.line < startLine {
 			failure.line = startLine
@@ -1712,7 +1726,7 @@ func validateDSHDefaultModelEntry(entry *yaml.Node, startLine int) *dshLayoutErr
 			remediation: "write config.provider as a direct non-empty string scalar and rerun",
 		}
 	}
-	if provider != "magpie" {
+	if provider != "magpie" || !scope.defaultModelManaged {
 		return nil
 	}
 	modelNode, hasModel := yamlMappingLookup(configNode, "model")
@@ -1755,7 +1769,7 @@ func validateDSHDefaultModelEntry(entry *yaml.Node, startLine int) *dshLayoutErr
 	return nil
 }
 
-func validateDSHDefaultModelTypes(lines []string, root *yaml.Node) *dshLayoutError {
+func validateDSHDefaultModelTypes(lines []string, root *yaml.Node, scope dshFileManagedScope) *dshLayoutError {
 	if dshRootIsEmptyDocument(root) || root.Kind != yaml.SequenceNode {
 		return nil
 	}
@@ -1776,7 +1790,7 @@ func validateDSHDefaultModelTypes(lines []string, root *yaml.Node) *dshLayoutErr
 		if start := yamlSequenceItemStartLine(lines, rawTop); start >= 0 {
 			startLine = maxLine(start+1, 1)
 		}
-		if failure := validateDSHDefaultModelEntry(top, startLine); failure != nil {
+		if failure := validateDSHDefaultModelEntry(top, startLine, scope); failure != nil {
 			return failure
 		}
 	}
