@@ -1782,6 +1782,49 @@ func TestDSHMultipleDocumentCorruptSecondRefused(t *testing.T) {
 	})
 }
 
+func TestDSHMultipleDocumentFirstWithSeparatorCorruptSecondRefused(t *testing.T) {
+	profileText := `---
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+---
+- id: extra
+  config: [unterminated
+`
+	line := lineOfNthText(t, profileText, "---", 2)
+	runDSHRefusalCaseAtLine(t, profileText, line, []string{
+		"[1]", "cannot parse", "single", "document", "rerun",
+	})
+}
+
+func TestDSHMultipleDocumentFirstWithSeparatorValidSecondRefused(t *testing.T) {
+	profileText := `---
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+---
+- id: extra
+`
+	line := lineOfNthText(t, profileText, "---", 2)
+	runDSHRefusalCaseAtLine(t, profileText, line, []string{
+		"[1]", "single", "document", "multiple", "rerun",
+	})
+}
+
 func TestDSHEmptyListTrailingCommentsPreserved(t *testing.T) {
 	t.Run("profile empty list root", func(t *testing.T) {
 		home, profilePath, _ := setupDSHRefusalFixture(t, "[] # keep profile comment\n")

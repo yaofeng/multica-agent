@@ -935,9 +935,40 @@ func validateDSHManagedOwnership(lines []string, root *yaml.Node) *dshLayoutErro
 
 var yamlDecodeErrorLineRe = regexp.MustCompile(`yaml: line ([0-9]+)`)
 
+func isDSHDocumentSeparatorLine(rawLine string) bool {
+	return rawLine == "---" || strings.HasPrefix(rawLine, "--- ") || strings.HasPrefix(rawLine, "---\t")
+}
+
 func dshDocumentSeparatorLine(lines []string) int {
 	for index, rawLine := range lines {
-		if rawLine == "---" || strings.HasPrefix(rawLine, "--- ") || strings.HasPrefix(rawLine, "---\t") {
+		if isDSHDocumentSeparatorLine(rawLine) {
+			return index + 1
+		}
+	}
+	return 0
+}
+
+func dshFirstDocumentStartsWithSeparator(lines []string, firstSeparatorLine int) bool {
+	for index := 0; index < firstSeparatorLine-1; index++ {
+		trimmed := strings.TrimSpace(lines[index])
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "%") {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func dshSecondDocumentStartLine(lines []string) int {
+	first := dshDocumentSeparatorLine(lines)
+	if first == 0 {
+		return 0
+	}
+	if !dshFirstDocumentStartsWithSeparator(lines, first) {
+		return first
+	}
+	for index := first; index < len(lines); index++ {
+		if isDSHDocumentSeparatorLine(lines[index]) {
 			return index + 1
 		}
 	}
@@ -962,7 +993,7 @@ func dshMultipleDocumentFailure(text string) *dshLayoutError {
 			path := "$"
 			if count > 0 {
 				path = "[1]"
-				line = dshDocumentSeparatorLine(lines)
+				line = dshSecondDocumentStartLine(lines)
 			}
 			if line == 0 {
 				if match := yamlDecodeErrorLineRe.FindStringSubmatch(err.Error()); match != nil {
@@ -992,7 +1023,7 @@ func dshMultipleDocumentFailure(text string) *dshLayoutError {
 	if count <= 1 {
 		return nil
 	}
-	line := dshDocumentSeparatorLine(newDSHLineDoc(text).Lines())
+	line := dshSecondDocumentStartLine(newDSHLineDoc(text).Lines())
 	if line == 0 {
 		line = 1
 	}
