@@ -958,7 +958,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 	}
 	sort.Strings(names)
 
-	writes := make([]fileTransactionEntry, 0)
+	providerPlans := make(map[string]fileTransactionEntry)
 	for _, name := range names {
 		directory := directories[name]
 		if !r.profileIsEligible(name, directory) {
@@ -972,7 +972,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 		}
 		create := name == "multica" || exists
 		if planned, entry := r.updateProfilePatch(path, create, true); planned {
-			writes = append(writes, entry)
+			providerPlans[filepath.Clean(path)] = entry
 		}
 	}
 
@@ -982,11 +982,181 @@ func (r *Renderer) renderDSH() (bool, error) {
 		r.warnf("skipping DSH profile patch %s: %v", globalPatch, globalErr)
 	} else if globalExists {
 		if planned, entry := r.updateProfilePatch(globalPatch, false, false); planned {
-			writes = append(writes, entry)
+			providerPlans[filepath.Clean(globalPatch)] = entry
 		}
 	}
-	if len(writes) == 0 {
+
+	patchFiles := []string{globalPatch}
+	scanComplete := true
+	mcpProfilesExists, mcpProfilesErr := checkSafePath(r.cfg.DshHome, profilesRoot, controlledPathDir)
+	if mcpProfilesErr != nil {
+		r.warnf("skipping DSH profiles directory %s: %v", profilesRoot, mcpProfilesErr)
+		scanComplete = false
+	} else if mcpProfilesExists {
+		entries, readErr := os.ReadDir(profilesRoot)
+		if readErr != nil {
+			r.warnf("cannot read DSH profiles directory %s: %v", profilesRoot, readErr)
+			scanComplete = false
+		} else {
+			profileNames := make([]string, 0, len(entries))
+			for _, entry := range entries {
+				profileNames = append(profileNames, entry.Name())
+			}
+			sort.Strings(profileNames)
+			for _, name := range profileNames {
+				directory := filepath.Join(profilesRoot, name)
+				entryInfo, entryErr := os.Lstat(directory)
+				if entryErr != nil {
+					r.warnf("cannot inspect DSH profile %s: %v", directory, entryErr)
+					scanComplete = false
+					continue
+				}
+				if entryInfo.Mode()&os.ModeSymlink != 0 {
+					r.warnf("skipping DSH profile %s: symlink", directory)
+					scanComplete = false
+					continue
+				}
+				if !entryInfo.IsDir() {
+					continue
+				}
+				exists, pathErr := checkSafePath(r.cfg.DshHome, directory, controlledPathDir)
+				if pathErr != nil {
+					r.warnf("skipping DSH profile %s: %v", directory, pathErr)
+					scanComplete = false
+					continue
+				}
+				if !exists {
+					continue
+				}
+				patch := filepath.Join(directory, "cordis.patch.yml")
+				patchExists, patchErr := checkSafePath(r.cfg.DshHome, patch, controlledPathFile)
+				if patchErr != nil {
+					r.warnf("skipping DSH patch %s: %v", patch, patchErr)
+					scanComplete = false
+					continue
+				}
+				if patchExists {
+					patchFiles = append(patchFiles, patch)
+				}
+			}
+		}
+	}
+	if !scanComplete {
 		return false, nil
+	}
+
+	found := make(map[string]bool)
+	prepared := make([]preparedMCPFile, 0, len(patchFiles))
+	anyFailed := false
+	globalRefused := false
+	for _, patch := range patchFiles {
+		cleanPath := filepath.Clean(patch)
+		if r.isDSHFileRefused(cleanPath) {
+			text, readErr := readFileString(cleanPath)
+			if readErr != nil {
+				anyFailed = true
+			} else if _, parseErr := ensurePatchList(text); parseErr != nil {
+				anyFailed = true
+			} else {
+				for _, server := range MCPServers {
+					if dshMCPItemPresent(text, server.Name) {
+						found[server.Name] = true
+					}
+				}
+			}
+			if cleanPath == filepath.Clean(globalPatch) {
+				globalRefused = true
+			}
+			continue
+		}
+		exists := false
+		text := ""
+		if planned, ok := providerPlans[cleanPath]; ok {
+			text = planned.text
+			exists = true
+		} else {
+			pathExists, pathErr := checkSafePath(r.cfg.DshHome, cleanPath, controlledPathFile)
+			if pathErr != nil {
+				r.warnf("skipping DSH patch %s: %v", cleanPath, pathErr)
+				anyFailed = true
+				continue
+			}
+			if pathExists {
+				raw, readErr := readFileString(cleanPath)
+				if readErr != nil {
+					r.warnf("cannot read %s: %v", cleanPath, readErr)
+					anyFailed = true
+					continue
+				}
+				text = raw
+				exists = true
+			}
+		}
+		patchFound, file := r.prepareMCPInText(cleanPath, text, exists)
+		for name := range patchFound {
+			found[name] = true
+		}
+		if file.failed {
+			anyFailed = true
+		}
+		prepared = append(prepared, file)
+	}
+	if anyFailed {
+		return false, nil
+	}
+
+	missing := make([]string, 0)
+	for _, server := range MCPServers {
+		if !found[server.Name] {
+			missing = append(missing, server.Name)
+		}
+	}
+	if len(missing) > 0 && !globalRefused && len(prepared) > 0 && filepath.Clean(prepared[0].path) == filepath.Clean(globalPatch) {
+		baseText := prepared[0].text
+		if !prepared[0].exists {
+			baseText = defaultDSHGlobalHeader()
+		}
+		newText, err := r.addMissingMCPToText(baseText, missing)
+		if err != nil {
+			r.warnf("cannot add missing DSH MCP servers to %s: %v", globalPatch, err)
+			return false, nil
+		}
+		prepared[0].text = newText
+		prepared[0].changed = true
+		prepared[0].exists = true
+	}
+
+	final := make(map[string]fileTransactionEntry)
+	for cleanPath, entry := range providerPlans {
+		final[cleanPath] = fileTransactionEntry{path: entry.path, text: entry.text, newMode: 0o644}
+	}
+	for _, file := range prepared {
+		if !file.changed {
+			continue
+		}
+		cleanPath := filepath.Clean(file.path)
+		final[cleanPath] = fileTransactionEntry{path: file.path, text: file.text, newMode: 0o644}
+	}
+	if len(final) == 0 {
+		return false, nil
+	}
+	paths := make([]string, 0, len(final))
+	for path := range final {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	writes := make([]fileTransactionEntry, 0, len(paths))
+	for _, path := range paths {
+		writes = append(writes, final[path])
+	}
+	for _, entry := range writes {
+		if _, err := checkSafePath(r.cfg.DshHome, entry.path, controlledPathFile); err != nil {
+			r.warnf("refusing to write %s: %v", entry.path, err)
+			for _, write := range writes {
+				r.markDSHFileRefused(write.path)
+			}
+			return false, nil
+		}
 	}
 	written, err := r.writeFileGroup(writes)
 	if err != nil {
@@ -1547,145 +1717,4 @@ func (r *Renderer) addMissingMCPToText(baseText string, missing []string) (strin
 		}
 	}
 	return newText, nil
-}
-
-func (r *Renderer) renderDSHMCP() (bool, error) {
-	if _, err := checkSafePath(r.cfg.DshHome, r.cfg.DshHome, controlledPathDir); err != nil {
-		r.warnf("skipping DSH MCP configuration: %v", err)
-		return false, nil
-	}
-	globalPatch := filepath.Join(r.cfg.DshHome, "cordis.patch.yml")
-	patchFiles := []string{globalPatch}
-	profilesRoot := filepath.Join(r.cfg.DshHome, "profiles")
-	scanComplete := true
-	profilesExists, profilesErr := checkSafePath(r.cfg.DshHome, profilesRoot, controlledPathDir)
-	if profilesErr != nil {
-		r.warnf("skipping DSH profiles directory %s: %v", profilesRoot, profilesErr)
-		scanComplete = false
-	} else if profilesExists {
-		entries, readErr := os.ReadDir(profilesRoot)
-		if readErr != nil {
-			r.warnf("cannot read DSH profiles directory %s: %v", profilesRoot, readErr)
-			scanComplete = false
-		} else {
-			names := make([]string, 0, len(entries))
-			for _, entry := range entries {
-				names = append(names, entry.Name())
-			}
-			sort.Strings(names)
-			for _, name := range names {
-				directory := filepath.Join(profilesRoot, name)
-				entryInfo, entryErr := os.Lstat(directory)
-				if entryErr != nil {
-					r.warnf("cannot inspect DSH profile %s: %v", directory, entryErr)
-					scanComplete = false
-					continue
-				}
-				if entryInfo.Mode()&os.ModeSymlink != 0 {
-					r.warnf("skipping DSH profile %s: symlink", directory)
-					scanComplete = false
-					continue
-				}
-				if !entryInfo.IsDir() {
-					continue
-				}
-				exists, pathErr := checkSafePath(r.cfg.DshHome, directory, controlledPathDir)
-				if pathErr != nil {
-					r.warnf("skipping DSH profile %s: %v", directory, pathErr)
-					scanComplete = false
-					continue
-				}
-				if !exists {
-					continue
-				}
-				patch := filepath.Join(directory, "cordis.patch.yml")
-				patchExists, patchErr := checkSafePath(r.cfg.DshHome, patch, controlledPathFile)
-				if patchErr != nil {
-					r.warnf("skipping DSH patch %s: %v", patch, patchErr)
-					scanComplete = false
-					continue
-				}
-				if patchExists {
-					patchFiles = append(patchFiles, patch)
-				}
-			}
-		}
-	}
-	if !scanComplete {
-		return false, nil
-	}
-	found := make(map[string]bool)
-	prepared := make([]preparedMCPFile, 0, len(patchFiles))
-	anyFailed := false
-	globalRefused := false
-	for _, patch := range patchFiles {
-		if r.isDSHFileRefused(patch) {
-			text, readErr := readFileString(patch)
-			if readErr != nil {
-				anyFailed = true
-			} else if _, parseErr := ensurePatchList(text); parseErr != nil {
-				anyFailed = true
-			} else {
-				for _, server := range MCPServers {
-					if dshMCPItemPresent(text, server.Name) {
-						found[server.Name] = true
-					}
-				}
-			}
-			if filepath.Clean(patch) == filepath.Clean(globalPatch) {
-				globalRefused = true
-			}
-			continue
-		}
-		patchFound, file := r.prepareMCPInFile(patch)
-		for name := range patchFound {
-			found[name] = true
-		}
-		if file.failed {
-			anyFailed = true
-		}
-		prepared = append(prepared, file)
-	}
-	if anyFailed {
-		return false, nil
-	}
-	missing := make([]string, 0)
-	for _, server := range MCPServers {
-		if !found[server.Name] {
-			missing = append(missing, server.Name)
-		}
-	}
-	if len(missing) > 0 && !globalRefused && len(prepared) > 0 && filepath.Clean(prepared[0].path) == filepath.Clean(globalPatch) {
-		baseText := prepared[0].text
-		if !prepared[0].exists {
-			baseText = defaultDSHGlobalHeader()
-		}
-		newText, err := r.addMissingMCPToText(baseText, missing)
-		if err != nil {
-			r.warnf("cannot add missing DSH MCP servers to %s: %v", globalPatch, err)
-			return false, nil
-		}
-		prepared[0].text = newText
-		prepared[0].changed = true
-	}
-	writes := make([]fileTransactionEntry, 0, len(prepared))
-	for _, file := range prepared {
-		if !file.changed {
-			continue
-		}
-		if _, err := checkSafePath(r.cfg.DshHome, file.path, controlledPathFile); err != nil {
-			r.warnf("refusing to write %s: %v", file.path, err)
-			return false, nil
-		}
-		writes = append(writes, fileTransactionEntry{path: file.path, text: file.text, newMode: 0o644})
-	}
-	changed, err := r.writeFileGroup(writes)
-	if err != nil {
-		r.warnf("%v", err)
-		for _, entry := range writes {
-			r.markDSHFileRefused(entry.path)
-		}
-		return false, nil
-	}
-	return changed, nil
 }

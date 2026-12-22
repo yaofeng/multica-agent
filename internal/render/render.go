@@ -25,7 +25,6 @@ func Run(cfg Config) (exitCode int) {
 	}
 	steps := []step{
 		{"dsh", renderer.renderDSH},
-		{"dsh MCP", renderer.renderDSHMCP},
 		{"Codex", renderer.renderCodex},
 		{"Claude Code", renderer.renderClaude},
 	}
