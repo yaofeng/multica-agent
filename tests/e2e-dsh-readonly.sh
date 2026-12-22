@@ -87,7 +87,16 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     exit 1
 fi
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/multica-e2e-dsh-readonly.XXXXXX")"
+if ! TMP="$(mktemp -d "${TMPDIR:-/tmp}/multica-e2e-dsh-readonly.XXXXXX")"; then
+    TMP=""
+    echo "FAIL: could not create temporary directory under ${TMPDIR:-/tmp}" >&2
+    exit 1
+fi
+if [ -z "$TMP" ] || [ ! -d "$TMP" ]; then
+    TMP=""
+    echo "FAIL: could not create temporary directory under ${TMPDIR:-/tmp}" >&2
+    exit 1
+fi
 chmod 0755 "$TMP"
 : > "$TMP/empty.env"
 cat > "$TMP/snapshot.py" <<'PY'
