@@ -2017,10 +2017,11 @@ func TestDSHUnrelatedInsertItemCrossBoundaryReferencesRefusedBlockAndFlow(t *tes
 
 func TestDSHUnrelatedInsertItemReferencesOutsideManagedRangesPreserved(t *testing.T) {
 	cases := []struct {
-		name  string
-		block string
-		flow  string
-		want  []string
+		name             string
+		block            string
+		flow             string
+		want             []string
+		wantDefaultModel string
 	}{
 		{
 			name: "top-level custom anchor",
@@ -2154,6 +2155,45 @@ func TestDSHUnrelatedInsertItemReferencesOutsideManagedRangesPreserved(t *testin
 `,
 			want: []string{"note: &default-note", "copy: *default-note", "provider: magpie"},
 		},
+		{
+			name: "default other provider model anchor",
+			block: `# default entry owned by another provider keeps its model anchor
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: other
+    model: &other-default-model keep-other-model
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+        copy: *other-default-model
+`,
+			flow: `# default entry owned by another provider keeps its model anchor
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}
+- {id: agent-default-model, config: {provider: other, model: &other-default-model keep-other-model}}
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp, copy: *other-default-model}}
+`,
+			want:             []string{"provider: other", "model: &other-default-model keep-other-model", "copy: *other-default-model"},
+			wantDefaultModel: "keep-other-model",
+		},
 	}
 	for _, testCase := range cases {
 		testCase := testCase
@@ -2183,7 +2223,11 @@ func TestDSHUnrelatedInsertItemReferencesOutsideManagedRangesPreserved(t *testin
 				}
 				entries := yamlEntries(t, profilePath)
 				requireString(t, entries["llm-pi-ai"], "config.providers.magpie.baseURL", testServer.URL, "provider updated")
-				requireString(t, entries["agent-default-model"], "config.model", testDefault, "default model updated")
+				wantDefaultModel := testCase.wantDefaultModel
+				if wantDefaultModel == "" {
+					wantDefaultModel = testDefault
+				}
+				requireString(t, entries["agent-default-model"], "config.model", wantDefaultModel, "default model preserved or updated")
 				afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
 				secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
 				if secondCode != 0 {

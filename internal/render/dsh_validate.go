@@ -320,7 +320,10 @@ func markDSHManagedTopLevelScope(top *yaml.Node, nodes map[*yaml.Node]bool) {
 		markYAMLMappingPairTree(providersNode, Provider, nodes)
 	case "agent-default-model":
 		configNode, _ := yamlMappingLookup(top, "config")
-		markYAMLMappingPairTree(configNode, "model", nodes)
+		providerNode, _ := yamlMappingLookup(configNode, "provider")
+		if provider, ok := yamlScalarStringValue(providerNode); ok && provider == Provider {
+			markYAMLMappingPairTree(configNode, "model", nodes)
+		}
 	}
 }
 
