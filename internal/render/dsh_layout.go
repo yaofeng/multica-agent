@@ -107,8 +107,9 @@ func findDSHAnchorOrAlias(node *yaml.Node, path string) (int, string, string, bo
 		return 0, "", "", false
 	}
 	if node.Kind == yaml.SequenceNode {
-		for _, child := range node.Content {
-			if line, foundPath, reason, ok := findDSHAnchorOrAlias(child, path); ok {
+		for index, child := range node.Content {
+			childPath := fmt.Sprintf("%s[%d]", path, index)
+			if line, foundPath, reason, ok := findDSHAnchorOrAlias(child, childPath); ok {
 				return line, foundPath, reason, ok
 			}
 		}

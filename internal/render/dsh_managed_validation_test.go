@@ -1443,3 +1443,236 @@ func TestDSHUnownedTopLevelAnchorReferencedByOrdinaryExtensionRefusedBlockAndFlo
 		})
 	}
 }
+
+func TestDSHProviderModelItemAliasWarningUsesIndexedPathAndLine(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			var profileText string
+			if style == "block" {
+				profileText = `- id: holder
+  payload: &model-note keep
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+          - id: user/other
+            label: *model-note
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`
+			} else {
+				profileText = `- {id: holder, payload: &model-note keep}
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}, {id: user/other, label: *model-note}]}
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`
+			}
+			line := lineOfText(t, profileText, "label: *model-note")
+			home, profilePath, before := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			assertDSHRefusalUnchanged(t, home, stderr, profilePath, line, []string{
+				"config.providers.magpie.models[1].label", "alias", "remove", "rerun",
+			})
+			assertDSHSnapshotUnchanged(t, home, before)
+			assertOtherToolsRendered(t, home)
+		})
+	}
+}
+
+func TestDSHManagedScopeReferenceWarningsBlockAndFlow(t *testing.T) {
+	type testCase struct {
+		name       string
+		block      string
+		flow       string
+		lineNeedle string
+		path       string
+		parts      []string
+	}
+	cases := []testCase{
+		{
+			name: "provider header value alias",
+			block: `- id: holder
+  payload: &header-note keep
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        headers:
+          X-Custom: *header-note
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`,
+			flow: `- {id: holder, payload: &header-note keep}
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, headers: {X-Custom: *header-note}, models: [{id: user/keep}]}
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`,
+			lineNeedle: "X-Custom: *header-note",
+			path:       "config.providers.magpie.headers.X-Custom",
+			parts:      []string{"alias", "remove", "rerun"},
+		},
+		{
+			name: "managed custom subtree sequence alias",
+			block: `- id: holder
+  payload: &custom-note keep
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        retryPolicy:
+          mode: normal
+          steps:
+            - normal
+            - *custom-note
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`,
+			flow: `- {id: holder, payload: &custom-note keep}
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, retryPolicy: {mode: normal, steps: [normal, *custom-note]}, models: [{id: user/keep}]}
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`,
+			lineNeedle: "*custom-note",
+			path:       "config.providers.magpie.retryPolicy.steps[1]",
+			parts:      []string{"alias", "remove", "rerun"},
+		},
+		{
+			name: "managed merge list",
+			block: `- id: holder
+  payload: &merge-a
+    mode: normal
+- id: holder2
+  payload: &merge-b
+    maxRetries: 2
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        retryPolicy:
+          <<: [*merge-a, *merge-b]
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`,
+			flow: `- {id: holder, payload: &merge-a {mode: normal}}
+- {id: holder2, payload: &merge-b {maxRetries: 2}}
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, retryPolicy: {<<: [*merge-a, *merge-b]}, models: [{id: user/keep}]}
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`,
+			lineNeedle: "<<:",
+			path:       "config.providers.magpie.retryPolicy",
+			parts:      []string{"merge", "<<", "remove", "rerun"},
+		},
+		{
+			name: "managed custom nested alias",
+			block: `- id: holder
+  payload: &alias-target keep
+- id: holder2
+  payload: &nested-alias
+    value: *alias-target
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        custom:
+          nested:
+            copy: *nested-alias
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`,
+			flow: `- {id: holder, payload: &alias-target keep}
+- {id: holder2, payload: &nested-alias {value: *alias-target}}
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, custom: {nested: {copy: *nested-alias}}, models: [{id: user/keep}]}
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`,
+			lineNeedle: "copy: *nested-alias",
+			path:       "config.providers.magpie.custom.nested.copy",
+			parts:      []string{"alias", "remove", "rerun"},
+		},
+	}
+	for _, tc := range cases {
+		for _, style := range []string{"block", "flow"} {
+			t.Run(tc.name+"/"+style, func(t *testing.T) {
+				profileText := tc.flow
+				if style == "block" {
+					profileText = tc.block
+				}
+				runDSHRefusalCase(t, profileText, tc.lineNeedle, append([]string{tc.path}, tc.parts...))
+			})
+		}
+	}
+}
