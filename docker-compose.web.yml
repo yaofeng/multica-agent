@@ -1,0 +1,75 @@
+# Web admin overlay. Use together with the base Compose file:
+#   docker compose -f docker-compose.yml -f docker-compose.web.yml up -d
+# The base docker-compose.yml stays valid for users who do not enable Web mode.
+#
+# Host layout (all directories 0700, files 0600, created by start.sh before
+# Compose runs; create_host_path is false so Docker never creates root-owned
+# directories):
+#   ./data/web-host  admin-password.txt (host-only; never mounted)
+#   ./secrets/web    web_admin_digest + web_master (whole dir read-only)
+#   ./secrets/web-tls admin.crt + admin.key (whole dir read-only)
+#   ./data/web       state.json + lock (writable state directory)
+services:
+  runtime:
+    environment:
+      MULTICA_WEB_MODE: "1"
+      MULTICA_WEB_LISTEN: ${MULTICA_WEB_LISTEN:-:8443}
+    ports:
+      # Loopback-only host port; it may differ from the container listen port.
+      - "127.0.0.1:${MULTICA_WEB_PORT:-18443}:8443"
+    volumes:
+      # Encrypted state snapshot and its lock file only.
+      - type: bind
+        source: ./data/web
+        target: /var/lib/multica-web
+        bind:
+          create_host_path: false
+      # Entire secrets directory: service sees only web_admin_digest and
+      # web_master, read-only. The password original is never mounted.
+      - type: bind
+        source: ./secrets/web
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+      # Entire TLS directory, read-only, so data/ backups contain only state.
+      - type: bind
+        source: ./secrets/web-tls
+        target: /run/web-tls
+        read_only: true
+        bind:
+          create_host_path: false
+
+  # Dedicated one-shot initialization service. It is independent from the
+  # runtime's secret/certificate/state mounts, is only run explicitly by
+  # start.sh on first initialization (or by the operator for recovery), and
+  # only fills missing files without overwriting existing ones.
+  web-init:
+    profiles: ["web-init"]
+    image: multica-runtime:latest
+    user: "1000:1000"
+    entrypoint: ["/usr/local/bin/runtime-manager"]
+    command: ["web-init"]
+    restart: "no"
+    network_mode: "none"
+    volumes:
+      - type: bind
+        source: ./data/web-host
+        target: /host-web
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./secrets/web
+        target: /host-secrets
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./secrets/web-tls
+        target: /host-tls
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/web
+        target: /host-state
+        bind:
+          create_host_path: false

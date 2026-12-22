@@ -15,21 +15,26 @@ Multica runtime。首次启动时完成 Multica 登录。
 ├── .github/workflows/
 │   └── docker-publish.yml  # 打 vX.Y.Z tag 后自动构建并推送 Docker Hub
 ├── Dockerfile              # 两阶段离线构建：Go 工具链编译 runtime-manager，运行镜像只带二进制
-├── docker-compose.yml      # GPU、/workspace 挂载、宿主 CLI 配置挂载
+├── docker-compose.yml      # GPU、/workspace 挂载、宿主 CLI 配置挂载（经典模式，不变）
+├── docker-compose.web.yml  # 可选 Web 管理台覆盖层：回环端口、secrets/web 与 secrets/web-tls 只读目录、独立 web-init 服务
 ├── .env.example            # 复制为 .env 后填 token
-├── start.sh                # 构建 -> 首次登录 -> 启动 -> 跟随日志
+├── start.sh                # 构建 -> 首次登录/Web 初始化 -> 启动 -> 跟随日志
 ├── cmd/
-│   ├── runtime-manager/    # 单一二进制：render-config 子命令（serve 在后续里程碑加入）
+│   ├── runtime-manager/    # 单一二进制：render-config、web-init、serve 子命令
 │   └── magpie-verify/      # 镜像验证辅助程序，仅由测试导出，不进入运行镜像
 ├── internal/
-│   └── render/             # Magpie 模型/MCP 渲染与配置合并逻辑（Go）
+│   ├── render/             # Magpie 模型/MCP 渲染与配置合并逻辑（Go）
+│   └── web/                # 管理入口：HTTPS、会话/CSRF、状态存储、概览
 ├── scripts/
 │   ├── prepare.sh          # 在宿主机下载全部离线素材并生成 Go vendor
 │   ├── packages.txt        # 需要安装的 Ubuntu 包
-│   └── entrypoint.sh       # 登录 / workspace 选择 / 前台 daemon
-├── tests/                  # 固定夹具与 Shell/镜像验证脚本（Go 单测在 internal/render）
+│   └── entrypoint.sh       # 经典模式（登录/workspace/daemon）或 Web 模式（tini + serve）
+├── tests/                  # 固定夹具、Go 单测与 Shell/Compose/镜像验证脚本
 ├── offline/                # prepare.sh 下载的素材（已在 .gitignore 中）
-└── data/multica/           # 容器内 ~/.multica 的持久化目录
+├── data/multica/           # 容器内 ~/.multica 的持久化目录
+├── data/web/               # Web 状态目录（仅 Web 模式，0700；state.json + 锁文件，0600）
+├── data/web-host/          # 宿主保管的管理口令原值 admin-password.txt（仅 Web 模式，0700/0600，不挂载）
+└── secrets/                # secrets/web（web_admin_digest、web_master）与 secrets/web-tls（admin.crt、admin.key），0700/0600
 ```
 
 ## 前置条件
@@ -144,6 +149,121 @@ Multica 文档建议容器里用非 root 用户运行，镜像使用基础镜像
 `ubuntu` 用户（UID/GID 1000，多数 Linux 发行版上首个用户即为此值，
 `/workspace` 通常可直接写入）。
 
+## Web 管理台（可选，显式开启）
+
+不开 Web 时行为与之前完全一致，`docker-compose.yml`、`entrypoint.sh` 的旧模式、
+首次登录和多配置流程都不需要任何额外设置。Web 模式必须显式开启：
+
+```bash
+cp .env.example .env
+# 编辑 .env，设置：
+# MULTICA_WEB_MODE=1
+# MULTICA_WEB_PORT=18443   （可选，宿主机回环端口，默认 18443）
+./start.sh
+```
+
+开启后 `start.sh` 会：
+
+1. 传入 `-f docker-compose.yml -f docker-compose.web.yml` 叠加 Web 覆盖层（基础
+   `docker-compose.yml` 不变，不开 Web 的用户不会发布端口或挂载 Web 路径）；
+2. 创建宿主目录（目录 0700，绝不交给 Docker 以 root 身份创建），并判断是否首次
+   初始化：**仅当 `data/web/state.json` 与 `secrets/web/web_master` 都不存在**时，
+   才通过覆盖层里的独立 `web-init` Compose 服务执行初始化。已有快照但缺主密钥
+   时不会自动生成新密钥；后续启动只检查文件是否齐全并提示恢复办法；
+3. 跳过强制 `multica login`，`docker compose up -d` 启动服务并跟随日志。入口在
+   Web 模式下只清理空环境变量、初始化 gh，然后由 `tini` 托管
+   `runtime-manager serve`；A 段只提供管理入口和只读概览，不渲染工具配置也不启动
+   daemon。
+
+`web-init` 只补齐缺失文件，从不覆盖已有文件：空目录会生成管理口令原值
+`data/web-host/admin-password.txt`、摘要 `secrets/web/web_admin_digest`、主密钥
+`secrets/web/web_master`、TLS 证书和私钥 `secrets/web-tls/admin.crt` /
+`admin.key`；只有口令没有摘要时从口令推导摘要；只有摘要没有口令、口令与摘要不
+匹配、证书/私钥不成对、已有文件格式非法或存在 `state.json` 但缺少
+`web_master` 都会报错退出且不写任何文件。`web-init` 输出只打印路径，不打印口令、
+摘要或密钥内容。需要显式恢复（例如恢复证书或缺失摘要）时运行：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init
+```
+
+| 路径（宿主机，均 0700/0600、属主 1000:1000） | 容器内 | 说明 |
+| --- | --- | --- |
+| `data/web/` | `/var/lib/multica-web`（读写） | 仅保存 `state.json` 和 `state.json.lock`；状态快照与锁文件 0600 |
+| `data/web-host/admin-password.txt` | 不挂载 | 管理口令原值（独立随机 32 字节），仅宿主机保管，0600 |
+| `secrets/web/` | `/run/secrets`（整目录只读） | 服务只看到 `web_admin_digest`（PBKDF2-HMAC-SHA256 摘要）和 `web_master`（`state.json` 凭据加密用的 32 字节主密钥） |
+| `secrets/web-tls/` | `/run/web-tls`（整目录只读） | `admin.crt`（自签名 ECDSA P-256，SAN 含 `localhost`、`127.0.0.1`、`::1`）与 `admin.key` |
+| `data/multica/`、宿主 `~/.claude` 等 | 原有挂载 | 与经典模式相同 |
+
+**Linux UID 规则**：镜像以基础镜像的 `ubuntu` 用户（UID/GID 1000）运行，生成的
+Web 文件属主为 `1000:1000`，与经典模式 `./data/multica` 的要求相同。`start.sh`
+在宿主上创建 Web 目录并设为 0700：如果运行 `start.sh` 的宿主用户不是 UID 1000
+且没有以 root 运行（root 会把目录 `chown 1000:1000`），0700 目录属于宿主用户，
+容器内 UID 1000 将无法写入，管理台文件名会缺失并记录 `admin listener disabled`；
+此时请以 UID 1000 用户启动、以 root 运行 `start.sh`，或让宿主管理员按与
+`./data/multica` 相同的办法把目录属主设为 `1000:1000`（A 段不引入新的属主管理
+机制）。
+
+**读取管理口令（无需 sudo，不放宽权限）**：`data/web-host/admin-password.txt`
+是 0600、属主 `1000:1000` 的文件。在宿主用户不是 UID 1000 的机器（例如测试机
+UID 1001）上不要直接读取或修改它的权限；用同镜像的一次性容器以默认 UID 1000
+读取：
+
+```bash
+docker run --rm --entrypoint /bin/cat \
+  -v "$PWD/data/web-host:/host-web:ro" \
+  multica-runtime:latest /host-web/admin-password.txt
+```
+
+浏览器启动脚本 `tests/web-browser-start.sh` 也会打印同样的
+`WEB_BROWSER_PASSWORD_READ_CMD`。`tests/e2e-web-a.sh` 实际用这条路径取到口令并
+登录一次。
+
+**证书信任**：浏览器首次访问 `https://127.0.0.1:18443/` 会提示自签名证书；可先
+查看 SHA-256 指纹，再导入系统或浏览器信任库：
+
+```bash
+docker run --rm --entrypoint /bin/cat \
+  -v "$PWD/secrets/web-tls:/run/web-tls:ro" \
+  multica-runtime:latest /run/web-tls/admin.crt | openssl x509 -noout -fingerprint -sha256
+```
+
+管理台只监听容器内 `8443`，Compose 只把宿主机端口发布到 `127.0.0.1`，并允许
+宿主机端口与容器端口不同（Host 只接受 `localhost`、`127.0.0.1`、`[::1]` 及其
+端口形式）。
+
+**首次启动、三个真实 Compose 迁移场景与只读保护**（测试脚本按真实文件移动/
+恢复执行，并断言 `state.json` 字节和 mtime 不被改动；字节和 mtime 由同镜像一次性
+容器读取后在宿主比较）：
+
+1. **首次启动**：空目录经 `web-init` 服务生成上述五个文件（归属 1000:1000，
+   文件 0600、目录 0700），随后 `serve` 创建 `state.json`（v1，两个服务均为
+   `inherited` 连接模式，无凭据）。
+2. **移走摘要来源** `secrets/web/web_admin_digest`：管理监听关闭、日志记录
+   `admin listener disabled`，`serve` 保持运行，`state.json` 字节和 mtime 不变；
+   显式运行 `web-init` 会只用现有口令补齐摘要，不改动口令、证书、私钥、主密钥
+   或状态；恢复后即可登录。
+3. **移走证书来源** `secrets/web-tls/admin.crt`：管理监听关闭、`serve` 保持运行，
+   状态不变；只剩私钥时显式 `web-init` 拒绝半对证书/私钥且不覆盖私钥、不新建
+   证书；移回证书后恢复。
+4. **移走主密钥来源** `secrets/web/web_master`：管理页面仍可登录访问，概览显示
+   `需人工恢复 · 状态只读待恢复` 及首要动作 `查看恢复步骤`，当前实例 uptime 仍
+   显示；显式 `web-init` 报错要求从备份恢复主密钥，不生成新密钥也不覆盖任何
+   文件；移回主密钥并重启后恢复。
+5. 错主密钥、损坏的 `state.json`、版本高于当前程序的 `state.json` 同样只读显示
+   脱敏原因与恢复指引（不显示为未配置/继承），且不会改写快照。
+
+安全行为：口令原值和摘要不会进入日志或页面，验证通过前不返回容器、服务地址或
+配置信息；服务端内存会话使用随机 256 位 ID，登录轮换，空闲 30 分钟或最长 8 小时
+失效，Cookie 为 `__Host-` 前缀、Secure、HttpOnly、SameSite=Strict、Path=/；
+写请求只接受同源 POST，严格核对 Origin/CSRF，响应禁跨域、禁嵌帧、禁缓存
+（CSP `default-src 'self'`、`form-action 'self'`，无内联脚本/样式）。缺摘要或
+证书时管理监听关闭并记录日志，`serve` 保持运行，B 段 daemon 接入后不会被阻断；
+缺主密钥、错密钥、损坏快照或更高版本快照时状态只读报错、禁止覆盖，也不回退到
+继承凭据。`state.json` 使用内核文件锁、同目录临时文件同步后原子替换。
+凭据存储 v1 只定义信封与 AAD 绑定契约（服务、规范化目标、不可变凭据版本），
+不绑定整个快照 `revision`；A 段不提供凭据写入界面，写路径与恢复行为属于 B–D 段。
+
 ## GPU
 
 `docker-compose.yml` 使用 `gpus: all`，并设置 `NVIDIA_VISIBLE_DEVICES=all`、
@@ -165,6 +285,9 @@ docker compose exec runtime nvidia-smi
 | `~/.claude` | `/home/ubuntu/.claude` | Claude Code 配置与凭据（读写） |
 | `~/.codex` | `/home/ubuntu/.codex` | Codex 配置与凭据（读写） |
 | `~/.dsh` | `/home/ubuntu/.dsh` | DSH 配置与凭据（读写） |
+| `data/web` | `/var/lib/multica-web` | 仅 Web 模式；状态目录（`state.json` 与锁文件，`docker-compose.web.yml`） |
+| `secrets/web` | `/run/secrets`（整目录只读） | 仅 Web 模式；`web_admin_digest` 与 `web_master` |
+| `secrets/web-tls` | `/run/web-tls`（整目录只读） | 仅 Web 模式；`admin.crt` 与 `admin.key` |
 
 三个 CLI 直接复用宿主机上的登录/配置，镜像本身不含任何密钥。若希望容器完全
 独立，把 compose 里这三个挂载改成 `./data/claude` 等空目录再重新登录即可。
@@ -182,7 +305,7 @@ docker compose exec runtime nvidia-smi
 | `dsh` | `@deepseek-ai/dsh` |
 | `pnpm` | 供 DSH 安装 Multica runtime profile 使用 |
 | `gh` | GitHub CLI（prepare 时下载的官方 .deb，构建时本地安装） |
-| `runtime-manager` | Go 渲染器（`render-config` 子命令）；兼容入口 `/usr/local/bin/render-config` |
+| `runtime-manager` | Go 二进制（`render-config`、`web-init`、`serve`）；兼容入口 `/usr/local/bin/render-config` |
 | 常用工具 | git/git-lfs、curl、jq、ripgrep、python3、build-essential、tmux、bubblewrap 等 |
 
 检查：
@@ -445,8 +568,11 @@ tests/test-build-config.sh
 # entrypoint 的 GH_TOKEN -> ~/.config/gh/hosts.yml：隔离 HOME + stub gh，无需网络
 tests/test-entrypoint-gh-auth.sh
 
-# 用真实 gh / GH_TOKEN 再验证 `gh auth status` 与 `git ls-remote`（需要网络）
+# 用真实 gh / GH_TOKEN 再验证 gh auth status 与 git ls-remote（需要网络）
 tests/test-entrypoint-gh-auth.sh --live
+
+# Web 模式入口分支：tini + runtime-manager serve、gh 初始化、旧模式不变
+tests/test-entrypoint-web.sh
 ```
 
 Go 测试使用临时 `HOME`、`httptest` 模拟网关和固定夹具，不会读写宿主真实的
@@ -488,6 +614,44 @@ Codex/Claude 仍写入，并按统一格式检查告警（文件:行、带索引
 改法）；随后运行可写对照，验证两份 profile 与全局补丁都更新且第二次运行零改动。
 结束时只清理本次创建的项目容器（带超时）；可用 `E2E_TIMEOUT` 调整单次运行超时，
 `E2E_KEEP_TMP=1` 保留临时目录排查。
+
+工具目录/符号链接/只读 Claude/空 Codex 场景的端到端验证（同样要求显式 `IMAGE`，
+只使用临时目录挂载，项目名唯一）：
+
+```bash
+IMAGE=multica-runtime:ppy56-candidate tests/e2e-dsh-tools.sh
+```
+
+Web 管理入口 A 段的端到端验证（空配置首次启动、口令与限速、登录/退出/验证状态、
+Host 不符、跨站写请求、重建后会话失效；四个真实 Compose 文件场景：首次启动、
+移走摘要来源、移走证书来源、移走主密钥来源，以及错主密钥、损坏快照、更高版本
+快照时状态只读且 `state.json` 字节和 mtime 不被覆盖；容器日志无口令和密钥；
+非 Web `docker compose config` 不含 `ports`、`secrets` 或 `./data/web`）。脚本
+默认只发布到 `127.0.0.1`，可用 `WEB_BIND_ADDR` 覆盖（仅测试夹具网络接口）并
+自动选空闲端口：
+
+```bash
+IMAGE=multica-runtime:ppy56-candidate tests/e2e-web-a.sh
+```
+
+`e2e-web-a.sh` 的夹具说明：镜像以 UID 1000 运行，临时目录里的 Web 叶子目录由
+一次性 root 容器 `chown 1000:1000` 并设为 0700，因此“目录 0700、文件 0600、
+属主 1000:1000”的断言与生产一致。为保证在宿主测试用户不是 UID 1000（例如
+rtx4090 的 UID 1001、无 sudo）时也能跑通：读取/比较容器生成文件的内容（口令、
+摘要、主密钥、证书、`state.json`、哈希）一律在同镜像的一次性容器里完成；宿主
+只比较容器返回的标量和可见目录的 `stat` 元数据（属主、模式、mtime）；物理移动/
+备份/写回文件和清理临时目录也用一次性容器完成。口令通过一次性容器读取后用于
+真实登录，全程不需要 sudo，也不放宽 0600/0700 权限。
+
+浏览器（ego-lite）验证用的常驻部署由一对脚本管理，启动后保持运行并打印 URL、
+口令文件路径、无需 sudo 的口令读取命令 `WEB_BROWSER_PASSWORD_READ_CMD` 和证书
+路径；项目名唯一，停止脚本只清理自己记录的项目和临时目录，并使用一次性容器清理
+UID 1000 属主的 0700 临时树：
+
+```bash
+IMAGE=multica-runtime:ppy56-candidate tests/web-browser-start.sh
+tests/web-browser-stop.sh
+```
 
 ## 常用命令
 

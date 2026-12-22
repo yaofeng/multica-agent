@@ -154,3 +154,167 @@ if docker exec -u ubuntu \
 else
     fail "isolated image verification failed"
 fi
+
+echo "==> Running web admin image checks"
+docker exec -u ubuntu "$NAME" sh -c 'command -v tini >/dev/null 2>&1' \
+    || fail "tini is missing from the image"
+if docker exec -u ubuntu "$NAME" tini -- /usr/local/bin/runtime-manager web-init --help \
+        | grep -q 'usage: runtime-manager web-init'; then
+    echo "PASS: tini runs runtime-manager and web-init usage is embedded"
+else
+    fail "tini could not run runtime-manager web-init --help"
+fi
+
+docker exec -u ubuntu "$NAME" sh -c \
+    'rm -rf /tmp/multica-web-verify && mkdir -p \
+        /tmp/multica-web-verify/data/multica \
+        /tmp/multica-web-verify/host \
+        /tmp/multica-web-verify/secrets \
+        /tmp/multica-web-verify/tls \
+        /tmp/multica-web-verify/state \
+        /tmp/multica-web-verify/empty-state \
+        /tmp/multica-web-verify/snapshot-host \
+        /tmp/multica-web-verify/snapshot-secrets \
+        /tmp/multica-web-verify/snapshot-tls \
+        /tmp/multica-web-verify/snapshot-state' \
+    || fail "could not prepare the web verification directory"
+if docker exec -u ubuntu "$NAME" sh -c '
+        /usr/local/bin/runtime-manager web-init \
+            --host-dir /tmp/multica-web-verify/host \
+            --secrets-dir /tmp/multica-web-verify/secrets \
+            --tls-dir /tmp/multica-web-verify/tls \
+            --state-dir /tmp/multica-web-verify/state \
+            >/tmp/multica-web-verify/init.log 2>&1
+    '; then
+    echo "PASS: web-init generated certificate, password digest and master key"
+else
+    fail "web-init failed inside the image: $(docker exec -u ubuntu "$NAME" cat /tmp/multica-web-verify/init.log 2>/dev/null)"
+fi
+if docker exec -i -u ubuntu "$NAME" python3 - <<'WEBPY'
+import base64
+import os
+import ssl
+import stat
+import sys
+
+root = "/tmp/multica-web-verify"
+def mode(path):
+    return stat.S_IMODE(os.stat(path).st_mode)
+for path, want in [
+    (root + "/host", 0o700),
+    (root + "/secrets", 0o700),
+    (root + "/tls", 0o700),
+    (root + "/state", 0o700),
+    (root + "/tls/admin.crt", 0o600),
+    (root + "/tls/admin.key", 0o600),
+    (root + "/host/admin-password.txt", 0o600),
+    (root + "/secrets/web_admin_digest", 0o600),
+    (root + "/secrets/web_master", 0o600),
+]:
+    if mode(path) != want:
+        sys.exit(1)
+if sorted(os.listdir(root + "/host")) != ["admin-password.txt"]:
+    sys.exit(1)
+if sorted(os.listdir(root + "/secrets")) != ["web_admin_digest", "web_master"]:
+    sys.exit(1)
+if sorted(os.listdir(root + "/tls")) != ["admin.crt", "admin.key"]:
+    sys.exit(1)
+if os.listdir(root + "/state"):
+    sys.exit(1)
+password_raw = open(root + "/host/admin-password.txt", "rb").read().strip()
+password = base64.urlsafe_b64decode(password_raw + b"=" * (-len(password_raw) % 4))
+master_raw = open(root + "/secrets/web_master", "rb").read().strip()
+master = base64.b64decode(master_raw)
+if len(password) != 32 or len(master) != 32:
+    sys.exit(1)
+digest = open(root + "/secrets/web_admin_digest", "rb").read().strip()
+if not digest.startswith(b"pbkdf2-sha256$") or password_raw in digest:
+    sys.exit(1)
+info = ssl._ssl._test_decode_cert(root + "/tls/admin.crt")
+names = {value.lower() for key, value in info.get("subjectAltName", ()) if key in ("DNS", "IP Address")}
+loop6 = "::1" in names or "0:0:0:0:0:0:0:1" in names
+if not ({"localhost", "127.0.0.1"} <= names and loop6):
+    sys.exit(1)
+init_log = open(root + "/init.log", "rb").read()
+for secret in (password_raw, master_raw, digest):
+    if secret and secret in init_log:
+        sys.exit(1)
+WEBPY
+then
+    echo "PASS: web-init files are private, certificates contain loopback SANs and secrets are 32 bytes"
+else
+    fail "web-init file modes, certificate SANs or secret sizes are invalid"
+fi
+
+if docker exec -u ubuntu "$NAME" sh -c '
+        mkdir -p /tmp/multica-web-verify/snapshot-state &&
+        printf "{\"version\":1}\n" > /tmp/multica-web-verify/snapshot-state/state.json &&
+        chmod 600 /tmp/multica-web-verify/snapshot-state/state.json &&
+        if /usr/local/bin/runtime-manager web-init \
+            --host-dir /tmp/multica-web-verify/snapshot-host \
+            --secrets-dir /tmp/multica-web-verify/snapshot-secrets \
+            --tls-dir /tmp/multica-web-verify/snapshot-tls \
+            --state-dir /tmp/multica-web-verify/snapshot-state \
+            >/tmp/multica-web-verify/snapshot-init.log 2>&1; then
+            exit 1
+        fi
+        grep -q "restore the master key from backup" /tmp/multica-web-verify/snapshot-init.log || exit 2
+        test -z "$(ls -A /tmp/multica-web-verify/snapshot-secrets)" || exit 3
+        test -z "$(ls -A /tmp/multica-web-verify/snapshot-host)" || exit 4
+        test -z "$(ls -A /tmp/multica-web-verify/snapshot-tls)" || exit 5
+        test "$(cat /tmp/multica-web-verify/snapshot-state/state.json)" = "{\"version\":1}" || exit 6
+    '; then
+    echo "PASS: web-init refuses to generate a new key when state.json exists without its master key"
+else
+    fail "web-init did not refuse a state snapshot with a missing master key"
+fi
+
+if docker exec -u ubuntu \
+        -e HOME=/tmp/magpie-verify/home \
+        -e MULTICA_WEB_DATA_DIR=/tmp/multica-web-verify/empty-state \
+        "$NAME" sh -c '
+            log=/tmp/multica-web-verify/missing.log
+            /usr/local/bin/runtime-manager serve >"$log" 2>&1 &
+            pid=$!
+            sleep 1
+            kill -0 "$pid" || exit 1
+            kill -TERM "$pid"
+            wait "$pid" || exit 1
+            grep -q "admin listener disabled" "$log"
+        '; then
+    echo "PASS: serve stays alive with the listener closed when certificate/digest are missing"
+else
+    fail "serve did not stay alive with the listener closed"
+fi
+
+if docker exec -u ubuntu \
+        -e HOME=/tmp/magpie-verify/home \
+        -e MULTICA_WEB_DATA_DIR=/tmp/multica-web-verify/state \
+        -e MULTICA_WEB_ADMIN_DIGEST_FILE=/tmp/multica-web-verify/secrets/web_admin_digest \
+        -e MULTICA_WEB_MASTER_KEY_FILE=/tmp/multica-web-verify/secrets/web_master \
+        -e MULTICA_WEB_CERT_FILE=/tmp/multica-web-verify/tls/admin.crt \
+        -e MULTICA_WEB_KEY_FILE=/tmp/multica-web-verify/tls/admin.key \
+        -e MULTICA_WEB_LISTEN=127.0.0.1:18443 \
+        "$NAME" sh -c '
+            log=/tmp/multica-web-verify/serve.log
+            /usr/local/bin/runtime-manager serve >"$log" 2>&1 &
+            pid=$!
+            ok=0
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+                if curl -sk --max-time 2 https://127.0.0.1:18443/ > /tmp/multica-web-verify/login.html 2>/dev/null; then
+                    ok=1
+                    break
+                fi
+                sleep 0.3
+            done
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" || true
+            test "$ok" = 1 || exit 1
+            grep -q "进入管理台" /tmp/multica-web-verify/login.html || exit 2
+            test "$(stat -c %a /tmp/multica-web-verify/state/state.json)" = 600 || exit 3
+            python3 -c "import json; d=json.load(open(\"/tmp/multica-web-verify/state/state.json\")); assert d[\"version\"] == 1 and d[\"credentials\"] == {} and d[\"connections\"][\"multica\"][\"mode\"] == \"inherited\" and d[\"connections\"][\"magpie\"][\"mode\"] == \"inherited\"" || exit 4
+        '; then
+    echo "PASS: serve listens with HTTPS, renders the embedded login page and creates version 1 state.json with mode 600"
+else
+    fail "serve HTTPS/login/state image check failed"
+fi

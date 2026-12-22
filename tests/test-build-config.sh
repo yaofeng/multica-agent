@@ -81,4 +81,95 @@ if grep -q 'go1\.27\.5' "$VERIFY"; then
 fi
 grep -q -- '--no-build.*offline\|offline.*--no-build\|verify helper' "$VERIFY" || fail "verify-image.sh does not document/check helper asset requirements"
 
+WEB_COMPOSE="$ROOT/docker-compose.web.yml"
+[ -f "$WEB_COMPOSE" ] || fail "docker-compose.web.yml is missing"
+if grep -Eq '^[[:space:]]*(ports|secrets):' "$ROOT/docker-compose.yml"; then
+    fail "base docker-compose.yml must not publish ports or declare secrets"
+fi
+if grep -Fq './data/web' "$ROOT/docker-compose.yml"; then
+    fail "base docker-compose.yml must not mount ./data/web"
+fi
+grep -Fq '127.0.0.1:' "$WEB_COMPOSE" || fail "web overlay must publish on 127.0.0.1"
+if grep -Fq '0.0.0.0' "$WEB_COMPOSE"; then
+    fail "web overlay must not publish on all interfaces"
+fi
+grep -Fq 'source: ./data/web' "$WEB_COMPOSE" || fail "web overlay must mount the ./data/web directory"
+grep -Fq 'target: /var/lib/multica-web' "$WEB_COMPOSE" || fail "web overlay must mount the state directory at /var/lib/multica-web"
+grep -Fq 'source: ./secrets/web' "$WEB_COMPOSE" || fail "web overlay must mount the secrets/web directory"
+grep -Fq 'target: /run/secrets' "$WEB_COMPOSE" || fail "web overlay must mount secrets/web at /run/secrets"
+grep -Fq 'source: ./secrets/web-tls' "$WEB_COMPOSE" || fail "web overlay must mount the TLS directory"
+grep -Fq 'target: /run/web-tls' "$WEB_COMPOSE" || fail "web overlay must mount secrets/web-tls at /run/web-tls"
+if grep -Fq 'source: ./secrets/web/web_master' "$WEB_COMPOSE" \
+    || grep -Fq 'source: ./secrets/web/web_admin_digest' "$WEB_COMPOSE" \
+    || grep -Fq 'source: ./data/web-host/admin-password.digest' "$WEB_COMPOSE"; then
+    fail "web overlay must mount the whole secrets directory, not individual digest/master files"
+fi
+grep -Fq 'create_host_path: false' "$WEB_COMPOSE" || fail "web overlay must not create host paths"
+if grep -Fq './data/web-host/admin-password.txt' "$WEB_COMPOSE"; then
+    fail "web overlay must not mount the host password original"
+fi
+grep -Fq 'web-init:' "$WEB_COMPOSE" || fail "web overlay must declare a dedicated web-init service"
+grep -Fq 'profiles: ["web-init"]' "$WEB_COMPOSE" || fail "web-init service must be behind the web-init profile"
+grep -Fq 'entrypoint: ["/usr/local/bin/runtime-manager"]' "$WEB_COMPOSE" || fail "web-init must use runtime-manager as entrypoint"
+grep -Fq 'command: ["web-init"]' "$WEB_COMPOSE" || fail "web-init service must run the web-init subcommand"
+grep -Fq 'network_mode: "none"' "$WEB_COMPOSE" || fail "web-init must run without network access"
+grep -Fq 'user: "1000:1000"' "$WEB_COMPOSE" || fail "web-init must run as image user 1000:1000"
+for target in /host-web /host-secrets /host-tls /host-state; do
+    grep -Fq "target: $target" "$WEB_COMPOSE" || fail "web-init must mount $target"
+done
+grep -Fq 'docker-compose.web.yml' "$START" || fail "start.sh must layer docker-compose.web.yml for Web mode"
+grep -Fq -- '--profile web-init run --rm --no-deps web-init' "$START" || fail "start.sh must run the web-init service"
+grep -Fq 'data/web/state.json' "$START" || fail "start.sh first-init check must inspect data/web/state.json"
+grep -Fq 'secrets/web/web_master' "$START" || fail "start.sh first-init check must inspect secrets/web/web_master"
+grep -Fq 'ensure_web_host_dir' "$START" || fail "start.sh must create private Web directories safely"
+grep -Fq 'chmod 700' "$START" || fail "start.sh must set Web directories to 0700"
+grep -Fq 'chown 1000:1000' "$START" || fail "start.sh must hand root-created Web directories to image uid 1000"
+if grep -Fq 'admin-password.digest' "$START"; then
+    fail "start.sh still uses the old single-file digest layout"
+fi
+if grep -Eq '(^|[[:space:]])touch[[:space:]].*(web|secret)' "$START"; then
+    fail "start.sh must not create placeholder secret files"
+fi
+grep -Fq 'MULTICA_WEB_MODE' "$START" || fail "start.sh must detect explicit Web mode"
+grep -Fq 'tini -- runtime-manager serve' "$ROOT/scripts/entrypoint.sh" || fail "web entrypoint must exec tini supervising runtime-manager serve"
+if grep -Fq 'CHANGE_ME' "$ROOT/.env.example"; then fail "unexpected placeholder"; fi
+grep -Fq 'data/web-host/admin-password.txt' "$ROOT/.env.example" || fail ".env.example must describe the host password layout"
+grep -Fq 'secrets/web/web_master' "$ROOT/.env.example" || fail ".env.example must describe the secrets/web layout"
+grep -Fq 'web-init' "$ROOT/.env.example" || fail ".env.example must document explicit web-init recovery"
+
+README="$ROOT/README.md"
+grep -Fq 'web-init' "$README" || fail "README must document web-init"
+grep -Fq 'WEB_BROWSER_PASSWORD_READ_CMD' "$README" || fail "README must document the no-sudo password read command"
+grep -Fq -- '--profile web-init run --rm --no-deps web-init' "$README" || fail "README must document explicit web-init recovery"
+grep -Fq 'tests/e2e-web-a.sh' "$README" || fail "README must document e2e-web-a.sh"
+grep -Fq 'tests/web-browser-start.sh' "$README" || fail "README must document web-browser-start.sh"
+grep -Fq 'UID 1000' "$README" || fail "README must document the Linux UID rules"
+grep -Fq 'state.json' "$README" || fail "README must document state.json handling"
+if python3 - "$README" <<'PY'
+import re
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+for match in re.finditer(r"```[^\n]*\n(.*?)```", text, re.S):
+    block = match.group(1)
+    if "$(" in block:
+        raise SystemExit("README code block contains $()")
+    if "`" in block:
+        raise SystemExit("README code block contains a shell backtick")
+    if "rm -rf" in block:
+        raise SystemExit("README code block contains rm -rf")
+PY
+then
+    :
+else
+    fail "README example commands must not contain \$(), shell backticks or rm -rf"
+fi
+
+E2E_WEB="$ROOT/tests/e2e-web-a.sh"
+[ -f "$E2E_WEB" ] || fail "tests/e2e-web-a.sh is missing"
+grep -Fq 'docker run --rm --entrypoint /bin/cat' "$E2E_WEB" || grep -Fq -- '--entrypoint /bin/cat' "$E2E_WEB" || fail "e2e-web-a.sh must read the password through a same-image container"
+grep -Fq 'remove_tmp_tree' "$E2E_WEB" || fail "e2e-web-a.sh must clean up container-owned temp trees in a container"
+grep -Fq 'web-init' "$E2E_WEB" || fail "e2e-web-a.sh must exercise the web-init Compose service"
+grep -Fq 'state snapshot bytes unchanged' "$E2E_WEB" || fail "e2e-web-a.sh must assert snapshot bytes are unchanged"
+grep -Fq 'state snapshot mtime unchanged' "$E2E_WEB" || fail "e2e-web-a.sh must assert snapshot mtime is unchanged"
+
 echo "PASS: build configuration invariants"

@@ -1,0 +1,576 @@
+package web
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func newStateTestStore(t *testing.T) (*Store, string, string, *testClock) {
+	t.Helper()
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	keyPath := filepath.Join(dir, "web_master")
+	key, err := GenerateMasterKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFileAtomic(keyPath, []byte(encodeMasterKey(key))); err != nil {
+		t.Fatal(err)
+	}
+	clock := &testClock{t: time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)}
+	return NewStore(statePath, keyPath, clock.Now), statePath, keyPath, clock
+}
+
+func mustTarget(t *testing.T, raw string) CredentialTarget {
+	t.Helper()
+	target, err := ParseCredentialTarget(raw)
+	if err != nil {
+		t.Fatalf("ParseCredentialTarget(%q): %v", raw, err)
+	}
+	return target
+}
+
+func TestCredentialTargetNormalizationAndValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want CredentialTarget
+	}{
+		{"root", "https://gateway.example", CredentialTarget{Scheme: "https", Host: "gateway.example", Port: 443, PathPrefix: "/"}},
+		{"case default port trailing slash", "https://Gateway.Example:443/prefix/", CredentialTarget{Scheme: "https", Host: "gateway.example", Port: 443, PathPrefix: "/prefix"}},
+		{"explicit port path", "https://gateway.example:8443/v1", CredentialTarget{Scheme: "https", Host: "gateway.example", Port: 8443, PathPrefix: "/v1"}},
+		{"ipv4", "https://127.0.0.1:9443/api/", CredentialTarget{Scheme: "https", Host: "127.0.0.1", Port: 9443, PathPrefix: "/api"}},
+		{"ipv6", "https://[::1]:8443/prefix", CredentialTarget{Scheme: "https", Host: "::1", Port: 8443, PathPrefix: "/prefix"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseCredentialTarget(tc.raw)
+			if err != nil {
+				t.Fatalf("ParseCredentialTarget: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("target = %+v, want %+v", got, tc.want)
+			}
+			if err := got.Validate(); err != nil {
+				t.Fatalf("canonical target rejected: %v", err)
+			}
+		})
+	}
+	invalid := []string{
+		"", "http://gateway.example", "ftp://gateway.example", "https://user:pass@gateway.example",
+		"https://gateway.example/path?x=1", "https://gateway.example/path#frag", "https:///path",
+		"https://gateway.example:0", "https://gateway.example:70000", "https://gateway.example:",
+		"https://gateway.example/a/../b", "https://gateway.example//path",
+		"https://gateway.example/%2e%2e/x", "https://gateway.example.",
+	}
+	for _, raw := range invalid {
+		t.Run("reject "+raw, func(t *testing.T) {
+			if _, err := ParseCredentialTarget(raw); err == nil {
+				t.Fatalf("expected error for %q", raw)
+			}
+		})
+	}
+	badTargets := []CredentialTarget{
+		{Scheme: "http", Host: "gateway.example", Port: 443, PathPrefix: "/"},
+		{Scheme: "https", Host: "Gateway.example", Port: 443, PathPrefix: "/"},
+		{Scheme: "https", Host: "gateway.example", Port: 0, PathPrefix: "/"},
+		{Scheme: "https", Host: "gateway.example", Port: 443, PathPrefix: "relative"},
+		{Scheme: "https", Host: "gateway.example", Port: 443, PathPrefix: "/prefix/"},
+	}
+	for _, target := range badTargets {
+		if err := target.Validate(); err == nil {
+			t.Fatalf("expected invalid target error for %+v", target)
+		}
+	}
+}
+
+func TestStoreCreatesVersionedStateAndEncryptsCredentials(t *testing.T) {
+	store, statePath, _, clock := newStateTestStore(t)
+	if err := store.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	info, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("state file mode = %o, want 0600", info.Mode().Perm())
+	}
+	raw := mustRead(t, statePath)
+	var state State
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.Version != 1 || state.Revision != 1 || state.KeyCheck.Alg != "AES-256-GCM" {
+		t.Fatalf("unexpected initial state: version=%d rev=%d keycheck=%+v", state.Version, state.Revision, state.KeyCheck)
+	}
+	if state.Runtime.LastStartedAt == "" || state.UpdatedAt == "" {
+		t.Fatal("initial state missing timestamps")
+	}
+	if len(state.Credentials) != 0 {
+		t.Fatalf("initial credentials should be empty, got %d", len(state.Credentials))
+	}
+	if state.Connections.Multica.Mode != ConnectionModeInherited || state.Connections.Magpie.Mode != ConnectionModeInherited {
+		t.Fatalf("initial connection modes = %+v", state.Connections)
+	}
+
+	target := mustTarget(t, "https://magpie.example/prefix")
+	plaintext := []byte("synthetic-secret-value-1234567890")
+	if err := store.PutCredential(ServiceMagpie, "magpie_api_key", target, 1, plaintext); err != nil {
+		t.Fatalf("PutCredential: %v", err)
+	}
+	rawAfter := mustRead(t, statePath)
+	if bytes.Contains(rawAfter, plaintext) {
+		t.Fatal("state.json contains plaintext credential")
+	}
+	if strings.Contains(string(rawAfter), base64.StdEncoding.EncodeToString(plaintext)) {
+		t.Fatal("state.json contains trivially base64 encoded plaintext")
+	}
+	var sealedState State
+	if err := json.Unmarshal(rawAfter, &sealedState); err != nil {
+		t.Fatal(err)
+	}
+	envelope, ok := sealedState.Credentials[CredentialID("magpie_api_key", 1)]
+	if !ok {
+		t.Fatalf("credential envelope missing: %+v", sealedState.Credentials)
+	}
+	if envelope.Service != ServiceMagpie || envelope.Field != "magpie_api_key" ||
+		envelope.Target != target || envelope.Version != 1 || envelope.Alg != "AES-256-GCM" {
+		t.Fatalf("credential envelope binding = %+v", envelope)
+	}
+	nonce, err := base64.StdEncoding.DecodeString(envelope.Nonce)
+	if err != nil || len(nonce) != 12 {
+		t.Fatalf("nonce should be 12-byte base64, got %d err=%v", len(nonce), err)
+	}
+	ciphertext, err := base64.StdEncoding.DecodeString(envelope.Ciphertext)
+	if err != nil || len(ciphertext) <= len(plaintext) {
+		t.Fatalf("ciphertext should be base64 and include GCM tag, len=%d err=%v", len(ciphertext), err)
+	}
+	got, err := store.GetCredential("magpie_api_key", ServiceMagpie, target, 1)
+	if err != nil || !bytes.Equal(got, plaintext) {
+		t.Fatalf("GetCredential = %q, %v", got, err)
+	}
+
+	// Snapshot revision and startup timestamps are unrelated to the credential
+	// binding: advancing them must not invalidate existing ciphertext.
+	clock.Advance(time.Minute)
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var restarted State
+	if err := json.Unmarshal(mustRead(t, statePath), &restarted); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.Revision != 3 || restarted.Runtime.LastStartedAt != clock.Now().UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("restart did not record startup: rev=%d last=%s", restarted.Revision, restarted.Runtime.LastStartedAt)
+	}
+	got, err = store.GetCredential("magpie_api_key", ServiceMagpie, target, 1)
+	if err != nil || !bytes.Equal(got, plaintext) {
+		t.Fatalf("GetCredential after unrelated snapshot update = %q, %v", got, err)
+	}
+}
+
+func TestCredentialBindingRejectsWrongServiceTargetVersionAndIsImmutable(t *testing.T) {
+	store, statePath, _, _ := newStateTestStore(t)
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+	targetA := mustTarget(t, "https://one.example/api")
+	targetB := mustTarget(t, "https://two.example/api")
+	if err := store.PutCredential(ServiceMultica, "multica_pat", targetA, 1, []byte("synthetic-pat-v1")); err != nil {
+		t.Fatalf("PutCredential v1: %v", err)
+	}
+	before := mustRead(t, statePath)
+
+	if _, err := store.GetCredential("multica_pat", ServiceMagpie, targetA, 1); !errors.Is(err, ErrCredentialBinding) {
+		t.Fatalf("wrong service error = %v, want ErrCredentialBinding", err)
+	}
+	if _, err := store.GetCredential("multica_pat", ServiceMultica, targetB, 1); !errors.Is(err, ErrCredentialBinding) {
+		t.Fatalf("wrong target error = %v, want ErrCredentialBinding", err)
+	}
+	if _, err := store.GetCredential("multica_pat", ServiceMultica, targetA, 2); !errors.Is(err, ErrCredentialBinding) {
+		t.Fatalf("wrong version error = %v, want ErrCredentialBinding", err)
+	}
+	if err := store.PutCredential(ServiceMultica, "multica_pat", targetA, 1, []byte("synthetic-overwrite")); !errors.Is(err, ErrCredentialImmutable) {
+		t.Fatalf("overwrite same version error = %v, want ErrCredentialImmutable", err)
+	}
+	if err := store.PutCredential(ServiceMultica, "multica_pat", targetB, 1, []byte("synthetic-other-target")); !errors.Is(err, ErrCredentialImmutable) {
+		t.Fatalf("overwrite same version new target error = %v, want ErrCredentialImmutable", err)
+	}
+	if err := store.PutCredential(ServiceMultica, "multica_pat", targetA, 0, []byte("synthetic-zero")); err == nil {
+		t.Fatal("credential version zero was accepted")
+	}
+	if err := store.PutCredential(ServiceMagpie, "multica_pat", targetA, 2, []byte("synthetic-wrong-service")); !errors.Is(err, ErrCredentialBinding) {
+		t.Fatalf("field bound to another service error = %v, want ErrCredentialBinding", err)
+	}
+	if after := mustRead(t, statePath); !bytes.Equal(before, after) {
+		t.Fatal("rejected credential operations changed state.json")
+	}
+
+	// A target change requires a new immutable credential version; the old
+	// version stays readable only under its original service/target binding.
+	if err := store.PutCredential(ServiceMultica, "multica_pat", targetB, 2, []byte("synthetic-pat-v2")); err != nil {
+		t.Fatalf("PutCredential v2: %v", err)
+	}
+	if got, err := store.GetCredential("multica_pat", ServiceMultica, targetA, 1); err != nil || string(got) != "synthetic-pat-v1" {
+		t.Fatalf("old binding = %q, %v", got, err)
+	}
+	if got, err := store.GetCredential("multica_pat", ServiceMultica, targetB, 2); err != nil || string(got) != "synthetic-pat-v2" {
+		t.Fatalf("new binding = %q, %v", got, err)
+	}
+	if _, err := store.GetCredential("multica_pat", ServiceMultica, targetB, 1); !errors.Is(err, ErrCredentialBinding) {
+		t.Fatalf("v1 with new target error = %v, want ErrCredentialBinding", err)
+	}
+	if _, err := store.GetCredential("multica_pat", ServiceMultica, targetA, 2); !errors.Is(err, ErrCredentialBinding) {
+		t.Fatalf("v2 with old target error = %v, want ErrCredentialBinding", err)
+	}
+	if err := store.PutCredential(ServiceMultica, "multica_pat", targetA, 1, []byte("synthetic-rollback")); !errors.Is(err, ErrCredentialImmutable) {
+		t.Fatalf("rollback to old version error = %v, want ErrCredentialImmutable", err)
+	}
+	snapshot, err := store.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Credentials) != 2 {
+		t.Fatalf("credential version count = %d, want 2", len(snapshot.Credentials))
+	}
+}
+
+func TestConnectionSavedAndEffectiveRecordsAreIndependent(t *testing.T) {
+	store, _, _, _ := newStateTestStore(t)
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+	targetA := mustTarget(t, "https://old.example")
+	targetB := mustTarget(t, "https://new.example/v1")
+	if err := store.PutCredential(ServiceMultica, "multica_pat", targetA, 1, []byte("synthetic-old-pat")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutCredential(ServiceMultica, "multica_pat", targetB, 2, []byte("synthetic-new-pat")); err != nil {
+		t.Fatal(err)
+	}
+	saved := &ConnectionRecord{
+		Target: targetB, Profile: "main", DefaultModel: "demo/model",
+		CredentialField: "multica_pat", CredentialVersion: 2, RecordedAt: "2026-12-23T09:01:00Z",
+	}
+	effective := &ConnectionRecord{
+		Target: targetA, Profile: "main",
+		CredentialField: "multica_pat", CredentialVersion: 1, RecordedAt: "2026-12-23T09:00:00Z",
+	}
+	if err := store.PutConnectionState(ServiceMultica, ServiceConnectionState{
+		Mode: ConnectionModeTakeover, Saved: saved, Effective: effective,
+	}); err != nil {
+		t.Fatalf("PutConnectionState: %v", err)
+	}
+	state, err := store.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	multica := state.Connections.Multica
+	if multica.Mode != ConnectionModeTakeover || multica.Saved == nil || multica.Effective == nil {
+		t.Fatalf("multica connection = %+v", multica)
+	}
+	if multica.Saved.Target != targetB || multica.Saved.CredentialVersion != 2 {
+		t.Fatalf("saved record = %+v", multica.Saved)
+	}
+	if multica.Effective.Target != targetA || multica.Effective.CredentialVersion != 1 {
+		t.Fatalf("effective record = %+v", multica.Effective)
+	}
+	if state.Connections.Magpie.Mode != ConnectionModeInherited || state.Connections.Magpie.Saved != nil {
+		t.Fatalf("magpie connection changed independently: %+v", state.Connections.Magpie)
+	}
+	// Mutating a snapshot copy must not mutate the stored structure.
+	state.Connections.Multica.Saved.Target = targetA
+	if next, _ := store.Snapshot(); next.Connections.Multica.Saved.Target != targetB {
+		t.Fatal("snapshot returned aliased connection record")
+	}
+
+	// Invalid references or modes are rejected without changing state.
+	before := mustRead(t, filepath.Join(filepath.Dir(mustStatePath(t, store)), "state.json"))
+	bad := ServiceConnectionState{
+		Mode: ConnectionModeTakeover,
+		Saved: &ConnectionRecord{
+			Target: targetA, CredentialField: "multica_pat", CredentialVersion: 2,
+		},
+	}
+	if err := store.PutConnectionState(ServiceMultica, bad); !errors.Is(err, ErrCredentialBinding) {
+		t.Fatalf("mismatched saved credential error = %v, want ErrCredentialBinding", err)
+	}
+	if err := store.PutConnectionState(ServiceMagpie, ServiceConnectionState{Mode: "unknown"}); !errors.Is(err, ErrStateCorrupt) {
+		t.Fatalf("invalid mode error = %v, want ErrStateCorrupt", err)
+	}
+	after := mustRead(t, filepath.Join(filepath.Dir(mustStatePath(t, store)), "state.json"))
+	if !bytes.Equal(before, after) {
+		t.Fatal("rejected connection update changed state.json")
+	}
+
+	if err := store.PutConnectionState(ServiceMagpie, ServiceConnectionState{Mode: ConnectionModeDisabled}); err != nil {
+		t.Fatal(err)
+	}
+	state, err = store.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Connections.Multica.Mode != ConnectionModeTakeover || state.Connections.Magpie.Mode != ConnectionModeDisabled {
+		t.Fatalf("per-service modes = %+v", state.Connections)
+	}
+}
+
+func mustStatePath(t *testing.T, store *Store) string {
+	t.Helper()
+	return store.path
+}
+
+func TestStoreMissingKeyRefusesCreateAndOverwrite(t *testing.T) {
+	store, statePath, keyPath, clock := newStateTestStore(t)
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+	target := mustTarget(t, "https://magpie.example")
+	if err := store.PutCredential(ServiceMultica, "multica_pat", target, 1, []byte("synthetic-pat")); err != nil {
+		t.Fatal(err)
+	}
+	before := mustRead(t, statePath)
+	beforeInfo, _ := os.Stat(statePath)
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Minute)
+	if err := store.Start(); !errors.Is(err, ErrStateKey) {
+		t.Fatalf("Start with missing key error = %v, want ErrStateKey", err)
+	}
+	if err := store.PutCredential(ServiceMultica, "multica_pat", target, 2, []byte("new-pat")); !errors.Is(err, ErrStateKey) {
+		t.Fatalf("PutCredential with missing key error = %v, want ErrStateKey", err)
+	}
+	if _, err := store.GetCredential("multica_pat", ServiceMultica, target, 1); !errors.Is(err, ErrStateKey) {
+		t.Fatalf("GetCredential with missing key error = %v, want ErrStateKey", err)
+	}
+	after := mustRead(t, statePath)
+	afterInfo, _ := os.Stat(statePath)
+	if !bytes.Equal(before, after) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+		t.Fatal("state.json changed while master key was missing")
+	}
+
+	missingState := filepath.Join(t.TempDir(), "fresh-state.json")
+	fresh := NewStore(missingState, filepath.Join(t.TempDir(), "missing-key"), clock.Now)
+	if err := fresh.Start(); !errors.Is(err, ErrStateKey) {
+		t.Fatalf("fresh Start with missing key error = %v", err)
+	}
+	if _, err := os.Stat(missingState); !os.IsNotExist(err) {
+		t.Fatalf("state.json must not be created without master key: %v", err)
+	}
+}
+
+func TestStoreWrongKeyRefusesOverwriteEvenWithoutCredentials(t *testing.T) {
+	store, statePath, keyPath, clock := newStateTestStore(t)
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+	before := mustRead(t, statePath)
+	beforeInfo, _ := os.Stat(statePath)
+
+	wrongKey, err := GenerateMasterKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFileAtomic(keyPath, []byte(encodeMasterKey(wrongKey))); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Minute)
+	if err := store.Start(); !errors.Is(err, ErrStateDecrypt) {
+		t.Fatalf("Start with wrong key error = %v, want ErrStateDecrypt", err)
+	}
+	target := mustTarget(t, "https://magpie.example")
+	if err := store.PutCredential(ServiceMagpie, "magpie_api_key", target, 1, []byte("synthetic")); !errors.Is(err, ErrStateDecrypt) {
+		t.Fatalf("PutCredential with wrong key error = %v, want ErrStateDecrypt", err)
+	}
+	if _, err := store.Snapshot(); !errors.Is(err, ErrStateDecrypt) {
+		t.Fatalf("Snapshot with wrong key error = %v, want ErrStateDecrypt", err)
+	}
+	after := mustRead(t, statePath)
+	afterInfo, _ := os.Stat(statePath)
+	if !bytes.Equal(before, after) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+		t.Fatal("state.json changed while master key was wrong")
+	}
+}
+
+func TestStoreCorruptAndHigherVersionStateRefusesOverwrite(t *testing.T) {
+	baseStore, statePath, keyPath, clock := newStateTestStore(t)
+	if err := baseStore.Start(); err != nil {
+		t.Fatal(err)
+	}
+	target := mustTarget(t, "https://magpie.example")
+	if err := baseStore.PutCredential(ServiceMultica, "multica_pat", target, 1, []byte("synthetic-pat")); err != nil {
+		t.Fatal(err)
+	}
+	valid := mustRead(t, statePath)
+	var parsed State
+	if err := json.Unmarshal(valid, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	tamperedCredential := parsed
+	tamperedCredential.Credentials = map[string]CredentialEnvelope{}
+	for key, envelope := range parsed.Credentials {
+		envelope.Ciphertext = base64.StdEncoding.EncodeToString([]byte("bad-ciphertext"))
+		tamperedCredential.Credentials[key] = envelope
+	}
+	tamperedTarget := parsed
+	tamperedTarget.Credentials = map[string]CredentialEnvelope{}
+	for key, envelope := range parsed.Credentials {
+		envelope.Target.Host = "other.example"
+		tamperedTarget.Credentials[key] = envelope
+	}
+	tamperedCheck := parsed
+	tamperedCheck.KeyCheck.Ciphertext = base64.StdEncoding.EncodeToString([]byte("bad-check"))
+	unknownVersion := parsed
+	unknownVersion.Version = 2
+	badConnection := parsed
+	badConnection.Connections.Multica = ServiceConnectionState{
+		Mode: ConnectionModeTakeover,
+		Effective: &ConnectionRecord{
+			Target: target, CredentialField: "multica_pat", CredentialVersion: 2,
+		},
+	}
+	missingModes := parsed
+	missingModes.Connections = ConnectionsState{}
+	unknownField := append([]byte(nil), valid...)
+	unknownField = bytes.Replace(unknownField, []byte(`"version": 1`), []byte(`"version": 1, "unknown_field": true`), 1)
+	mustMarshal := func(value any) []byte {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	emptyState := State{
+		Version: StateVersion, Revision: 1, UpdatedAt: "x",
+		Connections: ConnectionsState{
+			Multica: ServiceConnectionState{Mode: ConnectionModeInherited},
+			Magpie:  ServiceConnectionState{Mode: ConnectionModeInherited},
+		},
+		Credentials: map[string]CredentialEnvelope{},
+	}
+	cases := []struct {
+		name string
+		data []byte
+		want error
+		also error
+	}{
+		{"invalid json", []byte("{not json"), ErrStateCorrupt, nil},
+		{"trailing data", append(append([]byte(nil), valid...), []byte("{}")...), ErrStateCorrupt, nil},
+		{"higher version", mustMarshal(unknownVersion), ErrStateVersion, ErrStateCorrupt},
+		{"unknown field", unknownField, ErrStateCorrupt, nil},
+		{"missing key check", mustMarshal(emptyState), ErrStateDecrypt, nil},
+		{"tampered key check", mustMarshal(tamperedCheck), ErrStateDecrypt, nil},
+		{"tampered credential ciphertext", mustMarshal(tamperedCredential), ErrStateDecrypt, nil},
+		{"tampered credential target", mustMarshal(tamperedTarget), ErrStateDecrypt, nil},
+		{"connection credential mismatch", mustMarshal(badConnection), ErrStateCorrupt, ErrCredentialBinding},
+		{"missing connection modes", mustMarshal(missingModes), ErrStateCorrupt, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "state.json")
+			if err := os.WriteFile(path, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			info, _ := os.Stat(path)
+			store := NewStore(path, keyPath, clock.Now)
+			if err := store.Start(); !errors.Is(err, tc.want) {
+				t.Fatalf("Start error = %v, want %v", err, tc.want)
+			} else if tc.also != nil && !errors.Is(err, tc.also) {
+				t.Fatalf("Start error = %v, also want %v", err, tc.also)
+			}
+			if err := store.PutCredential(ServiceMagpie, "magpie_api_key", target, 1, []byte("new")); !errors.Is(err, tc.want) {
+				t.Fatalf("PutCredential error = %v, want %v", err, tc.want)
+			}
+			after := mustRead(t, path)
+			afterInfo, _ := os.Stat(path)
+			if !bytes.Equal(after, tc.data) || !info.ModTime().Equal(afterInfo.ModTime()) {
+				t.Fatal("corrupt state.json was overwritten")
+			}
+		})
+	}
+}
+
+func TestStoreConcurrentCredentialWritesDoNotLoseUpdates(t *testing.T) {
+	store, statePath, _, _ := newStateTestStore(t)
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+	target := mustTarget(t, "https://gateway.example")
+	fields := []string{"multica_pat", "magpie_api_key", "one", "two", "three", "four"}
+	var wait sync.WaitGroup
+	errs := make(chan error, len(fields))
+	for _, field := range fields {
+		wait.Add(1)
+		go func(field string) {
+			defer wait.Done()
+			service := ServiceMagpie
+			if field == "multica_pat" {
+				service = ServiceMultica
+			}
+			errs <- store.PutCredential(service, field, target, 1, []byte("synthetic-"+field))
+		}(field)
+	}
+	wait.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent PutCredential: %v", err)
+		}
+	}
+	var state State
+	if err := json.Unmarshal(mustRead(t, statePath), &state); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Credentials) != len(fields) {
+		t.Fatalf("credentials count = %d, want %d", len(state.Credentials), len(fields))
+	}
+	for _, field := range fields {
+		service := ServiceMagpie
+		if field == "multica_pat" {
+			service = ServiceMultica
+		}
+		got, err := store.GetCredential(field, service, target, 1)
+		if err != nil || string(got) != "synthetic-"+field {
+			t.Fatalf("credential %s = %q, err=%v", field, got, err)
+		}
+	}
+	if state.Revision != int64(1+len(fields)) {
+		t.Fatalf("revision = %d, want %d", state.Revision, 1+len(fields))
+	}
+}
+
+func TestStoreLockIsKernelFlockAndFilePersists(t *testing.T) {
+	store, statePath, _, _ := newStateTestStore(t)
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := statePath + ".lock"
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("lock file missing after operations: %v", err)
+	}
+	fd, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	if err := syscall.Flock(int(fd.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("kernel flock was not released: %v", err)
+	}
+	_ = syscall.Flock(int(fd.Fd()), syscall.LOCK_UN)
+	// Unrelated cleanup must not delete the lock file.
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatal("lock file was removed")
+	}
+}

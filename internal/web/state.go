@@ -1,0 +1,773 @@
+package web
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	StateVersion        = 1
+	maximumStateBytes   = 1 << 20
+	sealedAlgorithm     = "AES-256-GCM"
+	keyCheckPlaintext   = "multica-web-state-key-check:v1"
+	keyCheckAADPrefix   = "multica-web:state:v1:key_check"
+	credentialAADFormat = "multica-web:credential:v1"
+
+	ServiceMultica = "multica"
+	ServiceMagpie  = "magpie"
+
+	ConnectionModeInherited = "inherited"
+	ConnectionModeTakeover  = "takeover"
+	ConnectionModeDisabled  = "disabled"
+)
+
+var (
+	ErrStateKey            = errors.New("state master key unavailable")
+	ErrStateDecrypt        = errors.New("state decryption failed")
+	ErrStateCorrupt        = errors.New("state data invalid")
+	ErrStateUnavailable    = errors.New("state unavailable")
+	ErrStateVersion        = errors.New("state version unsupported")
+	ErrCredentialBinding   = errors.New("credential binding mismatch")
+	ErrCredentialImmutable = errors.New("credential version is immutable")
+	ErrCredentialMissing   = errors.New("credential unavailable")
+	credentialFieldRE      = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+)
+
+type SealedValue struct {
+	Alg        string `json:"alg"`
+	Nonce      string `json:"nonce"`
+	Ciphertext string `json:"ciphertext"`
+}
+
+// CredentialTarget is the approved canonical target a saved credential is
+// bound to. Scheme is always https, the host is lowercase and canonical, the
+// port is explicit (default 443) and PathPrefix is a clean absolute prefix
+// without a trailing slash (except "/").
+type CredentialTarget struct {
+	Scheme     string `json:"scheme"`
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	PathPrefix string `json:"path_prefix"`
+}
+
+func canonicalTargetPath(raw string) (string, error) {
+	if raw == "" {
+		return "/", nil
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return "", errors.New("target path prefix must be absolute")
+	}
+	if strings.Contains(raw, "//") {
+		return "", errors.New("target path prefix contains an empty segment")
+	}
+	for _, segment := range strings.Split(strings.TrimPrefix(raw, "/"), "/") {
+		if segment == "." || segment == ".." {
+			return "", errors.New("target path prefix contains a dot segment")
+		}
+	}
+	cleaned := path.Clean(raw)
+	if cleaned == "." {
+		cleaned = "/"
+	}
+	if cleaned != "/" {
+		cleaned = strings.TrimSuffix(cleaned, "/")
+	}
+	return cleaned, nil
+}
+
+func validTargetHost(host string) bool {
+	if host == "" || len(host) > 253 || host != strings.ToLower(host) || strings.HasSuffix(host, ".") {
+		return false
+	}
+	if strings.ContainsAny(host, " \t\r\n/@\\[]") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String() == host
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (t CredentialTarget) Validate() error {
+	if t.Scheme != "https" {
+		return errors.New("target scheme must be https")
+	}
+	if !validTargetHost(t.Host) {
+		return errors.New("target host is not canonical")
+	}
+	if t.Port < 1 || t.Port > 65535 {
+		return errors.New("target port is invalid")
+	}
+	canonicalPath, err := canonicalTargetPath(t.PathPrefix)
+	if err != nil {
+		return err
+	}
+	if canonicalPath != t.PathPrefix {
+		return errors.New("target path prefix is not canonical")
+	}
+	return nil
+}
+
+func (t CredentialTarget) String() string {
+	host := t.Host
+	if ip := net.ParseIP(host); ip != nil && strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return fmt.Sprintf("%s://%s:%d%s", t.Scheme, host, t.Port, t.PathPrefix)
+}
+
+// ParseCredentialTarget normalizes a raw service root URL into the canonical
+// target used for credential binding. Only absolute HTTPS URLs are accepted;
+// userinfo, query strings, fragments, dot segments and empty segments are
+// rejected rather than silently normalized.
+func ParseCredentialTarget(raw string) (CredentialTarget, error) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return CredentialTarget{}, errors.New("target is empty")
+	}
+	parsed, err := url.Parse(text)
+	if err != nil {
+		return CredentialTarget{}, errors.New("target URL is invalid")
+	}
+	if parsed.Opaque != "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return CredentialTarget{}, errors.New("target URL has unsupported components")
+	}
+	if strings.ToLower(parsed.Scheme) != "https" {
+		return CredentialTarget{}, errors.New("target scheme must be https")
+	}
+	if parsed.RawPath != "" {
+		return CredentialTarget{}, errors.New("target path must not be percent-encoded")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return CredentialTarget{}, errors.New("target host is missing")
+	}
+	if strings.HasSuffix(parsed.Host, ":") {
+		return CredentialTarget{}, errors.New("target port is invalid")
+	}
+	port := 443
+	if portText := parsed.Port(); portText != "" {
+		value, convErr := strconv.Atoi(portText)
+		if convErr != nil || value < 1 || value > 65535 {
+			return CredentialTarget{}, errors.New("target port is invalid")
+		}
+		port = value
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	}
+	prefix, err := canonicalTargetPath(parsed.Path)
+	if err != nil {
+		return CredentialTarget{}, err
+	}
+	target := CredentialTarget{Scheme: "https", Host: host, Port: port, PathPrefix: prefix}
+	if err := target.Validate(); err != nil {
+		return CredentialTarget{}, err
+	}
+	return target, nil
+}
+
+// CredentialEnvelope is the v1 credential record. Service, field, canonical
+// target and immutable credential version are all authenticated as AES-GCM
+// additional data; snapshot revision is deliberately not part of the binding.
+type CredentialEnvelope struct {
+	Service    string           `json:"service"`
+	Field      string           `json:"field"`
+	Target     CredentialTarget `json:"target"`
+	Version    int64            `json:"version"`
+	Alg        string           `json:"alg"`
+	Nonce      string           `json:"nonce"`
+	Ciphertext string           `json:"ciphertext"`
+}
+
+func (e CredentialEnvelope) sealed() SealedValue {
+	return SealedValue{Alg: e.Alg, Nonce: e.Nonce, Ciphertext: e.Ciphertext}
+}
+
+func CredentialID(field string, version int64) string {
+	return fmt.Sprintf("%s@%d", field, version)
+}
+
+func validCredentialService(service string) bool {
+	return service == ServiceMultica || service == ServiceMagpie
+}
+
+func validConnectionMode(mode string) bool {
+	return mode == ConnectionModeInherited || mode == ConnectionModeTakeover || mode == ConnectionModeDisabled
+}
+
+// ConnectionRecord is one independently readable saved or effective connection
+// snapshot. Saved and effective records may reference different credential
+// versions and targets; the store never rewrites one when the other changes.
+type ConnectionRecord struct {
+	Target            CredentialTarget `json:"target"`
+	Profile           string           `json:"profile,omitempty"`
+	DefaultModel      string           `json:"default_model,omitempty"`
+	CredentialField   string           `json:"credential_field,omitempty"`
+	CredentialVersion int64            `json:"credential_version,omitempty"`
+	RecordedAt        string           `json:"recorded_at,omitempty"`
+}
+
+func copyConnectionRecord(record *ConnectionRecord) *ConnectionRecord {
+	if record == nil {
+		return nil
+	}
+	copied := *record
+	return &copied
+}
+
+type ServiceConnectionState struct {
+	Mode      string            `json:"mode"`
+	Saved     *ConnectionRecord `json:"saved,omitempty"`
+	Effective *ConnectionRecord `json:"effective,omitempty"`
+}
+
+type ConnectionsState struct {
+	Multica ServiceConnectionState `json:"multica"`
+	Magpie  ServiceConnectionState `json:"magpie"`
+}
+
+func copyServiceConnection(state ServiceConnectionState) ServiceConnectionState {
+	return ServiceConnectionState{
+		Mode:      state.Mode,
+		Saved:     copyConnectionRecord(state.Saved),
+		Effective: copyConnectionRecord(state.Effective),
+	}
+}
+
+type SyncState struct {
+	Targets       []string `json:"targets,omitempty"`
+	Contents      []string `json:"contents,omitempty"`
+	ChangeDefault bool     `json:"change_default_model,omitempty"`
+	ManagedFields []string `json:"managed_fields,omitempty"`
+}
+
+type ResultSummary struct {
+	At     string `json:"at"`
+	Status string `json:"status"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type RuntimeState struct {
+	LastStartedAt string `json:"last_started_at,omitempty"`
+}
+
+type State struct {
+	Version     int                           `json:"version"`
+	Revision    int64                         `json:"revision"`
+	UpdatedAt   string                        `json:"updated_at"`
+	KeyCheck    SealedValue                   `json:"key_check"`
+	Runtime     RuntimeState                  `json:"runtime"`
+	Connections ConnectionsState              `json:"connections"`
+	Credentials map[string]CredentialEnvelope `json:"credentials"`
+	Sync        SyncState                     `json:"sync"`
+	LastLogin   *ResultSummary                `json:"last_login,omitempty"`
+	LastSync    *ResultSummary                `json:"last_sync,omitempty"`
+}
+
+// Store owns one versioned state.json snapshot. Every read and write verifies
+// the master key, key check and all sealed credentials under an OS file lock
+// before any replacement, so a missing/wrong key or damaged snapshot can never
+// be overwritten silently.
+type Store struct {
+	path    string
+	keyFile string
+	now     func() time.Time
+	mu      sync.Mutex
+}
+
+func NewStore(path, keyFile string, now func() time.Time) *Store {
+	if now == nil {
+		now = time.Now
+	}
+	return &Store{path: path, keyFile: keyFile, now: now}
+}
+
+func newState(now time.Time, key []byte) (*State, error) {
+	check, err := sealValue(key, []byte(keyCheckPlaintext), keyCheckAADPrefix)
+	if err != nil {
+		return nil, err
+	}
+	state := &State{
+		Version:   StateVersion,
+		Revision:  1,
+		UpdatedAt: now.UTC().Format(time.RFC3339Nano),
+		KeyCheck:  check,
+		Runtime:   RuntimeState{LastStartedAt: now.UTC().Format(time.RFC3339Nano)},
+		Connections: ConnectionsState{
+			Multica: ServiceConnectionState{Mode: ConnectionModeInherited},
+			Magpie:  ServiceConnectionState{Mode: ConnectionModeInherited},
+		},
+		Credentials: map[string]CredentialEnvelope{},
+	}
+	return state, nil
+}
+
+func sealValue(key, plaintext []byte, aad string) (SealedValue, error) {
+	if len(key) != masterKeyBytes {
+		return SealedValue{}, ErrStateKey
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return SealedValue{}, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return SealedValue{}, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return SealedValue{}, err
+	}
+	ciphertext := gcm.Seal(nil, nonce, plaintext, []byte(aad))
+	return SealedValue{
+		Alg:        sealedAlgorithm,
+		Nonce:      base64.StdEncoding.EncodeToString(nonce),
+		Ciphertext: base64.StdEncoding.EncodeToString(ciphertext),
+	}, nil
+}
+
+func openValue(key []byte, sealed SealedValue, aad string) ([]byte, error) {
+	if sealed.Alg != sealedAlgorithm {
+		return nil, ErrStateDecrypt
+	}
+	nonce, err := base64.StdEncoding.DecodeString(sealed.Nonce)
+	if err != nil || len(nonce) == 0 {
+		return nil, ErrStateDecrypt
+	}
+	ciphertext, err := base64.StdEncoding.DecodeString(sealed.Ciphertext)
+	if err != nil || len(ciphertext) == 0 {
+		return nil, ErrStateDecrypt
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, ErrStateKey
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, ErrStateDecrypt
+	}
+	if len(nonce) != gcm.NonceSize() {
+		return nil, ErrStateDecrypt
+	}
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, []byte(aad))
+	if err != nil {
+		return nil, ErrStateDecrypt
+	}
+	return plaintext, nil
+}
+
+type credentialAADPayload struct {
+	Format  string           `json:"format"`
+	Service string           `json:"service"`
+	Field   string           `json:"field"`
+	Target  CredentialTarget `json:"target"`
+	Version int64            `json:"version"`
+}
+
+func credentialAAD(service, field string, target CredentialTarget, version int64) (string, error) {
+	raw, err := json.Marshal(credentialAADPayload{
+		Format:  credentialAADFormat,
+		Service: service,
+		Field:   field,
+		Target:  target,
+		Version: version,
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func validateConnectionRecord(service string, record *ConnectionRecord, credentials map[string]CredentialEnvelope) error {
+	if record == nil {
+		return nil
+	}
+	if err := record.Target.Validate(); err != nil {
+		return fmt.Errorf("%w: connection target: %v", ErrStateCorrupt, err)
+	}
+	if record.RecordedAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, record.RecordedAt); err != nil {
+			return fmt.Errorf("%w: connection timestamp", ErrStateCorrupt)
+		}
+	}
+	if record.CredentialField == "" {
+		if record.CredentialVersion != 0 {
+			return fmt.Errorf("%w: credential version without field", ErrStateCorrupt)
+		}
+		return nil
+	}
+	if !credentialFieldRE.MatchString(record.CredentialField) || record.CredentialVersion <= 0 {
+		return fmt.Errorf("%w: invalid connection credential reference", ErrStateCorrupt)
+	}
+	id := CredentialID(record.CredentialField, record.CredentialVersion)
+	envelope, ok := credentials[id]
+	if !ok {
+		return fmt.Errorf("%w: connection references missing credential %s", ErrCredentialBinding, id)
+	}
+	if envelope.Service != service || envelope.Field != record.CredentialField ||
+		envelope.Version != record.CredentialVersion || envelope.Target != record.Target {
+		return fmt.Errorf("%w: connection credential %s does not match service, target or version", ErrCredentialBinding, id)
+	}
+	return nil
+}
+
+func validateServiceConnection(service string, connection ServiceConnectionState, credentials map[string]CredentialEnvelope) error {
+	if !validConnectionMode(connection.Mode) {
+		return fmt.Errorf("%w: invalid connection mode", ErrStateCorrupt)
+	}
+	if err := validateConnectionRecord(service, connection.Saved, credentials); err != nil {
+		return err
+	}
+	if err := validateConnectionRecord(service, connection.Effective, credentials); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseState(raw []byte, key []byte) (*State, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	var state State
+	if err := decoder.Decode(&state); err != nil {
+		return nil, ErrStateCorrupt
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return nil, ErrStateCorrupt
+	}
+	if state.Version > StateVersion {
+		return nil, fmt.Errorf("%w: %w: unsupported version %d", ErrStateCorrupt, ErrStateVersion, state.Version)
+	}
+	if state.Version != StateVersion || state.Revision < 1 || state.UpdatedAt == "" || state.Credentials == nil {
+		return nil, ErrStateCorrupt
+	}
+	check, err := openValue(key, state.KeyCheck, keyCheckAADPrefix)
+	if err != nil || string(check) != keyCheckPlaintext {
+		return nil, ErrStateDecrypt
+	}
+	for mapKey, envelope := range state.Credentials {
+		if !validCredentialService(envelope.Service) || !credentialFieldRE.MatchString(envelope.Field) ||
+			envelope.Version <= 0 || mapKey != CredentialID(envelope.Field, envelope.Version) {
+			return nil, ErrStateCorrupt
+		}
+		if err := envelope.Target.Validate(); err != nil {
+			return nil, ErrStateCorrupt
+		}
+		aad, err := credentialAAD(envelope.Service, envelope.Field, envelope.Target, envelope.Version)
+		if err != nil {
+			return nil, ErrStateCorrupt
+		}
+		if _, err := openValue(key, envelope.sealed(), aad); err != nil {
+			return nil, ErrStateDecrypt
+		}
+	}
+	if err := validateServiceConnection(ServiceMultica, state.Connections.Multica, state.Credentials); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrStateCorrupt, err)
+	}
+	if err := validateServiceConnection(ServiceMagpie, state.Connections.Magpie, state.Credentials); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrStateCorrupt, err)
+	}
+	return &state, nil
+}
+
+func (s *Store) lock() (*os.File, error) {
+	lockPath := s.path + ".lock"
+	if info, err := os.Lstat(lockPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, ErrStateUnavailable
+	}
+	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, ErrStateUnavailable
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+		_ = file.Close()
+		return nil, ErrStateUnavailable
+	}
+	return file, nil
+}
+
+func unlock(file *os.File) {
+	if file == nil {
+		return
+	}
+	_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	_ = file.Close()
+}
+
+func (s *Store) withLocked(fn func(key []byte) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ensurePrivateDir(filepath.Dir(s.path)); err != nil {
+		return fmt.Errorf("%w: state directory", ErrStateUnavailable)
+	}
+	lockFile, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock(lockFile)
+	key, err := LoadMasterKey(s.keyFile)
+	if err != nil {
+		return fmt.Errorf("%w: master key", ErrStateKey)
+	}
+	return fn(key)
+}
+
+func (s *Store) readStateLocked(key []byte) (*State, error) {
+	raw, err := readLimitedFile(s.path, maximumStateBytes)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, os.ErrNotExist
+		}
+		return nil, fmt.Errorf("%w: %v", ErrStateUnavailable, err)
+	}
+	return parseState(raw, key)
+}
+
+func (s *Store) writeStateLocked(state *State) error {
+	raw, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return ErrStateCorrupt
+	}
+	raw = append(raw, '\n')
+	if err := writePrivateFileAtomic(s.path, raw); err != nil {
+		return fmt.Errorf("%w: write", ErrStateUnavailable)
+	}
+	return nil
+}
+
+// Start creates state.json on first start, or verifies the existing snapshot
+// and records this startup. On any key/decryption/corruption/version/lock
+// failure it returns an error without modifying the file.
+func (s *Store) Start() error {
+	return s.withLocked(func(key []byte) error {
+		now := s.now()
+		state, err := s.readStateLocked(key)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			state, err = newState(now, key)
+			if err != nil {
+				return ErrStateDecrypt
+			}
+			return s.writeStateLocked(state)
+		}
+		state.Runtime.LastStartedAt = now.UTC().Format(time.RFC3339Nano)
+		state.Revision++
+		state.UpdatedAt = now.UTC().Format(time.RFC3339Nano)
+		return s.writeStateLocked(state)
+	})
+}
+
+func copyState(state *State) State {
+	copied := *state
+	copied.Connections = ConnectionsState{
+		Multica: copyServiceConnection(state.Connections.Multica),
+		Magpie:  copyServiceConnection(state.Connections.Magpie),
+	}
+	copied.Credentials = make(map[string]CredentialEnvelope, len(state.Credentials))
+	for key, envelope := range state.Credentials {
+		copied.Credentials[key] = envelope
+	}
+	copied.Sync = SyncState{
+		Targets:       append([]string(nil), state.Sync.Targets...),
+		Contents:      append([]string(nil), state.Sync.Contents...),
+		ChangeDefault: state.Sync.ChangeDefault,
+		ManagedFields: append([]string(nil), state.Sync.ManagedFields...),
+	}
+	if state.LastLogin != nil {
+		lastLogin := *state.LastLogin
+		copied.LastLogin = &lastLogin
+	}
+	if state.LastSync != nil {
+		lastSync := *state.LastSync
+		copied.LastSync = &lastSync
+	}
+	return copied
+}
+
+func (s *Store) Snapshot() (State, error) {
+	var snapshot State
+	err := s.withLocked(func(key []byte) error {
+		state, err := s.readStateLocked(key)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: state file missing", ErrStateUnavailable)
+			}
+			return err
+		}
+		snapshot = copyState(state)
+		return nil
+	})
+	if err != nil {
+		return State{}, err
+	}
+	return snapshot, nil
+}
+
+// PutCredential seals a synthetic or user-supplied credential under its
+// service, canonical target and immutable credential version. An existing
+// credential version is never overwritten; a newer version is required.
+func (s *Store) PutCredential(service, field string, target CredentialTarget, version int64, plaintext []byte) error {
+	if !validCredentialService(service) {
+		return fmt.Errorf("%w: unknown service", ErrCredentialBinding)
+	}
+	if !credentialFieldRE.MatchString(field) || version <= 0 {
+		return ErrStateCorrupt
+	}
+	if err := target.Validate(); err != nil {
+		return fmt.Errorf("%w: target: %v", ErrCredentialBinding, err)
+	}
+	return s.withLocked(func(key []byte) error {
+		state, err := s.readStateLocked(key)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: state file missing", ErrStateUnavailable)
+			}
+			return err
+		}
+		maxVersion := int64(0)
+		for _, envelope := range state.Credentials {
+			if envelope.Field != field {
+				continue
+			}
+			if envelope.Service != service {
+				return fmt.Errorf("%w: field %s is bound to another service", ErrCredentialBinding, field)
+			}
+			if envelope.Version > maxVersion {
+				maxVersion = envelope.Version
+			}
+		}
+		id := CredentialID(field, version)
+		if _, exists := state.Credentials[id]; exists {
+			return fmt.Errorf("%w: credential %s version %d already exists", ErrCredentialImmutable, field, version)
+		}
+		if version <= maxVersion {
+			return fmt.Errorf("%w: credential %s version %d must be newer than %d", ErrCredentialImmutable, field, version, maxVersion)
+		}
+		aad, err := credentialAAD(service, field, target, version)
+		if err != nil {
+			return ErrStateCorrupt
+		}
+		sealed, err := sealValue(key, plaintext, aad)
+		if err != nil {
+			return ErrStateDecrypt
+		}
+		state.Credentials[id] = CredentialEnvelope{
+			Service:    service,
+			Field:      field,
+			Target:     target,
+			Version:    version,
+			Alg:        sealed.Alg,
+			Nonce:      sealed.Nonce,
+			Ciphertext: sealed.Ciphertext,
+		}
+		state.Revision++
+		state.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
+		return s.writeStateLocked(state)
+	})
+}
+
+// GetCredential decrypts a credential only when the expected service, target
+// and immutable credential version match the stored envelope.
+func (s *Store) GetCredential(field, service string, target CredentialTarget, version int64) ([]byte, error) {
+	if !validCredentialService(service) || !credentialFieldRE.MatchString(field) || version <= 0 {
+		return nil, fmt.Errorf("%w: invalid credential binding", ErrCredentialBinding)
+	}
+	if err := target.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: target", ErrCredentialBinding)
+	}
+	var plaintext []byte
+	err := s.withLocked(func(key []byte) error {
+		state, err := s.readStateLocked(key)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: state file missing", ErrStateUnavailable)
+			}
+			return err
+		}
+		id := CredentialID(field, version)
+		envelope, ok := state.Credentials[id]
+		if !ok {
+			for _, candidate := range state.Credentials {
+				if candidate.Field == field {
+					return fmt.Errorf("%w: credential %s version %d does not match stored versions", ErrCredentialBinding, field, version)
+				}
+			}
+			return fmt.Errorf("%w: credential %s version %d not found", ErrCredentialMissing, field, version)
+		}
+		if envelope.Service != service || envelope.Field != field ||
+			envelope.Version != version || envelope.Target != target {
+			return fmt.Errorf("%w: credential does not match service, target or version", ErrCredentialBinding)
+		}
+		aad, err := credentialAAD(envelope.Service, envelope.Field, envelope.Target, envelope.Version)
+		if err != nil {
+			return ErrStateCorrupt
+		}
+		plaintext, err = openValue(key, envelope.sealed(), aad)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return plaintext, nil
+}
+
+// PutConnectionState stores one service's independent saved/effective records
+// and mode under the state lock. Stored credential references must already
+// exist with the same service, target and credential version.
+func (s *Store) PutConnectionState(service string, connection ServiceConnectionState) error {
+	if service != ServiceMultica && service != ServiceMagpie {
+		return fmt.Errorf("%w: unknown service", ErrStateCorrupt)
+	}
+	return s.withLocked(func(key []byte) error {
+		state, err := s.readStateLocked(key)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: state file missing", ErrStateUnavailable)
+			}
+			return err
+		}
+		if err := validateServiceConnection(service, connection, state.Credentials); err != nil {
+			return err
+		}
+		copied := copyServiceConnection(connection)
+		if service == ServiceMultica {
+			state.Connections.Multica = copied
+		} else {
+			state.Connections.Magpie = copied
+		}
+		state.Revision++
+		state.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
+		return s.writeStateLocked(state)
+	})
+}

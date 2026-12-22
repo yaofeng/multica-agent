@@ -1,0 +1,1587 @@
+#!/usr/bin/env bash
+#
+# End-to-end Compose checks for Milestone 2 Segment A (Web admin entry, local
+# HTTPS certificate, login/session/CSRF/Host protections, state store failure
+# handling and overview).
+#
+# All mounts come from a fresh temporary tree; the host's real ~/.claude,
+# ~/.codex, ~/.dsh and ~/workspace are never mounted. The product
+# docker-compose.yml is never modified: Web mode layers docker-compose.web.yml
+# plus a temporary override that also makes the published address configurable
+# (default 127.0.0.1).
+#
+# Fixture ownership (works when the host test user is not uid 1000):
+#   The runtime and web-init services run as image user ubuntu (uid 1000).
+#   A disposable root container chowns the fixture's Web directories to
+#   1000:1000 and sets them to 0700 before init; generated files are therefore
+#   owned by 1000:1000 with mode 0600, exactly like production. On a host whose
+#   test user is not 1000, content reads and byte comparisons run in a
+#   disposable same-image container (mounted read-only) instead of the host.
+#   The host only stats parent-visible directory entries. Password retrieval
+#   uses the same container as image user 1000 (no sudo, no permission
+#   widening) and logs in once with the generated password.
+#
+# Scenarios:
+#   - Non-Web `docker compose config` has no ports, secrets or ./data/web.
+#   - First start: empty directories, Compose web-init service fills credentials,
+#     certificate and state key; state.json v1 and serve start afterwards.
+#   - Login page / static JS verification states, wrong password, peer-address
+#     rate limit (spoofed forwarding headers ignored), CSRF rotation, cookie
+#     attributes and authenticated overview.
+#   - Host mismatch returns 421; loopback host with a different host port is
+#     accepted; cross-origin login/logout writes return 403; logout destroys
+#     the session and returns to verification.
+#   - Recreate preserves certificate/password/digest/master and invalidates
+#     in-memory sessions; second web-init changes no bytes or mtimes.
+#   - Real Compose move cases: move the digest source out (listener disabled,
+#     state bytes+mtime preserved; web-init fills only the missing digest),
+#     move the certificate source out (listener disabled; partial cert/key pair
+#     refuses init), move the master key source out (admin works, overview is
+#     read-only with recovery priority, web-init refuses to re-key, state
+#     bytes+mtime preserved), then restore.
+#   - Wrong master key, corrupt snapshot and higher-version snapshot keep
+#     state.json byte- and mtime-identical and render sanitized read-only
+#     overview states without inherited/unconfigured fallback.
+#   - Container logs never contain the password, digest or key material.
+#
+# Usage:
+#   IMAGE=multica-runtime:<tag> tests/e2e-web-a.sh
+#
+# Environment:
+#   IMAGE         REQUIRED already-built image tag (this script never builds)
+#   WEB_BIND_ADDR published host address for the test fixture (default 127.0.0.1)
+#   WEB_PORT      host port (default: free ephemeral port on WEB_BIND_ADDR)
+#   E2E_TIMEOUT   setup/cleanup bound in seconds (default 120)
+#   E2E_KEEP_TMP  set to 1 to keep the temporary directory for debugging
+#
+# Requires Docker (daemon and compose plugin), Python 3, curl and coreutils
+# timeout.
+#
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+IMAGE="${IMAGE:-}"
+WEB_BIND_ADDR="${WEB_BIND_ADDR:-127.0.0.1}"
+WEB_PORT="${WEB_PORT:-}"
+COMPOSE_FILE="$ROOT/docker-compose.yml"
+WEB_COMPOSE_FILE="$ROOT/docker-compose.web.yml"
+RUN_TIMEOUT="${E2E_TIMEOUT:-120}"
+REAL_HOME="${HOME:-}"
+REAL_DOCKER_CONFIG="${DOCKER_CONFIG:-}"
+TMP=""
+
+usage() {
+    awk 'NR == 1 { next } /^set / { exit } { sub(/^# ?/, ""); print }' "$0"
+}
+
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help) usage; exit 0 ;;
+        *) echo "unknown argument: $arg" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+if [ -z "$IMAGE" ]; then
+    echo "FAIL: IMAGE must be explicitly set to an already-built image tag" >&2
+    exit 1
+fi
+if ! command -v docker >/dev/null 2>&1; then
+    echo "SKIP: docker CLI not found; Compose end-to-end test skipped"
+    exit 1
+fi
+if ! docker info >/dev/null 2>&1; then
+    echo "SKIP: Docker daemon is not available; Compose end-to-end test skipped"
+    exit 1
+fi
+if ! docker compose version >/dev/null 2>&1; then
+    echo "SKIP: Docker Compose plugin is not available; Compose end-to-end test skipped"
+    exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "FAIL: python3 is required by this test" >&2
+    exit 1
+fi
+if ! command -v curl >/dev/null 2>&1; then
+    echo "FAIL: curl is required by this test" >&2
+    exit 1
+fi
+if ! command -v timeout >/dev/null 2>&1; then
+    echo "FAIL: coreutils timeout is required for bounded cleanup and container runs" >&2
+    exit 1
+fi
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "FAIL: image $IMAGE not found; build it first or pass IMAGE=<tag> (this test never builds)" >&2
+    exit 1
+fi
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/multica-e2e-web-a.XXXXXX")"
+chmod 0755 "$TMP"
+: > "$TMP/empty.env"
+
+RUN_ID="$(date +%Y%m%d%H%M%S)-$$"
+PROJECT="multica-e2e-web-a-$RUN_ID"
+PROJECT_DIR="$TMP/project"
+HOME_DIR="$TMP/home"
+WORKSPACE_DIR="$TMP/workspace"
+WEB_DIR="$PROJECT_DIR/data/web"
+WEB_HOST_DIR="$PROJECT_DIR/data/web-host"
+SECRETS_WEB_DIR="$PROJECT_DIR/secrets/web"
+TLS_DIR="$PROJECT_DIR/secrets/web-tls"
+CERT_FILE="$TLS_DIR/admin.crt"
+KEY_FILE="$TLS_DIR/admin.key"
+PASSWORD_FILE="$WEB_HOST_DIR/admin-password.txt"
+DIGEST_FILE="$SECRETS_WEB_DIR/web_admin_digest"
+MASTER_FILE="$SECRETS_WEB_DIR/web_master"
+STATE_FILE="$WEB_DIR/state.json"
+MOVED_DIR="$TMP/moved"
+BASE_OVERRIDE="$TMP/compose.override.yml"
+OVERRIDE_FILE="$BASE_OVERRIDE"
+
+SCOPE="setup"
+PASS_COUNT=0
+FAIL_COUNT=0
+
+pass() {
+    PASS_COUNT=$((PASS_COUNT + 1))
+    printf 'PASS: [%s] %s\n' "$SCOPE" "$1"
+}
+
+fail() {
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    printf 'FAIL: [%s] %s\n' "$SCOPE" "$1"
+    if [ "$#" -ge 2 ] && [ -n "$2" ]; then
+        printf '      %s\n' "$2"
+    fi
+}
+
+assert_true() {
+    local desc="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then pass "$desc"; else fail "$desc"; fi
+}
+
+assert_false() {
+    local desc="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then fail "$desc"; else pass "$desc"; fi
+}
+
+assert_eq() {
+    local desc="$1" expected="$2" actual="$3"
+    case "$expected" in
+        ERROR:*)
+            fail "$desc" "expected value unavailable: [$expected]"
+            return
+            ;;
+    esac
+    case "$actual" in
+        ERROR:*)
+            fail "$desc" "actual value unavailable: [$actual]"
+            return
+            ;;
+    esac
+    if [ "$expected" = "$actual" ]; then pass "$desc"; else fail "$desc" "expected: $expected; actual: $actual"; fi
+}
+
+assert_contains() {
+    local desc="$1" needle="$2" file="$3"
+    if [ -f "$file" ] && [ -r "$file" ] && grep -Fq -- "$needle" "$file"; then pass "$desc"; else fail "$desc" "missing: $needle in $file"; fi
+}
+
+assert_not_contains() {
+    local desc="$1" needle="$2" file="$3"
+    if [ -f "$file" ] && [ -r "$file" ] && ! grep -Fq -- "$needle" "$file"; then pass "$desc"; else fail "$desc" "unexpected: $needle in $file"; fi
+}
+
+
+# ---------------------------------------------------------------------------
+# Same-image container helpers (read-only project mount, image user 1000)
+# ---------------------------------------------------------------------------
+inspect_image() {
+    # Run one command in the image as its default ubuntu uid 1000 user with
+    # the temporary project mounted read-only at /inspect.
+    timeout -k 5 30 docker run --rm --user 1000:1000 \
+        -v "$PROJECT_DIR:/inspect:ro" "$IMAGE" "$@"
+}
+
+container_python() {
+    inspect_image python3 -c "$@"
+}
+
+container_cat_file() {
+    local rel="$1" out
+    if ! out="$(timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint /bin/cat \
+        -v "$PROJECT_DIR:/inspect:ro" "$IMAGE" "/inspect/$rel" 2>/dev/null)"; then
+        echo "ERROR:cat:$rel"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+container_meta() {
+    local rel="$1" out
+    if ! out="$(container_python '
+import os
+import stat
+import sys
+st = os.lstat(sys.argv[1])
+print("%d:%d %o %d" % (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode), st.st_mtime_ns))
+' "/inspect/$rel" 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:meta:$rel"
+        return 1
+    fi
+    if ! printf '%s\n' "$out" | grep -Eq '^[0-9]+:[0-9]+ [0-7]+ [0-9]+$'; then
+        echo "ERROR:meta:$rel"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+container_mtime_ns() {
+    local rel="$1" meta
+    if ! meta="$(container_meta "$rel")"; then
+        echo "ERROR:mtime:$rel"
+        return 1
+    fi
+    printf '%s\n' "${meta##* }"
+}
+
+container_sha() {
+    local rel="$1" out
+    if ! out="$(container_python '
+import hashlib
+import sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
+' "/inspect/$rel" 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:sha:$rel"
+        return 1
+    fi
+    if ! printf '%s\n' "$out" | grep -Eq '^[0-9a-f]{64}$'; then
+        echo "ERROR:sha:$rel"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+container_ls() {
+    local rel="$1" out
+    if ! out="$(container_python '
+import os
+import sys
+print("\n".join(sorted(os.listdir(sys.argv[1]))), end="")
+' "/inspect/$rel" 2>/dev/null)"; then
+        echo "ERROR:ls:$rel"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+assert_meta() {
+    local desc="$1" rel="$2" want_owner="$3" want_mode="$4" meta owner rest mode
+    if ! meta="$(container_meta "$rel")"; then
+        fail "$desc owner is $want_owner" "$meta"
+        fail "$desc mode is $want_mode" "$meta"
+        return
+    fi
+    owner="${meta%% *}"
+    rest="${meta#* }"
+    mode="${rest%% *}"
+    assert_eq "$desc owner is $want_owner" "$want_owner" "$owner"
+    assert_eq "$desc mode is $want_mode" "$want_mode" "$mode"
+}
+
+cert_has_loopback_sans() {
+    local rel="$1" out
+    if ! out="$(container_python '
+import ssl
+import sys
+try:
+    info = ssl._ssl._test_decode_cert(sys.argv[1])
+except Exception:
+    print("bad")
+    sys.exit(0)
+names = {value.lower() for key, value in info.get("subjectAltName", ()) if key in ("DNS", "IP Address")}
+loop6 = "::1" in names or "0:0:0:0:0:0:0:1" in names
+print("ok" if {"localhost", "127.0.0.1"} <= names and loop6 else "bad")
+' "/inspect/$rel" 2>/dev/null)"; then
+        echo "ERROR:cert"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+state_contract_check() {
+    local out
+    if ! out="$(container_python '
+import json
+import sys
+state_path = sys.argv[1]
+try:
+    state = json.load(open(state_path, "r", encoding="utf-8"))
+except Exception:
+    print("bad")
+    sys.exit(0)
+connections = state.get("connections") if isinstance(state, dict) else None
+multica = connections.get("multica") if isinstance(connections, dict) else None
+magpie = connections.get("magpie") if isinstance(connections, dict) else None
+ok = (
+    state.get("version") == 1
+    and isinstance(state.get("revision"), int)
+    and state.get("revision", 0) >= 1
+    and "key_check" in state
+    and state.get("credentials") == {}
+    and isinstance(multica, dict) and multica.get("mode") == "inherited"
+    and isinstance(magpie, dict) and magpie.get("mode") == "inherited"
+    and "runtime" in state
+)
+raw = open(state_path, "rb").read()
+for secret_path in sys.argv[2:]:
+    try:
+        secret = open(secret_path, "rb").read().strip()
+    except OSError:
+        continue
+    if secret and secret in raw:
+        ok = False
+print("ok" if ok else "bad")
+' "/inspect/data/web/state.json" \
+  "/inspect/data/web-host/admin-password.txt" \
+  "/inspect/secrets/web/web_master" \
+  "/inspect/secrets/web/web_admin_digest" 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:state-check"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+digest_format_check() {
+    local out
+    if ! out="$(container_python '
+import sys
+try:
+    text = open(sys.argv[1], "r", encoding="utf-8").read().strip()
+except OSError:
+    print("bad")
+    sys.exit(0)
+parts = text.split("$")
+ok = len(parts) == 4 and parts[0] == "pbkdf2-sha256" and parts[1].isdigit() and int(parts[1]) >= 1000
+print("ok" if ok else "bad")
+' "/inspect/secrets/web/web_admin_digest" 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:digest-check"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+digest_does_not_contain_password() {
+    local out
+    if ! out="$(container_python '
+import sys
+password = open(sys.argv[1], "rb").read().strip()
+digest = open(sys.argv[2], "rb").read()
+print("ok" if password and password not in digest else "bad")
+' "/inspect/data/web-host/admin-password.txt" "/inspect/secrets/web/web_admin_digest" 2>/dev/null)" || [ -z "$out" ]; then
+        echo "ERROR:digest-leak-check"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+# ---------------------------------------------------------------------------
+# Fixture helpers: ownership and physical file moves/writes run in containers
+# because Web files are private (0700/0600, image uid 1000).
+# ---------------------------------------------------------------------------
+prepare_fixture_ownership() {
+    timeout -k 5 60 docker run --rm --user 0:0 --entrypoint /bin/sh \
+        -v "$TMP:/fixture" "$IMAGE" -c '
+set -e
+chown 1000:1000 \
+  /fixture/project/data/multica \
+  /fixture/project/data/web \
+  /fixture/project/data/web-host \
+  /fixture/project/secrets/web \
+  /fixture/project/secrets/web-tls \
+  /fixture/home/.multica /fixture/home/.claude \
+  /fixture/home/.codex /fixture/home/.dsh \
+  /fixture/workspace /fixture/moved
+chmod 700 \
+  /fixture/project/data/multica \
+  /fixture/project/data/web \
+  /fixture/project/data/web-host \
+  /fixture/project/secrets/web \
+  /fixture/project/secrets/web-tls \
+  /fixture/home/.multica /fixture/home/.claude \
+  /fixture/home/.codex /fixture/home/.dsh \
+  /fixture/workspace
+chmod 755 /fixture/moved
+' >/dev/null 2>&1
+}
+
+fixture_move() {
+    local src="$1" dst="$2"
+    timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint /bin/mv \
+        -v "$TMP:/fixture" "$IMAGE" "/fixture/$src" "/fixture/$dst" >/dev/null 2>&1
+}
+
+fixture_remove() {
+    local rel="$1"
+    timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint /bin/rm \
+        -v "$TMP:/fixture" "$IMAGE" "/fixture/$rel" >/dev/null 2>&1
+}
+
+fixture_copy() {
+    local src="$1" dst="$2"
+    timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint /bin/cp \
+        -v "$TMP:/fixture" "$IMAGE" -p "/fixture/$src" "/fixture/$dst" >/dev/null 2>&1
+}
+
+fixture_write_file() {
+    local rel="$1" mode="$2"
+    timeout -k 5 30 docker run --rm -i --user 1000:1000 --entrypoint /bin/sh \
+        -v "$TMP:/fixture" "$IMAGE" -c 'umask 077; cat > "/fixture/$1" && chmod "$2" "/fixture/$1"' \
+        sh "$rel" "$mode" >/dev/null 2>&1
+}
+
+fixture_set_state_version() {
+    local version="$1"
+    timeout -k 5 30 docker run --rm --user 1000:1000 --entrypoint python3 \
+        -v "$TMP:/fixture" "$IMAGE" -c '
+import json
+import sys
+path = "/fixture/project/data/web/state.json"
+data = json.load(open(path, "r", encoding="utf-8"))
+data["version"] = int(sys.argv[1])
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(data, handle)
+    handle.write("\n")
+' "$version" >/dev/null 2>&1
+}
+
+remove_tmp_tree() {
+    if docker run --rm --user 0:0 --entrypoint /bin/sh \
+        -v "$TMP:/cleanup-target" "$IMAGE" \
+        -c 'rm -rf /cleanup-target/* /cleanup-target/.[!.]* /cleanup-target/..?*' \
+        >/dev/null 2>&1; then
+        rmdir "$TMP" 2>/dev/null || true
+        return 0
+    fi
+    chmod -R u+rwX "$TMP" 2>/dev/null || true
+    rm -rf "$TMP" 2>/dev/null || true
+    rmdir "$TMP" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# HTTP/output helpers
+# ---------------------------------------------------------------------------
+header_value() {
+    local file="$1" name="$2"
+    grep -i "^${name}:" "$file" 2>/dev/null | head -n1 | sed -e 's/^[^:]*:[[:space:]]*//' -e 's/\r$//'
+}
+
+extract_csrf_input() {
+    python3 - "$1" <<'PY'
+import re
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'name="csrf_token" value="([^"]+)"', text)
+print(m.group(1) if m else "")
+PY
+}
+
+extract_csrf_meta() {
+    python3 - "$1" <<'PY'
+import re
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'name="csrf-token" content="([^"]+)"', text)
+print(m.group(1) if m else "")
+PY
+}
+
+header_has() {
+    local file="$1" name="$2" needle="$3"
+    header_value "$file" "$name" | grep -Fixq -- "$needle"
+}
+
+header_contains_ci() {
+    local file="$1" name="$2" needle="$3"
+    header_value "$file" "$name" | grep -Fiq -- "$needle"
+}
+
+assert_security_headers() {
+    local desc="$1" headers="$2"
+    if header_contains_ci "$headers" "Cache-Control" "no-store"; then pass "$desc: Cache-Control header no-store"; else fail "$desc: Cache-Control header no-store"; fi
+    if header_contains_ci "$headers" "X-Content-Type-Options" "nosniff"; then pass "$desc: nosniff"; else fail "$desc: nosniff"; fi
+    if header_contains_ci "$headers" "X-Frame-Options" "DENY"; then pass "$desc: X-Frame-Options DENY"; else fail "$desc: X-Frame-Options DENY"; fi
+    if header_contains_ci "$headers" "Content-Security-Policy" "default-src 'self'"; then pass "$desc: CSP default-src self"; else fail "$desc: CSP default-src self"; fi
+    if header_contains_ci "$headers" "Content-Security-Policy" "form-action 'self'"; then pass "$desc: CSP form-action self"; else fail "$desc: CSP form-action self"; fi
+    if header_contains_ci "$headers" "Content-Security-Policy" "frame-ancestors 'none'"; then pass "$desc: CSP frame-ancestors none"; else fail "$desc: CSP frame-ancestors none"; fi
+    if header_contains_ci "$headers" "Cross-Origin-Resource-Policy" "same-origin"; then pass "$desc: CORP same-origin"; else fail "$desc: CORP same-origin"; fi
+    if header_contains_ci "$headers" "Referrer-Policy" "no-referrer"; then pass "$desc: Referrer-Policy no-referrer"; else fail "$desc: Referrer-Policy no-referrer"; fi
+    if grep -qi '^access-control-allow-origin:' "$headers" 2>/dev/null; then fail "$desc: no CORS header" "Access-Control-Allow-Origin present"; else pass "$desc: no CORS header"; fi
+}
+
+wait_http_ready() {
+    local i code
+    for i in $(seq 1 120); do
+        code="$(curl -sk --max-time 2 -o /dev/null -w '%{http_code}' "$URL" 2>/dev/null || true)"
+        if [ "$code" = "200" ]; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+wait_log_contains() {
+    local needle="$1" i
+    for i in $(seq 1 120); do
+        if compose_cmd logs --no-color runtime 2>/dev/null | grep -Fq -- "$needle"; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+capture_logs() {
+    local label="$1"
+    {
+        printf '\n===== logs: %s =====\n' "$label"
+        compose_cmd logs --no-color runtime 2>&1 || true
+    } >>"$TMP/all-container-logs.txt"
+}
+
+compose_cmd() {
+    local -a env_args=(
+        env
+        HOME="$HOME_DIR"
+        WORKSPACE_DIR="$WORKSPACE_DIR"
+        COMPOSE_PROJECT_NAME="$PROJECT"
+        MULTICA_WEB_MODE=1
+        MULTICA_WEB_PORT="$WEB_PORT"
+        MULTICA_PROFILE=main
+        MULTICA_DEVICE_NAME=multica-docker
+        MULTICA_WORKSPACE=""
+        MULTICA_TOKEN=""
+        GH_TOKEN=""
+        DEEPSEEK_API_KEY=""
+        DEEPSEEK_BASE_URL=""
+        MAGPIE_BASE_URL=""
+        MAGPIE_API_KEY=""
+        MAGPIE_DEFAULT_MODEL=""
+    )
+    if [ -n "$REAL_DOCKER_CONFIG" ]; then
+        env_args+=(DOCKER_CONFIG="$REAL_DOCKER_CONFIG")
+    elif [ -n "$REAL_HOME" ] && [ -d "$REAL_HOME/.docker" ]; then
+        env_args+=(DOCKER_CONFIG="$REAL_HOME/.docker")
+    fi
+    "${env_args[@]}" docker compose \
+        --project-directory "$PROJECT_DIR" \
+        --env-file "$TMP/empty.env" \
+        -p "$PROJECT" \
+        -f "$COMPOSE_FILE" \
+        -f "$WEB_COMPOSE_FILE" \
+        -f "$OVERRIDE_FILE" \
+        "$@"
+}
+
+run_web_init() {
+    local log="$1"
+    compose_cmd --profile web-init run --rm --no-deps web-init >"$log" 2>&1
+}
+
+write_override() {
+    local path="$1" extra_env="${2:-}"
+    cat >"$path" <<YAML
+services:
+  runtime:
+    image: "${IMAGE}"
+    container_name: "${PROJECT}-runtime"
+    hostname: "multica-docker"
+    restart: "no"
+    stdin_open: false
+    tty: false
+    ports: !override
+      - "${WEB_BIND_ADDR}:${WEB_PORT}:8443"
+    environment:
+      HOME: "/home/ubuntu"
+      MULTICA_WEB_MODE: "1"
+      MULTICA_WEB_LISTEN: ":8443"
+      MULTICA_WEB_LOGIN_WINDOW: "2s"
+      MULTICA_WEB_LOGIN_MAX_ATTEMPTS: "5"
+      MULTICA_PROFILE: "main"
+      MULTICA_DEVICE_NAME: "multica-docker"
+      MULTICA_WORKSPACE: ""
+      MULTICA_WORKSPACES_ROOT: "/workspace/.multica-runs"
+      MULTICA_TOKEN: ""
+      GH_TOKEN: ""
+      DEEPSEEK_API_KEY: ""
+      DEEPSEEK_BASE_URL: ""
+      MAGPIE_BASE_URL: ""
+      MAGPIE_API_KEY: ""
+      MAGPIE_DEFAULT_MODEL: ""
+${extra_env}
+    volumes:
+      - type: bind
+        source: "${WORKSPACE_DIR}"
+        target: "/workspace"
+      - type: bind
+        source: "${PROJECT_DIR}/data/multica"
+        target: "/home/ubuntu/.multica"
+      - type: bind
+        source: "${HOME_DIR}/.claude"
+        target: "/home/ubuntu/.claude"
+      - type: bind
+        source: "${HOME_DIR}/.codex"
+        target: "/home/ubuntu/.codex"
+      - type: bind
+        source: "${HOME_DIR}/.dsh"
+        target: "/home/ubuntu/.dsh"
+      - type: bind
+        source: "${WEB_DIR}"
+        target: "/var/lib/multica-web"
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${SECRETS_WEB_DIR}"
+        target: "/run/secrets"
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${TLS_DIR}"
+        target: "/run/web-tls"
+        read_only: true
+        bind:
+          create_host_path: false
+  web-init:
+    image: "${IMAGE}"
+    volumes:
+      - type: bind
+        source: "${WEB_HOST_DIR}"
+        target: /host-web
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${SECRETS_WEB_DIR}"
+        target: /host-secrets
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${TLS_DIR}"
+        target: /host-tls
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${WEB_DIR}"
+        target: /host-state
+        bind:
+          create_host_path: false
+YAML
+    chmod 0600 "$path"
+}
+
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    if [ -f "$OVERRIDE_FILE" ] && [ -d "$PROJECT_DIR" ]; then
+        timeout -k 5 30 env HOME="$HOME_DIR" WORKSPACE_DIR="$WORKSPACE_DIR" \
+            COMPOSE_PROJECT_NAME="$PROJECT" MULTICA_WEB_MODE=1 MULTICA_WEB_PORT="$WEB_PORT" \
+            MULTICA_PROFILE=main MULTICA_DEVICE_NAME=multica-docker MULTICA_WORKSPACE="" \
+            MULTICA_TOKEN="" GH_TOKEN="" DEEPSEEK_API_KEY="" DEEPSEEK_BASE_URL="" \
+            MAGPIE_BASE_URL="" MAGPIE_API_KEY="" MAGPIE_DEFAULT_MODEL="" \
+            docker compose \
+            --project-directory "$PROJECT_DIR" \
+            --env-file "$TMP/empty.env" \
+            -p "$PROJECT" \
+            -f "$COMPOSE_FILE" \
+            -f "$WEB_COMPOSE_FILE" \
+            -f "$OVERRIDE_FILE" \
+            down --timeout 10 --remove-orphans >/dev/null 2>&1 || true
+    fi
+    local containers
+    containers="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" 2>/dev/null || true)"
+    if [ -n "$containers" ]; then
+        # shellcheck disable=SC2086
+        timeout -k 5 15 docker rm -f $containers >/dev/null 2>&1 || true
+    fi
+    if [ "${E2E_KEEP_TMP:-0}" = "1" ]; then
+        printf 'kept temporary directory: %s\n' "$TMP"
+    else
+        remove_tmp_tree
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ---------------------------------------------------------------------------
+# Fixture tree and host settings
+# ---------------------------------------------------------------------------
+if [ -z "$WEB_PORT" ]; then
+    WEB_PORT="$(python3 - "$WEB_BIND_ADDR" <<'PY'
+import socket
+import sys
+addr = sys.argv[1]
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((addr, 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+fi
+URL="https://127.0.0.1:${WEB_PORT}/"
+printf '%s\n' "IMAGE=$IMAGE" "PROJECT=$PROJECT" "PORT=$WEB_PORT" "URL=$URL" "TMP=$TMP"
+
+mkdir -p \
+    "$PROJECT_DIR/data/multica" \
+    "$WEB_DIR" \
+    "$WEB_HOST_DIR" \
+    "$SECRETS_WEB_DIR" \
+    "$TLS_DIR" \
+    "$HOME_DIR/.multica" \
+    "$HOME_DIR/.claude" \
+    "$HOME_DIR/.codex" \
+    "$HOME_DIR/.dsh" \
+    "$WORKSPACE_DIR" \
+    "$MOVED_DIR"
+chmod 0755 "$TMP" "$PROJECT_DIR" "$PROJECT_DIR/data" "$PROJECT_DIR/secrets"
+write_override "$BASE_OVERRIDE"
+if prepare_fixture_ownership; then
+    pass "fixture ownership prepared for image uid 1000"
+else
+    fail "fixture ownership prepared for image uid 1000"
+fi
+
+# ---------------------------------------------------------------------------
+# Non-Web Compose configuration must stay completely Web-free
+# ---------------------------------------------------------------------------
+SCOPE="non-web-compose"
+nonweb_project_dir="$TMP/nonweb-project"
+mkdir -p "$nonweb_project_dir" "$TMP/nonweb-home" "$TMP/nonweb-workspace"
+nonweb_config="$TMP/nonweb-compose-config.yml"
+if env -u MULTICA_WEB_MODE -u MULTICA_WEB_PORT HOME="$TMP/nonweb-home" \
+    WORKSPACE_DIR="$TMP/nonweb-workspace" COMPOSE_PROJECT_NAME="multica-e2e-web-nonweb-$RUN_ID" \
+    docker compose --project-directory "$nonweb_project_dir" --env-file "$TMP/empty.env" \
+    -p "multica-e2e-web-nonweb-$RUN_ID" -f "$COMPOSE_FILE" config \
+    >"$nonweb_config" 2>"$TMP/nonweb-compose.err"; then
+    pass "docker compose config renders the non-Web product compose"
+else
+    fail "docker compose config renders the non-Web product compose" "$(cat "$TMP/nonweb-compose.err" 2>/dev/null)"
+fi
+if grep -Eq '^[[:space:]]*ports:' "$nonweb_config"; then
+    fail "non-Web compose config has no ports"
+else
+    pass "non-Web compose config has no ports"
+fi
+if grep -Eq '^[[:space:]]*secrets:' "$nonweb_config"; then
+    fail "non-Web compose config has no secrets"
+else
+    pass "non-Web compose config has no secrets"
+fi
+if grep -Fq './data/web' "$nonweb_config"; then
+    fail "non-Web compose config has no ./data/web"
+else
+    pass "non-Web compose config has no ./data/web"
+fi
+if grep -Fq 'MULTICA_WEB_MODE' "$nonweb_config"; then
+    fail "non-Web compose config has no Web mode variables"
+else
+    pass "non-Web compose config has no Web mode variables"
+fi
+if grep -Eq '^[[:space:]]*-[[:space:]]*"?127\.0\.0\.1:' "$ROOT/docker-compose.web.yml"; then
+    pass "Web overlay publishes only to 127.0.0.1"
+else
+    fail "Web overlay publishes only to 127.0.0.1"
+fi
+if grep -Fq '0.0.0.0' "$ROOT/docker-compose.web.yml"; then
+    fail "Web overlay does not publish on all interfaces"
+else
+    pass "Web overlay does not publish on all interfaces"
+fi
+if grep -Fq 'web-init:' "$ROOT/docker-compose.web.yml" \
+    && grep -Fq '/usr/local/bin/runtime-manager' "$ROOT/docker-compose.web.yml" \
+    && grep -Fq 'web-init' "$ROOT/docker-compose.web.yml"; then
+    pass "Web overlay declares the dedicated web-init service"
+else
+    fail "Web overlay declares the dedicated web-init service"
+fi
+
+# ---------------------------------------------------------------------------
+# First start: empty directories, dedicated web-init Compose service
+# ---------------------------------------------------------------------------
+SCOPE="first-start"
+for pair in \
+    "data/web-host:$WEB_HOST_DIR" \
+    "secrets/web:$SECRETS_WEB_DIR" \
+    "secrets/web-tls:$TLS_DIR" \
+    "data/web:$WEB_DIR"; do
+    rel="${pair%%:*}"
+    assert_eq "$rel starts empty" "" "$(container_ls "$rel")"
+done
+init_log="$TMP/init.log"
+if run_web_init "$init_log"; then
+    pass "Compose web-init service succeeds on empty directories"
+else
+    fail "Compose web-init service succeeds on empty directories" "$(tail -n 20 "$init_log" 2>/dev/null)"
+fi
+assert_meta "admin-password.txt" "data/web-host/admin-password.txt" "1000:1000" "600"
+assert_meta "admin.crt" "secrets/web-tls/admin.crt" "1000:1000" "600"
+assert_meta "admin.key" "secrets/web-tls/admin.key" "1000:1000" "600"
+assert_meta "web_admin_digest" "secrets/web/web_admin_digest" "1000:1000" "600"
+assert_meta "web_master" "secrets/web/web_master" "1000:1000" "600"
+assert_meta "data/web directory" "data/web" "1000:1000" "700"
+assert_meta "data/web-host directory" "data/web-host" "1000:1000" "700"
+assert_meta "secrets/web directory" "secrets/web" "1000:1000" "700"
+assert_meta "secrets/web-tls directory" "secrets/web-tls" "1000:1000" "700"
+assert_eq "web-host directory contains only the password original" "admin-password.txt" "$(container_ls "data/web-host")"
+assert_eq "secrets/web directory contains only digest and master key" "$(printf 'web_admin_digest\nweb_master')" "$(container_ls "secrets/web")"
+assert_eq "secrets/web-tls directory contains only cert and key" "$(printf 'admin.crt\nadmin.key')" "$(container_ls "secrets/web-tls")"
+assert_eq "data/web directory stays empty after web-init" "" "$(container_ls "data/web")"
+assert_eq "certificate contains loopback SANs" "ok" "$(cert_has_loopback_sans "secrets/web-tls/admin.crt")"
+assert_eq "password digest uses PBKDF2-HMAC-SHA256" "ok" "$(digest_format_check)"
+assert_eq "digest file does not contain the password" "ok" "$(digest_does_not_contain_password)"
+
+read_password_via_image() {
+    local out
+    # The same no-sudo/no-permission-widening command documented in README:
+    # mount the host-only 0700 directory read-only and run as image uid 1000.
+    if ! out="$(timeout -k 5 30 docker run --rm --entrypoint /bin/cat \
+        -v "$WEB_HOST_DIR:/host-web:ro" "$IMAGE" /host-web/admin-password.txt 2>/dev/null)"; then
+        echo "ERROR:password-read"
+        return 1
+    fi
+    printf '%s\n' "$out" | tr -d '\r\n'
+    printf '\n'
+}
+
+ADMIN_PASSWORD="$(read_password_via_image)"
+if [ "${ADMIN_PASSWORD#ERROR:}" != "$ADMIN_PASSWORD" ]; then
+    fail "admin password can be read through a same-image container without sudo" "$ADMIN_PASSWORD"
+fi
+if [ -n "$ADMIN_PASSWORD" ] && [ "${#ADMIN_PASSWORD}" -ge 40 ] \
+    && python3 - "$ADMIN_PASSWORD" <<'PY'
+import base64
+import sys
+raw = sys.argv[1].encode()
+try:
+    decoded = base64.urlsafe_b64decode(raw + b"=" * (-len(raw) % 4))
+except Exception:
+    sys.exit(1)
+sys.exit(0 if len(decoded) == 32 else 1)
+PY
+then
+    pass "host password is a random 32-byte value read through an image container"
+else
+    fail "host password is a random 32-byte value read through an image container"
+fi
+MASTER_VALUE="$(container_cat_file "secrets/web/web_master" | tr -d '\r\n')"
+DIGEST_LINE="$(container_cat_file "secrets/web/web_admin_digest" | tr -d '\r\n')"
+DIGEST_HASH="${DIGEST_LINE##*\$}"
+KEY_CONTENT="$(container_cat_file "secrets/web-tls/admin.key" | tr -d '\r\n')"
+if [ -n "$MASTER_VALUE" ] && ! grep -Fq -- "$MASTER_VALUE" "$init_log"; then
+    pass "master key is generated and not printed by web-init"
+else
+    fail "master key is generated and not printed by web-init"
+fi
+if [ -n "$DIGEST_LINE" ] && ! grep -Fq -- "$DIGEST_LINE" "$init_log" \
+    && ! grep -Fq -- "$DIGEST_HASH" "$init_log"; then
+    pass "digest is generated and not printed by web-init"
+else
+    fail "digest is generated and not printed by web-init"
+fi
+assert_not_contains "web-init output does not print the password" "$ADMIN_PASSWORD" "$init_log"
+
+if compose_cmd up -d --no-build >"$TMP/up.log" 2>&1; then
+    pass "docker compose up starts the Web runtime"
+else
+    fail "docker compose up starts the Web runtime" "$(tail -n 20 "$TMP/up.log" 2>/dev/null)"
+fi
+if wait_http_ready; then pass "HTTPS admin endpoint becomes ready"; else fail "HTTPS admin endpoint becomes ready"; fi
+CID="$(compose_cmd ps -q runtime 2>/dev/null | head -n1)"
+if [ -n "$CID" ]; then pass "Compose created a container for its unique project"; else fail "Compose created a container for its unique project"; fi
+container_running() { [ -n "${CID:-}" ] && [ "$(docker inspect -f '{{.State.Running}}' "$CID" 2>/dev/null)" = "true" ]; }
+assert_true "runtime container is running" container_running
+if [ -n "$CID" ]; then
+    published="$(docker inspect -f '{{range $p, $conf := .NetworkSettings.Ports}}{{range $conf}}{{.HostIp}} {{.HostPort}}{{"\n"}}{{end}}{{end}}' "$CID" 2>/dev/null | head -n1)"
+    assert_eq "published address and port are configurable and default to WEB_BIND_ADDR" "$WEB_BIND_ADDR $WEB_PORT" "$published"
+    outside="$(docker inspect -f '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' "$CID" 2>/dev/null | grep -v "^$TMP/" || true)"
+    if [ -z "$outside" ]; then pass "all bind mounts come from the temporary tree"; else fail "all bind mounts come from the temporary tree" "$outside"; fi
+    assert_eq "runtime container runs as image uid 1000" "1000" "$(docker exec "$CID" id -u 2>/dev/null || echo unknown)"
+fi
+assert_eq "state.json is created on first start" "$(printf 'state.json\nstate.json.lock')" "$(container_ls "data/web")"
+assert_meta "state.json" "data/web/state.json" "1000:1000" "600"
+assert_meta "state lock file" "data/web/state.json.lock" "1000:1000" "600"
+assert_eq "state.json is version 1 with expected inherited structure and no secrets" "ok" "$(state_contract_check)"
+STATE_SHA="$(container_sha "data/web/state.json")"
+STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
+MASTER_SHA="$(container_sha "secrets/web/web_master")"
+MASTER_MTIME="$(container_mtime_ns "secrets/web/web_master")"
+CERT_SHA="$(container_sha "secrets/web-tls/admin.crt")"
+CERT_MTIME="$(container_mtime_ns "secrets/web-tls/admin.crt")"
+KEY_SHA="$(container_sha "secrets/web-tls/admin.key")"
+KEY_MTIME="$(container_mtime_ns "secrets/web-tls/admin.key")"
+PASSWORD_SHA="$(container_sha "data/web-host/admin-password.txt")"
+PASSWORD_MTIME="$(container_mtime_ns "data/web-host/admin-password.txt")"
+DIGEST_SHA="$(container_sha "secrets/web/web_admin_digest")"
+DIGEST_MTIME="$(container_mtime_ns "secrets/web/web_admin_digest")"
+
+# ---------------------------------------------------------------------------
+# Login page before authentication: no host/config details, strict headers.
+# ---------------------------------------------------------------------------
+SCOPE="login-page"
+curl -sk -D "$TMP/login.headers" -o "$TMP/login.html" -c "$TMP/jar1.txt" "$URL/"
+assert_eq "unauthenticated GET / returns 200" "200" "$(head -n1 "$TMP/login.headers" | awk '{print $2}')"
+assert_contains "login page shows the admin verification form" "进入管理台" "$TMP/login.html"
+assert_contains "login page has a disabled submit for empty input" 'id="login-submit"' "$TMP/login.html"
+assert_true "login submit starts disabled" grep -Fq 'id="login-submit" class="primary" type="submit" disabled' "$TMP/login.html"
+assert_contains "login page has an error alert area" 'id="login-error"' "$TMP/login.html"
+assert_contains "login page has a polite verification status area" 'id="login-status"' "$TMP/login.html"
+assert_not_contains "login page does not leak admin password" "$ADMIN_PASSWORD" "$TMP/login.html"
+assert_not_contains "login page does not leak master key" "$MASTER_VALUE" "$TMP/login.html"
+assert_not_contains "login page does not leak host name" "multica-docker" "$TMP/login.html"
+assert_not_contains "login page does not leak /workspace" "/workspace" "$TMP/login.html"
+assert_not_contains "login page has no external resources" "https://" "$TMP/login.html"
+assert_true "login page has no inline script" bash -c '! grep -Fq "<script>" "$1"' _ "$TMP/login.html"
+assert_security_headers "login page" "$TMP/login.headers"
+curl -sk -D "$TMP/appjs.headers" -o "$TMP/app.js" "$URL/static/app.js"
+assert_eq "static app.js returns 200" "200" "$(head -n1 "$TMP/appjs.headers" | awk '{print $2}')"
+for needle in 'input.value.length === 0' 'if (pending)' 'pending = true' 'submit.disabled = pending ||' 'input.value = ""' 'response.status === 401' 'response.status === 429' 'Retry-After' '无法连接管理服务' '验证中…' 'window.location.assign("/")'; do
+    assert_contains "app.js implements $needle" "$needle" "$TMP/app.js"
+done
+for needle in localStorage sessionStorage document.cookie; do
+    assert_not_contains "app.js does not persist input via $needle" "$needle" "$TMP/app.js"
+done
+assert_true "login page sets __Host-multica_pre cookie" grep -qi '^set-cookie: __Host-multica_pre=' "$TMP/login.headers"
+PRE_COOKIE="$(header_value "$TMP/login.headers" "Set-Cookie" | sed -n 's/^__Host-multica_pre=\([^;]*\).*/\1/p')"
+if [ -n "$PRE_COOKIE" ]; then pass "pre-session cookie has a random ID"; else fail "pre-session cookie has a random ID"; fi
+if header_contains_ci "$TMP/login.headers" "Set-Cookie" "Secure" \
+    && header_contains_ci "$TMP/login.headers" "Set-Cookie" "HttpOnly" \
+    && header_contains_ci "$TMP/login.headers" "Set-Cookie" "SameSite=Strict" \
+    && header_contains_ci "$TMP/login.headers" "Set-Cookie" "Path=/" \
+    && header_contains_ci "$TMP/login.headers" "Set-Cookie" "Max-Age=1800"; then
+    pass "pre-session cookie has __Host-/Secure/HttpOnly/SameSite=Strict/Path=/ and Max-Age"
+else
+    fail "pre-session cookie attributes" "$(grep -i '^set-cookie: __Host-multica_pre=' "$TMP/login.headers" | tr -d '\r')"
+fi
+if grep -qi '^set-cookie: __Host-multica_pre=.*[Dd]omain=' "$TMP/login.headers"; then
+    fail "pre-session cookie has no Domain attribute"
+else
+    pass "pre-session cookie has no Domain attribute"
+fi
+PRE_CSRF="$(extract_csrf_input "$TMP/login.html")"
+if [ -n "$PRE_CSRF" ]; then pass "login form carries a pre-session CSRF token"; else fail "login form carries a pre-session CSRF token"; fi
+
+# Unauthenticated API must not reveal configuration or host details.
+curl -sk -D "$TMP/api-unauth.headers" -o "$TMP/api-unauth.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/api-unauth.code"
+assert_eq "unauthenticated /api/overview returns 401" "401" "$(cat "$TMP/api-unauth.code")"
+assert_contains "unauthenticated API returns a generic error" '"error":"unauthorized"' "$TMP/api-unauth.json"
+assert_not_contains "unauthenticated API does not leak host" "multica-docker" "$TMP/api-unauth.json"
+assert_not_contains "unauthenticated API does not leak password" "$ADMIN_PASSWORD" "$TMP/api-unauth.json"
+assert_security_headers "unauthenticated API" "$TMP/api-unauth.headers"
+
+# Host validation: reject non-loopback Host, accept loopback with host port.
+curl -sk -H "Host: evil.example" -o "$TMP/badhost.body" -w '%{http_code}' "$URL/" >"$TMP/badhost.code"
+assert_eq "Host mismatch returns 421" "421" "$(cat "$TMP/badhost.code")"
+assert_not_contains "bad Host response leaks no host details" "multica-docker" "$TMP/badhost.body"
+curl -sk -H "Host: localhost:${WEB_PORT}" -o "$TMP/localhost.html" -w '%{http_code}' "$URL/" >"$TMP/localhost.code"
+assert_eq "loopback Host with the published port is accepted" "200" "$(cat "$TMP/localhost.code")"
+
+# Wrong password rate limit, including spoofed forwarding headers.
+SCOPE="login-rate-limit"
+for attempt in 1 2 3 4 5; do
+    code="$(curl -sk -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" \
+        -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+        -H "X-Forwarded-For: 198.51.100.${attempt}" \
+        -H "X-Real-IP: 203.0.113.${attempt}" \
+        --data-urlencode "csrf_token=${PRE_CSRF}" \
+        --data-urlencode "password=wrong-password-${attempt}" \
+        -D "$TMP/wrong.headers" -o "$TMP/wrong.html" -w '%{http_code}' "$URL/login" 2>/dev/null)"
+    assert_eq "wrong password attempt ${attempt} returns 401" "401" "$code"
+done
+assert_contains "wrong-password page reports the generic error" "管理凭据不正确" "$TMP/wrong.html"
+assert_not_contains "wrong-password page does not echo the password" "wrong-password-1" "$TMP/wrong.html"
+if grep -qi '^set-cookie: __Host-multica_session=' "$TMP/wrong.headers"; then fail "wrong password does not set a session cookie"; else pass "wrong password does not set a session cookie"; fi
+curl -sk -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" \
+    -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+    -H "X-Forwarded-For: 203.0.113.250" \
+    -H "X-Real-IP: 203.0.113.251" \
+    --data-urlencode "csrf_token=${PRE_CSRF}" \
+    --data-urlencode "password=${ADMIN_PASSWORD}" \
+    -D "$TMP/limited.headers" -o "$TMP/limited.html" -w '%{http_code}' "$URL/login" >"$TMP/limited.code"
+assert_eq "rate-limited correct login returns 429 despite spoofed forwarding headers" "429" "$(cat "$TMP/limited.code")"
+assert_contains "rate-limited page shows actionable retry text" "秒后重试" "$TMP/limited.html"
+if header_value "$TMP/limited.headers" "Retry-After" | grep -Eq '^[1-9][0-9]*$'; then
+    pass "429 response includes Retry-After"
+else
+    fail "429 response includes Retry-After"
+fi
+if grep -qi '^set-cookie: __Host-multica_session=' "$TMP/limited.headers"; then fail "rate-limited login sets no session cookie"; else pass "rate-limited login sets no session cookie"; fi
+sleep 2.3
+
+SCOPE="login-session"
+# Cross-site login write is rejected even with a valid pre-session token.
+curl -sk -c "$TMP/jar-cross.txt" -o "$TMP/cross-pre.html" "$URL/" >/dev/null 2>&1
+CROSS_CSRF="$(extract_csrf_input "$TMP/cross-pre.html")"
+curl -sk -b "$TMP/jar-cross.txt" -c "$TMP/jar-cross.txt" \
+    -H "Origin: https://evil.example" \
+    --data-urlencode "csrf_token=${CROSS_CSRF}" \
+    --data-urlencode "password=${ADMIN_PASSWORD}" \
+    -D "$TMP/cross-login.headers" -o "$TMP/cross-login.body" -w '%{http_code}' "$URL/login" >"$TMP/cross-login.code"
+assert_eq "cross-origin login POST returns 403" "403" "$(cat "$TMP/cross-login.code")"
+if grep -qi '^set-cookie: __Host-multica_session=' "$TMP/cross-login.headers"; then fail "cross-origin login sets no session cookie"; else pass "cross-origin login sets no session cookie"; fi
+
+# Correct login after the rate-limit window using the container-read password.
+curl -sk -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" \
+    -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+    --data-urlencode "csrf_token=${PRE_CSRF}" \
+    --data-urlencode "password=${ADMIN_PASSWORD}" \
+    -D "$TMP/login-ok.headers" -o "$TMP/login-ok.body" -w '%{http_code}' "$URL/login" >"$TMP/login-ok.code"
+assert_eq "correct login returns 303" "303" "$(cat "$TMP/login-ok.code")"
+assert_eq "login redirects to /" "/" "$(header_value "$TMP/login-ok.headers" "Location")"
+SESSION_COOKIE="$(grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | sed -n 's/^[Ss]et-[Cc]ookie: __Host-multica_session=\([^;]*\).*/\1/p' | tr -d '\r')"
+if [ -n "$SESSION_COOKIE" ] && [ "$SESSION_COOKIE" != "$PRE_COOKIE" ]; then
+    pass "login rotates to a fresh session ID"
+else
+    fail "login rotates to a fresh session ID"
+fi
+if grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | grep -Fq 'Secure' \
+    && grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | grep -Fq 'HttpOnly' \
+    && grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | grep -Fq 'SameSite=Strict' \
+    && grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | grep -Fq 'Path=/' \
+    && grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | grep -Fq 'Max-Age=28800'; then
+    pass "session cookie has __Host-/Secure/HttpOnly/SameSite=Strict/Path=/ and Max-Age"
+else
+    fail "session cookie attributes" "$(grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | tr -d '\r')"
+fi
+if grep -i '^set-cookie: __Host-multica_session=' "$TMP/login-ok.headers" | grep -q '[Dd]omain='; then
+    fail "session cookie has no Domain attribute"
+else
+    pass "session cookie has no Domain attribute"
+fi
+if grep -i '^set-cookie: __Host-multica_pre=' "$TMP/login-ok.headers" | grep -q 'Max-Age=0'; then
+    pass "login clears the pre-session cookie"
+else
+    fail "login clears the pre-session cookie"
+fi
+
+SCOPE="overview"
+curl -sk -b "$TMP/jar1.txt" -D "$TMP/overview.headers" -o "$TMP/overview.html" -w '%{http_code}' "$URL/" >"$TMP/overview.code"
+assert_eq "authenticated GET / returns overview 200" "200" "$(cat "$TMP/overview.code")"
+assert_contains "overview shows the heading" "运行概览" "$TMP/overview.html"
+assert_contains "overview marks the state store ready" 'data-state-status="ready"' "$TMP/overview.html"
+assert_not_contains "ready overview has no manual recovery banner" "需人工恢复" "$TMP/overview.html"
+assert_contains "overview shows the recent-login empty state" "暂无记录" "$TMP/overview.html"
+assert_contains "overview shows the not-started empty state" "未启动" "$TMP/overview.html"
+assert_contains "overview shows the explicit default workspace empty state" "默认工作区未设置" "$TMP/overview.html"
+assert_contains "overview shows the sync empty state" "尚未同步" "$TMP/overview.html"
+assert_contains "overview shows no-tool-selected empty state" "未选择工具" "$TMP/overview.html"
+assert_contains "overview lists the host name" "multica-docker" "$TMP/overview.html"
+assert_contains "overview lists the profile" "main" "$TMP/overview.html"
+assert_contains "overview lists the four CLIs" "命令行工具" "$TMP/overview.html"
+assert_true "overview shows current instance uptime" grep -Eq '运行 [0-9]+ (秒|分|小时|天)' "$TMP/overview.html"
+assert_not_contains "overview does not leak admin password" "$ADMIN_PASSWORD" "$TMP/overview.html"
+assert_not_contains "overview does not leak master key" "$MASTER_VALUE" "$TMP/overview.html"
+assert_not_contains "overview has no external resources" "https://" "$TMP/overview.html"
+assert_security_headers "overview" "$TMP/overview.headers"
+SESSION_CSRF="$(extract_csrf_meta "$TMP/overview.html")"
+if [ -n "$SESSION_CSRF" ] && [ "$SESSION_CSRF" != "$PRE_CSRF" ]; then
+    pass "login rotates the CSRF token to a session-bound value"
+else
+    fail "login rotates the CSRF token to a session-bound value"
+fi
+
+fetch_ready_overview_api() {
+    local prefix="$1"
+    curl -sk -b "$TMP/jar1.txt" -D "$TMP/${prefix}.headers" -o "$TMP/${prefix}.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/${prefix}.code"
+}
+fetch_ready_overview_api "api"
+assert_eq "authenticated /api/overview returns 200" "200" "$(cat "$TMP/api.code")"
+assert_security_headers "authenticated API" "$TMP/api.headers"
+if python3 - "$TMP/api.json" "$ADMIN_PASSWORD" "$MASTER_VALUE" <<'PY'
+import json
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+data = json.loads(text)
+names = [cli.get("name") for cli in data.get("clis", [])]
+state = data.get("state", {})
+ok = (
+    data.get("hostname") == "multica-docker"
+    and data.get("user")
+    and data.get("workdir")
+    and data.get("device")
+    and data.get("profile") == "main"
+    and data.get("default_workspace") == ""
+    and data.get("uptime")
+    and state.get("status") == "ready"
+    and state.get("label") == "状态正常"
+    and len(data.get("mounts", [])) == 5
+    and len(data.get("clis", [])) == 4
+    and names == ["multica", "claude", "codex", "dsh"]
+    and all(cli.get("status") for cli in data.get("clis", []))
+    and sys.argv[2] not in text
+    and sys.argv[3] not in text
+)
+sys.exit(0 if ok else 1)
+PY
+then
+    pass "overview JSON has host, state, mounts, four CLIs and no secrets"
+else
+    fail "overview JSON has host, state, mounts, four CLIs and no secrets" "$(head -c 500 "$TMP/api.json" 2>/dev/null)"
+fi
+if grep -Fq -- "$ADMIN_PASSWORD" "$TMP/overview.html" || grep -Fq -- "$DIGEST_LINE" "$TMP/overview.html" || grep -Fq -- "$DIGEST_HASH" "$TMP/overview.html" || grep -Fq -- "$DIGEST_LINE" "$TMP/api.json" || grep -Fq -- "$DIGEST_HASH" "$TMP/api.json"; then
+    fail "password and digest never appear in pages or API"
+else
+    pass "password and digest never appear in pages or API"
+fi
+
+# Cross-origin writes and logout CSRF.
+SCOPE="origin-csrf-logout"
+curl -sk -b "$TMP/jar1.txt" -H "Origin: https://evil.example" \
+    --data-urlencode "csrf_token=${SESSION_CSRF}" \
+    -D "$TMP/cross-logout.headers" -o "$TMP/cross-logout.body" -w '%{http_code}' "$URL/logout" >"$TMP/cross-logout.code"
+assert_eq "cross-origin logout POST returns 403" "403" "$(cat "$TMP/cross-logout.code")"
+curl -sk -b "$TMP/jar1.txt" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/still-auth.code"
+assert_eq "session survives rejected cross-origin logout" "200" "$(cat "$TMP/still-auth.code")"
+curl -sk -b "$TMP/jar1.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+    --data-urlencode "csrf_token=wrong-csrf" \
+    -o /dev/null -w '%{http_code}' "$URL/logout" >"$TMP/bad-csrf.code"
+assert_eq "logout with wrong CSRF returns 403" "403" "$(cat "$TMP/bad-csrf.code")"
+curl -sk -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+    --data-urlencode "csrf_token=${SESSION_CSRF}" \
+    -D "$TMP/logout.headers" -o /dev/null -w '%{http_code}' "$URL/logout" >"$TMP/logout.code"
+assert_eq "logout returns 303" "303" "$(cat "$TMP/logout.code")"
+assert_eq "logout redirects to /" "/" "$(header_value "$TMP/logout.headers" "Location")"
+if grep -i '^set-cookie: __Host-multica_session=' "$TMP/logout.headers" | grep -q 'Max-Age=0'; then
+    pass "logout clears the session cookie"
+else
+    fail "logout clears the session cookie"
+fi
+curl -sk -b "$TMP/jar1.txt" -o "$TMP/after-logout.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/after-logout.code"
+assert_eq "logged-out session is rejected" "401" "$(cat "$TMP/after-logout.code")"
+assert_not_contains "logged-out API returns no overview data" "multica-docker" "$TMP/after-logout.json"
+curl -sk -b "$TMP/jar1.txt" -o "$TMP/after-logout.html" -w '%{http_code}' "$URL/" >"$TMP/after-logout-page.code"
+assert_eq "expired/logged-out page returns to verification" "200" "$(cat "$TMP/after-logout-page.code")"
+assert_contains "expired/logged-out page shows verification form" "进入管理台" "$TMP/after-logout.html"
+assert_not_contains "expired/logged-out page exposes no overview" "运行概览" "$TMP/after-logout.html"
+
+# ---------------------------------------------------------------------------
+# Recreate: session invalidated, certificate/password/digest/master preserved
+# ---------------------------------------------------------------------------
+SCOPE="recreate"
+# Log in again so an in-memory session exists across the recreate.
+curl -sk -c "$TMP/jar2.txt" -o "$TMP/pre2.html" "$URL/" >/dev/null 2>&1
+PRE2_CSRF="$(extract_csrf_input "$TMP/pre2.html")"
+curl -sk -b "$TMP/jar2.txt" -c "$TMP/jar2.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+    --data-urlencode "csrf_token=${PRE2_CSRF}" \
+    --data-urlencode "password=${ADMIN_PASSWORD}" \
+    -D "$TMP/login2.headers" -o /dev/null -w '%{http_code}' "$URL/login" >"$TMP/login2.code"
+assert_eq "second login before recreate returns 303" "303" "$(cat "$TMP/login2.code")"
+capture_logs "before recreate"
+compose_cmd up -d --no-build --force-recreate >"$TMP/recreate.log" 2>&1 \
+    && pass "docker compose force-recreate succeeds" \
+    || fail "docker compose force-recreate succeeds" "$(tail -n 20 "$TMP/recreate.log" 2>/dev/null)"
+if wait_http_ready; then pass "admin endpoint is ready after recreate"; else fail "admin endpoint is ready after recreate"; fi
+CID="$(compose_cmd ps -q runtime 2>/dev/null | head -n1)"
+assert_eq "certificate is preserved across recreate" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
+assert_eq "private key is preserved across recreate" "$KEY_SHA" "$(container_sha "secrets/web-tls/admin.key")"
+assert_eq "password is preserved across recreate" "$PASSWORD_SHA" "$(container_sha "data/web-host/admin-password.txt")"
+assert_eq "digest is preserved across recreate" "$DIGEST_SHA" "$(container_sha "secrets/web/web_admin_digest")"
+assert_eq "master key is preserved across recreate" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+curl -sk -b "$TMP/jar2.txt" -o "$TMP/recreate-api.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/recreate-api.code"
+assert_eq "session from before recreate is invalid after recreate" "401" "$(cat "$TMP/recreate-api.code")"
+# Re-running web-init is idempotent and leaves cert/credentials/master/state intact.
+STATE_SHA="$(container_sha "data/web/state.json")"
+STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
+if run_web_init "$TMP/init2.log"; then
+    pass "second web-init succeeds"
+else
+    fail "second web-init succeeds"
+fi
+assert_eq "certificate bytes unchanged by second web-init" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
+assert_eq "certificate mtime unchanged by second web-init" "$CERT_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.crt")"
+assert_eq "private key bytes unchanged by second web-init" "$KEY_SHA" "$(container_sha "secrets/web-tls/admin.key")"
+assert_eq "private key mtime unchanged by second web-init" "$KEY_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.key")"
+assert_eq "password bytes unchanged by second web-init" "$PASSWORD_SHA" "$(container_sha "data/web-host/admin-password.txt")"
+assert_eq "password mtime unchanged by second web-init" "$PASSWORD_MTIME" "$(container_mtime_ns "data/web-host/admin-password.txt")"
+assert_eq "digest bytes unchanged by second web-init" "$DIGEST_SHA" "$(container_sha "secrets/web/web_admin_digest")"
+assert_eq "digest mtime unchanged by second web-init" "$DIGEST_MTIME" "$(container_mtime_ns "secrets/web/web_admin_digest")"
+assert_eq "master key bytes unchanged by second web-init" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+assert_eq "master key mtime unchanged by second web-init" "$MASTER_MTIME" "$(container_mtime_ns "secrets/web/web_master")"
+assert_eq "state snapshot bytes unchanged by second web-init" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "state snapshot mtime unchanged by second web-init" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+# Login still works with the preserved password (and new in-memory session).
+curl -sk -c "$TMP/jar3.txt" -o "$TMP/pre3.html" "$URL/" >/dev/null 2>&1
+PRE3_CSRF="$(extract_csrf_input "$TMP/pre3.html")"
+curl -sk -b "$TMP/jar3.txt" -c "$TMP/jar3.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+    --data-urlencode "csrf_token=${PRE3_CSRF}" \
+    --data-urlencode "password=${ADMIN_PASSWORD}" \
+    -o /dev/null -w '%{http_code}' "$URL/login" >"$TMP/login3.code"
+assert_eq "login still works after recreate with preserved password" "303" "$(cat "$TMP/login3.code")"
+capture_logs "after recreate"
+
+# Helpers for the real physical move / read-only scenarios.
+login_as_admin() {
+    local prefix="$1" csrf code
+    curl -sk -c "$TMP/$prefix.jar" -o "$TMP/$prefix.pre.html" "$URL/" >/dev/null 2>&1
+    csrf="$(extract_csrf_input "$TMP/$prefix.pre.html")"
+    curl -sk -b "$TMP/$prefix.jar" -c "$TMP/$prefix.jar" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+        --data-urlencode "csrf_token=$csrf" \
+        --data-urlencode "password=${ADMIN_PASSWORD}" \
+        -D "$TMP/$prefix.login.headers" -o "$TMP/$prefix.login.body" -w '%{http_code}' "$URL/login" >"$TMP/$prefix.login.code"
+    code="$(cat "$TMP/$prefix.login.code")"
+    assert_eq "$prefix admin login with password read through image container returns 303" "303" "$code"
+}
+
+fetch_overview_as() {
+    local prefix="$1"
+    curl -sk -b "$TMP/$prefix.jar" -D "$TMP/$prefix.overview.headers" -o "$TMP/$prefix.overview.html" -w '%{http_code}' "$URL/" >"$TMP/$prefix.overview.code"
+    curl -sk -b "$TMP/$prefix.jar" -D "$TMP/$prefix.api.headers" -o "$TMP/$prefix.api.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/$prefix.api.code"
+    assert_eq "$prefix overview page returns 200" "200" "$(cat "$TMP/$prefix.overview.code")"
+    assert_eq "$prefix overview API returns 200" "200" "$(cat "$TMP/$prefix.api.code")"
+}
+
+assert_readonly_overview() {
+    local prefix="$1" reason="$2" message_needle="$3" recovery_needle="$4"
+    local html="$TMP/$prefix.overview.html" api="$TMP/$prefix.api.json"
+    assert_contains "$prefix read-only HTML status attribute" 'data-state-status="read_only"' "$html"
+    assert_contains "$prefix read-only priority banner" "需人工恢复 · 状态只读待恢复" "$html"
+    assert_contains "$prefix read-only primary action" "查看恢复步骤" "$html"
+    assert_contains "$prefix read-only reason message" "$message_needle" "$html"
+    assert_contains "$prefix read-only recovery guidance" "$recovery_needle" "$html"
+    assert_true "$prefix read-only overview still shows current uptime" grep -Eq '运行 [0-9]+ (秒|分|小时|天)' "$html"
+    for forbidden in "状态正常" "未配置" "未初始化" "继承"; do
+        assert_not_contains "$prefix read-only HTML has no $forbidden fallback" "$forbidden" "$html"
+    done
+    assert_not_contains "$prefix read-only HTML leaks no secret master path" "/run/secrets" "$html"
+    assert_not_contains "$prefix read-only API leaks no secret master path" "/run/secrets" "$api"
+    if python3 - "$api" "$reason" <<'PY'
+import json
+import sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+state = data.get("state", {})
+ok = (
+    state.get("status") == "read_only"
+    and state.get("label") == "状态只读待恢复"
+    and state.get("priority") == "需人工恢复"
+    and state.get("primary_action") == "查看恢复步骤"
+    and state.get("reason") == sys.argv[2]
+    and bool(state.get("message"))
+    and bool(state.get("recovery"))
+    and bool(data.get("uptime"))
+)
+sys.exit(0 if ok else 1)
+PY
+    then
+        pass "$prefix read-only API reports sanitized reason $reason and recovery"
+    else
+        fail "$prefix read-only API reports sanitized reason $reason and recovery" "$(head -c 400 "$api" 2>/dev/null)"
+    fi
+}
+
+assert_http_closed() {
+    local desc="$1"
+    if curl -sk --max-time 2 -o /dev/null "$URL" 2>/dev/null; then
+        fail "$desc"
+    else
+        pass "$desc"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Real Compose move 1: move digest source; state preserved; listener disabled;
+# web-init fills only the missing digest from the existing password.
+# ---------------------------------------------------------------------------
+SCOPE="move-digest"
+assert_true "digest source can be physically moved out" fixture_move "project/secrets/web/web_admin_digest" "moved/web_admin_digest"
+assert_eq "secrets/web contains only the master key while digest is moved" "web_master" "$(container_ls "secrets/web")"
+STATE_SHA="$(container_sha "data/web/state.json")"
+STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
+OLD_DIGEST_LINE="$DIGEST_LINE"
+OLD_DIGEST_HASH="$DIGEST_HASH"
+capture_logs "before moving digest"
+compose_cmd up -d --no-build --force-recreate >"$TMP/move-digest.up.log" 2>&1 \
+    && pass "compose starts with digest source moved" \
+    || fail "compose starts with digest source moved" "$(tail -n 20 "$TMP/move-digest.up.log" 2>/dev/null)"
+if wait_log_contains "admin listener disabled"; then pass "moved digest logs admin listener disabled"; else fail "moved digest logs admin listener disabled"; fi
+sleep 1
+CID="$(compose_cmd ps -q runtime 2>/dev/null | head -n1)"
+assert_true "serve stays running when digest source is moved" container_running
+assert_http_closed "admin listener is closed when digest source is moved"
+assert_eq "state snapshot bytes unchanged with moved digest" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "state snapshot mtime unchanged with moved digest" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+capture_logs "moved digest"
+if run_web_init "$TMP/init-fill-digest.log"; then
+    pass "explicit web-init fills the missing digest from the existing password"
+else
+    fail "explicit web-init fills the missing digest from the existing password" "$(tail -n 20 "$TMP/init-fill-digest.log" 2>/dev/null)"
+fi
+assert_meta "regenerated digest" "secrets/web/web_admin_digest" "1000:1000" "600"
+NEW_DIGEST_LINE="$(container_cat_file "secrets/web/web_admin_digest" | tr -d '\r\n')"
+NEW_DIGEST_HASH="${NEW_DIGEST_LINE##*\$}"
+if [ -n "$NEW_DIGEST_LINE" ] && [ "$NEW_DIGEST_LINE" != "$OLD_DIGEST_LINE" ]; then
+    pass "web-init generated a new digest while preserving the password"
+else
+    fail "web-init generated a new digest while preserving the password"
+fi
+assert_eq "web-init digest format remains PBKDF2-HMAC-SHA256" "ok" "$(digest_format_check)"
+assert_eq "regenerated digest does not contain the password" "ok" "$(digest_does_not_contain_password)"
+assert_eq "password bytes unchanged when filling missing digest" "$PASSWORD_SHA" "$(container_sha "data/web-host/admin-password.txt")"
+assert_eq "password mtime unchanged when filling missing digest" "$PASSWORD_MTIME" "$(container_mtime_ns "data/web-host/admin-password.txt")"
+assert_eq "certificate bytes unchanged when filling missing digest" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
+assert_eq "certificate mtime unchanged when filling missing digest" "$CERT_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.crt")"
+assert_eq "key bytes unchanged when filling missing digest" "$KEY_SHA" "$(container_sha "secrets/web-tls/admin.key")"
+assert_eq "key mtime unchanged when filling missing digest" "$KEY_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.key")"
+assert_eq "master key bytes unchanged when filling missing digest" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+assert_eq "master key mtime unchanged when filling missing digest" "$MASTER_MTIME" "$(container_mtime_ns "secrets/web/web_master")"
+assert_eq "state snapshot bytes unchanged when filling missing digest" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "state snapshot mtime unchanged when filling missing digest" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+DIGEST_SHA="$(container_sha "secrets/web/web_admin_digest")"
+DIGEST_MTIME="$(container_mtime_ns "secrets/web/web_admin_digest")"
+if fixture_remove "moved/web_admin_digest"; then :; fi
+compose_cmd up -d --no-build --force-recreate >"$TMP/after-digest.up.log" 2>&1 \
+    && pass "compose restarts after digest is regenerated" \
+    || fail "compose restarts after digest is regenerated" "$(tail -n 20 "$TMP/after-digest.up.log" 2>/dev/null)"
+if wait_http_ready; then pass "admin endpoint is ready after digest recovery"; else fail "admin endpoint is ready after digest recovery"; fi
+login_as_admin "digest-recovered"
+capture_logs "digest recovered"
+
+# ---------------------------------------------------------------------------
+# Real Compose move 2: move certificate source; listener disabled; partial
+# cert/key pair refuses web-init without overwriting the existing key.
+# ---------------------------------------------------------------------------
+SCOPE="move-cert"
+STATE_SHA="$(container_sha "data/web/state.json")"
+STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
+assert_true "certificate source can be physically moved out" fixture_move "project/secrets/web-tls/admin.crt" "moved/admin.crt"
+assert_eq "secrets/web-tls contains only admin.key while cert is moved" "admin.key" "$(container_ls "secrets/web-tls")"
+capture_logs "before moving cert"
+compose_cmd up -d --no-build --force-recreate >"$TMP/move-cert.up.log" 2>&1 \
+    && pass "compose starts with certificate source moved" \
+    || fail "compose starts with certificate source moved" "$(tail -n 20 "$TMP/move-cert.up.log" 2>/dev/null)"
+if wait_log_contains "admin listener disabled"; then pass "moved certificate logs admin listener disabled"; else fail "moved certificate logs admin listener disabled"; fi
+sleep 1
+CID="$(compose_cmd ps -q runtime 2>/dev/null | head -n1)"
+assert_true "serve stays running when certificate source is moved" container_running
+assert_http_closed "admin listener is closed when certificate source is moved"
+assert_eq "state snapshot bytes unchanged with moved certificate" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "state snapshot mtime unchanged with moved certificate" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+if run_web_init "$TMP/init-partial-cert.log"; then
+    fail "web-init refuses an incomplete certificate/key pair"
+else
+    pass "web-init refuses an incomplete certificate/key pair"
+fi
+assert_true "web-init error tells the operator to restore the missing half" grep -Eqi 'restore|incomplete|certificate/key pair' "$TMP/init-partial-cert.log"
+assert_eq "secrets/web-tls still contains only admin.key after refused init" "admin.key" "$(container_ls "secrets/web-tls")"
+assert_eq "key bytes unchanged after refused partial init" "$KEY_SHA" "$(container_sha "secrets/web-tls/admin.key")"
+assert_eq "key mtime unchanged after refused partial init" "$KEY_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.key")"
+assert_eq "state snapshot bytes unchanged after refused partial init" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "password bytes unchanged after refused partial init" "$PASSWORD_SHA" "$(container_sha "data/web-host/admin-password.txt")"
+assert_eq "master key unchanged after refused partial init" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+capture_logs "moved certificate"
+assert_true "certificate source can be moved back" fixture_move "moved/admin.crt" "project/secrets/web-tls/admin.crt"
+assert_eq "restored certificate bytes match original" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
+compose_cmd up -d --no-build --force-recreate >"$TMP/after-cert.up.log" 2>&1 \
+    && pass "compose restarts after certificate is restored" \
+    || fail "compose restarts after certificate is restored" "$(tail -n 20 "$TMP/after-cert.up.log" 2>/dev/null)"
+if wait_http_ready; then pass "admin endpoint is ready after certificate recovery"; else fail "admin endpoint is ready after certificate recovery"; fi
+login_as_admin "cert-recovered"
+capture_logs "certificate recovered"
+
+# ---------------------------------------------------------------------------
+# Real Compose move 3: move master key source; admin still serves, overview is
+# read-only with manual-recovery priority, web-init refuses to re-key, state
+# bytes+mtime preserved.
+# ---------------------------------------------------------------------------
+SCOPE="move-master"
+STATE_SHA="$(container_sha "data/web/state.json")"
+STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
+assert_true "master key source can be physically moved out" fixture_move "project/secrets/web/web_master" "moved/web_master"
+assert_eq "secrets/web contains only the digest while master is moved" "web_admin_digest" "$(container_ls "secrets/web")"
+capture_logs "before moving master"
+compose_cmd up -d --no-build --force-recreate >"$TMP/move-master.up.log" 2>&1 \
+    && pass "compose starts with master key source moved" \
+    || fail "compose starts with master key source moved" "$(tail -n 20 "$TMP/move-master.up.log" 2>/dev/null)"
+if wait_http_ready; then pass "admin page still serves with master key source moved"; else fail "admin page still serves with master key source moved"; fi
+if wait_log_contains "state store read-only"; then pass "moved master logs state store read-only"; else fail "moved master logs state store read-only"; fi
+assert_eq "state snapshot bytes unchanged with moved master" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "state snapshot mtime unchanged with moved master" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+login_as_admin "master-missing"
+fetch_overview_as "master-missing"
+assert_readonly_overview "master-missing" "master_key_missing" "主密钥缺失" "从备份恢复状态主密钥"
+if run_web_init "$TMP/init-missing-master.log"; then
+    fail "web-init refuses to re-key state when master is missing"
+else
+    pass "web-init refuses to re-key state when master is missing"
+fi
+assert_true "web-init error says to restore the master key from backup" grep -Fqi 'restore the master key from backup' "$TMP/init-missing-master.log"
+assert_eq "secrets/web still contains only the digest after refused init" "web_admin_digest" "$(container_ls "secrets/web")"
+assert_eq "password bytes unchanged after refused missing-master init" "$PASSWORD_SHA" "$(container_sha "data/web-host/admin-password.txt")"
+assert_eq "certificate bytes unchanged after refused missing-master init" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
+assert_eq "state snapshot bytes unchanged after refused missing-master init" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "state snapshot mtime unchanged after refused missing-master init" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+capture_logs "moved master"
+assert_true "master key source can be moved back" fixture_move "moved/web_master" "project/secrets/web/web_master"
+assert_eq "restored master key bytes match original" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+compose_cmd up -d --no-build --force-recreate >"$TMP/after-master.up.log" 2>&1 \
+    && pass "compose restarts after master key is restored" \
+    || fail "compose restarts after master key is restored" "$(tail -n 20 "$TMP/after-master.up.log" 2>/dev/null)"
+if wait_http_ready; then pass "admin endpoint is ready after master recovery"; else fail "admin endpoint is ready after master recovery"; fi
+login_as_admin "master-recovered"
+fetch_overview_as "master-recovered"
+assert_contains "overview returns to ready after master recovery" 'data-state-status="ready"' "$TMP/master-recovered.overview.html"
+assert_eq "state snapshot remains valid after master recovery" "ok" "$(state_contract_check)"
+capture_logs "master recovered"
+
+# ---------------------------------------------------------------------------
+# Wrong master key, corrupt snapshot and higher-version snapshot: serve shows
+# sanitized read-only overview; state.json is never overwritten.
+# ---------------------------------------------------------------------------
+SCOPE="wrong-key"
+state_backup() { fixture_copy "project/data/web/state.json" "moved/state.backup"; }
+state_restore() {
+    fixture_remove "project/data/web/state.json" || true
+    fixture_move "moved/state.backup" "project/data/web/state.json"
+}
+STATE_SHA="$(container_sha "data/web/state.json")"
+STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
+assert_true "master key can be backed up before wrong-key test" fixture_copy "project/secrets/web/web_master" "moved/web_master.backup"
+WRONG_MASTER_VALUE="$(python3 - <<'PY'
+import base64
+import os
+print(base64.b64encode(os.urandom(32)).decode())
+PY
+)"
+if printf '%s\n' "$WRONG_MASTER_VALUE" | fixture_write_file "project/secrets/web/web_master" "600"; then
+    pass "wrong-format-valid master key written in fixture"
+else
+    fail "wrong-format-valid master key written in fixture"
+fi
+assert_meta "replaced wrong master key" "secrets/web/web_master" "1000:1000" "600"
+capture_logs "before wrong key"
+compose_cmd up -d --no-build --force-recreate >"$TMP/wrong-key.up.log" 2>&1 \
+    && pass "compose starts with a wrong master key" \
+    || fail "compose starts with a wrong master key"
+if wait_http_ready; then pass "admin page still serves with wrong master key"; else fail "admin page still serves with wrong master key"; fi
+if wait_log_contains "state store read-only"; then pass "wrong master key logs state store read-only"; else fail "wrong master key logs state store read-only"; fi
+assert_eq "state snapshot bytes unchanged with wrong master key" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "state snapshot mtime unchanged with wrong master key" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+login_as_admin "wrong-key"
+fetch_overview_as "wrong-key"
+assert_readonly_overview "wrong-key" "master_key_mismatch" "与快照不匹配" "与快照匹配的主密钥"
+capture_logs "wrong master key"
+fixture_remove "project/secrets/web/web_master" || true
+if fixture_move "moved/web_master.backup" "project/secrets/web/web_master"; then
+    pass "original master key restored after wrong-key test"
+else
+    fail "original master key restored after wrong-key test"
+fi
+assert_eq "restored master key matches original bytes" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+compose_cmd up -d --no-build --force-recreate >"$TMP/restored-wrong.up.log" 2>&1 || true
+if wait_http_ready; then pass "admin works after restoring correct master key"; else fail "admin works after restoring correct master key"; fi
+login_as_admin "wrong-key-restored"
+capture_logs "wrong key restored"
+
+SCOPE="corrupt-state"
+STATE_SHA="$(container_sha "data/web/state.json")"
+STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
+assert_true "state snapshot can be backed up" state_backup
+if printf '{corrupt-state-snapshot\n' | fixture_write_file "project/data/web/state.json" "600"; then
+    pass "corrupt snapshot written in fixture"
+else
+    fail "corrupt snapshot written in fixture"
+fi
+CORRUPT_SHA="$(container_sha "data/web/state.json")"
+CORRUPT_MTIME="$(container_mtime_ns "data/web/state.json")"
+capture_logs "before corrupt state"
+compose_cmd up -d --no-build --force-recreate >"$TMP/corrupt-state.up.log" 2>&1 \
+    && pass "compose starts with a corrupt state snapshot" \
+    || fail "compose starts with a corrupt state snapshot"
+if wait_http_ready; then pass "admin page still serves with corrupt state snapshot"; else fail "admin page still serves with corrupt state snapshot"; fi
+if wait_log_contains "state store read-only"; then pass "corrupt state logs state store read-only"; else fail "corrupt state logs state store read-only"; fi
+assert_eq "corrupt state.json bytes unchanged" "$CORRUPT_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "corrupt state.json mtime unchanged" "$CORRUPT_MTIME" "$(container_mtime_ns "data/web/state.json")"
+login_as_admin "corrupt"
+fetch_overview_as "corrupt"
+assert_readonly_overview "corrupt" "snapshot_corrupt" "损坏或格式无效" "备份的状态快照"
+capture_logs "corrupt state"
+assert_true "state snapshot restored after corrupt test" state_restore
+compose_cmd up -d --no-build --force-recreate >"$TMP/restored-corrupt.up.log" 2>&1 || true
+if wait_http_ready; then pass "admin works after restoring valid state snapshot"; else fail "admin works after restoring valid state snapshot"; fi
+login_as_admin "corrupt-restored"
+capture_logs "corrupt state restored"
+
+SCOPE="higher-version-state"
+assert_true "state snapshot can be backed up before version test" state_backup
+if fixture_set_state_version 99; then
+    pass "higher-version snapshot written in fixture"
+else
+    fail "higher-version snapshot written in fixture"
+fi
+VERSION_SHA="$(container_sha "data/web/state.json")"
+VERSION_MTIME="$(container_mtime_ns "data/web/state.json")"
+capture_logs "before higher-version state"
+compose_cmd up -d --no-build --force-recreate >"$TMP/higher-version.up.log" 2>&1 \
+    && pass "compose starts with a higher-version state snapshot" \
+    || fail "compose starts with a higher-version state snapshot"
+if wait_http_ready; then pass "admin page still serves with higher-version state snapshot"; else fail "admin page still serves with higher-version state snapshot"; fi
+if wait_log_contains "state store read-only"; then pass "higher-version state logs state store read-only"; else fail "higher-version state logs state store read-only"; fi
+assert_eq "higher-version state.json bytes unchanged" "$VERSION_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "higher-version state.json mtime unchanged" "$VERSION_MTIME" "$(container_mtime_ns "data/web/state.json")"
+login_as_admin "higher-version"
+fetch_overview_as "higher-version"
+assert_readonly_overview "higher-version" "unsupported_version" "版本高于当前程序支持" "支持该版本的程序"
+capture_logs "higher-version state"
+assert_true "state snapshot restored after higher-version test" state_restore
+compose_cmd up -d --no-build --force-recreate >"$TMP/restored-version.up.log" 2>&1 || true
+if wait_http_ready; then pass "admin works after restoring original state snapshot"; else fail "admin works after restoring original state snapshot"; fi
+login_as_admin "version-restored"
+fetch_overview_as "version-restored"
+assert_eq "restored state snapshot is valid version 1 state" "ok" "$(state_contract_check)"
+capture_logs "higher-version restored"
+
+# ---------------------------------------------------------------------------
+# Logs and residual checks
+# ---------------------------------------------------------------------------
+SCOPE="logs"
+if [ -f "$TMP/all-container-logs.txt" ]; then
+    leak=0
+    for secret in "$ADMIN_PASSWORD" "$MASTER_VALUE" "$WRONG_MASTER_VALUE" "$DIGEST_LINE" "$DIGEST_HASH" "$OLD_DIGEST_LINE" "$OLD_DIGEST_HASH" "$NEW_DIGEST_LINE" "$NEW_DIGEST_HASH" "$KEY_CONTENT"; do
+        [ -n "$secret" ] || continue
+        if grep -Fq -- "$secret" "$TMP/all-container-logs.txt"; then
+            leak=1
+        fi
+    done
+    for logfile in "$TMP"/init*.log "$TMP"/init-fill-digest.log "$TMP"/init-partial-cert.log "$TMP"/init-missing-master.log; do
+        [ -f "$logfile" ] || continue
+        for secret in "$ADMIN_PASSWORD" "$MASTER_VALUE" "$WRONG_MASTER_VALUE" "$DIGEST_LINE" "$DIGEST_HASH" "$OLD_DIGEST_LINE" "$OLD_DIGEST_HASH" "$NEW_DIGEST_LINE" "$NEW_DIGEST_HASH" "$KEY_CONTENT"; do
+            [ -n "$secret" ] || continue
+            if grep -Fq -- "$secret" "$logfile"; then
+                leak=1
+            fi
+        done
+    done
+    if [ "$leak" = 1 ]; then
+        fail "container and web-init logs contain no password, digest or key material"
+    else
+        pass "container and web-init logs contain no password, digest or key material"
+    fi
+else
+    fail "container logs were captured"
+fi
+
+# Verify cleanup is limited to this project and container state is inspectable.
+CID="$(compose_cmd ps -q runtime 2>/dev/null | head -n1)"
+if [ -n "$CID" ]; then
+    label="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$CID" 2>/dev/null || true)"
+    assert_eq "runtime container belongs to the unique test project" "$PROJECT" "$label"
+fi
+
+SCOPE="summary"
+printf 'SUMMARY: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
+if [ "$FAIL_COUNT" -ne 0 ]; then
+    exit 1
+fi
+exit 0

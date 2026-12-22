@@ -1,0 +1,449 @@
+package web
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	digestAlgorithm      = "pbkdf2-sha256"
+	digestIterations     = 210000
+	masterKeyBytes       = 32
+	passwordBytes        = 32
+	maximumDigestFileLen = 4096
+)
+
+// PasswordDigest is the host-generated verifier mounted read-only into the
+// service. The plaintext password is never stored in the service data dir.
+type PasswordDigest struct {
+	Iterations int
+	Salt       []byte
+	Hash       []byte
+}
+
+func GeneratePassword() (string, error) {
+	raw := make([]byte, passwordBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func GeneratePasswordDigest(password string, iterations int) (string, error) {
+	if iterations <= 0 {
+		iterations = digestIterations
+	}
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	hash, err := pbkdf2.Key(sha256.New, password, salt, iterations, 32)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s$%d$%s$%s", digestAlgorithm, iterations,
+		base64.StdEncoding.EncodeToString(salt),
+		base64.StdEncoding.EncodeToString(hash)), nil
+}
+
+func ParsePasswordDigest(text string) (PasswordDigest, error) {
+	trimmed := strings.TrimSpace(text)
+	parts := strings.Split(trimmed, "$")
+	if len(parts) != 4 || parts[0] != digestAlgorithm {
+		return PasswordDigest{}, errors.New("invalid admin password digest format")
+	}
+	iterations, err := strconv.Atoi(parts[1])
+	if err != nil || iterations < 1 || iterations > 10_000_000 {
+		return PasswordDigest{}, errors.New("invalid admin password digest iterations")
+	}
+	salt, err := base64.StdEncoding.DecodeString(parts[2])
+	if err != nil || len(salt) < 16 || len(salt) > 64 {
+		return PasswordDigest{}, errors.New("invalid admin password digest salt")
+	}
+	hash, err := base64.StdEncoding.DecodeString(parts[3])
+	if err != nil || len(hash) != 32 {
+		return PasswordDigest{}, errors.New("invalid admin password digest hash")
+	}
+	return PasswordDigest{Iterations: iterations, Salt: salt, Hash: hash}, nil
+}
+
+func LoadPasswordDigest(path string) (PasswordDigest, error) {
+	raw, err := readLimitedFile(path, maximumDigestFileLen)
+	if err != nil {
+		return PasswordDigest{}, fmt.Errorf("admin password digest unavailable: %w", err)
+	}
+	return ParsePasswordDigest(string(raw))
+}
+
+func (d PasswordDigest) Verify(password string) bool {
+	if d.Iterations <= 0 || len(d.Salt) == 0 || len(d.Hash) != 32 {
+		return false
+	}
+	derived, err := pbkdf2.Key(sha256.New, password, d.Salt, d.Iterations, 32)
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(derived, d.Hash) == 1
+}
+
+func secureEqual(a, b string) bool {
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
+}
+
+func GenerateMasterKey() ([]byte, error) {
+	key := make([]byte, masterKeyBytes)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+func encodeMasterKey(key []byte) string {
+	return base64.StdEncoding.EncodeToString(key) + "\n"
+}
+
+// LoadMasterKey accepts a 32-byte raw file or a base64/base64url encoded
+// 32-byte key with optional trailing whitespace. Anything else is rejected.
+func LoadMasterKey(path string) ([]byte, error) {
+	raw, err := readLimitedFile(path, 4096)
+	if err != nil {
+		return nil, fmt.Errorf("master key unavailable: %w", err)
+	}
+	if len(raw) == masterKeyBytes {
+		return append([]byte(nil), raw...), nil
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	encodings := []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+		base64.URLEncoding, base64.RawURLEncoding,
+	}
+	for _, encoding := range encodings {
+		decoded, decodeErr := encoding.DecodeString(trimmed)
+		if decodeErr == nil && len(decoded) == masterKeyBytes {
+			return decoded, nil
+		}
+	}
+	return nil, errors.New("master key must be 32 bytes")
+}
+
+// GenerateAdminCertificate creates a self-signed ECDSA P-256 certificate with
+// all loopback names used by the local HTTPS listener. The returned values are
+// PEM-encoded certificate and PKCS#8 private key.
+func GenerateAdminCertificate(now time.Time) (certPEM, keyPEM []byte, err error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	template := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "Multica Runtime Admin", Organization: []string{"Multica Runtime"}},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.AddDate(10, 0, 0),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM, nil
+}
+
+func ValidateAdminCertificate(certPEM []byte, now time.Time) error {
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return errors.New("admin certificate is not valid PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return errors.New("admin certificate cannot be parsed")
+	}
+	if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+		return errors.New("admin certificate is expired or not yet valid")
+	}
+	loopback := false
+	for _, name := range cert.DNSNames {
+		if strings.EqualFold(name, "localhost") {
+			loopback = true
+		}
+	}
+	for _, ip := range cert.IPAddresses {
+		if ip.IsLoopback() {
+			loopback = true
+		}
+	}
+	if !loopback {
+		return errors.New("admin certificate has no loopback name")
+	}
+	return nil
+}
+
+// InitLayout names the four host directories used by web-init. None of the
+// directories need to contain existing files: initialization works on empty
+// directories and only fills missing files. Each directory has one purpose so
+// a dedicated read-only mount can expose only the files each role needs.
+type InitLayout struct {
+	HostDir    string // admin-password.txt (never mounted into the service)
+	SecretsDir string // web_admin_digest and web_master (mounted at /run/secrets)
+	TLSDir     string // admin.crt and admin.key (mounted at /run/web-tls)
+	StateDir   string // state.json and its lock file (mounted at /var/lib/multica-web)
+}
+
+func (l InitLayout) validate() error {
+	dirs := []struct {
+		name string
+		path string
+	}{
+		{"host directory", l.HostDir},
+		{"secrets directory", l.SecretsDir},
+		{"TLS directory", l.TLSDir},
+		{"state directory", l.StateDir},
+	}
+	seen := map[string]string{}
+	for _, dir := range dirs {
+		if strings.TrimSpace(dir.path) == "" {
+			return fmt.Errorf("%s is required", dir.name)
+		}
+		clean := filepath.Clean(dir.path)
+		if other, exists := seen[clean]; exists {
+			return fmt.Errorf("%s and %s must be different directories", dir.name, other)
+		}
+		seen[clean] = dir.name
+	}
+	return nil
+}
+
+func existingRegularFile(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("refusing symlink %s", path)
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("not a regular file %s", path)
+	}
+	return true, nil
+}
+
+// InitializeSecrets implements web-init. It works on empty directories and
+// fills only missing files; existing files are validated and never replaced.
+// In particular the master key is generated only when both the state snapshot
+// and the key are absent: a snapshot without its key must be restored from
+// backup, never silently re-keyed.
+func InitializeSecrets(cfg Config, layout InitLayout) error {
+	cfg = cfg.withDefaults()
+	if err := layout.validate(); err != nil {
+		return err
+	}
+	passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+	digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
+	masterPath := filepath.Join(layout.SecretsDir, "web_master")
+	certPath := filepath.Join(layout.TLSDir, "admin.crt")
+	keyPath := filepath.Join(layout.TLSDir, "admin.key")
+	statePath := filepath.Join(layout.StateDir, "state.json")
+
+	passwordExists, err := existingRegularFile(passwordPath)
+	if err != nil {
+		return fmt.Errorf("password file: %w", err)
+	}
+	digestExists, err := existingRegularFile(digestPath)
+	if err != nil {
+		return fmt.Errorf("digest file: %w", err)
+	}
+	certExists, err := existingRegularFile(certPath)
+	if err != nil {
+		return fmt.Errorf("certificate file: %w", err)
+	}
+	keyExists, err := existingRegularFile(keyPath)
+	if err != nil {
+		return fmt.Errorf("key file: %w", err)
+	}
+	masterExists, err := existingRegularFile(masterPath)
+	if err != nil {
+		return fmt.Errorf("master key file: %w", err)
+	}
+	snapshotExists, err := existingRegularFile(statePath)
+	if err != nil {
+		return fmt.Errorf("state snapshot: %w", err)
+	}
+
+	var password string
+	if passwordExists {
+		raw, readErr := readLimitedFile(passwordPath, 1024)
+		if readErr != nil {
+			return fmt.Errorf("existing admin password file: %w", readErr)
+		}
+		password = strings.TrimSpace(string(raw))
+		if password == "" {
+			return errors.New("existing admin password file is empty; restore it from backup or remove it together with the digest explicitly")
+		}
+	}
+	var digest PasswordDigest
+	if digestExists {
+		raw, readErr := readLimitedFile(digestPath, maximumDigestFileLen)
+		if readErr != nil {
+			return fmt.Errorf("existing admin password digest: %w", readErr)
+		}
+		digest, err = ParsePasswordDigest(string(raw))
+		if err != nil {
+			return fmt.Errorf("existing admin password digest is invalid; restore it from backup instead of overwriting it: %w", err)
+		}
+	}
+	if digestExists && !passwordExists {
+		return errors.New("admin password digest exists but admin-password.txt is missing; restore the original password or remove both files explicitly")
+	}
+	if passwordExists && digestExists && !digest.Verify(password) {
+		return errors.New("existing admin password and digest do not match; restore them from backup instead of overwriting either file")
+	}
+
+	if certExists != keyExists {
+		return errors.New("certificate/key pair is incomplete; restore the missing file from backup instead of overwriting the existing half")
+	}
+	if certExists {
+		certPEM, readErr := readLimitedFile(certPath, 1<<20)
+		if readErr != nil {
+			return fmt.Errorf("existing certificate: %w", readErr)
+		}
+		if err := ValidateAdminCertificate(certPEM, cfg.Now()); err != nil {
+			return fmt.Errorf("existing certificate is invalid; restore it from backup instead of overwriting it: %w", err)
+		}
+		if _, err := tls.LoadX509KeyPair(certPath, keyPath); err != nil {
+			return fmt.Errorf("existing certificate and key do not form a valid pair; restore them from backup instead of overwriting them: %w", err)
+		}
+	}
+
+	var masterKey []byte
+	if masterExists {
+		masterKey, err = LoadMasterKey(masterPath)
+		if err != nil {
+			return fmt.Errorf("existing master key is invalid; restore it from backup instead of overwriting it: %w", err)
+		}
+	} else if snapshotExists {
+		return fmt.Errorf("state snapshot %s exists but master key %s is missing; restore the master key from backup instead of generating a new one", statePath, masterPath)
+	}
+
+	for _, dir := range []string{layout.HostDir, layout.SecretsDir, layout.TLSDir, layout.StateDir} {
+		if err := ensurePrivateDir(dir); err != nil {
+			return fmt.Errorf("directory %s: %w", dir, err)
+		}
+	}
+
+	if passwordExists {
+		if err := ensurePrivateFileMode(passwordPath); err != nil {
+			return fmt.Errorf("password file: %w", err)
+		}
+	}
+	if digestExists {
+		if err := ensurePrivateFileMode(digestPath); err != nil {
+			return fmt.Errorf("digest file: %w", err)
+		}
+	}
+	if certExists {
+		if err := ensurePrivateFileMode(certPath); err != nil {
+			return fmt.Errorf("certificate file: %w", err)
+		}
+		if err := ensurePrivateFileMode(keyPath); err != nil {
+			return fmt.Errorf("key file: %w", err)
+		}
+	}
+	if masterExists {
+		if err := ensurePrivateFileMode(masterPath); err != nil {
+			return fmt.Errorf("master key file: %w", err)
+		}
+	}
+
+	switch {
+	case !passwordExists && !digestExists:
+		generated, genErr := GeneratePassword()
+		if genErr != nil {
+			return fmt.Errorf("password: %w", genErr)
+		}
+		digestText, genErr := GeneratePasswordDigest(generated, digestIterations)
+		if genErr != nil {
+			return fmt.Errorf("password digest: %w", genErr)
+		}
+		if err := writePrivateFileCreate(passwordPath, []byte(generated+"\n")); err != nil {
+			return fmt.Errorf("password file: %w", err)
+		}
+		if err := writePrivateFileCreate(digestPath, []byte(digestText+"\n")); err != nil {
+			return fmt.Errorf("digest file: %w", err)
+		}
+	case passwordExists && !digestExists:
+		digestText, genErr := GeneratePasswordDigest(password, digestIterations)
+		if genErr != nil {
+			return fmt.Errorf("password digest: %w", genErr)
+		}
+		if err := writePrivateFileCreate(digestPath, []byte(digestText+"\n")); err != nil {
+			return fmt.Errorf("digest file: %w", err)
+		}
+	}
+
+	if !certExists && !keyExists {
+		certPEM, keyPEM, genErr := GenerateAdminCertificate(cfg.Now())
+		if genErr != nil {
+			return fmt.Errorf("certificate: %w", genErr)
+		}
+		if err := writePrivateFileCreate(keyPath, keyPEM); err != nil {
+			return fmt.Errorf("key file: %w", err)
+		}
+		if err := writePrivateFileCreate(certPath, certPEM); err != nil {
+			_ = os.Remove(keyPath)
+			return fmt.Errorf("certificate file: %w", err)
+		}
+	}
+	if !masterExists {
+		generated, genErr := GenerateMasterKey()
+		if genErr != nil {
+			return fmt.Errorf("master key: %w", genErr)
+		}
+		masterKey = generated
+		if err := writePrivateFileCreate(masterPath, []byte(encodeMasterKey(masterKey))); err != nil {
+			return fmt.Errorf("master key file: %w", err)
+		}
+	}
+	for _, path := range []string{passwordPath, digestPath, certPath, keyPath, masterPath} {
+		if err := ensurePrivateFileMode(path); err != nil {
+			return fmt.Errorf("private file mode: %w", err)
+		}
+	}
+	return nil
+}

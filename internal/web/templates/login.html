@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>进入管理台 · Multica Runtime</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body class="login-body">
+<main class="center-card">
+<article class="center">
+<small>Multica Runtime · 本机</small>
+<h1>进入管理台</h1>
+<p>请使用部署时设置的管理凭据。</p>
+<form id="login-form" method="post" action="/login" autocomplete="off">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<label for="admin-password"><b>管理凭据</b></label>
+<input class="field-input" id="admin-password" name="password" type="password" autocomplete="off" maxlength="128" placeholder="请输入管理凭据" autofocus required>
+<small>无需提供 Multica PAT 或 Magpie Key。</small>
+<div id="login-error" class="error" role="alert"{{if not .Error}} hidden{{end}}>{{.Error}}</div>
+<div id="login-status" class="notice" role="status" aria-live="polite" hidden>正在验证…</div>
+<footer><button id="login-submit" class="primary" type="submit" disabled>进入管理台 →</button></footer>
+</form>
+<p class="muted">若无法提交，请确认本机服务正在运行后刷新页面重试。</p>
+</article>
+</main>
+</body>
+</html>

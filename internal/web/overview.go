@@ -1,0 +1,300 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode"
+)
+
+type MountStatus struct {
+	Path     string `json:"path"`
+	Display  string `json:"display"`
+	Exists   bool   `json:"exists"`
+	Writable bool   `json:"writable"`
+	Status   string `json:"status"`
+}
+
+type CLIInfo struct {
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	Path      string `json:"path"`
+	Available bool   `json:"available"`
+	Status    string `json:"status"`
+}
+
+type StateOverview struct {
+	Status        string `json:"status"`
+	Label         string `json:"label"`
+	Priority      string `json:"priority,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	Message       string `json:"message,omitempty"`
+	Recovery      string `json:"recovery,omitempty"`
+	PrimaryAction string `json:"primary_action,omitempty"`
+}
+
+type Overview struct {
+	State            StateOverview `json:"state"`
+	GeneratedAt      string        `json:"generated_at"`
+	UpdatedLabel     string        `json:"updated_label"`
+	Hostname         string        `json:"hostname"`
+	OS               string        `json:"os"`
+	Arch             string        `json:"arch"`
+	User             string        `json:"user"`
+	Uptime           string        `json:"uptime"`
+	Workdir          string        `json:"workdir"`
+	Device           string        `json:"device"`
+	Profile          string        `json:"profile"`
+	DefaultWorkspace string        `json:"default_workspace"`
+	Mounts           []MountStatus `json:"mounts"`
+	WritableMounts   int           `json:"writable_mounts"`
+	TotalMounts      int           `json:"total_mounts"`
+	CLIs             []CLIInfo     `json:"clis"`
+}
+
+var cliNames = []string{"multica", "claude", "codex", "dsh"}
+
+func defaultAccessCheck(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("not a directory")
+	}
+	return syscall.Access(path, 2)
+}
+
+func shortHomePath(path, home string) string {
+	if home == "" {
+		return path
+	}
+	cleanPath := filepath.Clean(path)
+	cleanHome := filepath.Clean(home)
+	if cleanPath == cleanHome {
+		return "~"
+	}
+	prefix := cleanHome + string(filepath.Separator)
+	if strings.HasPrefix(cleanPath, prefix) {
+		return "~/" + strings.TrimPrefix(cleanPath, prefix)
+	}
+	return cleanPath
+}
+
+func formatUptime(duration time.Duration) string {
+	if duration < 0 {
+		duration = 0
+	}
+	totalSeconds := int64(duration / time.Second)
+	days := totalSeconds / 86400
+	hours := (totalSeconds % 86400) / 3600
+	minutes := (totalSeconds % 3600) / 60
+	seconds := totalSeconds % 60
+	switch {
+	case days > 0:
+		return fmt.Sprintf("%d 天 %d 小时", days, hours)
+	case hours > 0:
+		return fmt.Sprintf("%d 小时 %d 分", hours, minutes)
+	case minutes > 0:
+		return fmt.Sprintf("%d 分 %d 秒", minutes, seconds)
+	default:
+		return fmt.Sprintf("%d 秒", seconds)
+	}
+}
+
+func parseOSRelease(raw []byte) string {
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "PRETTY_NAME=") {
+			continue
+		}
+		value := strings.TrimPrefix(line, "PRETTY_NAME=")
+		value = strings.Trim(value, `"'`)
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func sanitizeVersion(raw []byte) string {
+	line := strings.TrimSpace(string(raw))
+	if index := strings.IndexAny(line, "\r\n"); index >= 0 {
+		line = line[:index]
+	}
+	var builder strings.Builder
+	for _, r := range line {
+		if r == '\t' {
+			r = ' '
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		builder.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(builder.String())
+	runes := []rune(cleaned)
+	if len(runes) > 160 {
+		cleaned = string(runes[:160])
+	}
+	return cleaned
+}
+
+func probeCLI(cfg Config, name string) CLIInfo {
+	info := CLIInfo{Name: name, Version: "未知", Status: "未找到"}
+	path, err := cfg.LookPath(name)
+	if err != nil || strings.TrimSpace(path) == "" {
+		return info
+	}
+	info.Path = path
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.CLIProbeTimeout)
+	defer cancel()
+	var output []byte
+	var runErr error
+	func() {
+		defer func() {
+			if recover() != nil {
+				runErr = errors.New("probe panicked")
+			}
+		}()
+		output, runErr = cfg.RunCommand(ctx, path, "--version")
+	}()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		info.Status = "检测超时"
+		return info
+	}
+	if runErr != nil {
+		info.Status = "检测失败"
+		return info
+	}
+	info.Available = true
+	info.Status = "可用"
+	if version := sanitizeVersion(output); version != "" {
+		info.Version = version
+	}
+	return info
+}
+
+func classifyStateOverview(err error) StateOverview {
+	if err == nil {
+		return StateOverview{Status: "ready", Label: "状态正常"}
+	}
+	result := StateOverview{
+		Status:        "read_only",
+		Label:         "状态只读待恢复",
+		Priority:      "需人工恢复",
+		PrimaryAction: "查看恢复步骤",
+	}
+	switch {
+	case errors.Is(err, ErrStateKey):
+		result.Reason = "master_key_missing"
+		result.Message = "状态主密钥缺失，状态处于只读。"
+		result.Recovery = "请从备份恢复状态主密钥后重启服务。"
+	case errors.Is(err, ErrStateVersion):
+		result.Reason = "unsupported_version"
+		result.Message = "状态快照版本高于当前程序支持的版本，状态处于只读。"
+		result.Recovery = "请使用支持该版本的程序，或恢复备份的状态快照后重启服务。"
+	case errors.Is(err, ErrStateDecrypt):
+		result.Reason = "master_key_mismatch"
+		result.Message = "状态主密钥与快照不匹配，无法解密，状态处于只读。"
+		result.Recovery = "请恢复与快照匹配的主密钥后重启服务。"
+	case errors.Is(err, ErrStateCorrupt):
+		result.Reason = "snapshot_corrupt"
+		result.Message = "状态快照损坏或格式无效，状态处于只读。"
+		result.Recovery = "请恢复备份的状态快照后重启服务。"
+	default:
+		result.Reason = "unavailable"
+		result.Message = "状态存储当前不可用，状态处于只读。"
+		result.Recovery = "请检查状态目录挂载与权限后重启服务。"
+	}
+	return result
+}
+
+// CollectOverview gathers read-only runtime information. A failing CLI,
+// unreadable host detail or non-writable mount never prevents the other
+// fields from being returned.
+func CollectOverview(cfg Config) Overview {
+	return CollectOverviewWithState(cfg, nil)
+}
+
+// CollectOverviewWithState also reports the sanitized state-store status. A
+// read-only store is classified as requiring manual recovery while uptime and
+// all other runtime details remain available from the current process.
+func CollectOverviewWithState(cfg Config, stateErr error) Overview {
+	cfg = cfg.withDefaults()
+	now := cfg.Now()
+	overview := Overview{
+		State:            classifyStateOverview(stateErr),
+		GeneratedAt:      now.UTC().Format(time.RFC3339Nano),
+		UpdatedLabel:     now.Format("15:04 MST"),
+		Arch:             runtime.GOARCH,
+		Uptime:           formatUptime(now.Sub(cfg.StartedAt)),
+		Device:           cfg.DeviceName,
+		Profile:          cfg.Profile,
+		DefaultWorkspace: cfg.DefaultWorkspace,
+	}
+	if hostname, err := cfg.Hostname(); err == nil {
+		overview.Hostname = hostname
+	} else {
+		overview.Hostname = "未知"
+	}
+	overview.OS = runtime.GOOS
+	if raw, err := cfg.ReadFile("/etc/os-release"); err == nil {
+		if pretty := parseOSRelease(raw); pretty != "" {
+			overview.OS = pretty
+		}
+	}
+	overview.User = cfg.Username()
+	if workdir, err := cfg.Getwd(); err == nil {
+		overview.Workdir = workdir
+	} else {
+		overview.Workdir = "未知"
+	}
+
+	access := cfg.AccessCheck
+	if access == nil {
+		access = defaultAccessCheck
+	}
+	mountPaths := []string{
+		"/workspace",
+		filepath.Join(cfg.Home, ".multica"),
+		filepath.Join(cfg.Home, ".dsh"),
+		filepath.Join(cfg.Home, ".codex"),
+		filepath.Join(cfg.Home, ".claude"),
+	}
+	overview.Mounts = make([]MountStatus, 0, len(mountPaths))
+	for _, path := range mountPaths {
+		status := MountStatus{Path: path, Display: shortHomePath(path, cfg.Home)}
+		err := access(path)
+		switch {
+		case err == nil:
+			status.Exists, status.Writable, status.Status = true, true, "可写"
+			overview.WritableMounts++
+		case errors.Is(err, os.ErrNotExist):
+			status.Status = "不存在"
+		default:
+			status.Exists, status.Writable, status.Status = true, false, "不可写"
+		}
+		overview.Mounts = append(overview.Mounts, status)
+	}
+	overview.TotalMounts = len(overview.Mounts)
+
+	overview.CLIs = make([]CLIInfo, len(cliNames))
+	var wait sync.WaitGroup
+	for index, name := range cliNames {
+		wait.Add(1)
+		go func(index int, name string) {
+			defer wait.Done()
+			overview.CLIs[index] = probeCLI(cfg, name)
+		}(index, name)
+	}
+	wait.Wait()
+	return overview
+}

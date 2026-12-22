@@ -1,7 +1,7 @@
 // Command runtime-manager is the single runtime management binary for the
-// Multica container. Milestone 1 provides the render-config subcommand; the
-// symlink /usr/local/bin/render-config keeps compatibility with existing
-// callers.
+// Multica container: render-config (Milestone 1), web-init and serve (Milestone
+// 2 Web admin service). The symlink /usr/local/bin/render-config keeps
+// compatibility with existing callers.
 package main
 
 import (
@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/yaofeng/multica-agent/internal/render"
+	"github.com/yaofeng/multica-agent/internal/web"
 )
 
 func main() {
@@ -18,12 +19,16 @@ func main() {
 		os.Exit(render.Run(render.LoadConfig()))
 	}
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: runtime-manager <render-config>")
+		fmt.Fprintln(os.Stderr, "usage: runtime-manager <render-config|serve|web-init>")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
 	case "render-config":
 		os.Exit(render.Run(render.LoadConfig()))
+	case "serve":
+		os.Exit(web.RunServe(web.LoadConfig()))
+	case "web-init":
+		os.Exit(web.RunInit(web.LoadConfig(), os.Args[2:]))
 	default:
 		fmt.Fprintf(os.Stderr, "runtime-manager: unknown command %q\n", os.Args[1])
 		os.Exit(2)

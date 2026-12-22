@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{.CSRF}}">
+<title>{{.Title}} · Multica Runtime</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header>
+<strong>Multica Runtime</strong><span class="tag">本机</span>
+<form method="post" action="/logout" class="end logout-form">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<button type="submit">退出管理 ↗</button>
+</form>
+</header>
+<nav aria-label="主导航">
+<a href="/" {{if eq .Active "overview"}}aria-current="page"{{end}}>概览</a>
+<a href="/multica" {{if eq .Active "multica"}}aria-current="page"{{end}}>Multica</a>
+<a href="/magpie" {{if eq .Active "magpie"}}aria-current="page"{{end}}>Magpie</a>
+<a href="/sync" {{if eq .Active "sync"}}aria-current="page"{{end}}>工具同步</a>
+</nav>
+<main>
+<div class="row"><h2>{{.Title}}</h2></div>
+<article><h3>尚未开放</h3><p>该页面将在后续版本接入。当前版本可返回概览查看容器信息。</p><footer><a class="button-link" href="/">返回概览 →</a></footer></article>
+</main>
+</body>
+</html>

@@ -1,0 +1,261 @@
+// Package web implements the local Multica Runtime administration service.
+// Milestone 2 segment A provides only the admin entry point and overview; later
+// segments add Multica/Magpie connections, login/daemon and tool sync on top of
+// the same server, session, CSRF and state primitives.
+package web
+
+import (
+	"context"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	DefaultListenAddr       = ":8443"
+	DefaultDataDir          = "/var/lib/multica-web"
+	DefaultDigestFile       = "/run/secrets/web_admin_digest"
+	DefaultMasterKeyFile    = "/run/secrets/web_master"
+	DefaultCertFile         = "/run/web-tls/admin.crt"
+	DefaultKeyFile          = "/run/web-tls/admin.key"
+	DefaultSessionIdle      = 30 * time.Minute
+	DefaultSessionMax       = 8 * time.Hour
+	DefaultPreSessionTTL    = 30 * time.Minute
+	DefaultLoginWindow      = time.Minute
+	DefaultLoginMaxAttempts = 5
+	DefaultCLIProbeTimeout  = 2 * time.Second
+)
+
+// Config holds all paths, timeouts and injectable dependencies of the web
+// service. LoadConfig builds it from the process environment.
+type Config struct {
+	ListenAddr       string
+	DataDir          string
+	CertFile         string
+	KeyFile          string
+	AdminDigestFile  string
+	MasterKeyFile    string
+	StateFile        string
+	Home             string
+	Profile          string
+	DeviceName       string
+	DefaultWorkspace string
+	WorkspacesRoot   string
+
+	SessionIdle      time.Duration
+	SessionMax       time.Duration
+	PreSessionTTL    time.Duration
+	LoginWindow      time.Duration
+	LoginMaxAttempts int
+	CLIProbeTimeout  time.Duration
+
+	Now       func() time.Time
+	StartedAt time.Time
+	Stdout    io.Writer
+	Stderr    io.Writer
+
+	LookPath    func(string) (string, error)
+	RunCommand  func(context.Context, string, ...string) ([]byte, error)
+	AccessCheck func(string) error
+	ReadFile    func(string) ([]byte, error)
+	Hostname    func() (string, error)
+	Getwd       func() (string, error)
+	Username    func() string
+}
+
+func envValue(name string) string {
+	return strings.TrimSpace(os.Getenv(name))
+}
+
+func envDuration(name string, fallback time.Duration) time.Duration {
+	raw := envValue(name)
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
+}
+
+func envInt(name string, fallback int) int {
+	raw := envValue(name)
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
+}
+
+// LoadConfig reads the MULTICA_WEB_* variables plus the existing runtime
+// variables used by the overview.
+func LoadConfig() Config {
+	dataDir := envValue("MULTICA_WEB_DATA_DIR")
+	if dataDir == "" {
+		dataDir = DefaultDataDir
+	}
+	certFile := envValue("MULTICA_WEB_CERT_FILE")
+	if certFile == "" {
+		certFile = DefaultCertFile
+	}
+	keyFile := envValue("MULTICA_WEB_KEY_FILE")
+	if keyFile == "" {
+		keyFile = DefaultKeyFile
+	}
+	digestFile := envValue("MULTICA_WEB_ADMIN_DIGEST_FILE")
+	if digestFile == "" {
+		digestFile = DefaultDigestFile
+	}
+	masterKeyFile := envValue("MULTICA_WEB_MASTER_KEY_FILE")
+	if masterKeyFile == "" {
+		masterKeyFile = DefaultMasterKeyFile
+	}
+	stateFile := envValue("MULTICA_WEB_STATE_FILE")
+	if stateFile == "" {
+		stateFile = filepath.Join(dataDir, "state.json")
+	}
+	home := envValue("HOME")
+	if home == "" {
+		if resolved, err := os.UserHomeDir(); err == nil {
+			home = resolved
+		}
+	}
+	listen := envValue("MULTICA_WEB_LISTEN")
+	if listen == "" {
+		listen = DefaultListenAddr
+	}
+	profile := envValue("MULTICA_PROFILE")
+	if profile == "" {
+		profile = "main"
+	}
+	device := envValue("MULTICA_DAEMON_DEVICE_NAME")
+	if device == "" {
+		device = "multica-docker"
+	}
+	workspacesRoot := envValue("MULTICA_WORKSPACES_ROOT")
+	if workspacesRoot == "" {
+		workspacesRoot = "/workspace/.multica-runs"
+	}
+	now := time.Now
+	return Config{
+		ListenAddr:       listen,
+		DataDir:          dataDir,
+		CertFile:         certFile,
+		KeyFile:          keyFile,
+		AdminDigestFile:  digestFile,
+		MasterKeyFile:    masterKeyFile,
+		StateFile:        stateFile,
+		Home:             home,
+		Profile:          profile,
+		DeviceName:       device,
+		DefaultWorkspace: envValue("MULTICA_WORKSPACE"),
+		WorkspacesRoot:   workspacesRoot,
+		SessionIdle:      envDuration("MULTICA_WEB_SESSION_IDLE", DefaultSessionIdle),
+		SessionMax:       envDuration("MULTICA_WEB_SESSION_MAX", DefaultSessionMax),
+		PreSessionTTL:    envDuration("MULTICA_WEB_PRE_SESSION_TTL", DefaultPreSessionTTL),
+		LoginWindow:      envDuration("MULTICA_WEB_LOGIN_WINDOW", DefaultLoginWindow),
+		LoginMaxAttempts: envInt("MULTICA_WEB_LOGIN_MAX_ATTEMPTS", DefaultLoginMaxAttempts),
+		CLIProbeTimeout:  envDuration("MULTICA_WEB_CLI_TIMEOUT", DefaultCLIProbeTimeout),
+		Now:              now,
+		StartedAt:        now(),
+		Stdout:           os.Stdout,
+		Stderr:           os.Stderr,
+	}
+}
+
+func (c Config) withDefaults() Config {
+	if c.ListenAddr == "" {
+		c.ListenAddr = DefaultListenAddr
+	}
+	if c.DataDir == "" {
+		c.DataDir = DefaultDataDir
+	}
+	if c.CertFile == "" {
+		c.CertFile = DefaultCertFile
+	}
+	if c.KeyFile == "" {
+		c.KeyFile = DefaultKeyFile
+	}
+	if c.AdminDigestFile == "" {
+		c.AdminDigestFile = DefaultDigestFile
+	}
+	if c.MasterKeyFile == "" {
+		c.MasterKeyFile = DefaultMasterKeyFile
+	}
+	if c.StateFile == "" {
+		c.StateFile = filepath.Join(c.DataDir, "state.json")
+	}
+	if c.Home == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			c.Home = home
+		}
+	}
+	if c.Profile == "" {
+		c.Profile = "main"
+	}
+	if c.DeviceName == "" {
+		c.DeviceName = "multica-docker"
+	}
+	if c.WorkspacesRoot == "" {
+		c.WorkspacesRoot = filepath.Join(c.Home, "workspace", ".multica-runs")
+	}
+	if c.SessionIdle <= 0 {
+		c.SessionIdle = DefaultSessionIdle
+	}
+	if c.SessionMax <= 0 {
+		c.SessionMax = DefaultSessionMax
+	}
+	if c.PreSessionTTL <= 0 {
+		c.PreSessionTTL = DefaultPreSessionTTL
+	}
+	if c.LoginWindow <= 0 {
+		c.LoginWindow = DefaultLoginWindow
+	}
+	if c.LoginMaxAttempts <= 0 {
+		c.LoginMaxAttempts = DefaultLoginMaxAttempts
+	}
+	if c.CLIProbeTimeout <= 0 {
+		c.CLIProbeTimeout = DefaultCLIProbeTimeout
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.StartedAt.IsZero() {
+		c.StartedAt = c.Now()
+	}
+	if c.Stdout == nil {
+		c.Stdout = io.Discard
+	}
+	if c.Stderr == nil {
+		c.Stderr = io.Discard
+	}
+	if c.LookPath == nil {
+		c.LookPath = exec.LookPath
+	}
+	if c.RunCommand == nil {
+		c.RunCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return exec.CommandContext(ctx, name, args...).CombinedOutput()
+		}
+	}
+	if c.ReadFile == nil {
+		c.ReadFile = os.ReadFile
+	}
+	if c.Hostname == nil {
+		c.Hostname = os.Hostname
+	}
+	if c.Getwd == nil {
+		c.Getwd = os.Getwd
+	}
+	if c.Username == nil {
+		c.Username = defaultUsername
+	}
+	return c
+}

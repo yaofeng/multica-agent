@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{.CSRF}}">
+<title>运行概览 · Multica Runtime</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header>
+<strong>Multica Runtime</strong><span class="tag">本机</span>
+<form method="post" action="/logout" class="end logout-form">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<button type="submit">退出管理 ↗</button>
+</form>
+</header>
+<nav aria-label="主导航">
+<a href="/" aria-current="page">概览</a>
+<a href="/multica">Multica</a>
+<a href="/magpie">Magpie</a>
+<a href="/sync">工具同步</a>
+</nav>
+<main data-state-status="{{.Overview.State.Status}}">
+<div class="row"><h2>运行概览</h2><small class="end">{{.Overview.UpdatedLabel}} 更新</small></div>
+{{if eq .Overview.State.Status "read_only"}}
+<div class="warn row priority" role="alert">
+<div><b>{{.Overview.State.Priority}} · {{.Overview.State.Label}}</b><br>{{.Overview.State.Message}}<br>{{.Overview.State.Recovery}}</div>
+<a class="button-link primary end" href="#state-store">{{.Overview.State.PrimaryAction}} →</a>
+</div>
+{{end}}
+<div class="notice">Multica 登录、daemon 与工具同步将在后续版本接入；当前仅提供只读概览。</div>
+<div class="grid overview-cards">
+<article><small>daemon</small><br><strong>未启动</strong><p>设备 {{.Overview.Device}} · profile {{.Overview.Profile}}</p></article>
+<article><small>最近登录</small><br><strong>暂无记录</strong><p>{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}</p></article>
+<article><small>最近同步</small><br><strong>尚未同步</strong><p>暂无记录 · 未选择工具</p></article>
+</div>
+{{if eq .Overview.State.Status "read_only"}}
+<article id="state-store">
+<h3>状态存储 · {{.Overview.State.Label}}</h3>
+<p>{{.Overview.State.Message}}</p>
+<p>{{.Overview.State.Recovery}}</p>
+</article>
+{{end}}
+<article>
+<h3>容器 · {{.Overview.Hostname}}</h3>
+<p>{{.Overview.OS}} / {{.Overview.Arch}}　用户 {{.Overview.User}}　运行 {{.Overview.Uptime}}</p>
+<p>工作目录　<code>{{.Overview.Workdir}}</code></p>
+<details open><summary>挂载目录　{{.Overview.WritableMounts}} / {{.Overview.TotalMounts}} 可写</summary>
+<div class="mount-list">
+{{range .Overview.Mounts}}<div class="row item"><code>{{.Display}}</code><span class="{{if .Writable}}ok{{else}}risk{{end}} end">{{.Status}}</span></div>
+{{end}}</div>
+</details>
+</article>
+<article>
+<h3>命令行工具</h3>
+<div class="cli-list">
+{{range .Overview.CLIs}}<div class="row item"><b>{{.Name}}</b><span>{{.Version}}</span><code>{{if .Path}}{{.Path}}{{else}}—{{end}}</code><span class="{{if .Available}}ok{{else}}risk{{end}} end">{{.Status}}</span></div>
+{{end}}</div>
+<footer><button type="button" id="refresh">刷新</button></footer>
+</article>
+</main>
+</body>
+</html>

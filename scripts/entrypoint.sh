@@ -139,7 +139,39 @@ print_versions() {
     done
 }
 
+is_web_mode() {
+    case "${MULTICA_WEB_MODE:-}" in
+        1|[Tt][Rr][Uu][Ee]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Web mode only cleans up empty Compose placeholders. Non-empty inherited
+# values remain available to later segments (inherited state uses the
+# environment); the web service never copies them into state.json.
+cleanup_web_env() {
+    local name
+    for name in MULTICA_TOKEN MULTICA_WORKSPACE GH_TOKEN GITHUB_TOKEN \
+                DEEPSEEK_API_KEY DEEPSEEK_BASE_URL MAGPIE_BASE_URL \
+                MAGPIE_API_KEY MAGPIE_DEFAULT_MODEL; do
+        if [ -z "${!name:-}" ]; then
+            unset "$name"
+        fi
+    done
+}
+
 cmd="${1:-daemon}"
+
+# Web mode is an explicit, separate entry path: it runs first and never
+# renders tool configuration, logs in, starts the daemon or dispatches the
+# old command modes. It only cleans up the environment, initializes gh auth
+# and hands the admin service to tini.
+if is_web_mode; then
+    cleanup_web_env
+    setup_gh_auth
+    log "Starting Multica web admin (profile: ${PROFILE})"
+    exec tini -- runtime-manager serve
+fi
 
 # Render Magpie's model list and MCP tools into dsh, Codex and Claude Code.
 # Idempotent and non-fatal: without MAGPIE_BASE_URL it does nothing, and a

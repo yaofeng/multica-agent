@@ -1,0 +1,623 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	preSessionCookieName = "__Host-multica_pre"
+	sessionCookieName    = "__Host-multica_session"
+	maximumFormBytes     = 4096
+	maximumPasswordBytes = 1024
+)
+
+//go:embed templates/*.html static/*
+var webAssets embed.FS
+
+type Server struct {
+	cfg             Config
+	digest          PasswordDigest
+	cert            tls.Certificate
+	sessions        *sessionManager
+	store           *Store
+	stateErr        error
+	loginTmpl       *template.Template
+	overviewTmpl    *template.Template
+	placeholderTmpl *template.Template
+	handler         http.Handler
+}
+
+type overviewPageData struct {
+	Overview Overview
+	CSRF     string
+}
+
+type loginPageData struct {
+	CSRF  string
+	Error string
+}
+
+type placeholderPageData struct {
+	Title  string
+	Active string
+	CSRF   string
+}
+
+func parsePageTemplate(name string) (*template.Template, error) {
+	data, err := webAssets.ReadFile("templates/" + name + ".html")
+	if err != nil {
+		return nil, err
+	}
+	return template.New(name + ".html").Parse(string(data))
+}
+
+func loadAdminMaterial(cfg Config) (tls.Certificate, PasswordDigest, error) {
+	digest, err := LoadPasswordDigest(cfg.AdminDigestFile)
+	if err != nil {
+		return tls.Certificate{}, PasswordDigest{}, err
+	}
+	certPEM, err := readLimitedFile(cfg.CertFile, 1<<20)
+	if err != nil {
+		return tls.Certificate{}, PasswordDigest{}, fmt.Errorf("admin certificate unavailable: %w", err)
+	}
+	if err := ValidateAdminCertificate(certPEM, cfg.Now()); err != nil {
+		return tls.Certificate{}, PasswordDigest{}, err
+	}
+	cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+	if err != nil {
+		return tls.Certificate{}, PasswordDigest{}, fmt.Errorf("admin certificate/key invalid: %w", err)
+	}
+	return cert, digest, nil
+}
+
+// New validates the admin certificate and password digest, initializes the
+// state store and builds the HTTP handler. Missing/invalid certificate or
+// digest is an error so Serve can close the listener; a state store failure is
+// recorded (writes are disabled) but does not prevent admin access.
+func New(cfg Config) (*Server, error) {
+	cfg = cfg.withDefaults()
+	cert, digest, err := loadAdminMaterial(cfg)
+	if err != nil {
+		return nil, err
+	}
+	loginTmpl, err := parsePageTemplate("login")
+	if err != nil {
+		return nil, err
+	}
+	overviewTmpl, err := parsePageTemplate("overview")
+	if err != nil {
+		return nil, err
+	}
+	placeholderTmpl, err := parsePageTemplate("placeholder")
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{
+		cfg:             cfg,
+		digest:          digest,
+		cert:            cert,
+		sessions:        newSessionManager(cfg.SessionIdle, cfg.SessionMax, cfg.PreSessionTTL, cfg.LoginWindow, cfg.LoginMaxAttempts, cfg.Now),
+		store:           NewStore(cfg.StateFile, cfg.MasterKeyFile, cfg.Now),
+		loginTmpl:       loginTmpl,
+		overviewTmpl:    overviewTmpl,
+		placeholderTmpl: placeholderTmpl,
+	}
+	if err := s.store.Start(); err != nil {
+		s.stateErr = err
+		fmt.Fprintf(cfg.Stderr, "[web] state store read-only: %v\n", err)
+	} else {
+		fmt.Fprintf(cfg.Stderr, "[web] state store ready\n")
+	}
+	s.handler = s.buildHandler()
+	return s, nil
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+func (s *Server) buildHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.handleIndex)
+	mux.HandleFunc("POST /login", s.handleLogin)
+	mux.HandleFunc("POST /logout", s.handleLogout)
+	mux.HandleFunc("GET /api/overview", s.handleOverviewAPI)
+	mux.HandleFunc("GET /multica", s.handlePlaceholder("Multica", "multica"))
+	mux.HandleFunc("GET /magpie", s.handlePlaceholder("Magpie", "magpie"))
+	mux.HandleFunc("GET /sync", s.handlePlaceholder("工具同步", "sync"))
+	staticFS, err := fs.Sub(webAssets, "static")
+	if err == nil {
+		mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+	}
+
+	protection := http.NewCrossOriginProtection()
+	protection.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTextError(w, http.StatusForbidden, "forbidden")
+	}))
+
+	var handler http.Handler = mux
+	handler = s.requireStrictOrigin(handler)
+	handler = protection.Handler(handler)
+	handler = s.requireAllowedHost(handler)
+	handler = s.securityHeaders(handler)
+	return handler
+}
+
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers := w.Header()
+		headers.Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+		headers.Set("Pragma", "no-cache")
+		headers.Set("Expires", "0")
+		headers.Set("X-Content-Type-Options", "nosniff")
+		headers.Set("X-Frame-Options", "DENY")
+		headers.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		headers.Set("Cross-Origin-Opener-Policy", "same-origin")
+		headers.Set("Cross-Origin-Resource-Policy", "same-origin")
+		headers.Set("Referrer-Policy", "no-referrer")
+		headers.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func validPort(value string) bool {
+	if value == "" || len(value) > 5 {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	port, err := strconv.Atoi(value)
+	return err == nil && port >= 1 && port <= 65535
+}
+
+// allowedHost accepts only preset loopback host names and ignores the port so
+// the published host port may differ from the container listener port.
+func allowedHost(hostHeader string) bool {
+	if hostHeader == "" || strings.ContainsAny(hostHeader, " \t\r\n/@\\") {
+		return false
+	}
+	if strings.HasPrefix(hostHeader, "[") {
+		end := strings.Index(hostHeader, "]")
+		if end < 0 {
+			return false
+		}
+		ipText := hostHeader[1:end]
+		rest := hostHeader[end+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") || !validPort(rest[1:]) {
+				return false
+			}
+		}
+		ip := net.ParseIP(ipText)
+		return ip != nil && ip.Equal(net.ParseIP("::1"))
+	}
+	host := hostHeader
+	if strings.Count(host, ":") > 1 {
+		return false
+	}
+	if index := strings.Index(host, ":"); index >= 0 {
+		if !validPort(host[index+1:]) {
+			return false
+		}
+		host = host[:index]
+	}
+	switch strings.ToLower(host) {
+	case "localhost", "127.0.0.1":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) requireAllowedHost(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !allowedHost(r.Host) {
+			writeTextError(w, http.StatusMisdirectedRequest, "misdirected request")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func sameOrigin(r *http.Request, origin string) bool {
+	if origin == "" {
+		return false
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Scheme != "https" || parsed.Opaque != "" || parsed.User != nil ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false
+	}
+	return strings.EqualFold(parsed.Host, r.Host)
+}
+
+// requireStrictOrigin requires an exact same-origin Origin header on every
+// non-safe method (including login and logout). Safe requests carrying an
+// Origin header are also checked so cross-origin scripted reads are rejected.
+func (s *Server) requireStrictOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		unsafe := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
+		origin := r.Header.Get("Origin")
+		if unsafe {
+			if !sameOrigin(r, origin) {
+				writeTextError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+		} else if origin != "" && !sameOrigin(r, origin) {
+			writeTextError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeTextError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(message + "\n"))
+}
+
+func writeJSONError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
+
+func (s *Server) sessionFromRequest(r *http.Request) (sessionRecord, bool) {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return sessionRecord{}, false
+	}
+	return s.sessions.session(cookie.Value)
+}
+
+func setSessionCookie(w http.ResponseWriter, id string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    id,
+		Path:     "/",
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   maxAge,
+	})
+}
+
+func setPreSessionCookie(w http.ResponseWriter, id string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     preSessionCookieName,
+		Value:    id,
+		Path:     "/",
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   maxAge,
+	})
+}
+
+func (s *Server) clearCookie(w http.ResponseWriter, name string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+}
+
+func (s *Server) ensurePreSession(w http.ResponseWriter, r *http.Request) (string, string) {
+	if cookie, err := r.Cookie(preSessionCookieName); err == nil {
+		if csrf, ok := s.sessions.preSession(cookie.Value); ok {
+			return cookie.Value, csrf
+		}
+	}
+	id, csrf, err := s.sessions.newPreSession()
+	if err != nil {
+		return "", ""
+	}
+	setPreSessionCookie(w, id, int(s.cfg.PreSessionTTL/time.Second))
+	return id, csrf
+}
+
+func (s *Server) renderTemplate(w http.ResponseWriter, status int, tmpl *template.Template, data any) {
+	var buffer bytes.Buffer
+	if err := tmpl.Execute(&buffer, data); err != nil {
+		fmt.Fprintf(s.cfg.Stderr, "[web] template render failed: %v\n", err)
+		writeTextError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(buffer.Bytes())
+}
+
+func (s *Server) renderLogin(w http.ResponseWriter, r *http.Request, status int, csrf, message string) {
+	if csrf == "" {
+		_, csrf = s.ensurePreSession(w, r)
+	}
+	s.renderTemplate(w, status, s.loginTmpl, loginPageData{CSRF: csrf, Error: message})
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if session, ok := s.sessionFromRequest(r); ok {
+		s.renderTemplate(w, http.StatusOK, s.overviewTmpl, overviewPageData{
+			Overview: CollectOverviewWithState(s.cfg, s.stateErr),
+			CSRF:     session.csrfToken,
+		})
+		return
+	}
+	if _, err := r.Cookie(sessionCookieName); err == nil {
+		s.clearCookie(w, sessionCookieName)
+	}
+	_, csrf := s.ensurePreSession(w, r)
+	s.renderTemplate(w, http.StatusOK, s.loginTmpl, loginPageData{CSRF: csrf})
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	if r.RemoteAddr == "" {
+		return "unknown"
+	}
+	return r.RemoteAddr
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maximumFormBytes)
+	if err := r.ParseForm(); err != nil {
+		writeTextError(w, http.StatusBadRequest, "bad request")
+		return
+	}
+	preCookie, err := r.Cookie(preSessionCookieName)
+	if err != nil || preCookie.Value == "" {
+		writeTextError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	preCSRF, ok := s.sessions.preSession(preCookie.Value)
+	if !ok || !secureEqual(preCSRF, r.PostForm.Get("csrf_token")) {
+		writeTextError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	ip := clientIP(r)
+	if allowed, retryAfter := s.sessions.loginAllowed(ip); !allowed {
+		seconds := int(math.Ceil(retryAfter.Seconds()))
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		s.renderLogin(w, r, http.StatusTooManyRequests, preCSRF, fmt.Sprintf("尝试次数过多，请 %d 秒后重试。", seconds))
+		return
+	}
+	password := r.PostForm.Get("password")
+	if len(password) > maximumPasswordBytes {
+		password = ""
+	}
+	if !s.digest.Verify(password) {
+		s.sessions.recordLoginFailure(ip)
+		s.renderLogin(w, r, http.StatusUnauthorized, preCSRF, "管理凭据不正确，请重新输入。")
+		return
+	}
+	s.sessions.resetLoginFailures(ip)
+	// Rotation: a new login always destroys any previous session and issues a
+	// fresh 256-bit session ID plus a new bound CSRF token.
+	if existing, err := r.Cookie(sessionCookieName); err == nil {
+		s.sessions.deleteSession(existing.Value)
+	}
+	s.sessions.consumePreSession(preCookie.Value)
+	id, csrf, err := s.sessions.createSession()
+	if err != nil {
+		writeTextError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	_ = csrf
+	setSessionCookie(w, id, int(s.cfg.SessionMax/time.Second))
+	s.clearCookie(w, preSessionCookieName)
+	w.Header().Set("Location", "/")
+	w.WriteHeader(http.StatusSeeOther)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.sessionFromRequest(r)
+	if !ok {
+		if _, err := r.Cookie(sessionCookieName); err == nil {
+			s.clearCookie(w, sessionCookieName)
+		}
+		writeTextError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maximumFormBytes)
+	if err := r.ParseForm(); err != nil {
+		writeTextError(w, http.StatusBadRequest, "bad request")
+		return
+	}
+	if !secureEqual(session.csrfToken, r.PostForm.Get("csrf_token")) {
+		writeTextError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	s.sessions.deleteSession(session.id)
+	s.clearCookie(w, sessionCookieName)
+	s.clearCookie(w, preSessionCookieName)
+	w.Header().Set("Location", "/")
+	w.WriteHeader(http.StatusSeeOther)
+}
+
+func (s *Server) handleOverviewAPI(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.sessionFromRequest(r); !ok {
+		if _, err := r.Cookie(sessionCookieName); err == nil {
+			s.clearCookie(w, sessionCookieName)
+		}
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(CollectOverviewWithState(s.cfg, s.stateErr))
+}
+
+func (s *Server) handlePlaceholder(title, active string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		session, ok := s.sessionFromRequest(r)
+		if !ok {
+			if _, err := r.Cookie(sessionCookieName); err == nil {
+				s.clearCookie(w, sessionCookieName)
+			}
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		s.renderTemplate(w, http.StatusOK, s.placeholderTmpl, placeholderPageData{
+			Title:  title,
+			Active: active,
+			CSRF:   session.csrfToken,
+		})
+	}
+}
+
+// ServeContext runs the HTTPS listener until ctx is cancelled. Missing or
+// invalid admin material is handled by RunServe (listener closed); Save calls
+// here always have a validated certificate and digest.
+func (s *Server) ServeContext(ctx context.Context) error {
+	listener, err := net.Listen("tcp", s.cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
+	server := &http.Server{
+		Handler:           s.handler,
+		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{s.cert}, MinVersion: tls.VersionTLS12},
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = server.Shutdown(shutdownCtx)
+		case <-done:
+		}
+	}()
+	fmt.Fprintf(s.cfg.Stderr, "[web] admin server listening on https://%s\n", listener.Addr().String())
+	err = server.ServeTLS(listener, "", "")
+	close(done)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+// serveWithContext opens only the admin listener; tool rendering, login and
+// daemon management are integrated in later milestone-2 segments. When the
+// certificate or password digest is missing/invalid the listener stays closed
+// (a log line is written) while the process remains alive so a later segment's
+// daemon is never blocked.
+func serveWithContext(ctx context.Context, cfg Config) int {
+	cfg = cfg.withDefaults()
+	srv, err := New(cfg)
+	if err != nil {
+		fmt.Fprintf(cfg.Stderr, "[web] admin listener disabled: %v\n", err)
+		<-ctx.Done()
+		return 0
+	}
+	if err := srv.ServeContext(ctx); err != nil {
+		fmt.Fprintf(cfg.Stderr, "[web] admin server error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// RunServe is the `runtime-manager serve` entry point.
+func RunServe(cfg Config) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return serveWithContext(ctx, cfg)
+}
+
+// RunInit is the `runtime-manager web-init` entry point. It fills missing
+// host-side password/digest/master key files and the TLS certificate/key pair
+// without ever printing secret values or overwriting existing files.
+func RunInit(cfg Config, args []string) int {
+	cfg = cfg.withDefaults()
+	hostDir := "/host-web"
+	if value := os.Getenv("MULTICA_WEB_HOST_DIR"); value != "" {
+		hostDir = value
+	}
+	secretsDir := "/host-secrets"
+	if value := os.Getenv("MULTICA_WEB_HOST_SECRETS_DIR"); value != "" {
+		secretsDir = value
+	}
+	tlsDir := "/host-tls"
+	if value := os.Getenv("MULTICA_WEB_HOST_TLS_DIR"); value != "" {
+		tlsDir = value
+	}
+	stateDir := "/host-state"
+	if value := os.Getenv("MULTICA_WEB_HOST_STATE_DIR"); value != "" {
+		stateDir = value
+	}
+	for index := 0; index < len(args); index++ {
+		switch args[index] {
+		case "--host-dir", "--secrets-dir", "--tls-dir", "--state-dir":
+			if index+1 >= len(args) {
+				fmt.Fprintf(cfg.Stderr, "web-init: %s requires a value\n", args[index])
+				return 2
+			}
+			value := args[index+1]
+			index++
+			switch args[index-1] {
+			case "--host-dir":
+				hostDir = value
+			case "--secrets-dir":
+				secretsDir = value
+			case "--tls-dir":
+				tlsDir = value
+			case "--state-dir":
+				stateDir = value
+			}
+		case "-h", "--help":
+			fmt.Fprintln(cfg.Stdout, "usage: runtime-manager web-init [--host-dir DIR] [--secrets-dir DIR] [--tls-dir DIR] [--state-dir DIR]")
+			return 0
+		default:
+			fmt.Fprintf(cfg.Stderr, "web-init: unknown argument %q\n", args[index])
+			return 2
+		}
+	}
+	layout := InitLayout{HostDir: hostDir, SecretsDir: secretsDir, TLSDir: tlsDir, StateDir: stateDir}
+	if err := InitializeSecrets(cfg, layout); err != nil {
+		fmt.Fprintf(cfg.Stderr, "web-init: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(cfg.Stdout, "web-init: host password file %s\n", filepath.Join(hostDir, "admin-password.txt"))
+	fmt.Fprintf(cfg.Stdout, "web-init: admin digest file %s\n", filepath.Join(secretsDir, "web_admin_digest"))
+	fmt.Fprintf(cfg.Stdout, "web-init: master key file %s\n", filepath.Join(secretsDir, "web_master"))
+	fmt.Fprintf(cfg.Stdout, "web-init: certificate file %s\n", filepath.Join(tlsDir, "admin.crt"))
+	fmt.Fprintf(cfg.Stdout, "web-init: private key file %s\n", filepath.Join(tlsDir, "admin.key"))
+	fmt.Fprintf(cfg.Stdout, "web-init: state directory %s\n", stateDir)
+	return 0
+}
