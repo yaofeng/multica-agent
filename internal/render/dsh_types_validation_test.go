@@ -1854,9 +1854,21 @@ func TestDSHEmptyListTrailingCommentsPreserved(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		global string
+		prefix string
+		suffix string
 	}{
-		{name: "global empty insert list", global: "- insert: [] # keep insert comment\n"},
-		{name: "global empty list root", global: "[] # keep global root comment\n"},
+		{
+			name:   "global empty insert list",
+			global: "  # keep global header  \r\n   \r\n- insert: [] # keep insert comment\r\n\r\n  # keep global footer  \r\n",
+			prefix: "  # keep global header  \r\n   \r\n- insert: # keep insert comment\r\n",
+			suffix: "\r\n\r\n  # keep global footer  \r\n",
+		},
+		{
+			name:   "global empty list root",
+			global: "  # keep global header  \r\n   \r\n[] # keep global root comment\r\n\r\n  # keep global footer  \r\n",
+			prefix: "  # keep global header  \r\n   \r\n# keep global root comment\r\n\r\n  # keep global footer  \r\n\r\n- insert:\r\n",
+			suffix: "\r\n",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home, _, _ := setupDSHRefusalFixture(t, dshBaseProfileWith(""))
@@ -1872,8 +1884,17 @@ func TestDSHEmptyListTrailingCommentsPreserved(t *testing.T) {
 				t.Fatalf("global empty list trailing comment was refused: %s", stderr)
 			}
 			rendered := readFile(t, globalPath)
-			if !strings.Contains(rendered, "# keep") {
-				t.Fatalf("global empty list trailing comment lost:\n%s", rendered)
+			if !strings.HasPrefix(rendered, tc.prefix) {
+				t.Fatalf("global empty list comment/boundary prefix mismatch:\ngot=%q\nwant prefix=%q\nfull:\n%s", rendered, tc.prefix, rendered)
+			}
+			if !strings.HasSuffix(rendered, tc.suffix) {
+				t.Fatalf("global empty list boundary suffix mismatch:\ngot=%q\nwant suffix=%q\nfull:\n%s", rendered, tc.suffix, rendered)
+			}
+			if strings.Contains(strings.ReplaceAll(rendered, "\r\n", ""), "\n") {
+				t.Fatalf("global empty list render introduced bare LF:\n%q", rendered)
+			}
+			if strings.Contains(rendered, "insert: []") || strings.Contains(rendered, "[] #") {
+				t.Fatalf("global empty list marker was not replaced:\n%s", rendered)
 			}
 			for _, server := range []string{"mcp-magpie-web-search", "mcp-magpie-image-gen", "mcp-magpie-vision", "mcp-magpie-hub"} {
 				if !strings.Contains(rendered, server) {
