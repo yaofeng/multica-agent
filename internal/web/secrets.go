@@ -42,8 +42,10 @@ const (
 // long enough for a normal PBKDF2/certificate initialization while still
 // failing explicitly instead of hanging behind a stuck process.
 var (
-	webInitLockWait   = 2 * time.Second
-	rotateAtomicWrite = writePrivateFileAtomic
+	webInitLockWait             = 2 * time.Second
+	rotateAtomicWrite           = writePrivateFileAtomic
+	rotateGenerateDigest        = GeneratePasswordDigest
+	rotateEnsurePrivateFileMode = ensurePrivateFileMode
 )
 
 // PasswordDigest is the host-generated verifier mounted read-only into the
@@ -713,17 +715,27 @@ func RotateAdminPassword(cfg Config, layout InitLayout) error {
 	if err := rotateAtomicWrite(passwordPath, []byte(generated+"\n")); err != nil {
 		return fmt.Errorf("password file: %w", err)
 	}
-	digestText, err := GeneratePasswordDigest(generated, digestIterations)
+	digestText, err := rotateGenerateDigest(generated, digestIterations)
 	if err != nil {
-		return fmt.Errorf("password digest: %w", err)
+		return rotationDigestNotUpdatedError("digest generation", err)
 	}
 	if err := rotateAtomicWrite(digestPath, []byte(digestText+"\n")); err != nil {
-		return fmt.Errorf("digest file: %w", err)
+		return rotationDigestNotUpdatedError("writing the digest file", err)
 	}
-	for _, path := range []string{passwordPath, digestPath} {
-		if err := ensurePrivateFileMode(path); err != nil {
-			return fmt.Errorf("private file mode: %w", err)
+	for _, item := range []struct {
+		path string
+		name string
+	}{
+		{passwordPath, filepath.Base(passwordPath)},
+		{digestPath, filepath.Base(digestPath)},
+	} {
+		if err := rotateEnsurePrivateFileMode(item.path); err != nil {
+			return fmt.Errorf("admin password file and digest file were both replaced and now match, but the final permission check failed for the %s file: %w; fix its permissions to 0600 before restarting the admin service", item.name, err)
 		}
 	}
 	return nil
+}
+
+func rotationDigestNotUpdatedError(stage string, cause error) error {
+	return fmt.Errorf("admin password file was already replaced, but the digest file was not updated because %s failed: %w; the password file and digest now mismatch and the new password cannot log in for now; rerun web-init --rotate-admin-password to generate and write a fresh matching pair", stage, cause)
 }

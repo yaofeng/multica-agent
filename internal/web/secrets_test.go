@@ -1372,6 +1372,21 @@ func TestRunInitRotationCLIOutputsOnlyPathsAndRestartGuidance(t *testing.T) {
 	}
 }
 
+func assertWebInitLockReleased(t *testing.T, path string) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("opening lock file %s for release check: %v", path, err)
+	}
+	defer file.Close()
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("deployment lock %s was not released: %v", path, err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatalf("releasing test lock check %s: %v", path, err)
+	}
+}
+
 func holdWebInitLockFile(t *testing.T, path string) *os.File {
 	t.Helper()
 	file, err := os.OpenFile(path, os.O_RDWR, 0)
@@ -1393,6 +1408,111 @@ func releaseWebInitLockFile(t *testing.T, file *os.File) {
 	}
 	if err := file.Close(); err != nil {
 		t.Fatalf("closing lock file: %v", err)
+	}
+}
+
+func TestRotateAdminPasswordReportsDigestGenerationHalfFailure(t *testing.T) {
+	env := newTestEnv(t)
+	cfg := env.cfg
+	cfg.Now = func() time.Time { return env.clock.Now() }
+	layout := testInitLayout(t.TempDir())
+	if err := InitializeSecrets(cfg, layout); err != nil {
+		t.Fatalf("initial InitializeSecrets: %v", err)
+	}
+	passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+	digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
+	oldPassword := strings.TrimSpace(string(mustRead(t, passwordPath)))
+	beforeDigest := snapshotFileState(t, digestPath)
+
+	originalGenerate := rotateGenerateDigest
+	rotateGenerateDigest = func(string, int) (string, error) {
+		return "", errors.New("synthetic digest generation failure")
+	}
+	defer func() { rotateGenerateDigest = originalGenerate }()
+
+	err := RotateAdminPassword(cfg, layout)
+	if err == nil {
+		t.Fatal("rotation succeeded despite synthetic digest generation failure")
+	}
+	for _, needle := range []string{
+		"password file was already replaced",
+		"digest file was not updated",
+		"now mismatch",
+		"new password cannot log in",
+		"rerun web-init --rotate-admin-password",
+		"synthetic digest generation failure",
+	} {
+		if !strings.Contains(err.Error(), needle) {
+			t.Fatalf("digest-generation half-failure error = %v, missing %q", err, needle)
+		}
+	}
+	partialPassword := strings.TrimSpace(string(mustRead(t, passwordPath)))
+	if partialPassword == oldPassword || partialPassword == "" {
+		t.Fatal("password was not replaced before digest generation failed")
+	}
+	if strings.Contains(err.Error(), partialPassword) {
+		t.Fatal("digest-generation half-failure error contains the new password")
+	}
+	assertFileUnchanged(t, digestPath, beforeDigest)
+	assertWebInitLockReleased(t, filepath.Join(layout.HostDir, webInitLockFileName))
+}
+
+func TestRotateAdminPasswordReportsTrailingPermissionFailureSeparately(t *testing.T) {
+	for _, base := range []string{"admin-password.txt", "web_admin_digest"} {
+		t.Run(base, func(t *testing.T) {
+			env := newTestEnv(t)
+			cfg := env.cfg
+			cfg.Now = func() time.Time { return env.clock.Now() }
+			layout := testInitLayout(t.TempDir())
+			if err := InitializeSecrets(cfg, layout); err != nil {
+				t.Fatalf("initial InitializeSecrets: %v", err)
+			}
+			passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+			digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
+			oldPassword := strings.TrimSpace(string(mustRead(t, passwordPath)))
+			oldDigest := strings.TrimSpace(string(mustRead(t, digestPath)))
+
+			originalCheck := rotateEnsurePrivateFileMode
+			rotateEnsurePrivateFileMode = func(path string) error {
+				if filepath.Base(path) == base {
+					return errors.New("synthetic permission check failure")
+				}
+				return originalCheck(path)
+			}
+			defer func() { rotateEnsurePrivateFileMode = originalCheck }()
+
+			err := RotateAdminPassword(cfg, layout)
+			if err == nil {
+				t.Fatal("rotation succeeded despite synthetic trailing permission failure")
+			}
+			for _, needle := range []string{
+				"were both replaced and now match",
+				"final permission check failed",
+				base + " file",
+				"synthetic permission check failure",
+				"0600",
+			} {
+				if !strings.Contains(err.Error(), needle) {
+					t.Fatalf("trailing permission error = %v, missing %q", err, needle)
+				}
+			}
+			newPassword := strings.TrimSpace(string(mustRead(t, passwordPath)))
+			newDigestText := strings.TrimSpace(string(mustRead(t, digestPath)))
+			if newPassword == "" || newPassword == oldPassword {
+				t.Fatal("rotation did not replace the password before the permission check")
+			}
+			if newDigestText == oldDigest {
+				t.Fatal("rotation did not replace the digest before the permission check")
+			}
+			if strings.Contains(err.Error(), newPassword) || strings.Contains(err.Error(), newDigestText) {
+				t.Fatal("trailing permission error contains credential material")
+			}
+			digest, parseErr := ParsePasswordDigest(newDigestText)
+			if parseErr != nil || !digest.Verify(newPassword) {
+				t.Fatalf("credentials were not a matching pair before the permission check: %v", parseErr)
+			}
+			assertWebInitLockReleased(t, filepath.Join(layout.HostDir, webInitLockFileName))
+		})
 	}
 }
 
@@ -1522,6 +1642,7 @@ func TestRotateAdminPasswordReleasesLockAfterSecondWriteFailure(t *testing.T) {
 	passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
 	digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
 	oldPassword := strings.TrimSpace(string(mustRead(t, passwordPath)))
+	beforeDigest := snapshotFileState(t, digestPath)
 
 	originalWrite := rotateAtomicWrite
 	failDigest := true
@@ -1536,8 +1657,20 @@ func TestRotateAdminPasswordReleasesLockAfterSecondWriteFailure(t *testing.T) {
 	defer func() { rotateAtomicWrite = originalWrite }()
 
 	err := RotateAdminPassword(cfg, layout)
-	if err == nil || !strings.Contains(err.Error(), "digest file") || !strings.Contains(err.Error(), "synthetic digest write failure") {
-		t.Fatalf("second-write failure error = %v, want digest file failure", err)
+	if err == nil {
+		t.Fatal("rotation succeeded despite the synthetic digest write failure")
+	}
+	for _, needle := range []string{
+		"password file was already replaced",
+		"digest file was not updated",
+		"now mismatch",
+		"new password cannot log in",
+		"rerun web-init --rotate-admin-password",
+		"synthetic digest write failure",
+	} {
+		if !strings.Contains(err.Error(), needle) {
+			t.Fatalf("second-write failure error = %v, missing %q", err, needle)
+		}
 	}
 	if len(writes) != 2 || writes[0] != "admin-password.txt" || writes[1] != "web_admin_digest" {
 		t.Fatalf("rotation write order = %v, want password then digest", writes)
@@ -1546,6 +1679,11 @@ func TestRotateAdminPasswordReleasesLockAfterSecondWriteFailure(t *testing.T) {
 	if partialPassword == oldPassword || partialPassword == "" {
 		t.Fatal("password was not written before the failed digest write")
 	}
+	if strings.Contains(err.Error(), partialPassword) {
+		t.Fatal("half-failure error contains the new password")
+	}
+	assertFileUnchanged(t, digestPath, beforeDigest)
+	assertWebInitLockReleased(t, filepath.Join(layout.HostDir, webInitLockFileName))
 
 	// The lock must have been released even though the second write failed, so
 	// an explicit retry can complete a fresh consistent pair.
