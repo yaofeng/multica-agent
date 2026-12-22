@@ -4423,3 +4423,357 @@ func TestDSHDuplicateModelsWithMCPUpdateRefusesWholeProfile(t *testing.T) {
 		})
 	}
 }
+
+func TestDSHScanIncompleteStopsMCPAndGlobalSupplement(t *testing.T) {
+	cases := []struct {
+		name         string
+		setup        func(*testing.T, string)
+		warningParts []string
+	}{
+		{
+			name: "profiles-root-symlink",
+			setup: func(t *testing.T, home string) {
+				profiles := filepath.Join(home, ".dsh", "profiles")
+				outside := filepath.Join(t.TempDir(), "outside-profiles")
+				if err := os.Rename(profiles, outside); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, profiles); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			},
+			warningParts: []string{"dsh", "profiles", "symlink"},
+		},
+		{
+			name: "profile-directory-symlink",
+			setup: func(t *testing.T, home string) {
+				outside := filepath.Join(t.TempDir(), "linked-profile")
+				if err := os.MkdirAll(outside, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(outside, "cordis.patch.yml"), []byte("[]\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, filepath.Join(home, ".dsh", "profiles", "linked")); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			},
+			warningParts: []string{"dsh", "profile", "symlink"},
+		},
+		{
+			name: "non-regular-patch",
+			setup: func(t *testing.T, home string) {
+				dir := filepath.Join(home, ".dsh", "profiles", "odd")
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				patchPath := filepath.Join(dir, "cordis.patch.yml")
+				if err := syscall.Mkfifo(patchPath, 0o600); err != nil {
+					t.Skipf("mkfifo unavailable: %v", err)
+				}
+			},
+			warningParts: []string{"dsh", "patch", "regular"},
+		},
+		{
+			name: "profiles-directory-read-failure",
+			setup: func(t *testing.T, home string) {
+				profiles := filepath.Join(home, ".dsh", "profiles")
+				if err := os.Chmod(profiles, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(profiles, 0o755) })
+			},
+			warningParts: []string{"dsh", "profiles"},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			home := setupTest(t)
+			if testCase.setup != nil {
+				testCase.setup(t, home)
+			}
+			globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+			globalBefore := readFile(t, globalPath)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			lower := strings.ToLower(stderr)
+			if !strings.Contains(lower, "warning") {
+				t.Fatalf("expected warning for incomplete DSH scan, got %q", stderr)
+			}
+			for _, part := range testCase.warningParts {
+				if !strings.Contains(lower, strings.ToLower(part)) {
+					t.Fatalf("warning %q missing %q", stderr, part)
+				}
+			}
+			if got := readFile(t, globalPath); got != globalBefore {
+				t.Fatalf("DSH global patch was supplemented/changed despite incomplete scan:\n%s", got)
+			}
+			cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+			requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered after DSH scan failure")
+			settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+			requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered after DSH scan failure")
+		})
+	}
+}
+
+func fileMtime(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.ModTime().UnixNano()
+}
+
+func TestMultiFileWriteGroupsStopWithoutPartialWrites(t *testing.T) {
+	t.Run("claude settings staging failure leaves user config untouched", func(t *testing.T) {
+		home := setupTest(t)
+		settingsPath := filepath.Join(home, ".claude", "settings.json")
+		userPath := filepath.Join(home, ".claude.json")
+		claudeDir := filepath.Join(home, ".claude")
+		settingsBefore := readFile(t, settingsPath)
+		userBefore := readFile(t, userPath)
+		if err := os.Chmod(claudeDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(claudeDir, 0o755) })
+		stderr, code := renderConfigStderr(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "warning") {
+			t.Fatalf("expected write warning: %s", stderr)
+		}
+		if got := readFile(t, settingsPath); got != settingsBefore {
+			t.Fatalf("settings.json changed despite staging failure:\n%s", got)
+		}
+		if got := readFile(t, userPath); got != userBefore {
+			t.Fatalf(".claude.json changed after settings staging failure:\n%s", got)
+		}
+		cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+		requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered when Claude settings staging failed")
+		entries := yamlEntries(t, filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml"))
+		requireString(t, valueAt(t, entries["llm-pi-ai"], "config.providers.magpie"), "baseURL", testServer.URL, "DSH rendered when Claude settings staging failed")
+	})
+
+	t.Run("claude user config staging failure leaves settings untouched", func(t *testing.T) {
+		home := setupTest(t)
+		settingsPath := filepath.Join(home, ".claude", "settings.json")
+		userPath := filepath.Join(home, ".claude.json")
+		settingsBefore := readFile(t, settingsPath)
+		userBefore := readFile(t, userPath)
+		if err := os.Chmod(home, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(home, 0o755) })
+		stderr, code := renderConfigStderr(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "warning") {
+			t.Fatalf("expected write warning: %s", stderr)
+		}
+		if got := readFile(t, settingsPath); got != settingsBefore {
+			t.Fatalf("settings.json changed despite user config staging failure:\n%s", got)
+		}
+		if got := readFile(t, userPath); got != userBefore {
+			t.Fatalf(".claude.json changed despite staging failure:\n%s", got)
+		}
+		cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+		requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered when Claude user config staging failed")
+	})
+
+	t.Run("dsh provider group failure leaves profile and global untouched", func(t *testing.T) {
+		home := setupTest(t)
+		globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+		globalText := readFile(t, globalPath) + `
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_GLOBAL_KEY
+        baseURL: https://old-global.example
+        api: openai-completions
+`
+		if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+		profileBefore := readFile(t, profilePath)
+		globalBefore := globalText
+		dshHome := filepath.Join(home, ".dsh")
+		if err := os.Chmod(dshHome, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dshHome, 0o755) })
+		stderr, code := renderConfigStderr(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "warning") {
+			t.Fatalf("expected write warning: %s", stderr)
+		}
+		if got := readFile(t, profilePath); got != profileBefore {
+			t.Fatalf("profile changed despite DSH provider group staging failure:\n%s", got)
+		}
+		if got := readFile(t, globalPath); got != globalBefore {
+			t.Fatalf("global patch changed despite DSH provider group staging failure:\n%s", got)
+		}
+		cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+		requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered when DSH provider group failed")
+		settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+		requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered when DSH provider group failed")
+	})
+
+	t.Run("dsh mcp group failure leaves all patch files untouched", func(t *testing.T) {
+		home := setupTest(t)
+		globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+		globalBefore := readFile(t, globalPath)
+		aaaDir := filepath.Join(home, ".dsh", "profiles", "aaa")
+		if err := os.MkdirAll(aaaDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		aaaPath := filepath.Join(aaaDir, "cordis.patch.yml")
+		aaaText := `- insert:
+    - id: mcp-magpie-hub
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-hub
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/hub
+`
+		if err := os.WriteFile(aaaPath, []byte(aaaText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(aaaDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(aaaDir, 0o755) })
+		stderr, code := renderConfigStderr(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "warning") {
+			t.Fatalf("expected write warning: %s", stderr)
+		}
+		if got := readFile(t, globalPath); got != globalBefore {
+			t.Fatalf("global MCP patch changed despite group staging failure:\n%s", got)
+		}
+		if got := readFile(t, aaaPath); got != aaaText {
+			t.Fatalf("profile MCP patch changed despite group staging failure:\n%s", got)
+		}
+		cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+		requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered when DSH MCP group failed")
+		settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+		requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered when DSH MCP group failed")
+	})
+
+	t.Run("codex group staging failure leaves catalog mtime and config untouched", func(t *testing.T) {
+		home := setupTest(t)
+		codexHome := filepath.Join(home, ".codex")
+		configPath := filepath.Join(codexHome, "config.toml")
+		catalogDir := filepath.Join(codexHome, "catalog")
+		if err := os.MkdirAll(catalogDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		catalogPath := filepath.Join(catalogDir, "models.json")
+		if err := os.Rename(filepath.Join(codexHome, "models.json"), catalogPath); err != nil {
+			t.Fatal(err)
+		}
+		configText := "model_catalog_json = \"catalog/models.json\"\n" + readFile(t, configPath)
+		if err := os.WriteFile(configPath, []byte(configText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		configBefore := readFile(t, configPath)
+		catalogBefore := readFile(t, catalogPath)
+		catalogMtime := fileMtime(t, catalogPath)
+		if err := os.Chmod(codexHome, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(codexHome, 0o755) })
+		stderr, code := renderConfigStderr(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "warning") {
+			t.Fatalf("expected write warning: %s", stderr)
+		}
+		if got := readFile(t, configPath); got != configBefore {
+			t.Fatalf("Codex config changed despite group staging failure:\n%s", got)
+		}
+		if got := readFile(t, catalogPath); got != catalogBefore {
+			t.Fatalf("Codex catalog content changed despite group staging failure:\n%s", got)
+		}
+		if got := fileMtime(t, catalogPath); got != catalogMtime {
+			t.Fatalf("Codex catalog was rewritten during rollback (mtime changed)")
+		}
+		entries := yamlEntries(t, filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml"))
+		requireString(t, valueAt(t, entries["llm-pi-ai"], "config.providers.magpie"), "baseURL", testServer.URL, "DSH rendered when Codex group failed")
+		settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+		requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered when Codex group failed")
+	})
+}
+
+func TestFileWriteGroupCommitFailureRollsBackCommittedFiles(t *testing.T) {
+	dir := t.TempDir()
+	aPath := filepath.Join(dir, "a.txt")
+	bPath := filepath.Join(dir, "b.txt")
+	newPath := filepath.Join(dir, "new.txt")
+	if err := os.WriteFile(aPath, []byte("old-a"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bPath, []byte("old-b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := &Renderer{}
+	entries := []fileTransactionEntry{
+		{path: aPath, text: "new-a", newMode: 0o600},
+		{path: newPath, text: "new-file", newMode: 0o600},
+		{path: bPath, text: "new-b", newMode: 0o600},
+	}
+	staged, err := r.stageFileGroup(entries)
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	rename := func(oldName, newName string) error {
+		if newName == bPath {
+			return fmt.Errorf("injected rename failure")
+		}
+		return os.Rename(oldName, newName)
+	}
+	changed, err := r.commitStagedFileGroup(staged, rename)
+	if changed {
+		t.Fatal("commit reported changed despite failure")
+	}
+	if err == nil || !strings.Contains(err.Error(), bPath) || !strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("unexpected commit error: %v", err)
+	}
+	if got := readFile(t, aPath); got != "old-a" {
+		t.Fatalf("a.txt was not rolled back: %q", got)
+	}
+	if got := readFile(t, bPath); got != "old-b" {
+		t.Fatalf("b.txt changed despite failed commit: %q", got)
+	}
+	if _, err := os.Lstat(newPath); !os.IsNotExist(err) {
+		t.Fatalf("newly committed file was not removed during rollback: %v", err)
+	}
+	entriesInDir, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entriesInDir {
+		if strings.Contains(entry.Name(), ".tmp.") || strings.Contains(entry.Name(), ".rollback.") {
+			t.Errorf("temporary file left behind after rollback: %s", entry.Name())
+		}
+	}
+	info, err := os.Lstat(aPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o640 {
+		t.Errorf("rollback did not restore original mode: %v", info.Mode().Perm())
+	}
+}

@@ -169,6 +169,192 @@ func (r *Renderer) writeIfChanged(path, text string, newMode os.FileMode) (bool,
 	return true, nil
 }
 
+type fileTransactionEntry struct {
+	path    string
+	text    string
+	newMode os.FileMode
+}
+
+type stagedFileTransaction struct {
+	entry   fileTransactionEntry
+	tmpName string
+	existed bool
+	oldText string
+	oldMode os.FileMode
+}
+
+// stageFileGroup prepares every changed file in the group as a temporary file
+// next to its target without replacing any target. On any failure all staged
+// temporary files are removed and no target is touched.
+func (r *Renderer) stageFileGroup(entries []fileTransactionEntry) ([]stagedFileTransaction, error) {
+	staged := make([]stagedFileTransaction, 0, len(entries))
+	removeStaged := func() {
+		for _, item := range staged {
+			_ = os.Remove(item.tmpName)
+		}
+	}
+	seen := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		cleanPath := filepath.Clean(entry.path)
+		if seen[cleanPath] {
+			removeStaged()
+			return nil, fmt.Errorf("cannot write %s: duplicate path in write group", entry.path)
+		}
+		seen[cleanPath] = true
+		targetInfo, err := os.Lstat(entry.path)
+		existed := false
+		oldText := ""
+		oldMode := entry.newMode
+		switch {
+		case err == nil:
+			if targetInfo.Mode()&os.ModeSymlink != 0 {
+				removeStaged()
+				return nil, fmt.Errorf("cannot write %s: refusing to write symlink", entry.path)
+			}
+			if !targetInfo.Mode().IsRegular() {
+				removeStaged()
+				return nil, fmt.Errorf("cannot write %s: refusing to write non-regular file", entry.path)
+			}
+			oldRaw, readErr := os.ReadFile(entry.path)
+			if readErr != nil {
+				removeStaged()
+				return nil, fmt.Errorf("cannot write %s: %v", entry.path, readErr)
+			}
+			if string(oldRaw) == entry.text {
+				continue
+			}
+			existed = true
+			oldText = string(oldRaw)
+			oldMode = targetInfo.Mode().Perm()
+		case os.IsNotExist(err):
+		default:
+			removeStaged()
+			return nil, fmt.Errorf("cannot write %s: %v", entry.path, err)
+		}
+		dir := filepath.Dir(entry.path)
+		if err := ensureSafeParentDir(dir); err != nil {
+			removeStaged()
+			return nil, fmt.Errorf("cannot write %s: %v", entry.path, err)
+		}
+		tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(entry.path)+".tmp.*")
+		if err != nil {
+			removeStaged()
+			return nil, fmt.Errorf("cannot write %s: %v", entry.path, err)
+		}
+		tmpName := tmpFile.Name()
+		fail := func(cause error) ([]stagedFileTransaction, error) {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpName)
+			removeStaged()
+			return nil, fmt.Errorf("cannot write %s: %v", entry.path, cause)
+		}
+		if _, err := tmpFile.WriteString(entry.text); err != nil {
+			return fail(err)
+		}
+		if err := tmpFile.Chmod(oldMode); err != nil {
+			return fail(err)
+		}
+		if err := tmpFile.Close(); err != nil {
+			_ = os.Remove(tmpName)
+			removeStaged()
+			return nil, fmt.Errorf("cannot write %s: %v", entry.path, err)
+		}
+		staged = append(staged, stagedFileTransaction{
+			entry:   entry,
+			tmpName: tmpName,
+			existed: existed,
+			oldText: oldText,
+			oldMode: oldMode,
+		})
+	}
+	return staged, nil
+}
+
+func restoreFileAtomically(path, text string, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".rollback.*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmpFile.Name()
+	fail := func(cause error) error {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return cause
+	}
+	if _, err := tmpFile.WriteString(text); err != nil {
+		return fail(err)
+	}
+	if err := tmpFile.Chmod(mode); err != nil {
+		return fail(err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// commitStagedFileGroup replaces targets in order. If any replacement fails,
+// already committed files are restored and all remaining staged files are
+// removed; the returned error reports both the failure and rollback state.
+func (r *Renderer) commitStagedFileGroup(staged []stagedFileTransaction, rename func(oldPath, newPath string) error) (bool, error) {
+	if len(staged) == 0 {
+		return false, nil
+	}
+	rollback := func(failedIndex int, cause error) (bool, error) {
+		rollbackErrors := make([]string, 0)
+		for index := failedIndex; index < len(staged); index++ {
+			_ = os.Remove(staged[index].tmpName)
+		}
+		for index := failedIndex - 1; index >= 0; index-- {
+			item := staged[index]
+			if item.existed {
+				if err := restoreFileAtomically(item.entry.path, item.oldText, item.oldMode); err != nil {
+					rollbackErrors = append(rollbackErrors, fmt.Sprintf("%s: %v", item.entry.path, err))
+				}
+				continue
+			}
+			if err := os.Remove(item.entry.path); err != nil && !os.IsNotExist(err) {
+				rollbackErrors = append(rollbackErrors, fmt.Sprintf("%s: %v", item.entry.path, err))
+			}
+		}
+		message := fmt.Sprintf("cannot write %s: %v", staged[failedIndex].entry.path, cause)
+		if len(rollbackErrors) > 0 {
+			message += "; rollback failed for " + strings.Join(rollbackErrors, "; ")
+		} else if failedIndex > 0 {
+			message += "; rolled back previously written files"
+		}
+		return false, fmt.Errorf("%s", message)
+	}
+	for index := range staged {
+		item := staged[index]
+		if info, err := os.Lstat(item.entry.path); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return rollback(index, fmt.Errorf("refusing to replace unsafe target"))
+			}
+		} else if !os.IsNotExist(err) {
+			return rollback(index, err)
+		}
+		if err := rename(item.tmpName, item.entry.path); err != nil {
+			return rollback(index, err)
+		}
+	}
+	return true, nil
+}
+
+func (r *Renderer) writeFileGroup(entries []fileTransactionEntry) (bool, error) {
+	staged, err := r.stageFileGroup(entries)
+	if err != nil {
+		return false, err
+	}
+	return r.commitStagedFileGroup(staged, os.Rename)
+}
+
 // ensureSafeParentDir checks the nearest existing parent path and creates
 // missing directories. It rejects symlinked or non-directory ancestors that
 // it encounters, including the direct parent when it already exists.

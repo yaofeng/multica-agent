@@ -527,33 +527,33 @@ func (r *Renderer) isDSHFileRefused(path string) bool {
 	return r.dshRefusedFiles[filepath.Clean(path)]
 }
 
-func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) bool {
+func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (bool, fileTransactionEntry) {
 	exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
 	if pathErr != nil {
 		r.warnf("skipping DSH profile patch %s: %v", path, pathErr)
-		return false
+		return false, fileTransactionEntry{}
 	}
 	text := ""
 	if exists {
 		raw, err := readFileString(path)
 		if err != nil {
 			r.warnf("cannot read %s: %v", path, err)
-			return false
+			return false, fileTransactionEntry{}
 		}
 		text = raw
 	} else if !create {
-		return false
+		return false, fileTransactionEntry{}
 	}
 
 	originalData, parseErr := ensurePatchList(text)
 	if parseErr != nil {
 		r.warnf("cannot parse %s: %v", path, parseErr)
-		return false
+		return false, fileTransactionEntry{}
 	}
 	root, nodeErr := parseYAMLNode(text)
 	if nodeErr != nil {
 		r.warnf("cannot parse %s: %v", path, nodeErr)
-		return false
+		return false, fileTransactionEntry{}
 	}
 	lines := splitLines(text)
 	spans := yamlTopLevelEntries(lines, root)
@@ -588,7 +588,7 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) b
 			if updateErr != nil {
 				r.warnf("cannot update the %s provider in %s: %v; leaving file unchanged", Provider, path, updateErr)
 				r.markDSHFileRefused(path)
-				return false
+				return false, fileTransactionEntry{}
 			}
 			if ok {
 				lines = updated
@@ -617,13 +617,13 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) b
 		if err != nil {
 			r.warnf("refusing to write invalid YAML to %s: %v", path, err)
 			r.markDSHFileRefused(path)
-			return false
+			return false, fileTransactionEntry{}
 		}
 		currentRoot, err := parseYAMLNode(currentText)
 		if err != nil {
 			r.warnf("cannot parse %s: %v", path, err)
 			r.markDSHFileRefused(path)
-			return false
+			return false, fileTransactionEntry{}
 		}
 		spans := yamlTopLevelEntries(lines, currentRoot)
 		defaultIndex := -1
@@ -643,7 +643,7 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) b
 				if updateErr != nil {
 					r.warnf("cannot update agent-default-model in %s: %v; leaving file unchanged", path, updateErr)
 					r.markDSHFileRefused(path)
-					return false
+					return false, fileTransactionEntry{}
 				}
 				if ok {
 					lines = updated
@@ -666,31 +666,25 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) b
 	}
 
 	if !changed {
-		return false
+		return false, fileTransactionEntry{}
 	}
 	newText := joinLines(lines)
 	if _, err := ensurePatchList(newText); err != nil {
 		r.warnf("refusing to write invalid YAML to %s: %v", path, err)
 		r.markDSHFileRefused(path)
-		return false
+		return false, fileTransactionEntry{}
 	}
 	if err := verifyDSHProfileCandidate(text, newText); err != nil {
 		r.warnf("refusing to write %s: %v", path, err)
 		r.markDSHFileRefused(path)
-		return false
+		return false, fileTransactionEntry{}
 	}
 	if _, err := checkSafePath(r.cfg.DshHome, path, controlledPathFile); err != nil {
 		r.warnf("refusing to write %s: %v", path, err)
 		r.markDSHFileRefused(path)
-		return false
+		return false, fileTransactionEntry{}
 	}
-	written, err := r.writeIfChanged(path, newText, 0o644)
-	if err != nil {
-		r.warnf("cannot write %s: %v", path, err)
-		r.markDSHFileRefused(path)
-		return false
-	}
-	return written
+	return true, fileTransactionEntry{path: path, text: newText, newMode: 0o644}
 }
 
 func normalizeDSHProfileEntries(text string) ([]any, error) {
@@ -907,7 +901,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 	}
 	sort.Strings(names)
 
-	changed := false
+	writes := make([]fileTransactionEntry, 0)
 	for _, name := range names {
 		directory := directories[name]
 		if !r.profileIsEligible(name, directory) {
@@ -920,8 +914,8 @@ func (r *Renderer) renderDSH() (bool, error) {
 			continue
 		}
 		create := name == "multica" || exists
-		if r.updateProfilePatch(path, create, true) {
-			changed = true
+		if planned, entry := r.updateProfilePatch(path, create, true); planned {
+			writes = append(writes, entry)
 		}
 	}
 
@@ -930,11 +924,22 @@ func (r *Renderer) renderDSH() (bool, error) {
 	if globalErr != nil {
 		r.warnf("skipping DSH profile patch %s: %v", globalPatch, globalErr)
 	} else if globalExists {
-		if r.updateProfilePatch(globalPatch, false, false) {
-			changed = true
+		if planned, entry := r.updateProfilePatch(globalPatch, false, false); planned {
+			writes = append(writes, entry)
 		}
 	}
-	return changed, nil
+	if len(writes) == 0 {
+		return false, nil
+	}
+	written, err := r.writeFileGroup(writes)
+	if err != nil {
+		r.warnf("%v", err)
+		for _, entry := range writes {
+			r.markDSHFileRefused(entry.path)
+		}
+		return false, nil
+	}
+	return written, nil
 }
 
 func isMCPItemMatch(item insertItemSpan, server string) bool {
@@ -1361,13 +1366,16 @@ func (r *Renderer) renderDSHMCP() (bool, error) {
 	globalPatch := filepath.Join(r.cfg.DshHome, "cordis.patch.yml")
 	patchFiles := []string{globalPatch}
 	profilesRoot := filepath.Join(r.cfg.DshHome, "profiles")
+	scanComplete := true
 	profilesExists, profilesErr := checkSafePath(r.cfg.DshHome, profilesRoot, controlledPathDir)
 	if profilesErr != nil {
 		r.warnf("skipping DSH profiles directory %s: %v", profilesRoot, profilesErr)
+		scanComplete = false
 	} else if profilesExists {
 		entries, readErr := os.ReadDir(profilesRoot)
 		if readErr != nil {
 			r.warnf("cannot read DSH profiles directory %s: %v", profilesRoot, readErr)
+			scanComplete = false
 		} else {
 			names := make([]string, 0, len(entries))
 			for _, entry := range entries {
@@ -1379,10 +1387,12 @@ func (r *Renderer) renderDSHMCP() (bool, error) {
 				entryInfo, entryErr := os.Lstat(directory)
 				if entryErr != nil {
 					r.warnf("cannot inspect DSH profile %s: %v", directory, entryErr)
+					scanComplete = false
 					continue
 				}
 				if entryInfo.Mode()&os.ModeSymlink != 0 {
 					r.warnf("skipping DSH profile %s: symlink", directory)
+					scanComplete = false
 					continue
 				}
 				if !entryInfo.IsDir() {
@@ -1391,6 +1401,7 @@ func (r *Renderer) renderDSHMCP() (bool, error) {
 				exists, pathErr := checkSafePath(r.cfg.DshHome, directory, controlledPathDir)
 				if pathErr != nil {
 					r.warnf("skipping DSH profile %s: %v", directory, pathErr)
+					scanComplete = false
 					continue
 				}
 				if !exists {
@@ -1400,6 +1411,7 @@ func (r *Renderer) renderDSHMCP() (bool, error) {
 				patchExists, patchErr := checkSafePath(r.cfg.DshHome, patch, controlledPathFile)
 				if patchErr != nil {
 					r.warnf("skipping DSH patch %s: %v", patch, patchErr)
+					scanComplete = false
 					continue
 				}
 				if patchExists {
@@ -1407,6 +1419,9 @@ func (r *Renderer) renderDSHMCP() (bool, error) {
 				}
 			}
 		}
+	}
+	if !scanComplete {
+		return false, nil
 	}
 	found := make(map[string]bool)
 	prepared := make([]preparedMCPFile, 0, len(patchFiles))
@@ -1457,25 +1472,24 @@ func (r *Renderer) renderDSHMCP() (bool, error) {
 		prepared[0].text = newText
 		prepared[0].changed = true
 	}
-	for _, file := range prepared {
-		if _, err := checkSafePath(r.cfg.DshHome, file.path, controlledPathFile); err != nil {
-			r.warnf("refusing to write %s: %v", file.path, err)
-			return false, nil
-		}
-	}
-	changed := false
+	writes := make([]fileTransactionEntry, 0, len(prepared))
 	for _, file := range prepared {
 		if !file.changed {
 			continue
 		}
-		written, err := r.writeIfChanged(file.path, file.text, 0o644)
-		if err != nil {
-			r.warnf("cannot write %s: %v", file.path, err)
-			continue
+		if _, err := checkSafePath(r.cfg.DshHome, file.path, controlledPathFile); err != nil {
+			r.warnf("refusing to write %s: %v", file.path, err)
+			return false, nil
 		}
-		if written {
-			changed = true
+		writes = append(writes, fileTransactionEntry{path: file.path, text: file.text, newMode: 0o644})
+	}
+	changed, err := r.writeFileGroup(writes)
+	if err != nil {
+		r.warnf("%v", err)
+		for _, entry := range writes {
+			r.markDSHFileRefused(entry.path)
 		}
+		return false, nil
 	}
 	return changed, nil
 }

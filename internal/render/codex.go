@@ -362,28 +362,6 @@ func (r *Renderer) planCodexCatalog(config map[string]any) codexCatalogPlan {
 	}
 }
 
-func (r *Renderer) writeCodexCatalogPlan(plan codexCatalogPlan) (bool, error) {
-	if !plan.writeTarget {
-		return false, nil
-	}
-	return r.writeIfChanged(plan.path, plan.rendered, 0o600)
-}
-
-func (r *Renderer) rollbackCodexCatalogPlan(plan codexCatalogPlan) {
-	if !plan.writeTarget {
-		return
-	}
-	if plan.existed {
-		if _, err := r.writeIfChanged(plan.path, plan.before, 0o600); err != nil {
-			r.warnf("cannot restore Codex model catalog %s: %v", plan.path, err)
-		}
-		return
-	}
-	if err := os.Remove(plan.path); err != nil && !os.IsNotExist(err) {
-		r.warnf("cannot remove Codex model catalog %s during rollback: %v", plan.path, err)
-	}
-}
-
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
@@ -590,24 +568,19 @@ func (r *Renderer) renderCodex() (bool, error) {
 		r.warnf("refusing to write %s: %v", path, err)
 		return false, nil
 	}
+	writes := make([]fileTransactionEntry, 0, 2)
 	if catalogPlan.writeTarget {
 		if _, err := checkSafePath(r.cfg.CodexHome, catalogPlan.path, controlledPathFile); err != nil {
 			r.warnf("refusing to write Codex model catalog %s: %v", catalogPlan.path, err)
 			return false, nil
 		}
+		writes = append(writes, fileTransactionEntry{path: catalogPlan.path, text: catalogPlan.rendered, newMode: 0o600})
 	}
-	catalogChanged, err := r.writeCodexCatalogPlan(catalogPlan)
+	writes = append(writes, fileTransactionEntry{path: path, text: rendered, newMode: 0o600})
+	changed, err := r.writeFileGroup(writes)
 	if err != nil {
-		r.warnf("cannot write Codex model catalog %s: %v", catalogPlan.path, err)
+		r.warnf("%v", err)
 		return false, nil
 	}
-	changed, err := r.writeIfChanged(path, rendered, 0o600)
-	if err != nil {
-		r.warnf("cannot write %s: %v", path, err)
-		if catalogChanged {
-			r.rollbackCodexCatalogPlan(catalogPlan)
-		}
-		return false, nil
-	}
-	return changed || catalogChanged, nil
+	return changed, nil
 }

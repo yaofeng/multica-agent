@@ -139,13 +139,13 @@ func (r *Renderer) renderClaude() (bool, error) {
 		r.warnf("refusing to write invalid JSON to %s: %v", userConfigPath, err)
 		return false, nil
 	}
-	settingsChanged, settingsErr := r.writeIfChanged(settingsPath, settingsText, 0o600)
-	if settingsErr != nil {
-		r.warnf("cannot write %s: %v", settingsPath, settingsErr)
+	changed, err := r.writeFileGroup([]fileTransactionEntry{
+		{path: settingsPath, text: settingsText, newMode: 0o600},
+		{path: userConfigPath, text: userText, newMode: 0o600},
+	})
+	if err != nil {
+		r.warnf("%v", err)
+		return false, nil
 	}
-	userChanged, userErr := r.writeIfChanged(userConfigPath, userText, 0o600)
-	if userErr != nil {
-		r.warnf("cannot write %s: %v", userConfigPath, userErr)
-	}
-	return settingsChanged || userChanged, nil
+	return changed, nil
 }

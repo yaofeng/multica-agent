@@ -490,6 +490,23 @@ func yamlValuesEqual(left, right any) bool {
 			}
 		}
 		return true
+	case *Map:
+		other, ok := right.(*Map)
+		if !ok || typed == nil || other == nil {
+			return typed == other
+		}
+		if len(typed.keys) != len(other.keys) {
+			return false
+		}
+		for index, key := range typed.keys {
+			if other.keys[index] != key {
+				return false
+			}
+			if !yamlValuesEqual(typed.vals[key], other.vals[key]) {
+				return false
+			}
+		}
+		return true
 	default:
 		return reflect.DeepEqual(left, right)
 	}
