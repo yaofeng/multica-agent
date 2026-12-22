@@ -3076,14 +3076,102 @@ func TestRenderSecondPassWritesNothing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	profileRel := ".dsh/profiles/multica/cordis.patch.yml"
 	scenarios := []struct {
-		name  string
-		setup func(*testing.T, string)
+		name             string
+		setup            func(*testing.T, string)
+		expectNoWarnings bool
+		verifyFirst      func(*testing.T, string, string, map[string]snapshotEntry)
 	}{
-		{name: "normal"},
-		{name: "duplicate model ids with different custom values", setup: duplicateModelsSetup},
-		{name: "model anchored outside referenced block", setup: anchoredModelSetup},
-		{name: "no key address change with retained credentials", setup: noKeyAddressChangeSetup},
+		{
+			name:             "normal",
+			expectNoWarnings: true,
+			verifyFirst: func(t *testing.T, home, stderr string, before map[string]snapshotEntry) {
+				t.Helper()
+				if strings.Contains(strings.ToLower(stderr), "warning") {
+					t.Fatalf("success render emitted unexpected warning: %s", stderr)
+				}
+				cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+				requireString(t, cfg, "model", testDefault, "Codex model")
+				requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex base_url")
+				settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+				requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude base URL")
+				requireString(t, settings, "env.ANTHROPIC_AUTH_TOKEN", testKey, "Claude auth token")
+				requireString(t, settings, "env.ANTHROPIC_MODEL", testDefault, "Claude model alias")
+				entries := yamlEntries(t, filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml"))
+				llm := entries["llm-pi-ai"]
+				requireString(t, llm, "config.providers.magpie.baseURL", testServer.URL, "DSH profile baseURL")
+				requireString(t, llm, "config.providers.magpie.apiKeyEnv", APIKeyEnv, "DSH profile apiKeyEnv")
+				globalServers := yamlInsertItems(t, filepath.Join(home, ".dsh", "cordis.patch.yml"))
+				requireString(t, globalServers["magpie-web-search"], "config.url", testServer.URL+"/mcp/magpie/web-search", "DSH web-search URL")
+				claudeUser := loadJSONFile(t, filepath.Join(home, ".claude.json"))
+				requireString(t, claudeUser, "mcpServers.magpie-vision.url", testServer.URL+"/mcp/magpie/vision", "Claude vision URL")
+			},
+		},
+		{
+			name:             "duplicate model ids with different custom values",
+			setup:            duplicateModelsSetup,
+			expectNoWarnings: false,
+			verifyFirst: func(t *testing.T, home, stderr string, before map[string]snapshotEntry) {
+				t.Helper()
+				if got := takeSnapshot(t, home)[profileRel]; got != before[profileRel] {
+					t.Fatalf("duplicate-model profile changed in first round")
+				}
+				if count := countLinesContaining(stderr, "duplicate"); count != 1 {
+					t.Fatalf("expected one duplicate warning, got %d: %s", count, stderr)
+				}
+				cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+				requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered in first round")
+				settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+				requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered in first round")
+			},
+		},
+		{
+			name:             "model anchored outside referenced block",
+			setup:            anchoredModelSetup,
+			expectNoWarnings: false,
+			verifyFirst: func(t *testing.T, home, stderr string, before map[string]snapshotEntry) {
+				t.Helper()
+				if got := takeSnapshot(t, home)[profileRel]; got != before[profileRel] {
+					t.Fatalf("anchored-model profile changed in first round")
+				}
+				lower := strings.ToLower(stderr)
+				if !strings.Contains(lower, "warning") || (!strings.Contains(lower, "parse") && !strings.Contains(lower, "anchor") && !strings.Contains(lower, "alias")) {
+					t.Fatalf("expected anchored-model warning, got %q", stderr)
+				}
+				cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+				requireString(t, cfg, "model_providers.magpie.base_url", testServer.URL+"/v1", "Codex rendered in first round")
+				settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+				requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered in first round")
+			},
+		},
+		{
+			name:             "no key address change with retained credentials",
+			setup:            noKeyAddressChangeSetup,
+			expectNoWarnings: false,
+			verifyFirst: func(t *testing.T, home, stderr string, before map[string]snapshotEntry) {
+				t.Helper()
+				lower := strings.ToLower(stderr)
+				if !strings.Contains(lower, "warning") || !strings.Contains(stderr, "existing credential") {
+					t.Fatalf("expected retained-credential warning, got %q", stderr)
+				}
+				cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+				requireString(t, cfg, "model", testDefault, "Codex model still rendered")
+				requireString(t, cfg, "model_providers.magpie.base_url", "https://old.example/v1", "Codex conflicting provider kept old base_url")
+				requireString(t, cfg, "model_providers.magpie.http_headers.Authorization", "Bearer provider-old", "Codex provider credential kept")
+				settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+				requireString(t, settings, "env.ANTHROPIC_BASE_URL", "https://old.example", "Claude conflicting base kept")
+				requireString(t, settings, "env.ANTHROPIC_MODEL", testDefault, "Claude alias still updated")
+				entries := yamlEntries(t, filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml"))
+				llm := entries["llm-pi-ai"]
+				requireString(t, llm, "config.providers.magpie.baseURL", "https://old.example", "DSH provider kept old baseURL")
+				requireString(t, llm, "config.providers.magpie.apiKeyEnv", "OLD_MAGPIE_KEY", "DSH provider kept old apiKeyEnv")
+				globalServers := yamlInsertItems(t, filepath.Join(home, ".dsh", "cordis.patch.yml"))
+				requireString(t, globalServers["magpie-web-search"], "config.url", "https://old.example/mcp/magpie/web-search", "DSH MCP conflicting item kept old URL")
+				requireString(t, globalServers["magpie-web-search"], "config.headers.X-Api-Key", "dsh-old-key", "DSH MCP conflicting item kept credential")
+				requireString(t, globalServers["magpie-vision"], "config.url", testServer.URL+"/mcp/magpie/vision", "DSH MCP non-conflicting item rendered")
+			},
+		},
 	}
 	for _, scenario := range scenarios {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -3091,12 +3179,31 @@ func TestRenderSecondPassWritesNothing(t *testing.T) {
 			if scenario.setup != nil {
 				scenario.setup(t, home)
 			}
-			if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
-				t.Fatalf("first exit code %d: %s", code, stderr)
+			before := takeSnapshot(t, home)
+			_, stderrFirst, code := renderConfig(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("first exit code %d: %s", code, stderrFirst)
+			}
+			if scenario.verifyFirst != nil {
+				scenario.verifyFirst(t, home, stderrFirst, before)
+			}
+			if scenario.expectNoWarnings && strings.Contains(strings.ToLower(stderrFirst), "warning") {
+				t.Fatalf("first successful render emitted unexpected warning: %s", stderrFirst)
 			}
 			afterFirst := takeSnapshot(t, home)
-			if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
-				t.Fatalf("second exit code %d: %s", code, stderr)
+			if scenario.expectNoWarnings && reflect.DeepEqual(before, afterFirst) {
+				t.Fatal("first successful render did not write target files")
+			}
+			_, stderrSecond, code := renderConfig(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("second exit code %d: %s", code, stderrSecond)
+			}
+			if scenario.expectNoWarnings {
+				if strings.Contains(strings.ToLower(stderrSecond), "warning") {
+					t.Fatalf("second successful render emitted unexpected warning: %s", stderrSecond)
+				}
+			} else if !strings.Contains(strings.ToLower(stderrSecond), "warning") {
+				t.Fatalf("second render lost expected rejection/conflict warning: %s", stderrSecond)
 			}
 			afterSecond := takeSnapshot(t, home)
 			if !reflect.DeepEqual(afterFirst, afterSecond) {
@@ -3115,7 +3222,6 @@ func TestRenderSecondPassWritesNothing(t *testing.T) {
 		})
 	}
 }
-
 func warningLineContaining(stderr string, parts ...string) (string, bool) {
 	for _, line := range strings.Split(stderr, "\n") {
 		if !strings.Contains(strings.ToLower(line), "warning") {
