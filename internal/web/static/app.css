@@ -1,4 +1,5 @@
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;font:14px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;color:#19283B;background:#F4F6F9;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 a{color:#2056B3}
 header,nav,footer,.row,aside{display:flex;align-items:center;gap:10px;flex-wrap:wrap}

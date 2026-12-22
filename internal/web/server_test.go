@@ -595,6 +595,17 @@ func TestSessionIdleAndAbsoluteExpiry(t *testing.T) {
 	}
 }
 
+func TestStaticCSSKeepsHiddenElementsHidden(t *testing.T) {
+	srv, _ := newTestServer(t)
+	rec := performRequest(srv, http.MethodGet, "/static/app.css", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /static/app.css status = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "[hidden]{display:none!important}") {
+		t.Fatal("app.css must keep [hidden] elements hidden despite button/nav display rules")
+	}
+}
+
 func TestSecurityHeadersAndStaticAssets(t *testing.T) {
 	srv, _ := newTestServer(t)
 	reqs := []struct {
