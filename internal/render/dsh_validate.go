@@ -79,7 +79,23 @@ func dshOwnershipNodeKindDescription(node *yaml.Node) string {
 	if yamlScalarIsNull(node) || node.ShortTag() == "!!null" {
 		return "null"
 	}
+	if isUnknownYAMLTag(node) {
+		return "scalar with unknown tag " + node.Tag
+	}
 	return "scalar with tag " + node.ShortTag()
+}
+
+func isUnknownYAMLTag(node *yaml.Node) bool {
+	if node == nil || node.Tag == "" {
+		return false
+	}
+	if isJsTag(node.Tag) || isJsTag(node.ShortTag()) {
+		return false
+	}
+	if strings.HasPrefix(node.Tag, "tag:yaml.org,2002:") || strings.HasPrefix(node.Tag, "!!") {
+		return false
+	}
+	return true
 }
 
 type yamlEffectiveLookup struct {
@@ -1571,4 +1587,106 @@ func validateDSHMCPItemTypesAll(lines []string, root *yaml.Node) *dshLayoutError
 		}
 	}
 	return nil
+}
+
+func dshNodePathChild(base, key string) string {
+	if base == "" {
+		return key
+	}
+	return base + "." + key
+}
+
+func findUnknownYAMLTagFailure(node *yaml.Node, path string) *dshLayoutError {
+	if node == nil {
+		return nil
+	}
+	if isUnknownYAMLTag(node) {
+		line := maxLine(node.Line, 1)
+		failurePath := path
+		if failurePath == "" {
+			failurePath = "$"
+		}
+		return &dshLayoutError{
+			line:        line,
+			path:        failurePath,
+			reason:      fmt.Sprintf("unknown YAML tag %q is not allowed in DSH configuration; expected a plain YAML value such as a scalar string or scalar !!js expression (got %s with tag %q)", node.Tag, yamlNodeKindLabel(node), node.Tag),
+			remediation: "remove the unknown YAML tag and write a plain YAML value or scalar !!js expression, then rerun",
+		}
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		for index := 0; index+1 < len(node.Content); index += 2 {
+			keyNode := node.Content[index]
+			valueNode := node.Content[index+1]
+			keyPath := dshNodePathChild(path, keyNode.Value)
+			if failure := findUnknownYAMLTagFailure(keyNode, keyPath); failure != nil {
+				return failure
+			}
+			if failure := findUnknownYAMLTagFailure(valueNode, keyPath); failure != nil {
+				return failure
+			}
+		}
+	case yaml.SequenceNode:
+		for index, child := range node.Content {
+			childPath := fmt.Sprintf("%s[%d]", path, index)
+			if failure := findUnknownYAMLTagFailure(child, childPath); failure != nil {
+				return failure
+			}
+		}
+	}
+	return nil
+}
+
+func validateDSHUnknownTagsAll(lines []string, root *yaml.Node) *dshLayoutError {
+	_ = lines
+	return findUnknownYAMLTagFailure(root, "")
+}
+
+func findNonScalarJSFailure(node *yaml.Node, path string) *dshLayoutError {
+	if node == nil {
+		return nil
+	}
+	if node.Kind != yaml.ScalarNode && (isJsTag(node.Tag) || isJsTag(node.ShortTag())) {
+		line := maxLine(node.Line, 1)
+		failurePath := path
+		if failurePath == "" {
+			failurePath = "$"
+		}
+		return &dshLayoutError{
+			line:        line,
+			path:        failurePath,
+			reason:      fmt.Sprintf("non-scalar JS tag %q is not allowed; expected a scalar YAML value or scalar !!js expression (got %s)", node.Tag, yamlNodeKindLabel(node)),
+			remediation: "replace the non-scalar !!js value with a scalar YAML value or scalar !!js expression, then rerun",
+		}
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		for index := 0; index+1 < len(node.Content); index += 2 {
+			keyNode := node.Content[index]
+			valueNode := node.Content[index+1]
+			keyPath := dshNodePathChild(path, keyNode.Value)
+			if failure := findNonScalarJSFailure(keyNode, keyPath); failure != nil {
+				return failure
+			}
+			if failure := findNonScalarJSFailure(valueNode, keyPath); failure != nil {
+				return failure
+			}
+		}
+	case yaml.SequenceNode:
+		for index, child := range node.Content {
+			childPath := fmt.Sprintf("%s[%d]", path, index)
+			if failure := findNonScalarJSFailure(child, childPath); failure != nil {
+				return failure
+			}
+		}
+	}
+	return nil
+}
+
+func dshNonScalarJSFailure(text string) *dshLayoutError {
+	root, err := parseYAMLNode(text)
+	if err != nil || root == nil {
+		return nil
+	}
+	return findNonScalarJSFailure(root, "")
 }

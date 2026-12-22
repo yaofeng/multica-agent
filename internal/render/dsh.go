@@ -543,6 +543,9 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 				}
 			}
 		}
+		if failure := dshNonScalarJSFailure(text); failure != nil {
+			return refuse(failure)
+		}
 		r.warnf("refusing %s: cannot parse YAML: %v; fix the YAML syntax and rerun; leaving DSH profile unchanged", path, parseErr)
 		r.markDSHFileRefused(path)
 		return false, fileTransactionEntry{}
@@ -568,6 +571,9 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 		return refuse(failure)
 	}
 	if failure := validateDSHMCPItemTypesAll(lines, root); failure != nil {
+		return refuse(failure)
+	}
+	if failure := validateDSHUnknownTagsAll(lines, root); failure != nil {
 		return refuse(failure)
 	}
 	spans := yamlTopLevelEntries(lines, root)
@@ -1670,6 +1676,10 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 			r.warnDSHLayoutRefusal(path, failure)
 			return fail()
 		}
+		if failure := dshNonScalarJSFailure(text); failure != nil {
+			r.warnDSHLayoutRefusal(path, failure)
+			return fail()
+		}
 		r.warnDSHLayoutRefusal(path, &dshLayoutError{
 			line:        1,
 			path:        "insert",
@@ -1707,6 +1717,10 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 		return fail()
 	}
 	if failure := validateDSHMCPItemTypesAll(lines, root); failure != nil {
+		r.warnDSHLayoutRefusal(path, failure)
+		return fail()
+	}
+	if failure := validateDSHUnknownTagsAll(lines, root); failure != nil {
 		r.warnDSHLayoutRefusal(path, failure)
 		return fail()
 	}

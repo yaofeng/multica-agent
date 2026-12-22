@@ -1556,3 +1556,142 @@ func TestDSHMCPConfigHeadersSupportedBlockAndFlow(t *testing.T) {
 		})
 	}
 }
+
+func TestDSHUnknownTagsRefusedBlockAndFlow(t *testing.T) {
+	providerBlock := `# profile comment
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  description: !custom keep
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+`
+	providerFlow := `# profile comment
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  description: !custom keep
+  config: {providers: {magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, models: [{id: user/keep}]}}}
+`
+	defaultOtherBlock := `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: other
+    custom: !custom keep
+`
+	defaultOtherFlow := `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - id: user/keep
+- {id: agent-default-model, config: {provider: other, custom: !custom keep}}
+`
+	for _, style := range []string{"block", "flow"} {
+		t.Run("provider top-level description/"+style, func(t *testing.T) {
+			profileText := dshBaseProfileWith("")
+			if style == "block" {
+				profileText = providerBlock
+			} else {
+				profileText = providerFlow
+			}
+			runDSHRefusalCase(t, profileText, "description:", []string{
+				"[0].description", "unknown", "tag", "!custom", "scalar", "scalar string", "rerun",
+			})
+		})
+		t.Run("provider extension/"+style, func(t *testing.T) {
+			profileText := dshProviderFieldsProfile(style, [][2]string{{"retryPolicy", "!custom {mode: normal}"}})
+			runDSHRefusalCase(t, profileText, "retryPolicy:", []string{
+				"config.providers.magpie.retryPolicy", "unknown", "tag", "!custom", "mapping", "rerun",
+			})
+		})
+		t.Run("MCP extension/"+style, func(t *testing.T) {
+			profileText := dshMCPProfileWithFields(style, [][2]string{
+				{"url", "https://old.example/mcp/magpie/web-search"},
+				{"transport", "streamable-http"},
+				{"timeoutMs", "!custom 1500"},
+			})
+			runDSHRefusalCase(t, profileText, "timeoutMs:", []string{
+				"[2].insert[0].config.timeoutMs", "unknown", "tag", "!custom", "scalar", "rerun",
+			})
+		})
+		t.Run("default custom extension/"+style, func(t *testing.T) {
+			profileText := defaultOtherBlock
+			if style == "flow" {
+				profileText = defaultOtherFlow
+			}
+			runDSHRefusalCase(t, profileText, "custom:", []string{
+				"config.custom", "unknown", "tag", "!custom", "scalar", "rerun",
+			})
+		})
+	}
+}
+
+func TestDSHNonScalarJSRefusedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run("provider apiKey/"+style, func(t *testing.T) {
+			profileText := dshProviderFieldsProfile(style, [][2]string{{"apiKey", "!!js {token: SECRET_JS_VALUE}"}})
+			home, profilePath, before := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			line := lineOfText(t, profileText, "apiKey:")
+			assertDSHRefusalUnchanged(t, home, stderr, profilePath, line, []string{
+				"config.providers.magpie.apiKey", "non-scalar", "!!js", "mapping", "scalar", "rerun",
+			})
+			if strings.Contains(stderr, "SECRET_JS_VALUE") {
+				t.Errorf("warning printed non-scalar JS value: %s", stderr)
+			}
+			assertDSHSnapshotUnchanged(t, home, before)
+			assertOtherToolsRendered(t, home)
+		})
+		t.Run("provider header value/"+style, func(t *testing.T) {
+			profileText := dshProviderFieldsProfile(style, [][2]string{{"headers", "{Authorization: !!js [secret]}"}})
+			runDSHRefusalCase(t, profileText, "Authorization:", []string{
+				"config.providers.magpie.headers.Authorization", "non-scalar", "!!js", "sequence", "scalar", "rerun",
+			})
+		})
+		t.Run("MCP header value/"+style, func(t *testing.T) {
+			profileText := dshMCPProfileWithFields(style, [][2]string{
+				{"url", "https://old.example/mcp/magpie/web-search"},
+				{"transport", "streamable-http"},
+				{"headers", "{X-Test: !!js [secret]}"},
+			})
+			runDSHRefusalCase(t, profileText, "X-Test:", []string{
+				"[2].insert[0].config.headers.X-Test", "non-scalar", "!!js", "sequence", "scalar", "rerun",
+			})
+		})
+		t.Run("default model/"+style, func(t *testing.T) {
+			profileText := dshDefaultModelProfile(style, "!!js {name: old-default}")
+			runDSHRefusalCase(t, profileText, "model:", []string{
+				"[0].config.model", "non-scalar", "!!js", "mapping", "scalar", "rerun",
+			})
+		})
+		t.Run("model input item/"+style, func(t *testing.T) {
+			flowItems := "{id: user/keep, input: [!!js {x: y}]}"
+			blockItems := "          - id: user/keep\n            input: [!!js {x: y}]\n"
+			profileText := dshModelsListProfile(style, flowItems, blockItems)
+			runDSHRefusalCase(t, profileText, "input:", []string{
+				"config.providers.magpie.models[0].input[0]", "non-scalar", "!!js", "mapping", "scalar", "rerun",
+			})
+		})
+	}
+}
