@@ -688,6 +688,482 @@ func TestDSHMCPOwnershipConstructsRefusedBlockAndFlow(t *testing.T) {
 	}
 }
 
+func TestDSHUnrelatedInsertItemOwnershipConstructsRefusedBlockAndFlow(t *testing.T) {
+	cases := []struct {
+		name       string
+		block      string
+		flow       string
+		lineNeedle string
+		pathNeedle string
+		parts      []string
+	}{
+		{
+			name: "whole item alias",
+			block: `- id: holder
+  payload: &user-tool
+    id: user-tool
+    name: '@deepseek-ai/dsh-mcp-client'
+    config:
+      serverName: user-tool
+      transport: streamable-http
+      url: https://user.example/mcp
+- insert:
+    - *user-tool
+`,
+			flow: `- id: holder
+  payload: &user-tool {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+- insert:
+    - *user-tool
+`,
+			lineNeedle: "- *user-tool",
+			pathNeedle: "[3].insert[0]",
+			parts:      []string{"alias", "[3].insert[0]", "remove", "direct"},
+		},
+		{
+			name: "whole item anchor",
+			block: `- insert:
+    - &user-item
+      id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- insert:
+    - &user-item {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "&user-item",
+			pathNeedle: "[2].insert[0]",
+			parts:      []string{"anchor", "[2].insert[0]", "remove", "rerun"},
+		},
+		{
+			name: "id value alias",
+			block: `- id: holder
+  payload:
+    value: &user-id user-tool
+- insert:
+    - id: *user-id
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- id: holder
+  payload: {value: &user-id user-tool}
+- insert:
+    - {id: *user-id, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "id: *user-id",
+			pathNeedle: "[3].insert[0].id",
+			parts:      []string{"alias", "[3].insert[0].id", "remove", "direct"},
+		},
+		{
+			name: "id anchor value",
+			block: `- insert:
+    - id: &user-id user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- insert:
+    - {id: &user-id user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "&user-id",
+			pathNeedle: "[2].insert[0].id",
+			parts:      []string{"anchor", "[2].insert[0].id", "remove", "rerun"},
+		},
+		{
+			name: "id merge key",
+			block: `- id: holder
+  payload: &user-base
+    id: user-tool
+- insert:
+    - <<: *user-base
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- id: holder
+  payload: &user-base {id: user-tool}
+- insert:
+    - {<<: *user-base, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "<<: *user-base",
+			pathNeedle: "[3].insert[0].id",
+			parts:      []string{"merge", "[3].insert[0].id", "remove", "direct"},
+		},
+		{
+			name: "id key alias",
+			block: `- id: holder
+  payload: &id-key id
+- insert:
+    - *id-key: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- id: holder
+  payload: &id-key id
+- insert:
+    - {*id-key: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "*id-key:",
+			pathNeedle: "[3].insert[0].id",
+			parts:      []string{"alias", "[3].insert[0].id", "remove", "direct"},
+		},
+		{
+			name: "item merge key without ownership fields",
+			block: `- id: holder
+  payload: &user-base
+    custom:
+      note: keep
+- insert:
+    - <<: *user-base
+      id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- id: holder
+  payload: &user-base {custom: {note: keep}}
+- insert:
+    - {<<: *user-base, id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "<<: *user-base",
+			pathNeedle: "[3].insert[0]",
+			parts:      []string{"merge", "[3].insert[0]", "remove", "direct"},
+		},
+		{
+			name: "config merge key without serverName",
+			block: `- id: holder
+  payload: &user-config-extra
+    timeoutMs: 1500
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        <<: *user-config-extra
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- id: holder
+  payload: &user-config-extra {timeoutMs: 1500}
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {<<: *user-config-extra, serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "<<: *user-config-extra",
+			pathNeedle: "[3].insert[0].config",
+			parts:      []string{"merge", "[3].insert[0].config", "remove", "direct"},
+		},
+		{
+			name: "config value alias",
+			block: `- id: holder
+  payload: &user-config
+    serverName: user-tool
+    transport: streamable-http
+    url: https://user.example/mcp
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config: *user-config
+`,
+			flow: `- id: holder
+  payload: &user-config {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: *user-config}
+`,
+			lineNeedle: "config: *user-config",
+			pathNeedle: "[3].insert[0].config",
+			parts:      []string{"alias", "[3].insert[0].config", "remove", "direct"},
+		},
+		{
+			name: "config anchor value",
+			block: `- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config: &user-config
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: &user-config {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "config: &user-config",
+			pathNeedle: "[2].insert[0].config",
+			parts:      []string{"anchor", "[2].insert[0].config", "remove", "rerun"},
+		},
+		{
+			name: "config merge key",
+			block: `- id: holder
+  payload: &user-config
+    serverName: user-tool
+    transport: streamable-http
+    url: https://user.example/mcp
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        <<: *user-config
+`,
+			flow: `- id: holder
+  payload: &user-config {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {<<: *user-config}}
+`,
+			lineNeedle: "<<: *user-config",
+			pathNeedle: "[3].insert[0].config",
+			parts:      []string{"merge", "[3].insert[0].config", "remove", "direct"},
+		},
+		{
+			name: "serverName value alias",
+			block: `- id: holder
+  payload:
+    value: &user-name user-tool
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: *user-name
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- id: holder
+  payload: {value: &user-name user-tool}
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: *user-name, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "serverName: *user-name",
+			pathNeedle: "[3].insert[0].config.serverName",
+			parts:      []string{"alias", "[3].insert[0].config.serverName", "remove", "direct"},
+		},
+		{
+			name: "serverName anchor value",
+			block: `- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: &user-name user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: &user-name user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "serverName: &user-name",
+			pathNeedle: "[2].insert[0].config.serverName",
+			parts:      []string{"anchor", "[2].insert[0].config.serverName", "remove", "rerun"},
+		},
+		{
+			name: "serverName merge key",
+			block: `- id: holder
+  payload: &user-name-config
+    serverName: user-tool
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        <<: *user-name-config
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- id: holder
+  payload: &user-name-config {serverName: user-tool}
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {<<: *user-name-config, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "<<: *user-name-config",
+			pathNeedle: "[3].insert[0].config.serverName",
+			parts:      []string{"merge", "[3].insert[0].config.serverName", "remove", "direct"},
+		},
+		{
+			name: "serverName key alias",
+			block: `- id: holder
+  payload: &server-name-key serverName
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        *server-name-key: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- id: holder
+  payload: &server-name-key serverName
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {*server-name-key: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "*server-name-key:",
+			pathNeedle: "[3].insert[0].config.serverName",
+			parts:      []string{"alias", "[3].insert[0].config.serverName", "remove", "direct"},
+		},
+		{
+			name: "config alias to ordinary scalar",
+			block: `- id: holder
+  payload:
+    value: &user-config user-config
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config: *user-config
+`,
+			flow: `- id: holder
+  payload: {value: &user-config user-config}
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: *user-config}
+`,
+			lineNeedle: "config: *user-config",
+			pathNeedle: "[3].insert[0].config",
+			parts:      []string{"alias", "[3].insert[0].config", "remove", "direct"},
+		},
+		{
+			name: "id key anchor",
+			block: `- insert:
+    - &id-key id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- insert:
+    - {&id-key id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "&id-key",
+			pathNeedle: "[2].insert[0].id",
+			parts:      []string{"anchor", "[2].insert[0].id", "remove", "rerun"},
+		},
+		{
+			name: "config key alias",
+			block: `- id: holder
+  payload: &cfg-key config
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      *cfg-key:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- id: holder
+  payload: &cfg-key config
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', *cfg-key: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "*cfg-key:",
+			pathNeedle: "[3].insert[0].config",
+			parts:      []string{"alias", "[3].insert[0].config", "remove", "direct"},
+		},
+		{
+			name: "config key anchor",
+			block: `- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      &cfg-key config:
+        serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', &cfg-key config: {serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "&cfg-key",
+			pathNeedle: "[2].insert[0].config",
+			parts:      []string{"anchor", "[2].insert[0].config", "remove", "rerun"},
+		},
+		{
+			name: "serverName key anchor",
+			block: `- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        &server-name-key serverName: user-tool
+        transport: streamable-http
+        url: https://user.example/mcp
+`,
+			flow: `- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {&server-name-key serverName: user-tool, transport: streamable-http, url: https://user.example/mcp}}
+`,
+			lineNeedle: "&server-name-key",
+			pathNeedle: "[2].insert[0].config.serverName",
+			parts:      []string{"anchor", "[2].insert[0].config.serverName", "remove", "rerun"},
+		},
+	}
+	for _, testCase := range cases {
+		for _, style := range []string{"block", "flow"} {
+			t.Run(testCase.name+"/"+style, func(t *testing.T) {
+				profileText := dshBaseProfileWith("")
+				if style == "block" {
+					profileText = dshBaseProfileWith(testCase.block)
+				} else {
+					profileText = dshBaseProfileWith(testCase.flow)
+				}
+				line := lineOfText(t, profileText, testCase.lineNeedle)
+				home, profilePath, before := setupDSHRefusalFixture(t, profileText)
+				stderr, code := renderConfigStderr(t, testServer.URL)
+				if code != 0 {
+					t.Fatalf("exit code %d: %s", code, stderr)
+				}
+				assertDSHRefusalUnchanged(t, home, stderr, profilePath, line, append([]string{testCase.pathNeedle}, testCase.parts...))
+				assertDSHSnapshotUnchanged(t, home, before)
+				assertOtherToolsRendered(t, home)
+			})
+		}
+	}
+}
+
+func TestDSHUnrelatedInsertItemNonMappingConfigRefusedBlockAndFlow(t *testing.T) {
+	cases := []struct {
+		name            string
+		value           string
+		kindDescription string
+	}{
+		{name: "null", value: "null", kindDescription: "null"},
+		{name: "scalar", value: "user-config", kindDescription: "scalar"},
+		{name: "list", value: "[user-tool]", kindDescription: "sequence"},
+	}
+	for _, testCase := range cases {
+		for _, style := range []string{"block", "flow"} {
+			t.Run(testCase.name+"/"+style, func(t *testing.T) {
+				var profileText string
+				if style == "block" {
+					profileText = dshBaseProfileWith(`- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config: ` + testCase.value + `
+`)
+				} else {
+					profileText = dshBaseProfileWith(`- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: ` + testCase.value + `}
+`)
+				}
+				line := lineOfText(t, profileText, "config: "+testCase.value)
+				home, profilePath, before := setupDSHRefusalFixture(t, profileText)
+				stderr, code := renderConfigStderr(t, testServer.URL)
+				if code != 0 {
+					t.Fatalf("exit code %d: %s", code, stderr)
+				}
+				assertDSHRefusalUnchanged(t, home, stderr, profilePath, line, []string{
+					"[2].insert[0].config", testCase.kindDescription, "mapping", "rerun",
+				})
+				assertDSHSnapshotUnchanged(t, home, before)
+				assertOtherToolsRendered(t, home)
+			})
+		}
+	}
+}
+
 func TestDSHMCPInvalidOwnershipIdentifiersRefusedBlockAndFlow(t *testing.T) {
 	cases := []struct {
 		name       string

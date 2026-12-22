@@ -410,12 +410,89 @@ func dshUnrelatedReferenceFailure(node *yaml.Node, path string, scopes *dshManag
 	return nil
 }
 
+func dshOwnershipReferenceFailure(fieldName, path string, field dshOwnershipField, fallbackLine int) *dshLayoutError {
+	line := maxLine(field.keyLine, fallbackLine)
+	var reason, remediation string
+	switch {
+	case field.viaMerge:
+		line = maxLine(field.mergeLine, fallbackLine)
+		reason = fmt.Sprintf("YAML merge key \"<<\" supplies ownership field %s; refusing before ownership filtering", fieldName)
+		remediation = "remove the merge key and write " + fieldName + " as a direct declaration, then rerun"
+	case field.alias:
+		if field.raw != nil && field.raw.Line > 0 {
+			line = maxLine(line, field.raw.Line)
+		}
+		reason = fmt.Sprintf("cross-boundary YAML alias is not allowed in ownership field %s; refusing before ownership filtering", fieldName)
+		remediation = "remove the alias and write " + fieldName + " as a direct declaration, then rerun"
+	case field.anchor:
+		if field.raw != nil && field.raw.Line > 0 {
+			line = maxLine(line, field.raw.Line)
+		}
+		reason = fmt.Sprintf("YAML anchor is not allowed in ownership field %s; refusing before ownership filtering", fieldName)
+		remediation = "remove the anchor and write " + fieldName + " as a direct declaration, then rerun"
+	default:
+		return nil
+	}
+	return &dshLayoutError{line: line, path: path, reason: reason, remediation: remediation}
+}
+
+func dshOwnershipMappingKeyReferenceFailure(mapping *yaml.Node, field, path string, fallbackLine int) *dshLayoutError {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return nil
+	}
+	for index := 0; index+1 < len(mapping.Content); index += 2 {
+		keyNode := mapping.Content[index]
+		if keyNode == nil {
+			continue
+		}
+		keyText := keyNode.Value
+		if keyNode.Kind == yaml.AliasNode {
+			if target := followYAMLNodeAlias(keyNode); target != nil && target.Value != "" {
+				keyText = target.Value
+			}
+		}
+		if keyText != field {
+			continue
+		}
+		if keyNode.Kind == yaml.AliasNode {
+			return &dshLayoutError{
+				line:        maxLine(keyNode.Line, fallbackLine),
+				path:        path,
+				reason:      fmt.Sprintf("cross-boundary YAML alias is not allowed as ownership mapping key %s; refusing before ownership filtering", field),
+				remediation: "remove the alias and write " + field + " as a direct mapping key, then rerun",
+			}
+		}
+		if keyNode.Anchor != "" {
+			return &dshLayoutError{
+				line:        maxLine(keyNode.Line, fallbackLine),
+				path:        path,
+				reason:      fmt.Sprintf("YAML anchor is not allowed on ownership mapping key %s; refusing before ownership filtering", field),
+				remediation: "remove the anchor and write " + field + " as a direct mapping key, then rerun",
+			}
+		}
+	}
+	return nil
+}
+
 func analyzeDSHMCPItem(rawItem *yaml.Node, entryIndex, itemIndex int, scopes *dshManagedScopeIndex) dshMCPItemCheck {
 	item := rawItem
 	if item == nil || item.Kind != yaml.MappingNode {
 		return dshMCPItemCheck{}
 	}
 	fallbackPath := fmt.Sprintf("[%d].insert[%d]", entryIndex, itemIndex)
+	if item.Anchor != "" {
+		owner := quickDSHMCPOwner(item)
+		displayPath := fallbackPath
+		if owner != "" {
+			displayPath = "insert[id=mcp-" + owner + "]"
+		}
+		return dshMCPItemCheck{owner: owner, managedErr: &dshLayoutError{
+			line:        maxLine(item.Line, 1),
+			path:        displayPath,
+			reason:      "YAML anchor is not allowed on an MCP insert item; refusing before ownership filtering",
+			remediation: "remove the anchor and write the MCP insert item as a direct declaration, then rerun",
+		}}
+	}
 	if failure := validateDSHMappingKeyReferences(item, fallbackPath); failure != nil {
 		return dshMCPItemCheck{fallbackErr: failure}
 	}
@@ -459,6 +536,50 @@ func analyzeDSHMCPItem(rawItem *yaml.Node, entryIndex, itemIndex int, scopes *ds
 		pathBase = "insert[id=mcp-" + owner + "]"
 	}
 
+	if failure := dshOwnershipReferenceFailure("id", pathBase+".id", idField, rawItem.Line); failure != nil {
+		return dshMCPItemCheck{owner: owner, managedErr: failure}
+	}
+	if hasConfig {
+		configField := dshOwnershipField{
+			present:   true,
+			raw:       configFound.node,
+			keyLine:   configKeyLine,
+			viaMerge:  configViaMerge,
+			mergeLine: configFound.mergeLine,
+			alias:     configAlias,
+			anchor:    configAnchor,
+		}
+		if failure := dshOwnershipReferenceFailure("config", pathBase+".config", configField, rawItem.Line); failure != nil {
+			return dshMCPItemCheck{owner: owner, managedErr: failure}
+		}
+	}
+	if configResolved != nil && configResolved.Kind == yaml.MappingNode {
+		if failure := dshOwnershipMappingKeyReferenceFailure(configResolved, "serverName", pathBase+".config.serverName", rawItem.Line); failure != nil {
+			return dshMCPItemCheck{owner: owner, managedErr: failure}
+		}
+	}
+	if failure := dshOwnershipReferenceFailure("config.serverName", pathBase+".config.serverName", serverField, rawItem.Line); failure != nil {
+		return dshMCPItemCheck{owner: owner, managedErr: failure}
+	}
+	if mergeLine, hasMerge := yamlMappingHasDirectMergeKey(item); hasMerge {
+		return dshMCPItemCheck{owner: owner, managedErr: &dshLayoutError{
+			line:        maxLine(mergeLine, rawItem.Line),
+			path:        pathBase,
+			reason:      "YAML merge key \"<<\" is not allowed in an MCP insert item; refusing before ownership filtering",
+			remediation: "remove the merge key and write the MCP insert item as a direct declaration, then rerun",
+		}}
+	}
+	if configResolved != nil && configResolved.Kind == yaml.MappingNode {
+		if mergeLine, hasMerge := yamlMappingHasDirectMergeKey(configResolved); hasMerge {
+			return dshMCPItemCheck{owner: owner, managedErr: &dshLayoutError{
+				line:        maxLine(mergeLine, rawItem.Line),
+				path:        pathBase + ".config",
+				reason:      "YAML merge key \"<<\" is not allowed in MCP insert config; refusing before ownership filtering",
+				remediation: "remove the merge key and write config as a direct mapping, then rerun",
+			}}
+		}
+	}
+
 	if idField.present && idField.invalid {
 		return dshMCPItemCheck{owner: owner, managedErr: &dshLayoutError{
 			line:        maxLine(idField.keyLine, rawItem.Line),
@@ -496,20 +617,6 @@ func analyzeDSHMCPItem(rawItem *yaml.Node, entryIndex, itemIndex int, scopes *ds
 			reason:      reason,
 			remediation: remediation,
 		}}
-	}
-
-	ownershipIndirect := idField.alias || idField.anchor || idField.viaMerge ||
-		configAlias || configAnchor || configViaMerge ||
-		serverField.alias || serverField.anchor || serverField.viaMerge
-	if ownershipIndirect && owner != "" {
-		if line, path, reason, ok := findDSHAnchorOrAlias(rawItem, pathBase); ok {
-			return dshMCPItemCheck{owner: owner, managedErr: &dshLayoutError{
-				line:        maxLine(line, rawItem.Line),
-				path:        path,
-				reason:      reason,
-				remediation: "remove anchors, aliases, and merge keys from the managed MCP item, write it as a direct declaration, and rerun",
-			}}
-		}
 	}
 
 	if owner == "" {
