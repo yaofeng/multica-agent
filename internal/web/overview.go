@@ -149,15 +149,22 @@ func sanitizeVersion(raw []byte) string {
 }
 
 var (
-	ansiEscapePattern  = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	versionLinePattern = regexp.MustCompile(`^(?:(?:[A-Za-z][A-Za-z0-9_.-]*)(?:\s+version)?\s+)?v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z][0-9A-Za-z.]*)?)(?:\s.*)?$`)
+	ansiEscapePattern        = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	versionLinePattern       = regexp.MustCompile(`^(?:(?:[A-Za-z][A-Za-z0-9_.-]*)(?:\s+version)?\s+)?v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z][0-9A-Za-z.]*)?)(?:\s.*)?$`)
+	versionDiagnosticPattern = regexp.MustCompile(`(?i)\b(?:warnings?|warn|errors?|err|notice|info|debug|trace|fatal|critical|deprecated|deprecation)\b`)
 )
 
-// parseVersion extracts only a semantic version token from probe output. Any
-// diagnostic, warning, color or environment detail around it is discarded, and
-// unrecognized output yields an empty string so callers show 未知.
+// parseVersion extracts only a semantic version token from probe output. Lines
+// carrying diagnostic words are skipped, a line beginning with the tool name
+// wins over a generic version line elsewhere, and unrecognized output yields an
+// empty string so callers show 未知.
 func parseVersion(name string, raw string) string {
 	cleaned := ansiEscapePattern.ReplaceAllString(raw, "")
+	var toolLinePattern *regexp.Regexp
+	if name = strings.TrimSpace(name); name != "" {
+		toolLinePattern = regexp.MustCompile(`(?i)^` + regexp.QuoteMeta(name) + `\s+(?:version\s+)?v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z][0-9A-Za-z.]*)?)(?:\s.*)?$`)
+	}
+	genericVersion := ""
 	for _, line := range strings.Split(cleaned, "\n") {
 		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 		if line == "" {
@@ -173,11 +180,21 @@ func parseVersion(name string, raw string) string {
 			builder.WriteRune(r)
 		}
 		line = strings.TrimSpace(builder.String())
-		if match := versionLinePattern.FindStringSubmatch(line); match != nil {
-			return match[1]
+		if line == "" || versionDiagnosticPattern.MatchString(line) {
+			continue
+		}
+		if toolLinePattern != nil {
+			if match := toolLinePattern.FindStringSubmatch(line); match != nil {
+				return match[1]
+			}
+		}
+		if genericVersion == "" {
+			if match := versionLinePattern.FindStringSubmatch(line); match != nil {
+				genericVersion = match[1]
+			}
 		}
 	}
-	return ""
+	return genericVersion
 }
 
 func probeCLI(cfg Config, name string) CLIInfo {

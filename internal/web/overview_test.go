@@ -160,6 +160,10 @@ func TestProbeCLIVersionSanitizationAndPanic(t *testing.T) {
 		{"bare semver", nil, "v1.2.3\n", nil, false, false, "可用", true, "1.2.3"},
 		{"ansi color stripped", nil, "claude \x1b[31m1.2.3\x1b[0m\nsecond line", nil, false, false, "可用", true, "1.2.3"},
 		{"diagnostic first line then version", nil, "SYNTHETIC_SECRET_MARKER_7f3a\nclaude 1.2.4\n", nil, false, false, "可用", true, "1.2.4"},
+		{"diagnostic version token before real line", nil, "warning 9.9.9 (update check failed)\nclaude 1.2.4\n", nil, false, false, "可用", true, "1.2.4"},
+		{"diagnostic version-like line only", nil, "notice: update 9.9.9 available\n", nil, false, false, "可用", true, "未知"},
+		{"tool name line preferred over earlier generic", nil, "gh version 2.107.0 (web test stub)\nclaude 9.8.7\n", nil, false, false, "可用", true, "9.8.7"},
+		{"tool name line with diagnostic word skipped", nil, "error: claude 9.9.9\nclaude 1.2.5\n", nil, false, false, "可用", true, "1.2.5"},
 		{"unrecognized diagnostic only", nil, "SYNTHETIC_SECRET_MARKER_7f3a\n", nil, false, false, "可用", true, "未知"},
 		{"empty output", nil, "  \n", nil, false, false, "可用", true, "未知"},
 		{"lookup failure", errors.New("missing"), "", nil, false, false, "未找到", false, "未知"},
@@ -199,6 +203,28 @@ func TestProbeCLIVersionSanitizationAndPanic(t *testing.T) {
 	}
 	if got := parseVersion("claude", "claude 1.2.3 "+strings.Repeat("noise ", 100)); got != "1.2.3" {
 		t.Fatalf("parseVersion long suffix = %q", got)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"warning: update check failed for version 9.9.9\nclaude 1.2.3\n", "1.2.3"},
+		{"warning 9.9.9\nclaude 1.2.3\n", "1.2.3"},
+		{"error 9.9.9\nclaude 1.2.3\n", "1.2.3"},
+		{"notice 9.9.9\nclaude 1.2.3\n", "1.2.3"},
+		{"info 9.9.9\nclaude 1.2.3\n", "1.2.3"},
+		{"debug 9.9.9\nclaude 1.2.3\n", "1.2.3"},
+		{"WARN claude 9.9.9\nclaude 1.2.3\n", "1.2.3"},
+		{"error: claude 9.9.9\nclaude 1.2.3\n", "1.2.3"},
+		{"notice: version 9.9.9 available\nclaude 1.2.3\n", "1.2.3"},
+		{"debug: claude 9.9.9\nclaude 1.2.3\n", "1.2.3"},
+		{"warning: claude 9.9.9\n", ""},
+		{"warning 9.9.9\n", ""},
+		{"other 0.0.1\nclaude 2.0.0\n", "2.0.0"},
+	} {
+		if got := parseVersion("claude", tc.raw); got != tc.want {
+			t.Errorf("parseVersion(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }
 
@@ -265,6 +291,31 @@ func TestDefaultCLIProbeUsesMinimalEnvironment(t *testing.T) {
 	info := probeCLI(cfg, "claude")
 	if !info.Available || info.Status != "可用" || info.Version != "1.2.3" {
 		t.Fatalf("probe with default command = %+v", info)
+	}
+}
+
+func TestDefaultCLIProbeReadsStdoutOnly(t *testing.T) {
+	env := newTestEnv(t)
+	dir := t.TempDir()
+	script := filepath.Join(dir, "claude")
+	content := "#!/bin/sh\necho 'claude 9.9.9' >&2\n"
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := env.cfg
+	cfg.RunCommand = nil
+	cfg.LookPath = func(string) (string, error) { return script, nil }
+	info := probeCLI(cfg, "claude")
+	if !info.Available || info.Status != "可用" || info.Version != "未知" {
+		t.Fatalf("probe with stderr-only version-like output = %+v", info)
+	}
+	content = "#!/bin/sh\necho 'warning: claude 9.9.9' >&2\necho 'claude 1.2.3'\n"
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	info = probeCLI(cfg, "claude")
+	if !info.Available || info.Status != "可用" || info.Version != "1.2.3" {
+		t.Fatalf("probe with stderr diagnostic and stdout version = %+v", info)
 	}
 }
 

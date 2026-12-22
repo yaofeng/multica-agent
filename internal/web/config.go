@@ -252,7 +252,9 @@ func (c Config) withDefaults() Config {
 				"LC_ALL=C",
 				"LANG=C",
 			}
-			return cmd.CombinedOutput()
+			// RunCommand is only used for version probes; ignore stderr so
+			// diagnostics cannot be mistaken for version output.
+			return cmd.Output()
 		}
 	}
 	if c.ReadFile == nil {
