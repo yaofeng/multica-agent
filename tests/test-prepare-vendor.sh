@@ -612,16 +612,20 @@ chmod +x "$FAKEBIN/docker" "$FAKEBIN/mv" "$FAKEBIN/rm" "$FAKEBIN/cp" "$FAKEBIN/g
 cat > "$FAKEBIN/find" <<'FIND'
 #!/usr/bin/env bash
 set -euo pipefail
-if [ "${FAKE_APT_NON_OWNER:-0}" = 1 ]; then
-    previous=""
-    for arg in "$@"; do
-        if [ "$previous" = "!" ] && [ "$arg" = "-user" ]; then
+previous=""
+for arg in "$@"; do
+    if [ "$previous" = "!" ] && [ "$arg" = "-user" ]; then
+        if [ "${FAKE_APT_FIND_FAIL:-0}" = 1 ]; then
+            echo "fake find: ownership traversal failed" >&2
+            exit 2
+        fi
+        if [ "${FAKE_APT_NON_OWNER:-0}" = 1 ]; then
             printf '%s\n' "${FAKE_APT_NON_OWNER_PATH:-${1:-}/non-owner-entry}"
             exit 0
         fi
-        previous="$arg"
-    done
-fi
+    fi
+    previous="$arg"
+done
 exec "$REAL_FIND" "$@"
 FIND
 chmod +x "$FAKEBIN/find"
@@ -2040,6 +2044,30 @@ grep -q 'keeping the existing package directory and stamp' "$log" || { cat "$log
 [ "$(cat "$repo/offline/debs/.packages.sha256")" = "old-stamp" ] || { echo "FAIL apt-non-owner: old stamp changed" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS apt-non-owner: staging entries not owned by the current user are refused"
+
+repo="$WORK/apt-find-fail"
+make_repo "$repo"
+printf 'old-stamp\n' > "$repo/offline/debs/.packages.sha256"
+printf 'old-marker\n' > "$repo/offline/debs/old-marker.deb"
+log="$WORK/apt-find-fail.log"
+if run_prepare "$repo" "$log" FAKE_APT_FIND_FAIL=1; then
+    cat "$log" >&2
+    echo "FAIL apt-find-fail: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'ownership traversal failed' "$log" || { cat "$log" >&2; echo "FAIL apt-find-fail: fake find error not preserved" >&2; exit 1; }
+grep -q 'Could not inspect apt staging directory' "$log" || { cat "$log" >&2; echo "FAIL apt-find-fail: traversal failure refusal not reported" >&2; exit 1; }
+if grep -q 'not owned by the current user' "$log"; then
+    cat "$log" >&2
+    echo "FAIL apt-find-fail: traversal failure misreported as non-owner entry" >&2
+    exit 1
+fi
+grep -q 'keeping the existing package directory and stamp' "$log" || { cat "$log" >&2; echo "FAIL apt-find-fail: preservation message missing" >&2; exit 1; }
+[ -f "$repo/offline/debs/old-marker.deb" ] || { cat "$log" >&2; echo "FAIL apt-find-fail: old package dir changed" >&2; exit 1; }
+[ "$(find "$repo/offline/debs" -maxdepth 1 -name 'pkg-*.deb' | wc -l | tr -d ' ')" = "100" ] || { cat "$log" >&2; echo "FAIL apt-find-fail: old package set changed" >&2; exit 1; }
+[ "$(cat "$repo/offline/debs/.packages.sha256")" = "old-stamp" ] || { echo "FAIL apt-find-fail: old stamp changed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS apt-find-fail: staged ownership traversal failures are refused and preserve old cache"
 
 # 7. Second-failure restore path: cleanup errors and unverified restores must not
 #    embed the backup inside a leftover vendor directory or claim success.

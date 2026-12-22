@@ -1103,7 +1103,12 @@ clean_apt_stage() {
 }
 apt_stage_non_owner_entries() {
     local stage="$1"
-    find "$stage" ! -user "$(id -u)" -print 2>/dev/null || true
+    local output status=0
+    output="$(find "$stage" ! -user "$(id -u)" -print)" || status=$?
+    if [ "$status" -ne 0 ]; then
+        return "$status"
+    fi
+    printf '%s' "$output"
 }
 run_apt_download() {
     # Every attempt starts from a completely fresh directory. If the previous
@@ -1207,7 +1212,11 @@ run_apt_download() {
         return 1
     fi
     local non_owner first_entry
-    non_owner="$(apt_stage_non_owner_entries "$APT_STAGE")"
+    if ! non_owner="$(apt_stage_non_owner_entries "$APT_STAGE")"; then
+        warn "Could not inspect apt staging directory ownership in ${APT_STAGE}; refusing package set"
+        clean_apt_stage "$APT_STAGE" || true
+        return 1
+    fi
     if [ -n "$non_owner" ]; then
         first_entry="${non_owner%%$'\n'*}"
         warn "Apt staging directory contains entries not owned by the current user ($(id -u)): ${first_entry}; refusing package set"
@@ -1227,7 +1236,9 @@ if [ "$FORCE" = 1 ] || ! deb_cache_ready "$OFFLINE/debs"; then
     if [ -e "$APT_STAGE/lock" ] || [ -L "$APT_STAGE/lock" ]; then
         die "Apt staging directory ${APT_STAGE} still contains lock; keeping the existing package directory and stamp"
     fi
-    NON_OWNER_ENTRIES="$(apt_stage_non_owner_entries "$APT_STAGE")"
+    if ! NON_OWNER_ENTRIES="$(apt_stage_non_owner_entries "$APT_STAGE")"; then
+        die "Could not inspect apt staging directory ${APT_STAGE} entries for ownership; keeping the existing package directory and stamp"
+    fi
     if [ -n "$NON_OWNER_ENTRIES" ]; then
         FIRST_NON_OWNER="${NON_OWNER_ENTRIES%%$'\n'*}"
         die "Apt staging directory ${APT_STAGE} contains entries not owned by the current user ($(id -u)): ${FIRST_NON_OWNER}; keeping the existing package directory and stamp"
