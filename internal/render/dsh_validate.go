@@ -726,7 +726,7 @@ func validateDSHManagedOwnership(lines []string, root *yaml.Node) *dshLayoutErro
 					remediation: "remove the merge key and spell out the entry explicitly, then rerun",
 				})
 			}
-			if rawTop.Anchor != "" && !yamlAnchorIsReferenced(root, rawTop.Anchor, rawTop) {
+			if rawTop.Anchor != "" {
 				recordFallback(&dshLayoutError{
 					line:        maxLine(rawTop.Line, topStartLine),
 					path:        fmt.Sprintf("[%d]", topIndex),
@@ -1745,30 +1745,6 @@ func validateDSHMCPItemTypesAll(lines []string, root *yaml.Node) *dshLayoutError
 		}
 	}
 	return nil
-}
-
-func yamlAnchorIsReferenced(node *yaml.Node, anchor string, target *yaml.Node) bool {
-	if node == nil || anchor == "" {
-		return false
-	}
-	if node.Kind == yaml.AliasNode {
-		return node.Alias == target || (node.Alias != nil && node.Alias.Anchor == anchor)
-	}
-	switch node.Kind {
-	case yaml.DocumentNode, yaml.SequenceNode:
-		for _, child := range node.Content {
-			if yamlAnchorIsReferenced(child, anchor, target) {
-				return true
-			}
-		}
-	case yaml.MappingNode:
-		for index := 0; index+1 < len(node.Content); index += 2 {
-			if yamlAnchorIsReferenced(node.Content[index], anchor, target) || yamlAnchorIsReferenced(node.Content[index+1], anchor, target) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func validateDSHMappingKeyReferences(mapping *yaml.Node, basePath string) *dshLayoutError {

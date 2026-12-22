@@ -397,9 +397,10 @@ func TestDSHLayoutDecisionRefusals(t *testing.T) {
 		{
 			name: "cross-boundary alias in inline provider",
 			prefix: `# top comment
-- &shared-model
-  id: user/shared-model
-  contextWindow: 7
+- id: holder
+  payload: &shared-model
+    id: user/shared-model
+    contextWindow: 7
 - id: llm-pi-ai
   name: "@deepseek-ai/dsh-llm-pi-ai"
 `,

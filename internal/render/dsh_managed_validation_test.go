@@ -1422,3 +1422,24 @@ func TestDSHUnrelatedInsertItemCrossBoundaryReferencesRefusedBlockAndFlow(t *tes
 		}
 	}
 }
+
+func TestDSHUnownedTopLevelAnchorReferencedByOrdinaryExtensionRefusedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			profileText := dshBaseProfileWith("")
+			if style == "block" {
+				profileText = `- &plain-entry
+  id: holder
+  payload: keep
+- id: other
+  ref: *plain-entry
+` + profileText
+			} else {
+				profileText = `- &plain-entry {id: holder, payload: keep}
+- {id: other, ref: *plain-entry}
+` + profileText
+			}
+			runDSHRefusalCase(t, profileText, "&plain-entry", []string{"anchor", "[0]", "remove", "rerun"})
+		})
+	}
+}
