@@ -246,6 +246,24 @@ cleanup_all_projects() {
     cleanup_project "$SCEN_EMPTY_CODEX" "$PROJECT_EMPTY_CODEX" "$CONTAINER_EMPTY_CODEX"
 }
 
+remove_tmp_tree() {
+    # Containers create 0700 directories/files owned by image uid 1000 (for
+    # example empty-codex/home/.codex/tmp/arg0-linux). On hosts whose test user
+    # is not uid 1000 the host user cannot remove them. Remove the tree from a
+    # disposable same-image container mounted on TMP so E2E_KEEP_TMP=0 works
+    # regardless of host uid, then rmdir the empty host-owned directory.
+    if docker run --rm --user 0:0 --entrypoint /bin/sh \
+        -v "$TMP:/cleanup-target" "$IMAGE" \
+        -c 'rm -rf /cleanup-target/* /cleanup-target/.[!.]* /cleanup-target/..?*' \
+        >/dev/null 2>&1; then
+        rmdir "$TMP" 2>/dev/null || true
+        return 0
+    fi
+    chmod -R u+rwX "$TMP" 2>/dev/null || true
+    rm -rf "$TMP" 2>/dev/null || true
+    rmdir "$TMP" 2>/dev/null || true
+}
+
 cleanup() {
     local status=$?
     trap - EXIT INT TERM
@@ -254,7 +272,7 @@ cleanup() {
     if [ "${E2E_KEEP_TMP:-0}" = "1" ]; then
         printf 'kept temporary directory: %s\n' "$TMP"
     else
-        rm -rf "$TMP"
+        remove_tmp_tree
     fi
     exit "$status"
 }
@@ -274,6 +292,18 @@ assert_true() {
 
 assert_eq() {
     local desc="$1" expected="$2" actual="$3"
+    case "$expected" in
+        ERROR:*)
+            fail "$desc" "expected value unavailable: [$expected]"
+            return
+            ;;
+    esac
+    case "$actual" in
+        ERROR:*)
+            fail "$desc" "actual value unavailable: [$actual]"
+            return
+            ;;
+    esac
     if [ "$expected" = "$actual" ]; then
         pass "$desc"
     else
@@ -325,19 +355,37 @@ assert_snapshot_diff() {
 }
 
 file_sha() {
-    if [ ! -f "$1" ]; then
-        echo "MISSING"
-        return 0
+    if [ ! -f "$1" ] || [ ! -r "$1" ]; then
+        echo "ERROR:unreadable:$1"
+        return 1
     fi
-    python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+    local out
+    out="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1" 2>/dev/null)" || {
+        echo "ERROR:sha-failed:$1"
+        return 1
+    }
+    if [ -z "$out" ]; then
+        echo "ERROR:sha-failed:$1"
+        return 1
+    fi
+    printf '%s\n' "$out"
 }
 
 file_mtime_ns() {
-    if [ ! -f "$1" ]; then
-        echo "MISSING"
-        return 0
+    if [ ! -e "$1" ]; then
+        echo "ERROR:missing:$1"
+        return 1
     fi
-    python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"
+    local out
+    out="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$1" 2>/dev/null)" || {
+        echo "ERROR:stat-failed:$1"
+        return 1
+    }
+    if [ -z "$out" ]; then
+        echo "ERROR:stat-failed:$1"
+        return 1
+    fi
+    printf '%s\n' "$out"
 }
 
 link_state() {
@@ -350,8 +398,8 @@ path = sys.argv[1]
 try:
     info = os.lstat(path)
 except OSError:
-    print("MISSING")
-    sys.exit(0)
+    print("ERROR:missing:" + path)
+    sys.exit(1)
 if stat.S_ISLNK(info.st_mode):
     print("symlink|" + os.readlink(path) + "|" + str(info.st_mtime_ns) + "|" + str(info.st_size))
 else:
@@ -360,19 +408,58 @@ PY2
 }
 
 file_contains() {
-    [ -f "$1" ] && grep -Fq -- "$2" "$1"
+    [ -f "$1" ] && [ -r "$1" ] && grep -Fq -- "$2" "$1"
 }
 
 file_lacks() {
-    [ -f "$1" ] && ! grep -Fq -- "$2" "$1"
+    [ -f "$1" ] && [ -r "$1" ] && ! grep -Fq -- "$2" "$1"
 }
 
 file_matches_ci() {
-    [ -f "$1" ] && grep -Eqi -- "$2" "$1"
+    [ -f "$1" ] && [ -r "$1" ] && grep -Eqi -- "$2" "$1"
 }
 
 file_not_matches_ci() {
-    [ -f "$1" ] && ! grep -Eqi -- "$2" "$1"
+    [ -f "$1" ] && [ -r "$1" ] && ! grep -Eqi -- "$2" "$1"
+}
+
+log_marker_value() {
+    local file="$1" key="$2"
+    if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+        echo "ERROR:log-unreadable:$file"
+        return 1
+    fi
+    python3 - "$file" "$key" <<'PY'
+import sys
+
+path, key = sys.argv[1], sys.argv[2]
+prefix = key + "="
+try:
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            line = line.rstrip("\r\n")
+            if line.startswith(prefix):
+                print(line[len(prefix):])
+                sys.exit(0)
+except OSError as exc:
+    print("ERROR:log-read-failed:" + str(exc))
+    sys.exit(1)
+print("ERROR:marker-missing:" + key)
+sys.exit(1)
+PY
+}
+
+log_sha_value() {
+    local file="$1" key="$2" value
+    if ! value="$(log_marker_value "$file" "$key")"; then
+        echo "ERROR:marker-unavailable:$key"
+        return 1
+    fi
+    if ! printf '%s\n' "$value" | grep -Eq '^[0-9a-f]{64}$'; then
+        echo "ERROR:marker-invalid:$key"
+        return 1
+    fi
+    printf '%s\n' "$value"
 }
 
 log_has_no_secret() {
@@ -516,6 +603,23 @@ YAML
     command:
       - |
         /usr/local/bin/runtime-manager render-config
+        if grep -Fq -- "model = \"$MAGPIE_DEFAULT_MODEL\"" /home/ubuntu/.codex/config.toml; then
+          printf 'CODEX_CONFIG_MODEL_OK\n'
+        else
+          printf 'CODEX_CONFIG_MODEL_FAIL\n'
+        fi
+        if grep -Fq -- "base_url = \"$MAGPIE_BASE_URL/v1\"" /home/ubuntu/.codex/config.toml; then
+          printf 'CODEX_CONFIG_BASE_URL_OK\n'
+        else
+          printf 'CODEX_CONFIG_BASE_URL_FAIL\n'
+        fi
+        if grep -Fq -- "\"$MAGPIE_DEFAULT_MODEL\"" /home/ubuntu/.codex/models.json; then
+          printf 'CODEX_CATALOG_MODEL_OK\n'
+        else
+          printf 'CODEX_CATALOG_MODEL_FAIL\n'
+        fi
+        printf 'CODEX_CONFIG_SHA=%s\n' "$(sha256sum /home/ubuntu/.codex/config.toml | awk '{print $1}')"
+        printf 'CODEX_CATALOG_SHA=%s\n' "$(sha256sum /home/ubuntu/.codex/models.json | awk '{print $1}')"
         if codex debug models > /tmp/codex-debug.json; then
           printf 'CODEX_DEBUG_BEGIN\n'
           cat /tmp/codex-debug.json
@@ -1081,14 +1185,14 @@ run_empty_codex_scenario() {
     assert_true "first run does not report a codex debug failure" file_not_matches_ci "$log1" "CODEX_DEBUG_FAILED"
     assert_true "first run creates config.toml" test -f "$cfg"
     assert_true "first run creates models.json" test -f "$catalog"
-    assert_true "generated config.toml sets default model" file_contains "$cfg" "model = \"$DEFAULT_MODEL\""
-    assert_true "generated config.toml points at the gateway" file_contains "$cfg" "base_url = \"$GATEWAY_URL/v1\""
-    assert_true "generated catalog contains default model" file_contains "$catalog" "\"$DEFAULT_MODEL\""
+    assert_true "generated config.toml sets default model (checked in container)" file_contains "$log1" "CODEX_CONFIG_MODEL_OK"
+    assert_true "generated config.toml points at the gateway (checked in container)" file_contains "$log1" "CODEX_CONFIG_BASE_URL_OK"
+    assert_true "generated catalog contains default model (checked in container)" file_contains "$log1" "CODEX_CATALOG_MODEL_OK"
     assert_true "codex debug models reports default model after first render" codex_debug_has_default_model "$log1"
     local cfg_sha cfg_mtime catalog_sha catalog_mtime
-    cfg_sha="$(file_sha "$cfg")"
+    cfg_sha="$(log_sha_value "$log1" CODEX_CONFIG_SHA)"
     cfg_mtime="$(file_mtime_ns "$cfg")"
-    catalog_sha="$(file_sha "$catalog")"
+    catalog_sha="$(log_sha_value "$log1" CODEX_CATALOG_SHA)"
     catalog_mtime="$(file_mtime_ns "$catalog")"
 
     local first_finished
@@ -1099,9 +1203,9 @@ run_empty_codex_scenario() {
     assert_true "second run reports no render updates" no_render_updates "$log2"
     assert_true "second run does not report a codex debug failure" file_not_matches_ci "$log2" "CODEX_DEBUG_FAILED"
     assert_true "codex debug models still reports default model" codex_debug_has_default_model "$log2"
-    assert_eq "config.toml bytes unchanged on second render" "$cfg_sha" "$(file_sha "$cfg")"
+    assert_eq "config.toml bytes unchanged on second render (in container)" "$cfg_sha" "$(log_sha_value "$log2" CODEX_CONFIG_SHA)"
     assert_eq "config.toml mtime unchanged on second render" "$cfg_mtime" "$(file_mtime_ns "$cfg")"
-    assert_eq "models.json bytes unchanged on second render" "$catalog_sha" "$(file_sha "$catalog")"
+    assert_eq "models.json bytes unchanged on second render (in container)" "$catalog_sha" "$(log_sha_value "$log2" CODEX_CATALOG_SHA)"
     assert_eq "models.json mtime unchanged on second render" "$catalog_mtime" "$(file_mtime_ns "$catalog")"
 }
 
