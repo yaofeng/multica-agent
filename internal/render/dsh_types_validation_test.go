@@ -947,3 +947,267 @@ func TestDSHModelDuplicateIDsReportIndicesBlockAndFlow(t *testing.T) {
 		}
 	}
 }
+
+func dshDefaultProviderProfile(style, raw string) string {
+	if style == "flow" {
+		return `- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config: {provider: ` + raw + `, model: old-default}
+`
+	}
+	return `- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: ` + raw + `
+    model: old-default
+`
+}
+
+func dshDefaultModelProfile(style, raw string) string {
+	if style == "flow" {
+		return `- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config: {provider: magpie, model: ` + raw + `}
+`
+	}
+	return `- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: magpie
+    model: ` + raw + `
+`
+}
+
+func TestDSHDefaultModelTypesRefusedBlockAndFlow(t *testing.T) {
+	type testCase struct {
+		name       string
+		block      string
+		flow       string
+		lineNeedle string
+		path       string
+		parts      []string
+	}
+	makeCase := func(name, block, flow, lineNeedle, path string, parts ...string) testCase {
+		return testCase{name: name, block: block, flow: flow, lineNeedle: lineNeedle, path: path, parts: parts}
+	}
+	cases := []testCase{
+		makeCase("missing config",
+			"- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n",
+			"- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n",
+			"- id: agent-default-model", "id=agent-default-model.config", "config", "provider", "rerun"),
+		makeCase("empty config mapping",
+			"- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config: {}\n",
+			"- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config: {}\n",
+			"config:", "id=agent-default-model.config", "provider", "missing", "rerun"),
+		makeCase("null config",
+			"- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config: null\n",
+			"- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config: null\n",
+			"config:", "id=agent-default-model.config", "config", "null", "rerun"),
+		makeCase("config scalar",
+			"- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config: plain\n",
+			"- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config: plain\n",
+			"config:", "id=agent-default-model.config", "mapping", "scalar", "rerun"),
+		makeCase("config sequence",
+			"- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config: [one]\n",
+			"- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config: [one]\n",
+			"config:", "id=agent-default-model.config", "mapping", "sequence", "rerun"),
+		makeCase("missing provider",
+			"- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config:\n    model: old-default\n",
+			"- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config: {model: old-default}\n",
+			"config", "id=agent-default-model.config.provider", "provider", "missing", "rerun"),
+		makeCase("provider null",
+			dshDefaultProviderProfile("block", "null"),
+			dshDefaultProviderProfile("flow", "null"),
+			"provider:", "id=agent-default-model.config.provider", "string", "null", "rerun"),
+		makeCase("provider bool",
+			dshDefaultProviderProfile("block", "true"),
+			dshDefaultProviderProfile("flow", "true"),
+			"provider:", "id=agent-default-model.config.provider", "string", "scalar", "rerun"),
+		makeCase("provider int",
+			dshDefaultProviderProfile("block", "123"),
+			dshDefaultProviderProfile("flow", "123"),
+			"provider:", "id=agent-default-model.config.provider", "string", "scalar", "rerun"),
+		makeCase("provider mapping",
+			dshDefaultProviderProfile("block", "{name: magpie}"),
+			dshDefaultProviderProfile("flow", "{name: magpie}"),
+			"provider:", "id=agent-default-model.config.provider", "string", "mapping", "rerun"),
+		makeCase("provider sequence",
+			dshDefaultProviderProfile("block", "[magpie]"),
+			dshDefaultProviderProfile("flow", "[magpie]"),
+			"provider:", "id=agent-default-model.config.provider", "string", "sequence", "rerun"),
+		makeCase("provider js",
+			dshDefaultProviderProfile("block", "!!js 'provider'"),
+			dshDefaultProviderProfile("flow", "!!js 'provider'"),
+			"provider:", "id=agent-default-model.config.provider", "string", "dynamic", "rerun"),
+		makeCase("provider empty",
+			dshDefaultProviderProfile("block", `""`),
+			dshDefaultProviderProfile("flow", `""`),
+			"provider:", "id=agent-default-model.config.provider", "string", "empty", "rerun"),
+		makeCase("provider whitespace",
+			dshDefaultProviderProfile("block", `" magpie "`),
+			dshDefaultProviderProfile("flow", `" magpie "`),
+			"provider:", "id=agent-default-model.config.provider", "string", "whitespace", "rerun"),
+		makeCase("model null",
+			dshDefaultModelProfile("block", "null"),
+			dshDefaultModelProfile("flow", "null"),
+			"model:", "id=agent-default-model.config.model", "string", "null", "rerun"),
+		makeCase("model bool",
+			dshDefaultModelProfile("block", "true"),
+			dshDefaultModelProfile("flow", "true"),
+			"model:", "id=agent-default-model.config.model", "string", "scalar", "rerun"),
+		makeCase("model int",
+			dshDefaultModelProfile("block", "123"),
+			dshDefaultModelProfile("flow", "123"),
+			"model:", "id=agent-default-model.config.model", "string", "scalar", "rerun"),
+		makeCase("model mapping",
+			dshDefaultModelProfile("block", "{name: old-default}"),
+			dshDefaultModelProfile("flow", "{name: old-default}"),
+			"model:", "id=agent-default-model.config.model", "string", "mapping", "rerun"),
+		makeCase("model sequence",
+			dshDefaultModelProfile("block", "[old-default]"),
+			dshDefaultModelProfile("flow", "[old-default]"),
+			"model:", "id=agent-default-model.config.model", "string", "sequence", "rerun"),
+		makeCase("model js",
+			dshDefaultModelProfile("block", "!!js 'model'"),
+			dshDefaultModelProfile("flow", "!!js 'model'"),
+			"model:", "id=agent-default-model.config.model", "string", "dynamic", "rerun"),
+		makeCase("model empty",
+			dshDefaultModelProfile("block", `""`),
+			dshDefaultModelProfile("flow", `""`),
+			"model:", "id=agent-default-model.config.model", "string", "empty", "rerun"),
+		makeCase("model whitespace",
+			dshDefaultModelProfile("block", `" model "`),
+			dshDefaultModelProfile("flow", `" model "`),
+			"model:", "id=agent-default-model.config.model", "string", "whitespace", "rerun"),
+	}
+	for _, tc := range cases {
+		for _, style := range []string{"block", "flow"} {
+			t.Run(tc.name+"/"+style, func(t *testing.T) {
+				profileText := tc.flow
+				if style == "block" {
+					profileText = tc.block
+				}
+				parts := append([]string{tc.path}, tc.parts...)
+				runDSHRefusalCase(t, profileText, tc.lineNeedle, parts)
+			})
+		}
+	}
+}
+
+func TestDSHDefaultModelTypesSupportedBlockAndFlow(t *testing.T) {
+	t.Run("existing magpie updates and keeps custom fields", func(t *testing.T) {
+		profileText := `- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: magpie
+    model: old-default
+    custom:
+      model: keep-nested
+`
+		home, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+		stderr, code := renderConfigStderr(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if strings.Contains(stderr, "refusing") {
+			t.Fatalf("supported default entry refused: %s", stderr)
+		}
+		entries := yamlEntries(t, profilePath)
+		requireString(t, entries["agent-default-model"], "config.provider", "magpie", "provider preserved")
+		requireString(t, entries["agent-default-model"], "config.model", testDefault, "model updated")
+		requireString(t, entries["agent-default-model"], "config.custom.model", "keep-nested", "nested custom model preserved")
+		afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+		secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+		if secondCode != 0 {
+			t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+		}
+		if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+			t.Fatal("supported default entry render is not idempotent")
+		}
+	})
+	for _, style := range []string{"block", "flow"} {
+		t.Run("missing model filled/"+style, func(t *testing.T) {
+			var profileText string
+			if style == "flow" {
+				profileText = `- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: magpie
+    custom: keep
+`
+			} else {
+				profileText = `- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: magpie
+    custom: keep
+`
+			}
+			home, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("default entry without model refused: %s", stderr)
+			}
+			entries := yamlEntries(t, profilePath)
+			requireString(t, entries["agent-default-model"], "config.model", testDefault, "model filled")
+			requireString(t, entries["agent-default-model"], "config.custom", "keep", "custom preserved")
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("default entry without model render is not idempotent")
+			}
+		})
+		t.Run("other provider preserved/"+style, func(t *testing.T) {
+			profileText := dshDefaultProviderProfile(style, "other")
+			profileText = strings.Replace(profileText, "model: old-default", "model: keep-other", 1)
+			_, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("other default provider refused: %s", stderr)
+			}
+			entries := yamlEntries(t, profilePath)
+			requireString(t, entries["agent-default-model"], "config.provider", "other", "other provider preserved")
+			requireString(t, entries["agent-default-model"], "config.model", "keep-other", "other model preserved")
+		})
+		t.Run("missing default entry created/"+style, func(t *testing.T) {
+			profileText := dshProviderFieldsProfile(style, nil)
+			// Drop the default entry from the generated profile.
+			cut := strings.Index(profileText, "- id: agent-default-model")
+			if cut < 0 {
+				t.Fatalf("generated profile missing default entry:\n%s", profileText)
+			}
+			profileText = profileText[:cut]
+			home, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("missing default entry refused: %s", stderr)
+			}
+			entries := yamlEntries(t, profilePath)
+			if entries["agent-default-model"] == nil {
+				t.Fatalf("default entry was not created:\n%s", readFile(t, profilePath))
+			}
+			requireString(t, entries["agent-default-model"], "config.provider", "magpie", "created provider")
+			requireString(t, entries["agent-default-model"], "config.model", testDefault, "created model")
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("created default entry render is not idempotent")
+			}
+		})
+	}
+}

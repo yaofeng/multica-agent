@@ -564,6 +564,9 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 	if failure := validateDSHManagedPluginNames(lines, root); failure != nil {
 		return refuse(failure)
 	}
+	if failure := validateDSHDefaultModelTypes(lines, root); failure != nil {
+		return refuse(failure)
+	}
 	spans := yamlTopLevelEntries(lines, root)
 	if len(spans) == 0 {
 		doc.DropMatchingLines(func(line string) bool { return emptyFlowRe.MatchString(line) })
@@ -1690,6 +1693,10 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 		return fail()
 	}
 	if failure := validateDSHManagedPluginNames(lines, root); failure != nil {
+		r.warnDSHLayoutRefusal(path, failure)
+		return fail()
+	}
+	if failure := validateDSHDefaultModelTypes(lines, root); failure != nil {
 		r.warnDSHLayoutRefusal(path, failure)
 		return fail()
 	}

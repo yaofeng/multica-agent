@@ -1258,3 +1258,180 @@ func duplicateModelIDDetails(models any) (string, int, int, bool) {
 	}
 	return "", 0, 0, false
 }
+
+func validateDSHDefaultModelEntry(entry *yaml.Node, startLine int) *dshLayoutError {
+	configNode, hasConfig := yamlMappingLookup(entry, "config")
+	if !hasConfig {
+		return &dshLayoutError{
+			line:        startLine,
+			path:        "id=agent-default-model.config",
+			reason:      "managed default entry is missing direct config mapping required for explicit provider ownership; refusing to infer a provider",
+			remediation: "add a direct config mapping with an explicit provider and rerun",
+		}
+	}
+	configLine := maxLine(yamlMappingKeyNodeLine(entry, "config"), startLine)
+	if configNode == nil {
+		return &dshLayoutError{
+			line:        configLine,
+			path:        "id=agent-default-model.config",
+			reason:      "managed default entry config must be a YAML mapping (got missing)",
+			remediation: "write direct config as a mapping with an explicit provider and rerun",
+		}
+	}
+	if configNode.Kind == yaml.AliasNode {
+		return &dshLayoutError{
+			line:        maxLine(configNode.Line, configLine),
+			path:        "id=agent-default-model.config",
+			reason:      "cross-boundary YAML alias is not allowed in a managed default config",
+			remediation: "remove the alias and write direct config as a mapping with an explicit provider and rerun",
+		}
+	}
+	if configNode.Anchor != "" {
+		return &dshLayoutError{
+			line:        maxLine(configNode.Line, configLine),
+			path:        "id=agent-default-model.config",
+			reason:      "YAML anchor is not allowed in a managed default config",
+			remediation: "remove the anchor and write direct config as a mapping with an explicit provider and rerun",
+		}
+	}
+	if configNode.Kind != yaml.MappingNode {
+		return &dshLayoutError{
+			line:        maxLine(configNode.Line, configLine),
+			path:        "id=agent-default-model.config",
+			reason:      fmt.Sprintf("managed default entry config must be a YAML mapping (got %s)", yamlNodeKindLabel(configNode)),
+			remediation: "write direct config as a mapping with an explicit provider and rerun",
+		}
+	}
+	if mergeLine, ok := yamlMappingHasDirectMergeKey(configNode); ok {
+		return &dshLayoutError{
+			line:        maxLine(mergeLine, configLine),
+			path:        "id=agent-default-model.config",
+			reason:      "YAML merge key \"<<\" makes direct config ownership ambiguous",
+			remediation: "remove merge keys and spell out direct config.provider and config.model explicitly, then rerun",
+		}
+	}
+	providerNode, hasProvider := yamlMappingLookup(configNode, "provider")
+	providerLine := maxLine(yamlMappingKeyNodeLine(configNode, "provider"), configLine)
+	if !hasProvider {
+		reason := "managed default entry config is missing direct provider; refusing to infer or switch providers"
+		if len(configNode.Content) == 0 {
+			reason = "managed default entry config is empty; missing direct provider; refusing to infer or switch providers"
+		}
+		return &dshLayoutError{
+			line:        providerLine,
+			path:        "id=agent-default-model.config.provider",
+			reason:      reason,
+			remediation: "set config.provider explicitly to magpie or the intended provider and rerun",
+		}
+	}
+	if providerNode == nil {
+		return &dshLayoutError{
+			line:        providerLine,
+			path:        "id=agent-default-model.config.provider",
+			reason:      "default config.provider must be a non-empty string scalar (got missing)",
+			remediation: "write config.provider as a direct non-empty string scalar and rerun",
+		}
+	}
+	if providerNode.Kind == yaml.AliasNode {
+		return &dshLayoutError{
+			line:        maxLine(providerNode.Line, providerLine),
+			path:        "id=agent-default-model.config.provider",
+			reason:      "cross-boundary YAML alias is not allowed in default config.provider",
+			remediation: "remove the alias and write config.provider as a direct non-empty string scalar and rerun",
+		}
+	}
+	if providerNode.Anchor != "" {
+		return &dshLayoutError{
+			line:        maxLine(providerNode.Line, providerLine),
+			path:        "id=agent-default-model.config.provider",
+			reason:      "YAML anchor is not allowed in default config.provider",
+			remediation: "remove the anchor and write config.provider as a direct non-empty string scalar and rerun",
+		}
+	}
+	provider, validProvider := yamlScalarStringValue(providerNode)
+	if !validProvider {
+		return &dshLayoutError{
+			line:        maxLine(providerNode.Line, providerLine),
+			path:        "id=agent-default-model.config.provider",
+			reason:      fmt.Sprintf("default config.provider must be a non-empty string scalar (got %s)", dshOwnershipNodeKindDescription(providerNode)),
+			remediation: "write config.provider as a direct non-empty string scalar and rerun",
+		}
+	}
+	if provider != "magpie" {
+		return nil
+	}
+	if line, foundPath, reason, ok := findDSHAnchorOrAlias(configNode, "id=agent-default-model.config"); ok {
+		return &dshLayoutError{
+			line:        maxLine(line, configLine),
+			path:        foundPath,
+			reason:      reason,
+			remediation: "remove anchors, aliases, and merge keys from direct config and rerun",
+		}
+	}
+	modelNode, hasModel := yamlMappingLookup(configNode, "model")
+	if !hasModel {
+		return nil
+	}
+	modelLine := maxLine(yamlMappingKeyNodeLine(configNode, "model"), configLine)
+	if modelNode == nil {
+		return &dshLayoutError{
+			line:        modelLine,
+			path:        "id=agent-default-model.config.model",
+			reason:      "default config.model must be a non-empty string scalar or missing (got missing)",
+			remediation: "write config.model as a direct non-empty string scalar or remove it and rerun",
+		}
+	}
+	if modelNode.Kind == yaml.AliasNode {
+		return &dshLayoutError{
+			line:        maxLine(modelNode.Line, modelLine),
+			path:        "id=agent-default-model.config.model",
+			reason:      "cross-boundary YAML alias is not allowed in default config.model",
+			remediation: "remove the alias and write config.model as a direct non-empty string scalar or remove it and rerun",
+		}
+	}
+	if modelNode.Anchor != "" {
+		return &dshLayoutError{
+			line:        maxLine(modelNode.Line, modelLine),
+			path:        "id=agent-default-model.config.model",
+			reason:      "YAML anchor is not allowed in default config.model",
+			remediation: "remove the anchor and write config.model as a direct non-empty string scalar or remove it and rerun",
+		}
+	}
+	if _, validModel := yamlScalarStringValue(modelNode); !validModel {
+		return &dshLayoutError{
+			line:        maxLine(modelNode.Line, modelLine),
+			path:        "id=agent-default-model.config.model",
+			reason:      fmt.Sprintf("default config.model must be a non-empty string scalar or missing (got %s)", dshOwnershipNodeKindDescription(modelNode)),
+			remediation: "write config.model as a direct non-empty string scalar or remove it and rerun",
+		}
+	}
+	return nil
+}
+
+func validateDSHDefaultModelTypes(lines []string, root *yaml.Node) *dshLayoutError {
+	if dshRootIsEmptyDocument(root) || root.Kind != yaml.SequenceNode {
+		return nil
+	}
+	for _, rawTop := range root.Content {
+		top := followYAMLNodeAlias(rawTop)
+		if top == nil || top.Kind != yaml.MappingNode {
+			continue
+		}
+		idNode, hasID := yamlMappingLookup(top, "id")
+		if !hasID {
+			continue
+		}
+		id, ok := yamlScalarStringValue(followYAMLNodeAlias(idNode))
+		if !ok || id != "agent-default-model" {
+			continue
+		}
+		startLine := maxLine(rawTop.Line, 1)
+		if start := yamlSequenceItemStartLine(lines, rawTop); start >= 0 {
+			startLine = maxLine(start+1, 1)
+		}
+		if failure := validateDSHDefaultModelEntry(top, startLine); failure != nil {
+			return failure
+		}
+	}
+	return nil
+}
