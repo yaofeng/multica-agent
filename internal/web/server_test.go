@@ -29,7 +29,7 @@ func assertSecurityHeaders(t *testing.T, rec interface{ Result() *http.Response 
 		"X-Frame-Options":              "DENY",
 		"Content-Security-Policy":      "frame-ancestors 'none'",
 		"Cross-Origin-Resource-Policy": "same-origin",
-		"Referrer-Policy":              "no-referrer",
+		"Referrer-Policy":              "same-origin",
 	}
 	for name, want := range checks {
 		got := headers.Get(name)
@@ -835,5 +835,21 @@ func TestLoginPageAndScriptImplementVerificationStates(t *testing.T) {
 		if strings.Contains(script, forbidden) {
 			t.Errorf("app.js must not persist sensitive input via %s", forbidden)
 		}
+	}
+}
+
+func TestNativeFormLogoutAcceptsExactOriginWithoutReferer(t *testing.T) {
+	srv, _ := newTestServer(t)
+	session, _ := loginSession(t, srv)
+	csrf := overviewCSRF(t, srv, session)
+	// Browser-style native form POST: session cookie, session-bound CSRF,
+	// exact same-origin Origin and no Referer header.
+	rec := performRequest(srv, http.MethodPost, "/logout", url.Values{"csrf_token": {csrf}},
+		map[string]string{"Origin": "https://127.0.0.1:18443"}, session)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
+		t.Fatalf("native form logout status=%d location=%q body=%.200s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
+	}
+	if rec.Result().Header.Get("Referrer-Policy") != "same-origin" {
+		t.Fatalf("Referrer-Policy = %q, want same-origin", rec.Result().Header.Get("Referrer-Policy"))
 	}
 }

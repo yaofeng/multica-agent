@@ -869,7 +869,7 @@ assert_security_headers() {
     if header_contains_ci "$headers" "Content-Security-Policy" "form-action 'self'"; then pass "$desc: CSP form-action self"; else fail "$desc: CSP form-action self"; fi
     if header_contains_ci "$headers" "Content-Security-Policy" "frame-ancestors 'none'"; then pass "$desc: CSP frame-ancestors none"; else fail "$desc: CSP frame-ancestors none"; fi
     if header_contains_ci "$headers" "Cross-Origin-Resource-Policy" "same-origin"; then pass "$desc: CORP same-origin"; else fail "$desc: CORP same-origin"; fi
-    if header_contains_ci "$headers" "Referrer-Policy" "no-referrer"; then pass "$desc: Referrer-Policy no-referrer"; else fail "$desc: Referrer-Policy no-referrer"; fi
+    if header_contains_ci "$headers" "Referrer-Policy" "same-origin"; then pass "$desc: Referrer-Policy same-origin"; else fail "$desc: Referrer-Policy same-origin"; fi
     if grep -qi '^access-control-allow-origin:' "$headers" 2>/dev/null; then fail "$desc: no CORS header" "Access-Control-Allow-Origin present"; else pass "$desc: no CORS header"; fi
 }
 
@@ -1550,10 +1550,12 @@ web_curl -b "$TMP/jar1.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
     --data-urlencode "csrf_token=wrong-csrf" \
     -o /dev/null -w '%{http_code}' "$URL/logout" >"$TMP/bad-csrf.code"
 assert_eq "logout with wrong CSRF returns 403" "403" "$(cat "$TMP/bad-csrf.code")"
+# Match the browser's native form POST under Referrer-Policy: same-origin:
+# session Cookie, session-bound CSRF, exact same-origin Origin, no Referer.
 web_curl -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
-    --data-urlencode "csrf_token=${SESSION_CSRF}" \
+    -H "Referer:" --data-urlencode "csrf_token=${SESSION_CSRF}" \
     -D "$TMP/logout.headers" -o /dev/null -w '%{http_code}' "$URL/logout" >"$TMP/logout.code"
-assert_eq "logout returns 303" "303" "$(cat "$TMP/logout.code")"
+assert_eq "browser-style native form logout returns 303" "303" "$(cat "$TMP/logout.code")"
 assert_eq "logout redirects to /" "/" "$(header_value "$TMP/logout.headers" "Location")"
 if grep -i '^set-cookie: __Host-multica_session=' "$TMP/logout.headers" | grep -q 'Max-Age=0'; then
     pass "logout clears the session cookie"
