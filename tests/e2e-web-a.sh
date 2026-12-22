@@ -10,6 +10,14 @@
 # plus a temporary override that also makes the published address configurable
 # (default 127.0.0.1).
 #
+# Inherited-token isolation: the fixture mounts a synthetic `multica_pat`
+# only to prove web-init and restarts preserve it byte-for-byte. The runtime
+# container points MULTICA_TOKEN_FILE at a nonexistent container path, so it
+# has no inherited token and cannot attempt a login (including any remote
+# call to the default https://multica.ai). MULTICA_SERVER_URL,
+# MULTICA_CLI_PATH and MULTICA_WEB_ALLOWED_TARGETS are fixed/empty in the
+# override so host environment values cannot leak through Compose interpolation.
+#
 # Fixture ownership (works when the host test user is not uid 1000):
 #   The runtime and web-init services run as image user ubuntu (uid 1000).
 #   A disposable root container chowns the fixture's Web directories to
@@ -1192,6 +1200,10 @@ services:
       MULTICA_WEB_LISTEN: ":8443"
       MULTICA_PROFILE: "main"
       MULTICA_DEVICE_NAME: "multica-docker"
+      MULTICA_SERVER_URL: "https://multica.ai"
+      MULTICA_TOKEN_FILE: "/run/secrets/multica_pat_not_provided"
+      MULTICA_CLI_PATH: ""
+      MULTICA_WEB_ALLOWED_TARGETS: ""
       MULTICA_WORKSPACE: ""
       MULTICA_WORKSPACES_ROOT: "/workspace/.multica-runs"
       MULTICA_TOKEN: ""

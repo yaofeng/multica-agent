@@ -119,7 +119,7 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	store, runtime, stateErr := newRuntimeCore(cfg)
+	store, runtime, stateErr := newRuntimeCore(cfg, true)
 	s := &Server{
 		cfg:             cfg,
 		digest:          digest,
@@ -142,7 +142,7 @@ func New(cfg Config) (*Server, error) {
 // newRuntimeCore acquires runtime.lock before reading state.json/pending/marker.
 // If the lock is unavailable the controller is read-only and never writes
 // state.json; state reads are skipped when a state-store error occurred.
-func newRuntimeCore(cfg Config) (*Store, *RuntimeController, error) {
+func newRuntimeCore(cfg Config, registerStartup bool) (*Store, *RuntimeController, error) {
 	cfg = cfg.withDefaults()
 	lock, lockErr := AcquireRuntimeLock(cfg.Home)
 	if lockErr != nil {
@@ -154,11 +154,23 @@ func newRuntimeCore(cfg Config) (*Store, *RuntimeController, error) {
 	if lockErr == nil {
 		if preErr := runtime.preflightBeforeStart(); preErr != nil {
 			runtime.setRecovery(preErr)
-		} else if err := store.Start(); err != nil {
-			stateErr = err
-			fmt.Fprintf(cfg.Stderr, "[web] state store read-only: %v\n", err)
+		} else if registerStartup {
+			if err := store.Start(); err != nil {
+				stateErr = err
+				fmt.Fprintf(cfg.Stderr, "[web] state store read-only: %v\n", err)
+			} else {
+				fmt.Fprintf(cfg.Stderr, "[web] state store ready\n")
+			}
 		} else {
-			fmt.Fprintf(cfg.Stderr, "[web] state store ready\n")
+			created, err := store.StartUnregistered()
+			if err != nil {
+				stateErr = err
+				fmt.Fprintf(cfg.Stderr, "[web] state store read-only: %v\n", err)
+			} else if created {
+				fmt.Fprintf(cfg.Stderr, "[web] state snapshot created; admin listener disabled so this startup was not registered\n")
+			} else {
+				fmt.Fprintf(cfg.Stderr, "[web] admin listener disabled; this startup was not registered and the state snapshot was not rewritten\n")
+			}
 		}
 	}
 	runtime.initializeRuntime(stateErr)
@@ -649,7 +661,7 @@ func serveWithContext(ctx context.Context, cfg Config) int {
 		fmt.Fprintf(cfg.Stderr, "[web] admin listener disabled: %v\n", err)
 		// Supervision does not depend on the admin listener: login/daemon
 		// startup runs from the runtime lock, marker and state snapshot only.
-		_, runtime, _ := newRuntimeCore(cfg)
+		_, runtime, _ := newRuntimeCore(cfg, false)
 		go runtime.startupAuto()
 		<-ctx.Done()
 		runtime.close()

@@ -290,25 +290,39 @@ func classifyCLIError(err error, stderr []byte, ctxErr error, cliUnavailable boo
 	if err == nil {
 		return failureForClass(FailureUnknown)
 	}
-	if match := debugHTTPStatusPattern.FindSubmatch(stderr); len(match) == 2 {
+	lastNon2xx := 0
+	has2xx := false
+	for _, match := range debugHTTPStatusPattern.FindAllSubmatch(stderr, -1) {
+		if len(match) != 2 {
+			continue
+		}
 		status, convErr := strconv.Atoi(string(match[1]))
-		if convErr == nil {
-			switch {
-			case status == 401:
-				return failureForClass(FailureCredentialRejected)
-			case status == 403:
-				return failureForClass(FailureForbidden)
-			case status >= 500 && status <= 599:
-				return failureForClass(FailureServerError)
-			case status >= 200 && status <= 299:
-				// The CLI only reports an error after a 2xx response when the
-				// response body could not be parsed as JSON.
-				return failureForClass(FailureServerError)
-			}
+		if convErr != nil {
+			continue
+		}
+		if status >= 200 && status <= 299 {
+			has2xx = true
+			continue
+		}
+		lastNon2xx = status
+	}
+	if lastNon2xx != 0 {
+		switch {
+		case lastNon2xx == 401:
+			return failureForClass(FailureCredentialRejected)
+		case lastNon2xx == 403:
+			return failureForClass(FailureForbidden)
+		case lastNon2xx >= 500 && lastNon2xx <= 599:
+			return failureForClass(FailureServerError)
 		}
 	}
 	if debugNetworkKindPattern.Match(stderr) {
 		return failureForClass(FailureNetwork)
+	}
+	if has2xx {
+		// The CLI only reports an error after a 2xx response when the response
+		// body could not be parsed as JSON.
+		return failureForClass(FailureServerError)
 	}
 	text := lowerASCII(string(stderr))
 	switch {

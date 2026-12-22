@@ -905,6 +905,19 @@ func TestFakeMulticaHelper(t *testing.T) {
 			hostport = u.Hostname() + ":443"
 		}
 		connect(hostport)
+	case "redirect-http":
+		u, _ := url.Parse(serverURL)
+		plainHost := u.Hostname()
+		pu, err := url.Parse(proxyURL)
+		if err == nil {
+			conn, dialErr := net.DialTimeout("tcp", pu.Host, 2*time.Second)
+			if dialErr == nil {
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				_, _ = fmt.Fprintf(conn, "GET http://%s/api/me HTTP/1.1\r\nHost: %s\r\n\r\n", plainHost, plainHost)
+				_, _ = io.ReadAll(conn)
+				_ = conn.Close()
+			}
+		}
 	case "sleep":
 		child := exec.Command("sleep", "30")
 		if err := child.Start(); err == nil && logPath != "" {
@@ -1040,7 +1053,13 @@ func TestLoginExecRejectsIgnoredProxyOtherTargetAndResolutionFailureWithoutTouch
 	}{
 		{name: "ignored proxy", mode: "ignore", want: FailureCLI},
 		{name: "other target", mode: "other", want: FailureTargetNotApproved},
-		{name: "proxy resolution failure", mode: "badresolve", want: FailureTargetNotApproved, mutate: func(cfg *Config) {
+		{name: "same-host plaintext redirect", mode: "redirect-http", want: FailureTargetNotApproved},
+		{name: "approved dial refused", mode: "tunnel", want: FailureNetwork, mutate: func(cfg *Config) {
+			cfg.DialProxy = func(context.Context, string, string) (net.Conn, error) {
+				return nil, errors.New("dial tcp: connection refused")
+			}
+		}},
+		{name: "proxy resolution failure", mode: "badresolve", want: FailureNetwork, mutate: func(cfg *Config) {
 			calls := 0
 			cfg.ResolveHostIP = func(string) ([]string, error) {
 				calls++
@@ -1466,6 +1485,148 @@ func TestLoginEnvironmentForcesDebugForLoginAndWorkspaceButNotDaemon(t *testing.
 	}
 }
 
+func TestListenerClosedStartupDoesNotRegisterOrRewriteExistingSnapshot(t *testing.T) {
+	env := newTestEnv(t)
+	env.cfg.Env = func(string) string { return "" }
+	env.cfg.Environ = func() []string { return []string{"PATH=/usr/bin:/bin"} }
+	env.cfg.PATSecretFile = filepath.Join(env.dir, "absent-pat")
+	if err := NewStore(env.cfg.StateFile, env.cfg.MasterKeyFile, env.clock.Now).Start(); err != nil {
+		t.Fatal(err)
+	}
+	beforeBytes, err := os.ReadFile(env.cfg.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeSnapshot, err := NewStore(env.cfg.StateFile, env.cfg.MasterKeyFile, env.clock.Now).Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(env.cfg.StateFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	env.clock.Advance(3 * time.Hour)
+	if err := os.Remove(env.cfg.CertFile); err != nil {
+		t.Fatal(err)
+	}
+	_, runtime, stateErr := newRuntimeCore(env.cfg, false)
+	if stateErr != nil {
+		t.Fatalf("unregistered startup stateErr: %v", stateErr)
+	}
+	defer runtime.close()
+	afterBytes, err := os.ReadFile(env.cfg.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatal("listener-closed startup rewrote existing snapshot bytes")
+	}
+	afterInfo, err := os.Stat(env.cfg.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterInfo.ModTime().Equal(oldTime) {
+		t.Fatalf("listener-closed startup changed snapshot mtime: %v != %v", afterInfo.ModTime(), oldTime)
+	}
+	afterSnapshot, _ := NewStore(env.cfg.StateFile, env.cfg.MasterKeyFile, env.clock.Now).Snapshot()
+	if afterSnapshot.Revision != beforeSnapshot.Revision || afterSnapshot.Runtime.LastStartedAt != beforeSnapshot.Runtime.LastStartedAt || afterSnapshot.UpdatedAt != beforeSnapshot.UpdatedAt {
+		t.Fatalf("listener-closed startup registered activity: before=%+v after=%+v", beforeSnapshot.Runtime, afterSnapshot.Runtime)
+	}
+	if !strings.Contains(env.stderr.String(), "not registered") {
+		t.Fatalf("missing unregistered startup log: %s", env.stderr.String())
+	}
+}
+
+func TestListenerClosedStartupCreatesMissingSnapshotAndRecoversPending(t *testing.T) {
+	t.Run("missing snapshot created", func(t *testing.T) {
+		env := newTestEnv(t)
+		if err := os.Remove(env.cfg.CertFile); err != nil {
+			t.Fatal(err)
+		}
+		_, runtime, stateErr := newRuntimeCore(env.cfg, false)
+		if stateErr != nil {
+			t.Fatalf("stateErr: %v", stateErr)
+		}
+		defer runtime.close()
+		snapshot, err := NewStore(env.cfg.StateFile, env.cfg.MasterKeyFile, env.clock.Now).Snapshot()
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		if snapshot.Revision != 1 || snapshot.Connections.Multica.Mode != ConnectionModeInherited {
+			t.Fatalf("created snapshot = %+v", snapshot)
+		}
+	})
+	t.Run("pending recovered", func(t *testing.T) {
+		env := newTestEnv(t)
+		env.cfg.MulticaCLI = filepath.Join(env.dir, "fake-multica")
+		writeFakeMultica(t, env.cfg.MulticaCLI, "ok")
+		if err := NewStore(env.cfg.StateFile, env.cfg.MasterKeyFile, env.clock.Now).Start(); err != nil {
+			t.Fatal(err)
+		}
+		store := NewStore(env.cfg.StateFile, env.cfg.MasterKeyFile, env.clock.Now)
+		target, err := ParseCredentialTarget("https://example.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PutCredential(ServiceMultica, "pat", target, 1, []byte("pat-pending")); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, _ := store.Snapshot()
+		record := &ConnectionRecord{Target: target, Profile: "main", CredentialField: "pat", CredentialVersion: 1}
+		paths := RuntimeContractForHome(env.cfg.Home)
+		pending := RuntimeModePending{
+			Version: RuntimeModePendingVersion, Service: ServiceMultica,
+			BaselineRevision: snapshot.Revision, TargetRevision: snapshot.Revision + 1,
+			Mode: ConnectionModeTakeover, Snapshot: ServiceConnectionState{Mode: ConnectionModeTakeover, Saved: record},
+		}
+		if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+			t.Fatal(err)
+		}
+		profilePath, _ := profileConfigPath(env.cfg.Home, NormalizeRuntimeProfile(env.cfg.Profile))
+		if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(profilePath, []byte(`{"token":"pat-pending","server_url":"https://example.test"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cleanupDigest := profileCleanupDigest("pat-pending", target)
+		if err := WriteRuntimeProfileCleanup(paths.Cleanup, RuntimeProfileCleanup{
+			Version: 1, Service: ServiceMultica, Profile: "main", TokenDigest: cleanupDigest,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(env.cfg.CertFile); err != nil {
+			t.Fatal(err)
+		}
+		_, runtime, stateErr := newRuntimeCore(env.cfg, false)
+		if stateErr != nil {
+			t.Fatalf("stateErr: %v", stateErr)
+		}
+		defer runtime.close()
+		if runtime.recoveryErr() != nil {
+			t.Fatalf("recovery: %v", runtime.recoveryErr())
+		}
+		if _, exists, err := LoadRuntimeModePending(paths.Pending); err != nil || exists {
+			t.Fatalf("pending remains: exists=%v err=%v", exists, err)
+		}
+		marker, exists, err := LoadTakeoverMarker(paths.Marker)
+		if err != nil || !exists {
+			t.Fatalf("marker missing: %v", err)
+		}
+		if mode, err := RuntimeServiceMode(marker, exists, ServiceMultica); err != nil || mode != RuntimeModeTakeover {
+			t.Fatalf("marker mode=%q err=%v", mode, err)
+		}
+		after, _ := store.Snapshot()
+		if after.Revision < pending.TargetRevision || after.Connections.Multica.Mode != ConnectionModeTakeover {
+			t.Fatalf("pending not applied: %+v", after.Connections.Multica)
+		}
+		raw, _ := os.ReadFile(profilePath)
+		if strings.Contains(string(raw), "pat-pending") || strings.Contains(string(raw), "server_url") {
+			t.Fatalf("cleanup record not applied: %s", raw)
+		}
+	})
+}
+
 func TestClassifyCLIErrorExtractsOnlyDebugMarkersAndFallsBack(t *testing.T) {
 	deadline := context.DeadlineExceeded
 	cases := []struct {
@@ -1483,6 +1644,9 @@ func TestClassifyCLIErrorExtractsOnlyDebugMarkersAndFallsBack(t *testing.T) {
 		{name: "2xx invalid json marker", err: errors.New("exit status 1"), stderr: "[debug] http: GET /api/me status=200 body=not-json", want: FailureServerError, nextStep: "请稍后重试。"},
 		{name: "network tls marker", err: errors.New("exit status 2"), stderr: "[debug] network: op=\"GET /api/me\" kind=network_tls cause=SECRET-BODY", want: FailureNetwork},
 		{name: "network refused marker", err: errors.New("exit status 2"), stderr: "[debug] network: op=\"GET /api/me\" kind=network_refused cause=SECRET-BODY", want: FailureNetwork},
+		{name: "200 then 403 uses last non-2xx", err: errors.New("exit status 3"), stderr: "[debug] http: GET /api/me status=200\n[debug] http: GET /api/workspaces status=403 body=SECRET-BODY", want: FailureForbidden},
+		{name: "403 then 200 stays forbidden", err: errors.New("exit status 3"), stderr: "[debug] http: GET /api/workspaces status=403\n[debug] http: GET /api/me status=200", want: FailureForbidden},
+		{name: "200 then network refused", err: errors.New("exit status 2"), stderr: "[debug] http: GET /api/me status=200\n[debug] network: op=\"GET /api/workspaces\" kind=network_refused cause=SECRET-BODY", want: FailureNetwork},
 		{name: "network offline marker", err: errors.New("exit status 2"), stderr: "[debug] network: op=\"GET /api/me\" kind=network_offline cause=SECRET-BODY", want: FailureNetwork},
 		{name: "exit 3 fallback", err: errors.New("exit status 3"), stderr: "Could not sign in", want: FailureCredentialRejected},
 		{name: "exit 1 invalid json fallback", err: errors.New("exit status 1"), stderr: "[debug] me: invalid character 'n'", want: FailureServerError, nextStep: "请稍后重试。"},

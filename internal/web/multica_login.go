@@ -241,9 +241,11 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 		info := classifyCLIError(err, stderr.buf.Bytes(), context.DeadlineExceeded, false)
 		return &info
 	}
-	if proxy.RejectClass() != "" {
-		info := failureForClass(FailureTargetNotApproved)
-		info.Reason = "登录子进程尝试连接未经核准的目标、其他端口或明文地址，已被出口代理拒绝。"
+	if rejectClass := proxy.RejectClass(); rejectClass != "" {
+		info := failureForClass(rejectClass)
+		if rejectClass == FailureTargetNotApproved {
+			info.Reason = "登录子进程尝试连接未经核准的目标、其他端口或明文地址，已被出口代理拒绝。"
+		}
 		return &info
 	}
 	if err != nil || ctxErr != nil {

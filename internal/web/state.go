@@ -618,6 +618,36 @@ func (s *Store) Start() error {
 	}, true)
 }
 
+// StartUnregistered verifies an existing snapshot (master key, decryption,
+// integrity and version) without recording this startup, changing the
+// revision/timestamps or rewriting the file. A missing snapshot is still
+// created as on a normal first start. The returned bool reports creation.
+func (s *Store) StartUnregistered() (bool, error) {
+	created := false
+	err := s.withLockedMode(func(key []byte) error {
+		state, err := s.readStateLocked(key)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			state, err = newState(s.now(), key)
+			if err != nil {
+				return ErrStateDecrypt
+			}
+			if err := s.writeStateLocked(state); err != nil {
+				return err
+			}
+			created = true
+			return nil
+		}
+		if state == nil {
+			return ErrStateCorrupt
+		}
+		return nil
+	}, true)
+	return created, err
+}
+
 func copyState(state *State) State {
 	copied := *state
 	copied.Connections = ConnectionsState{
