@@ -296,6 +296,33 @@ func markYAMLNodeTree(node *yaml.Node, nodes map[*yaml.Node]bool) {
 	}
 }
 
+func markYAMLMappingPairTree(mapping *yaml.Node, key string, nodes map[*yaml.Node]bool) bool {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return false
+	}
+	for index := 0; index+1 < len(mapping.Content); index += 2 {
+		if mapping.Content[index].Value != key {
+			continue
+		}
+		markYAMLNodeTree(mapping.Content[index], nodes)
+		markYAMLNodeTree(mapping.Content[index+1], nodes)
+		return true
+	}
+	return false
+}
+
+func markDSHManagedTopLevelScope(top *yaml.Node, nodes map[*yaml.Node]bool) {
+	managedID := quickTopLevelManagedID(top)
+	switch managedID {
+	case "llm-pi-ai":
+		configNode, _ := yamlMappingLookup(top, "config")
+		providersNode, _ := yamlMappingLookup(configNode, "providers")
+		markYAMLMappingPairTree(providersNode, Provider, nodes)
+	case "agent-default-model":
+		markYAMLMappingPairTree(top, "config", nodes)
+	}
+}
+
 func buildDSHManagedScopeIndex(root *yaml.Node) *dshManagedScopeIndex {
 	index := &dshManagedScopeIndex{
 		nodes:        make(map[*yaml.Node]bool),
@@ -309,9 +336,7 @@ func buildDSHManagedScopeIndex(root *yaml.Node) *dshManagedScopeIndex {
 		if top == nil || top.Kind != yaml.MappingNode {
 			continue
 		}
-		if quickTopLevelManagedID(top) != "" {
-			markYAMLNodeTree(top, index.nodes)
-		}
+		markDSHManagedTopLevelScope(top, index.nodes)
 		insertNode, hasInsert := yamlMappingLookup(top, "insert")
 		if !hasInsert {
 			continue
