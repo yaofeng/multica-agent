@@ -180,12 +180,52 @@ fi
 # lock before deciding Multica login/daemon. Custom commands use the gate's
 # render-only mode under the same lock (lock contention only skips rendering
 # with a warning; the custom command still executes).
+#
+# Re-entry is trusted only when the gate passes an open descriptor referring
+# to runtime.lock (its fd number arrives in MULTICA_RUNTIME_GATED_FD). Verify
+# it, close it immediately, and drop the variable so later children cannot
+# inherit a re-entry marker.
+runtime_gate_reentry_fd() {
+    local fd="${MULTICA_RUNTIME_GATED_FD:-}" lock_file fd_path fd_stat lock_stat
+    case "$fd" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$fd" -ge 3 ] || return 1
+    lock_file="$HOME/.multica/web-runtime/runtime.lock"
+    [ -e "$lock_file" ] || return 1
+    if [ -e "/dev/fd/$fd" ]; then
+        fd_path="/dev/fd/$fd"
+    elif [ -e "/proc/self/fd/$fd" ]; then
+        fd_path="/proc/self/fd/$fd"
+    else
+        return 1
+    fi
+    if fd_stat="$(stat -L -c '%d:%i' "$fd_path" 2>/dev/null)"; then
+        lock_stat="$(stat -L -c '%d:%i' "$lock_file" 2>/dev/null || true)"
+        [ -n "$lock_stat" ] && [ "$fd_stat" = "$lock_stat" ] || return 1
+    else
+        # macOS /dev/fd reports a different st_dev than the target file; the
+        # inode still matches the opened runtime.lock.
+        fd_stat="$(stat -L -f '%i' "$fd_path" 2>/dev/null || true)"
+        lock_stat="$(stat -L -f '%i' "$lock_file" 2>/dev/null || true)"
+        [ -n "$fd_stat" ] && [ "$fd_stat" = "$lock_stat" ] || return 1
+    fi
+    printf '%s' "$fd"
+}
+
+gated=0
+if gate_fd="$(runtime_gate_reentry_fd)"; then
+    gated=1
+    unset MULTICA_RUNTIME_GATED_FD
+    eval "exec ${gate_fd}<&-"
+fi
+
 needs_gate=0
 case "$cmd" in
     daemon|login|shell) needs_gate=1 ;;
     bash) [ "$#" -le 1 ] && needs_gate=1 ;;
 esac
-if [ "$needs_gate" = "1" ] && [ "${MULTICA_RUNTIME_GATED:-}" != "1" ]; then
+if [ "$needs_gate" = "1" ] && [ "$gated" != "1" ]; then
     blocked_exit=1
     [ "$cmd" = "daemon" ] && blocked_exit=0
     self="${BASH_SOURCE[0]:-$0}"
@@ -200,7 +240,7 @@ fi
 
 # Custom commands render Magpie only through the lock-aware render-only gate;
 # blocked/failed rendering never blocks the command itself.
-if [ "$needs_gate" = "0" ] && [ "${MULTICA_RUNTIME_GATED:-}" != "1" ] && [ -n "${MAGPIE_BASE_URL:-}" ]; then
+if [ "$needs_gate" = "0" ] && [ "$gated" != "1" ] && [ -n "${MAGPIE_BASE_URL:-}" ]; then
     rm_path="$(command -v runtime-manager || true)"
     if [ -n "$rm_path" ]; then
         runtime-manager runtime-gate --render-only --service magpie --profile "$PROFILE" \

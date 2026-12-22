@@ -52,10 +52,36 @@ printf '\n' >>"$ENTRY_LOG"
 case "${1:-}" in
     runtime-gate)
         shift
-        while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
-        [ "${1:-}" = "--" ] && shift
-        export MULTICA_RUNTIME_GATED=1
-        exec "$@"
+        has_sep=0
+        render_only=0
+        render_cmd=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --) has_sep=1; shift; break ;;
+                --render-only) render_only=1 ;;
+                --render-command)
+                    shift
+                    render_cmd="${1:-}"
+                    ;;
+            esac
+            shift
+        done
+        if [ "$has_sep" = "1" ]; then
+            lock="$HOME/.multica/web-runtime/runtime.lock"
+            mkdir -p "$(dirname "$lock")"
+            : >>"$lock"
+            exec 9<>"$lock"
+            export MULTICA_RUNTIME_GATED_FD=9
+            exec "$@"
+        fi
+        if [ "$render_only" = "1" ] && [ -n "$render_cmd" ]; then
+            "$render_cmd" render-config || true
+        fi
+        exit 0
+        ;;
+    render-config)
+        printf 'runtime-manager render-config\n' >>"$ENTRY_LOG"
+        exit "${RENDER_CONFIG_EXIT:-0}"
         ;;
 esac
 {
@@ -111,6 +137,13 @@ printf 'multica' >>"$CLI_LOG"
 printf ' %q' "$@" >>"$CLI_LOG"
 printf '\n' >>"$CLI_LOG"
 if [ "${1:-}" = "--version" ]; then echo "multica version 0.0.0-stub"; fi
+case " $* " in
+    *" daemon start "*)
+        if [ -n "${NESTED_ENTRYPOINT:-}" ]; then
+            "$NESTED_ENTRYPOINT" sh -c 'echo nested-second-entry'
+        fi
+        ;;
+esac
 exit 0
 STUB
 chmod +x "$STUBS/multica"
@@ -150,6 +183,7 @@ run_entrypoint() { # run_entrypoint <output-file> [ENV=VALUE ...] -- [args...]
     env -u MULTICA_WEB_MODE -u MULTICA_TOKEN -u GH_TOKEN -u GITHUB_TOKEN \
         -u MAGPIE_BASE_URL -u MAGPIE_API_KEY -u MAGPIE_DEFAULT_MODEL \
         -u DEEPSEEK_API_KEY -u DEEPSEEK_BASE_URL -u MULTICA_WORKSPACE \
+        -u MULTICA_RUNTIME_GATED -u MULTICA_RUNTIME_GATED_FD \
         HOME="$CASE_HOME" \
         PATH="$STUBS:$PATH" \
         MULTICA_PROFILE=main \
@@ -158,6 +192,7 @@ run_entrypoint() { # run_entrypoint <output-file> [ENV=VALUE ...] -- [args...]
         ENTRY_LOG="$ENTRY_LOG" ENV_DUMP_LOG="$ENV_DUMP_LOG" \
         GH_LOG="$GH_LOG" CLI_LOG="$CLI_LOG" \
         GH_EXPECTED_TOKEN="$GH_TOKEN_FIXTURE" \
+        NESTED_ENTRYPOINT="${NESTED_ENTRYPOINT:-}" \
         ${extra[@]+"${extra[@]}"} \
         bash "$ENTRYPOINT" "$@" >"$out" 2>&1
 }
@@ -228,12 +263,35 @@ check "MULTICA_WEB_MODE=0 daemon exits 0" [ "$rc" -eq 0 ]
 check "old daemon re-enters through tini runtime-gate" grep -q '^tini -- runtime-manager runtime-gate ' "$ENTRY_LOG"
 check "daemon still starts when Web is disabled" log_has 'daemon start' "$CLI_LOG"
 
+new_case second-entry
+rc=0
+run_entrypoint "$TMP/second-entry.log" MULTICA_WEB_MODE=0 \
+    MAGPIE_BASE_URL="https://magpie.example.test" \
+    NESTED_ENTRYPOINT="$ENTRYPOINT" \
+    -- daemon || rc=$?
+check "nested second entry exits 0" [ "$rc" -eq 0 ]
+check "nested second entry runs as a fresh command" grep -qx 'nested-second-entry' "$TMP/second-entry.log"
+check "reentry marker is not inherited by later children" [ "$(grep -c '^runtime-manager render-config$' "$ENTRY_LOG")" -eq 2 ]
+check "nested entry goes through render-only gate again" [ "$(grep -cF 'runtime-gate --render-only --service magpie --profile main' "$ENTRY_LOG")" -eq 1 ]
+
 new_case custom-off
 rc=0
 run_entrypoint "$TMP/custom-off.log" MULTICA_WEB_MODE=0 -- echo hello-old-mode || rc=$?
 check "non-Web custom command exits 0" [ "$rc" -eq 0 ]
 check "non-Web custom command runs as-is" grep -qx 'hello-old-mode' "$TMP/custom-off.log"
 check "non-Web custom command does not call tini" log_lacks 'tini' "$ENTRY_LOG"
+
+new_case custom-render
+rc=0
+run_entrypoint "$TMP/custom-render.log" MULTICA_WEB_MODE=0 \
+    MAGPIE_BASE_URL="https://magpie.example.test" \
+    -- sh -c 'echo custom-render-output; exit 7' || rc=$?
+check "custom command preserves exit code after render-only gate" [ "$rc" -eq 7 ]
+check "custom command preserves output after render-only gate" grep -qx 'custom-render-output' "$TMP/custom-render.log"
+check "entrypoint logs original render-only gate call" grep -Fq "runtime-manager runtime-gate --render-only --service magpie --profile main --render-command $STUBS/runtime-manager" "$ENTRY_LOG"
+check "render-only gate invokes render-config" grep -qx 'runtime-manager render-config' "$ENTRY_LOG"
+check "no missing -- command error on custom command path" log_lacks 'missing -- command' "$TMP/custom-render.log"
+check "custom command with render-only gate does not call tini" log_lacks 'tini' "$ENTRY_LOG"
 
 echo
 echo "==> Web mode without GH_TOKEN"

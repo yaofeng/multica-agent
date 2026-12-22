@@ -14,11 +14,18 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
 	RuntimeModePendingVersion = 2
 	maximumRuntimePendingLen  = 64 * 1024
+	// RuntimeGateLockFD is the child file descriptor that carries the runtime
+	// lock handle across the gate re-entry. The entry script verifies this fd
+	// points at runtime.lock and closes it before running anything else.
+	RuntimeGateLockFD    = 3
+	RuntimeGateLockFDEnv = "MULTICA_RUNTIME_GATED_FD"
+	RuntimeGateLegacyEnv = "MULTICA_RUNTIME_GATED"
 )
 
 var (
@@ -443,6 +450,49 @@ func AcquireRuntimeLock(home string) (*RuntimeLock, error) {
 	return &RuntimeLock{file: file, path: paths.Lock}, nil
 }
 
+func (l *RuntimeLock) File() *os.File {
+	if l == nil {
+		return nil
+	}
+	return l.file
+}
+
+func runtimeGateChildEnv(lockFD int) []string {
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, RuntimeGateLegacyEnv+"=") || strings.HasPrefix(entry, RuntimeGateLockFDEnv+"=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env, fmt.Sprintf("%s=%d", RuntimeGateLockFDEnv, lockFD))
+}
+
+func terminalForegroundPgrp(fd int) (int32, bool) {
+	var pgrp int32
+	for {
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(syscall.TIOCGPGRP), uintptr(unsafe.Pointer(&pgrp)))
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return 0, false
+		}
+		return pgrp, true
+	}
+}
+
+func setTerminalForegroundPgrp(fd int, pgrp int32) {
+	value := pgrp
+	for {
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(syscall.TIOCSPGRP), uintptr(unsafe.Pointer(&value)))
+		if errno == syscall.EINTR {
+			continue
+		}
+		return
+	}
+}
+
 func (l *RuntimeLock) Release() error {
 	if l == nil || l.file == nil {
 		return nil
@@ -596,19 +646,34 @@ func RunRuntimeGate(options RuntimeGateOptions) int {
 		fmt.Fprintln(options.Stderr, "multica-runtime: "+message)
 		return blockedCode
 	}
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(signals)
 	command := exec.Command(options.Argv[0], options.Argv[1:]...)
 	command.Stdin = options.Stdin
 	command.Stdout = options.Stdout
 	command.Stderr = options.Stderr
-	command.Env = append(os.Environ(), "MULTICA_RUNTIME_GATED=1")
-	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	command.Env = runtimeGateChildEnv(RuntimeGateLockFD)
+	if lock.File() != nil {
+		command.ExtraFiles = []*os.File{lock.File()}
+	}
+	foregroundFD := -1
+	oldForegroundPgrp := int32(0)
+	if stdin, ok := options.Stdin.(*os.File); ok {
+		if pgrp, terminal := terminalForegroundPgrp(int(stdin.Fd())); terminal {
+			foregroundFD = int(stdin.Fd())
+			oldForegroundPgrp = pgrp
+			command.SysProcAttr = &syscall.SysProcAttr{Foreground: true, Ctty: foregroundFD}
+		}
+	}
+	if command.SysProcAttr == nil {
+		command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
 	if err := command.Start(); err != nil {
 		fmt.Fprintln(options.Stderr, "multica-runtime: 无法启动旧入口命令；请检查命令是否存在。")
 		return 1
 	}
 
-	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	doneForward := make(chan struct{})
 	var forwardWG sync.WaitGroup
 	forwardWG.Add(1)
@@ -629,8 +694,15 @@ func RunRuntimeGate(options RuntimeGateOptions) int {
 	}()
 	waitErr := command.Wait()
 	close(doneForward)
-	signal.Stop(signals)
 	forwardWG.Wait()
+	if foregroundFD >= 0 {
+		// The gate is now in the background process group; catch SIGTTOU while
+		// giving the terminal back to the caller's process group.
+		ttou := make(chan os.Signal, 1)
+		signal.Notify(ttou, syscall.SIGTTOU)
+		setTerminalForegroundPgrp(foregroundFD, oldForegroundPgrp)
+		signal.Stop(ttou)
+	}
 	if waitErr == nil {
 		return 0
 	}
@@ -693,6 +765,11 @@ func parseGateArgs(args []string) (RuntimeGateOptions, error) {
 			return RuntimeGateOptions{}, fmt.Errorf("unknown argument %q", arg)
 		}
 	}
+	// --render-only exists for custom commands that only need lock-aware
+	// Magpie rendering; no child command is required in that mode.
+	if options.RenderOnly {
+		return options, nil
+	}
 	return RuntimeGateOptions{}, errors.New("missing -- command")
 }
 
@@ -701,7 +778,8 @@ func RunGate(cfg Config, args []string) int {
 	options, err := parseGateArgs(args)
 	if err != nil {
 		if err.Error() == "help" {
-			fmt.Fprintln(cfg.Stdout, "usage: runtime-manager runtime-gate [--blocked-exit-code N] [--render-command PATH] [--render-only] --service multica|magpie --profile PROFILE -- COMMAND [ARG...]")
+			fmt.Fprintln(cfg.Stdout, "usage: runtime-manager runtime-gate [--blocked-exit-code N] [--render-command PATH] --service multica|magpie --profile PROFILE [-- COMMAND [ARG...]]")
+			fmt.Fprintln(cfg.Stdout, "       --render-only runs only the lock-aware Magpie rendering path and does not require COMMAND")
 			return 0
 		}
 		fmt.Fprintf(cfg.Stderr, "runtime-gate: %v\n", err)

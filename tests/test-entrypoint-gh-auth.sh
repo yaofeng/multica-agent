@@ -99,9 +99,16 @@ case "${1:-}" in
     runtime-gate)
         shift
         while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
-        if [ "${1:-}" = "--" ]; then shift; fi
-        export MULTICA_RUNTIME_GATED=1
-        exec "$@"
+        if [ "${1:-}" = "--" ]; then
+            shift
+            lock="$HOME/.multica/web-runtime/runtime.lock"
+            mkdir -p "$(dirname "$lock")"
+            : >>"$lock"
+            exec 9<>"$lock"
+            export MULTICA_RUNTIME_GATED_FD=9
+            exec "$@"
+        fi
+        exit 0
         ;;
     *) exit 0 ;;
 esac

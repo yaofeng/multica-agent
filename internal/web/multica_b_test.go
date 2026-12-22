@@ -160,6 +160,48 @@ func TestRuntimeGateHoldsLockAndDoesNotRenderWhenBusy(t *testing.T) {
 	holder.Release()
 }
 
+func TestRuntimeGateRenderOnlyEntrypointArgsFreeAndBusy(t *testing.T) {
+	home := t.TempDir()
+	renderLog := filepath.Join(home, "render.log")
+	render := filepath.Join(home, "render.sh")
+	if err := os.WriteFile(render, []byte("#!/bin/sh\necho rendered >> "+renderLog+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// These are the exact arguments scripts/entrypoint.sh passes for a custom
+	// command when MAGPIE_BASE_URL is set: no trailing "--".
+	args := []string{"--render-only", "--service", "magpie", "--profile", "main", "--render-command", render}
+	cfg := Config{Home: home}
+
+	var stdout, stderr bytes.Buffer
+	cfg.Stdout, cfg.Stderr = &stdout, &stderr
+	if code := RunGate(cfg, args); code != 0 {
+		t.Fatalf("render-only free lock code = %d stderr=%s", code, stderr.String())
+	}
+	if raw, err := os.ReadFile(renderLog); err != nil || strings.TrimSpace(string(raw)) != "rendered" {
+		t.Fatalf("render command was not called on free lock: %v %q", err, raw)
+	}
+
+	holder, err := AcquireRuntimeLock(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Release()
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunGate(cfg, args); code != 0 {
+		t.Fatalf("render-only busy lock code = %d stderr=%s", code, stderr.String())
+	}
+	if raw, err := os.ReadFile(renderLog); err != nil || strings.TrimSpace(string(raw)) != "rendered" {
+		t.Fatalf("render command ran on busy lock: %v %q", err, raw)
+	}
+	if !strings.Contains(stderr.String(), "跳过 Magpie 渲染") {
+		t.Fatalf("missing busy skip warning: %s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "missing -- command") {
+		t.Fatalf("stderr kept parser error: %s", stderr.String())
+	}
+}
+
 func TestRuntimeGateRendersInheritedMagpieBeforeBlockingTakeoverMultica(t *testing.T) {
 	home := t.TempDir()
 	paths := RuntimeContractForHome(home)
@@ -192,6 +234,132 @@ func TestRuntimeGateRendersInheritedMagpieBeforeBlockingTakeoverMultica(t *testi
 	}
 	if !strings.Contains(stderr.String(), "已由 Web 接管") {
 		t.Fatalf("missing Multica blocked message: %s", stderr.String())
+	}
+}
+
+func TestRuntimeGateForwardsSIGTERMToChildProcessGroup(t *testing.T) {
+	home := t.TempDir()
+	ready := filepath.Join(home, "ready")
+	termLog := filepath.Join(home, "term.log")
+	script := fmt.Sprintf("touch %q; trap 'echo term > %q; exit 0' TERM; while :; do sleep 0.05; done", ready, termLog)
+	done := make(chan int, 1)
+	go func() {
+		done <- RunRuntimeGate(RuntimeGateOptions{
+			Home: home, Service: ServiceMultica, Profile: "main",
+			Argv: []string{"/bin/sh", "-c", script}, Stdin: bytes.NewReader(nil),
+			Stdout: io.Discard, Stderr: io.Discard,
+		})
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("child did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("gate exit = %d, want 0 after child TERM trap", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("gate did not return after SIGTERM")
+	}
+	raw, err := os.ReadFile(termLog)
+	if err != nil || strings.TrimSpace(string(raw)) != "term" {
+		t.Fatalf("child process group did not receive SIGTERM: %v %q", err, raw)
+	}
+}
+
+func TestRuntimeGatePTYHelper(t *testing.T) {
+	if os.Getenv("GATE_PTY_HELPER") != "1" {
+		return
+	}
+	argv := []string{"/bin/sh"}
+	if os.Getenv("GATE_PTY_MODE") == "read" {
+		argv = []string{"/bin/sh", "-c", os.Getenv("GATE_PTY_CMD")}
+	}
+	code := RunRuntimeGate(RuntimeGateOptions{
+		Home: os.Getenv("GATE_PTY_HOME"), Service: ServiceMultica, Profile: "main",
+		Argv: argv, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
+	})
+	os.Exit(code)
+}
+
+func TestRuntimeGateKeepsTTYForegroundForChildInputAndInteractiveExit(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 unavailable for pty test; real TTY coverage runs in the image")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	py := `
+import os, pty, select, sys, time
+home, mode, data, cmd = sys.argv[1], sys.argv[2], sys.argv[3].encode(), sys.argv[5]
+env = os.environ.copy()
+env["GATE_PTY_HELPER"] = "1"
+env["GATE_PTY_HOME"] = home
+env["GATE_PTY_MODE"] = mode
+env["GATE_PTY_CMD"] = cmd
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(sys.argv[4], [sys.argv[4], "-test.run=^TestRuntimeGatePTYHelper$"], env)
+out = b""
+deadline = time.time() + 5
+sent = False
+status = None
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            chunk = b""
+        if chunk:
+            out += chunk
+    if not sent and time.time() > deadline - 4.6:
+        os.write(fd, data)
+        sent = True
+    got = os.waitpid(pid, os.WNOHANG)
+    if got[0] == pid:
+        status = got[1]
+        break
+if status is None:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+    print("timeout:", out.decode(errors="replace"))
+    sys.exit(1)
+if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+    print("status:", status, out.decode(errors="replace"))
+    sys.exit(1)
+print(out.decode(errors="replace"))
+`
+	cases := []struct {
+		name  string
+		mode  string
+		cmd   string
+		input string
+		want  string
+	}{
+		{name: "child read receives terminal input", mode: "read", cmd: `printf "READY\n"; read -r line; echo "GOT:$line"`, input: "hello\n", want: "GOT:hello"},
+		{name: "interactive shell reads and exits", mode: "shell", input: "echo SHELL_OK\nexit\n", want: "SHELL_OK"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			cmd := exec.Command("python3", "-c", py, home, tc.mode, tc.input, exe, tc.cmd)
+			out, err := cmd.CombinedOutput()
+			if err != nil || !strings.Contains(string(out), tc.want) {
+				t.Fatalf("pty gate run failed: err=%v output=%q", err, string(out))
+			}
+		})
 	}
 }
 
