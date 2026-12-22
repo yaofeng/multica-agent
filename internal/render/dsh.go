@@ -627,11 +627,19 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 		}
 		providerDesired = r.buildProvider(existingProvider)
 		if duplicateID, duplicate := duplicateModelIDInProvider(providerDesired); duplicate {
+			path := "config.providers.magpie.models"
+			firstIndex, secondIndex := 0, 0
+			if modelsValue, ok := providerDesired.Get("models"); ok {
+				if _, first, second, detailed := duplicateModelIDDetails(modelsValue); detailed {
+					firstIndex, secondIndex = first, second
+					path = fmt.Sprintf("config.providers.magpie.models[%d]", second)
+				}
+			}
 			return refuse(&dshLayoutError{
 				line:        modelsLine,
-				path:        "config.providers.magpie.models",
-				reason:      fmt.Sprintf("duplicate model id %q after merging model metadata", duplicateID),
-				remediation: "fix the duplicate model entries or model list response and rerun",
+				path:        path,
+				reason:      fmt.Sprintf("duplicate model id %q at indices %d and %d after merging model metadata", duplicateID, firstIndex, secondIndex),
+				remediation: "remove or rename one of the duplicate model entries (string models and mapping id share one rule) and fix the model list and rerun",
 			})
 		}
 	} else if create {

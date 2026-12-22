@@ -2,6 +2,7 @@ package render
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -885,4 +886,375 @@ func validateDSHManagedPluginNames(lines []string, root *yaml.Node) *dshLayoutEr
 		}
 	}
 	return nil
+}
+
+func validateDSHEnvVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for index, ch := range name {
+		if index == 0 {
+			if !(ch == '_' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+				return false
+			}
+			continue
+		}
+		if !(ch == '_' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func dshProviderFieldLine(mapping *yaml.Node, key string, value *yaml.Node) int {
+	line := yamlMappingKeyNodeLine(mapping, key)
+	if value != nil {
+		line = maxLine(line, value.Line)
+	}
+	return maxLine(line, 1)
+}
+
+func validateDSHHeaderMapping(mapping *yaml.Node, basePath string, envNames bool, fallbackLine int) *dshLayoutError {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		line := fallbackLine
+		if mapping != nil {
+			line = maxLine(mapping.Line, fallbackLine)
+		}
+		return &dshLayoutError{
+			line:        line,
+			path:        basePath,
+			reason:      fmt.Sprintf("header table must be a YAML mapping (got %s)", dshOwnershipNodeKindDescription(mapping)),
+			remediation: "write the header table as a YAML mapping or remove it and rerun",
+		}
+	}
+	seen := make(map[string]string)
+	for index := 0; index+1 < len(mapping.Content); index += 2 {
+		keyNode := mapping.Content[index]
+		valueNode := mapping.Content[index+1]
+		line := maxLine(keyNode.Line, fallbackLine)
+		if keyNode.Kind != yaml.ScalarNode || keyNode.ShortTag() != "!!str" || !yamlScalarTextNonEmpty(keyNode.Value) {
+			return &dshLayoutError{
+				line:        line,
+				path:        basePath,
+				reason:      fmt.Sprintf("header name must be a non-empty string scalar (got %s)", dshOwnershipNodeKindDescription(keyNode)),
+				remediation: "write each header name as a non-empty string and rerun",
+			}
+		}
+		folded := strings.ToLower(keyNode.Value)
+		if previous, exists := seen[folded]; exists {
+			return &dshLayoutError{
+				line:        line,
+				path:        basePath,
+				reason:      fmt.Sprintf("duplicate header name %q conflicts with %q ignoring case in the same header table", keyNode.Value, previous),
+				remediation: "keep one scalar value per header name and rerun",
+			}
+		}
+		seen[folded] = keyNode.Value
+		resolved := followYAMLNodeAlias(valueNode)
+		valueLine := maxLine(line, valueNode.Line)
+		if resolved == nil {
+			resolved = valueNode
+		}
+		valueLine = maxLine(valueLine, resolved.Line)
+		if envNames {
+			text, valid := yamlScalarStringValue(resolved)
+			if !valid || !validateDSHEnvVarName(text) {
+				return &dshLayoutError{
+					line:        valueLine,
+					path:        basePath + "." + keyNode.Value,
+					reason:      fmt.Sprintf("header %q environment value must be an environment variable name string (got %s)", keyNode.Value, dshOwnershipNodeKindDescription(resolved)),
+					remediation: "write the header value as an environment variable name string and rerun",
+				}
+			}
+			continue
+		}
+		valid := false
+		if resolved != nil && resolved.Kind == yaml.ScalarNode {
+			if _, ok := yamlScalarStringValue(resolved); ok {
+				valid = true
+			} else if isJsTag(resolved.Tag) || isJsTag(resolved.ShortTag()) {
+				valid = true
+			}
+		}
+		if !valid {
+			return &dshLayoutError{
+				line:        valueLine,
+				path:        basePath + "." + keyNode.Value,
+				reason:      fmt.Sprintf("header %q value must be a scalar string or scalar !!js expression (got %s)", keyNode.Value, dshOwnershipNodeKindDescription(resolved)),
+				remediation: "write one scalar string or scalar !!js expression per header value and rerun",
+			}
+		}
+	}
+	return nil
+}
+
+func validateDSHProviderValueTypes(lines []string, magpieNode *yaml.Node, magpiePath string) *dshLayoutError {
+	if magpieNode == nil || magpieNode.Kind != yaml.MappingNode {
+		return nil
+	}
+	for _, key := range []string{"baseURL", "api", "apiKeyEnv"} {
+		valueNode, has := yamlMappingLookup(magpieNode, key)
+		if !has {
+			continue
+		}
+		line := dshProviderFieldLine(magpieNode, key, valueNode)
+		resolved := followYAMLNodeAlias(valueNode)
+		text, valid := yamlScalarStringValue(resolved)
+		if key == "apiKeyEnv" {
+			if !valid || !validateDSHEnvVarName(text) {
+				return &dshLayoutError{
+					line:        line,
+					path:        magpiePath + "." + key,
+					reason:      fmt.Sprintf("%s must be an environment variable name string (got %s)", key, dshOwnershipNodeKindDescription(resolved)),
+					remediation: fmt.Sprintf("write %s as a literal environment variable name such as MAGPIE_API_KEY and rerun", key),
+				}
+			}
+			continue
+		}
+		if !valid {
+			return &dshLayoutError{
+				line:        line,
+				path:        magpiePath + "." + key,
+				reason:      fmt.Sprintf("%s must be a non-empty string scalar (got %s)", key, dshOwnershipNodeKindDescription(resolved)),
+				remediation: fmt.Sprintf("write %s as a literal string scalar and rerun", key),
+			}
+		}
+	}
+	if valueNode, has := yamlMappingLookup(magpieNode, "apiKey"); has {
+		line := dshProviderFieldLine(magpieNode, "apiKey", valueNode)
+		resolved := followYAMLNodeAlias(valueNode)
+		valid := false
+		if resolved != nil && resolved.Kind == yaml.ScalarNode {
+			if _, ok := yamlScalarStringValue(resolved); ok {
+				valid = true
+			} else if isJsTag(resolved.Tag) || isJsTag(resolved.ShortTag()) {
+				valid = true
+			}
+		}
+		if !valid {
+			return &dshLayoutError{
+				line:        line,
+				path:        magpiePath + ".apiKey",
+				reason:      fmt.Sprintf("apiKey must be a non-empty string scalar or scalar !!js expression (got %s)", dshOwnershipNodeKindDescription(resolved)),
+				remediation: "write apiKey as a string or scalar !!js expression, or remove it and rerun",
+			}
+		}
+	}
+	if valueNode, has := yamlMappingLookup(magpieNode, "headers"); has {
+		line := dshProviderFieldLine(magpieNode, "headers", valueNode)
+		resolved := followYAMLNodeAlias(valueNode)
+		if resolved == nil || resolved.Kind != yaml.MappingNode {
+			return &dshLayoutError{
+				line:        line,
+				path:        magpiePath + ".headers",
+				reason:      fmt.Sprintf("headers must be a YAML mapping (got %s)", dshOwnershipNodeKindDescription(resolved)),
+				remediation: "write headers as a YAML mapping or remove it and rerun",
+			}
+		}
+		if failure := validateDSHHeaderMapping(resolved, magpiePath+".headers", false, line); failure != nil {
+			return failure
+		}
+	}
+	if valueNode, has := yamlMappingLookup(magpieNode, "env_http_headers"); has {
+		line := dshProviderFieldLine(magpieNode, "env_http_headers", valueNode)
+		resolved := followYAMLNodeAlias(valueNode)
+		if resolved == nil || resolved.Kind != yaml.MappingNode {
+			return &dshLayoutError{
+				line:        line,
+				path:        magpiePath + ".env_http_headers",
+				reason:      fmt.Sprintf("env_http_headers must be a YAML mapping (got %s)", dshOwnershipNodeKindDescription(resolved)),
+				remediation: "write env_http_headers as a YAML mapping or remove it and rerun",
+			}
+		}
+		if failure := validateDSHHeaderMapping(resolved, magpiePath+".env_http_headers", true, line); failure != nil {
+			return failure
+		}
+	}
+	_ = lines
+	return nil
+}
+
+func dshModelValueDescription(node *yaml.Node) string {
+	if node != nil && node.Kind == yaml.ScalarNode && node.ShortTag() == "!!int" {
+		cleaned := strings.ReplaceAll(node.Value, "_", "")
+		if parsed, err := strconv.ParseInt(cleaned, 0, 64); err == nil {
+			if parsed < 0 {
+				return "negative integer"
+			}
+			return "integer"
+		}
+		return "invalid integer scalar"
+	}
+	return dshOwnershipNodeKindDescription(node)
+}
+
+func validateDSHModelMetadata(lines []string, mapping *yaml.Node, basePath string, itemLine int) *dshLayoutError {
+	for _, field := range []string{"contextWindow", "maxTokens"} {
+		valueNode, has := yamlMappingLookup(mapping, field)
+		if !has {
+			continue
+		}
+		keyLine := maxLine(yamlMappingKeyNodeLine(mapping, field), itemLine)
+		resolved := followYAMLNodeAlias(valueNode)
+		valid := false
+		if resolved != nil && resolved.Kind == yaml.ScalarNode && resolved.ShortTag() == "!!int" {
+			cleaned := strings.ReplaceAll(resolved.Value, "_", "")
+			if parsed, err := strconv.ParseInt(cleaned, 0, 64); err == nil && parsed >= 0 {
+				valid = true
+			}
+		}
+		if !valid {
+			return &dshLayoutError{
+				line:        maxLine(keyLine, valueNode.Line),
+				path:        basePath + "." + field,
+				reason:      fmt.Sprintf("%s must be a non-negative integer scalar (got %s)", field, dshModelValueDescription(resolved)),
+				remediation: fmt.Sprintf("write %s as a non-negative integer without quotes and rerun", field),
+			}
+		}
+	}
+	if valueNode, has := yamlMappingLookup(mapping, "input"); has {
+		keyLine := maxLine(yamlMappingKeyNodeLine(mapping, "input"), itemLine)
+		resolved := followYAMLNodeAlias(valueNode)
+		if resolved == nil || resolved.Kind != yaml.SequenceNode {
+			return &dshLayoutError{
+				line:        maxLine(keyLine, valueNode.Line),
+				path:        basePath + ".input",
+				reason:      fmt.Sprintf("input must be a sequence of non-empty strings (got %s)", dshOwnershipNodeKindDescription(resolved)),
+				remediation: "write input as a YAML list of non-empty strings or remove it and rerun",
+			}
+		}
+		for index, rawItem := range resolved.Content {
+			item := followYAMLNodeAlias(rawItem)
+			if _, ok := yamlScalarStringValue(item); !ok {
+				itemLine := maxLine(rawItem.Line, keyLine)
+				return &dshLayoutError{
+					line:        itemLine,
+					path:        fmt.Sprintf("%s.input[%d]", basePath, index),
+					reason:      fmt.Sprintf("input item must be a non-empty string scalar (got %s)", dshOwnershipNodeKindDescription(item)),
+					remediation: "write every input entry as a non-empty string and rerun",
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateDSHProviderModelsType(lines []string, magpieNode *yaml.Node, magpiePath string) *dshLayoutError {
+	modelsNode, hasModels := yamlMappingLookup(magpieNode, "models")
+	if !hasModels || modelsNode == nil {
+		return nil
+	}
+	if modelsNode.Kind != yaml.SequenceNode {
+		line := maxLine(yamlMappingKeyNodeLine(magpieNode, "models"), modelsNode.Line)
+		return &dshLayoutError{
+			line:        line,
+			path:        magpiePath + ".models",
+			reason:      fmt.Sprintf("models is not a YAML list (unsupported type: %s); refusing rather than treating it as empty", yamlNodeKindLabel(modelsNode)),
+			remediation: "write models as a YAML list such as [] or [{id: local, label: keep}] and rerun",
+		}
+	}
+	seen := make(map[string]int)
+	for index, rawItem := range modelsNode.Content {
+		itemLine := maxLine(rawItem.Line, 1)
+		path := fmt.Sprintf("%s.models[%d]", magpiePath, index)
+		resolved := followYAMLNodeAlias(rawItem)
+		modelID := ""
+		if resolved == nil {
+			return &dshLayoutError{
+				line:        itemLine,
+				path:        path,
+				reason:      "model item must be a non-empty string scalar or a mapping with a direct string id (got missing)",
+				remediation: "write model entries as strings or mappings with a direct string id and rerun",
+			}
+		}
+		switch resolved.Kind {
+		case yaml.ScalarNode:
+			text, ok := yamlScalarStringValue(resolved)
+			if !ok {
+				return &dshLayoutError{
+					line:        itemLine,
+					path:        path,
+					reason:      fmt.Sprintf("model item must be a non-empty string scalar or a mapping with a direct string id (got %s)", dshOwnershipNodeKindDescription(resolved)),
+					remediation: "write model entries as strings or mappings with a direct string id and rerun",
+				}
+			}
+			modelID = text
+		case yaml.MappingNode:
+			idNode, hasID := yamlMappingLookup(resolved, "id")
+			if !hasID {
+				return &dshLayoutError{
+					line:        itemLine,
+					path:        path,
+					reason:      "model mapping is missing a direct string id; nested-only or indirect ids are not allowed",
+					remediation: "write each model mapping with a direct string id or use a string model entry and rerun",
+				}
+			}
+			idLine := maxLine(yamlMappingKeyNodeLine(resolved, "id"), itemLine)
+			idText, ok := yamlScalarStringValue(followYAMLNodeAlias(idNode))
+			if !ok {
+				return &dshLayoutError{
+					line:        maxLine(idLine, idNode.Line),
+					path:        path + ".id",
+					reason:      fmt.Sprintf("model id must be a non-empty string scalar (got %s)", dshOwnershipNodeKindDescription(followYAMLNodeAlias(idNode))),
+					remediation: "write model id as a direct non-empty string scalar and rerun",
+				}
+			}
+			modelID = idText
+			if failure := validateDSHModelMetadata(lines, resolved, path, itemLine); failure != nil {
+				return failure
+			}
+		default:
+			return &dshLayoutError{
+				line:        itemLine,
+				path:        path,
+				reason:      fmt.Sprintf("model item must be a non-empty string scalar or a mapping with a direct string id (got %s)", dshOwnershipNodeKindDescription(resolved)),
+				remediation: "write model entries as strings or mappings with a direct string id and rerun",
+			}
+		}
+		if firstIndex, exists := seen[modelID]; exists {
+			return &dshLayoutError{
+				line:        itemLine,
+				path:        path,
+				reason:      fmt.Sprintf("duplicate model id %q at indices %d and %d", modelID, firstIndex, index),
+				remediation: "remove or rename one of the duplicate model entries (string models and mapping id share one rule) and rerun",
+			}
+		}
+		seen[modelID] = index
+	}
+	return nil
+}
+
+func validateDSHProviderTypes(lines []string, magpieNode *yaml.Node, magpiePath string) *dshLayoutError {
+	if failure := validateDSHProviderModelsType(lines, magpieNode, magpiePath); failure != nil {
+		return failure
+	}
+	if failure := validateDSHProviderValueTypes(lines, magpieNode, magpiePath); failure != nil {
+		return failure
+	}
+	return nil
+}
+
+func duplicateModelIDDetails(models any) (string, int, int, bool) {
+	list, ok := models.([]any)
+	if !ok {
+		return "", 0, 0, false
+	}
+	seen := make(map[string]int)
+	for index, raw := range list {
+		id := ""
+		switch typed := raw.(type) {
+		case string:
+			id = typed
+		case *Map:
+			id, _ = typed.GetString("id")
+		}
+		if id == "" {
+			continue
+		}
+		if first, exists := seen[id]; exists {
+			return id, first, index, true
+		}
+		seen[id] = index
+	}
+	return "", 0, 0, false
 }

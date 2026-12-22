@@ -263,15 +263,19 @@ func locateDSHProviderPlan(lines []string, entry yamlEntrySpan) (*dshProviderPla
 		plan.configEmpty = true
 		return plan, nil
 	}
-	if configNode.Kind != yaml.MappingNode || configNode.Style&yaml.FlowStyle != 0 {
-		reason := "direct config is not a block mapping (unsupported layout)"
-		if configNode.Kind == yaml.MappingNode {
-			reason = "direct config uses a non-empty flow mapping that cannot be split safely"
+	if configNode.Kind != yaml.MappingNode {
+		return nil, &dshLayoutError{
+			line:        maxLine(configSpan.keyLine+1, configNode.Line),
+			path:        configPath,
+			reason:      fmt.Sprintf("direct config must be a YAML mapping (got %s)", dshOwnershipNodeKindDescription(configNode)),
+			remediation: "write config as a YAML mapping or remove it and rerun",
 		}
+	}
+	if configNode.Style&yaml.FlowStyle != 0 {
 		return nil, &dshLayoutError{
 			line:        configSpan.keyLine + 1,
 			path:        configPath,
-			reason:      reason,
+			reason:      "direct config uses a non-empty flow mapping that cannot be split safely",
 			remediation: "move config.providers.magpie onto its own line in block style and rerun",
 		}
 	}
@@ -329,15 +333,19 @@ func locateDSHProviderPlan(lines []string, entry yamlEntrySpan) (*dshProviderPla
 		plan.providersEmpty = true
 		return plan, nil
 	}
-	if providersNode.Kind != yaml.MappingNode || providersNode.Style&yaml.FlowStyle != 0 {
-		reason := "direct providers is not a block mapping (unsupported layout)"
-		if providersNode.Kind == yaml.MappingNode {
-			reason = "direct providers uses a non-empty flow mapping shared with other content and cannot be split safely"
+	if providersNode.Kind != yaml.MappingNode {
+		return nil, &dshLayoutError{
+			line:        maxLine(providersSpan.keyLine+1, providersNode.Line),
+			path:        providersPath,
+			reason:      fmt.Sprintf("direct providers must be a YAML mapping (got %s)", dshOwnershipNodeKindDescription(providersNode)),
+			remediation: "write providers as a YAML mapping or remove it and rerun",
 		}
+	}
+	if providersNode.Style&yaml.FlowStyle != 0 {
 		return nil, &dshLayoutError{
 			line:        providersSpan.keyLine + 1,
 			path:        providersPath,
-			reason:      reason,
+			reason:      "direct providers uses a non-empty flow mapping shared with other content and cannot be split safely",
 			remediation: "move config.providers.magpie onto its own line in block style and rerun",
 		}
 	}
@@ -432,17 +440,17 @@ func locateDSHProviderPlan(lines []string, entry yamlEntrySpan) (*dshProviderPla
 		if comment := inlineLineComment(lines[magpieSpan.keyLine]); comment != "" && plan.magpieComment == "" {
 			plan.magpieComment = comment
 		}
-		if failure := validateDSHProviderModelsType(magpieNode, magpiePath); failure != nil {
+		if failure := validateDSHProviderTypes(lines, magpieNode, magpiePath); failure != nil {
 			return nil, failure
 		}
 		return plan, nil
 	}
 	if magpieNode.Kind != yaml.MappingNode {
 		return nil, &dshLayoutError{
-			line:        magpieSpan.keyLine + 1,
+			line:        maxLine(magpieSpan.keyLine+1, magpieNode.Line),
 			path:        magpiePath,
-			reason:      "direct magpie provider is not a mapping",
-			remediation: "replace config.providers.magpie with a block mapping or remove it and rerun",
+			reason:      fmt.Sprintf("direct magpie provider must be a YAML mapping (got %s)", dshOwnershipNodeKindDescription(magpieNode)),
+			remediation: "replace config.providers.magpie with a mapping or remove it and rerun",
 		}
 	}
 	plan.magpieBlock = true
@@ -470,7 +478,7 @@ func locateDSHProviderPlan(lines []string, entry yamlEntrySpan) (*dshProviderPla
 			}
 		}
 	}
-	if failure := validateDSHProviderModelsType(magpieNode, magpiePath); failure != nil {
+	if failure := validateDSHProviderTypes(lines, magpieNode, magpiePath); failure != nil {
 		return nil, failure
 	}
 	return plan, nil
@@ -506,23 +514,6 @@ func yamlNodeKindLabel(node *yaml.Node) string {
 		return "alias"
 	default:
 		return "unknown"
-	}
-}
-
-func validateDSHProviderModelsType(magpieNode *yaml.Node, magpiePath string) *dshLayoutError {
-	modelsNode, hasModels := yamlMappingLookup(magpieNode, "models")
-	if !hasModels || modelsNode == nil {
-		return nil
-	}
-	if modelsNode.Kind == yaml.SequenceNode {
-		return nil
-	}
-	line := maxLine(yamlMappingKeyNodeLine(magpieNode, "models"), modelsNode.Line)
-	return &dshLayoutError{
-		line:        line,
-		path:        magpiePath + ".models",
-		reason:      fmt.Sprintf("models is not a YAML list (unsupported type: %s); refusing rather than treating it as empty", yamlNodeKindLabel(modelsNode)),
-		remediation: "write models as a YAML list such as [] or [{id: local, label: keep}] and rerun",
 	}
 }
 

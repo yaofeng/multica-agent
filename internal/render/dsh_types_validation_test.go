@@ -482,3 +482,468 @@ func TestDSHManagedPluginNameConflictRefusedBlockAndFlow(t *testing.T) {
 		}
 	}
 }
+
+func lineOfNthText(t *testing.T, text, needle string, nth int) int {
+	t.Helper()
+	if nth < 1 {
+		t.Fatalf("nth must be >= 1")
+	}
+	offset := 0
+	index := -1
+	for i := 0; i < nth; i++ {
+		found := strings.Index(text[offset:], needle)
+		if found < 0 {
+			t.Fatalf("fixture does not contain occurrence %d of %q:\n%s", nth, needle, text)
+		}
+		index = offset + found
+		offset = index + len(needle)
+	}
+	return strings.Count(text[:index], "\n") + 1
+}
+
+func dshProviderFieldsProfile(style string, overrides [][2]string) string {
+	type field struct{ key, value string }
+	fields := []field{
+		{"apiKeyEnv", "OLD_MAGPIE_KEY"},
+		{"baseURL", "https://old.example"},
+		{"api", "openai-completions"},
+		{"models", "[{id: user/keep}]"},
+	}
+	for _, override := range overrides {
+		replaced := false
+		for index := range fields {
+			if fields[index].key == override[0] {
+				fields[index].value = override[1]
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			fields = append(fields, field{key: override[0], value: override[1]})
+		}
+	}
+	var providerText string
+	if style == "flow" {
+		parts := make([]string, 0, len(fields))
+		for _, entry := range fields {
+			if entry.value == "__OMIT__" {
+				continue
+			}
+			parts = append(parts, entry.key+": "+entry.value)
+		}
+		providerText = "      magpie: {" + strings.Join(parts, ", ") + "}\n"
+	} else {
+		var builder strings.Builder
+		builder.WriteString("      magpie:\n")
+		builder.WriteString("        apiKeyEnv: OLD_MAGPIE_KEY\n")
+		builder.WriteString("        baseURL: https://old.example\n")
+		builder.WriteString("        api: openai-completions\n")
+		builder.WriteString("        models:\n          - id: user/keep\n")
+		// Replace default keys when overridden and append extra fields.
+		raw := builder.String()
+		for _, override := range overrides {
+			key := override[0]
+			// Remove existing default line for replaced scalar key.
+			if key == "apiKeyEnv" || key == "baseURL" || key == "api" {
+				lines := strings.Split(raw, "\n")
+				filtered := lines[:0]
+				for _, line := range lines {
+					if strings.HasPrefix(strings.TrimSpace(line), key+":") {
+						continue
+					}
+					filtered = append(filtered, line)
+				}
+				raw = strings.Join(filtered, "\n")
+			}
+			if key == "models" {
+				lines := strings.Split(raw, "\n")
+				filtered := lines[:0]
+				for index, line := range lines {
+					if strings.HasPrefix(strings.TrimSpace(line), "models:") {
+						// drop models line and indented item lines
+						for index+1 < len(lines) && strings.HasPrefix(lines[index+1], "          -") {
+							index++
+						}
+						continue
+					}
+					filtered = append(filtered, line)
+				}
+				raw = strings.Join(filtered, "\n")
+			}
+		}
+		for _, override := range overrides {
+			if override[1] == "__OMIT__" {
+				continue
+			}
+			raw += "        " + override[0] + ": " + override[1] + "\n"
+		}
+		providerText = raw
+	}
+	return `# profile comment
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+` + providerText + `- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`
+}
+
+func dshProviderParentProfile(parent, raw string) string {
+	prefix := `# profile comment
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+`
+	suffix := `- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`
+	switch parent {
+	case "config":
+		return prefix + "  " + raw + "\n" + suffix
+	case "providers":
+		return prefix + "  config:\n    " + raw + "\n" + suffix
+	case "magpie":
+		return prefix + "  config:\n    providers:\n      " + raw + "\n" + suffix
+	}
+	return ""
+}
+
+func dshModelsListProfile(style, flowItems, blockItems string) string {
+	if style == "flow" {
+		return dshBaseProviderFlow("models: [" + flowItems + "]")
+	}
+	return `# profile comment
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+` + blockItems + `- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`
+}
+
+func TestDSHProviderParentTypesRefusedBlockAndFlow(t *testing.T) {
+	kinds := []struct {
+		name       string
+		raw        string
+		kindNeedle string
+	}{
+		{name: "string", raw: "plain-text", kindNeedle: "scalar"},
+		{name: "bool", raw: "true", kindNeedle: "scalar"},
+		{name: "number", raw: "123", kindNeedle: "scalar"},
+		{name: "sequence", raw: "[one]", kindNeedle: "sequence"},
+	}
+	parents := []struct {
+		parent string
+		key    string
+		path   string
+	}{
+		{parent: "config", key: "config", path: "config"},
+		{parent: "providers", key: "providers", path: "config.providers"},
+		{parent: "magpie", key: "magpie", path: "config.providers.magpie"},
+	}
+	for _, parent := range parents {
+		for _, kind := range kinds {
+			for _, style := range []string{"block", "flow"} {
+				t.Run(parent.parent+"/"+kind.name+"/"+style, func(t *testing.T) {
+					profileText := dshProviderParentProfile(parent.parent, parent.key+": "+kind.raw)
+					runDSHRefusalCase(t, profileText, parent.key+":", []string{
+						parent.path, "mapping", kind.kindNeedle, "rerun",
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestDSHProviderScalarAndHeaderTypesRefusedBlockAndFlow(t *testing.T) {
+	cases := []struct {
+		name       string
+		key        string
+		value      string
+		path       string
+		lineNeedle string
+		parts      []string
+	}{
+		{name: "baseURL mapping", key: "baseURL", value: "{url: x}", path: "config.providers.magpie.baseURL", parts: []string{"string", "mapping", "rerun"}},
+		{name: "baseURL null", key: "baseURL", value: "null", path: "config.providers.magpie.baseURL", parts: []string{"string", "null", "rerun"}},
+		{name: "baseURL bool", key: "baseURL", value: "true", path: "config.providers.magpie.baseURL", parts: []string{"string", "scalar", "rerun"}},
+		{name: "baseURL int", key: "baseURL", value: "123", path: "config.providers.magpie.baseURL", parts: []string{"string", "scalar", "rerun"}},
+		{name: "baseURL sequence", key: "baseURL", value: "[https://x.example]", path: "config.providers.magpie.baseURL", parts: []string{"string", "sequence", "rerun"}},
+		{name: "baseURL js", key: "baseURL", value: "!!js 'process.env.URL'", path: "config.providers.magpie.baseURL", parts: []string{"string", "dynamic", "rerun"}},
+		{name: "baseURL empty", key: "baseURL", value: `""`, path: "config.providers.magpie.baseURL", parts: []string{"string", "empty", "rerun"}},
+		{name: "baseURL whitespace", key: "baseURL", value: `" https://x.example "`, path: "config.providers.magpie.baseURL", parts: []string{"string", "whitespace", "rerun"}},
+		{name: "api mapping", key: "api", value: "{name: openai-completions}", path: "config.providers.magpie.api", parts: []string{"string", "mapping", "rerun"}},
+		{name: "api bool", key: "api", value: "false", path: "config.providers.magpie.api", parts: []string{"string", "scalar", "rerun"}},
+		{name: "api js", key: "api", value: "!!js 'protocol'", path: "config.providers.magpie.api", parts: []string{"string", "dynamic", "rerun"}},
+		{name: "apiKeyEnv int", key: "apiKeyEnv", value: "123", path: "config.providers.magpie.apiKeyEnv", parts: []string{"environment", "scalar", "rerun"}},
+		{name: "apiKeyEnv js", key: "apiKeyEnv", value: "!!js 'KEY'", path: "config.providers.magpie.apiKeyEnv", parts: []string{"environment", "dynamic", "rerun"}},
+		{name: "apiKeyEnv blank", key: "apiKeyEnv", value: `""`, path: "config.providers.magpie.apiKeyEnv", parts: []string{"environment", "empty", "rerun"}},
+		{name: "apiKeyEnv bad name", key: "apiKeyEnv", value: `"BAD-NAME"`, path: "config.providers.magpie.apiKeyEnv", parts: []string{"environment", "rerun"}},
+		{name: "apiKey int", key: "apiKey", value: "123", path: "config.providers.magpie.apiKey", parts: []string{"apiKey", "!!js", "rerun"}},
+		{name: "apiKey mapping", key: "apiKey", value: "{value: x}", path: "config.providers.magpie.apiKey", parts: []string{"apiKey", "!!js", "rerun"}},
+		{name: "apiKey sequence", key: "apiKey", value: "[x]", path: "config.providers.magpie.apiKey", parts: []string{"apiKey", "!!js", "rerun"}},
+		{name: "apiKey empty", key: "apiKey", value: `""`, path: "config.providers.magpie.apiKey", parts: []string{"apiKey", "!!js", "rerun"}},
+		{name: "headers scalar", key: "headers", value: "plain", path: "config.providers.magpie.headers", parts: []string{"mapping", "rerun"}},
+		{name: "headers null", key: "headers", value: "null", path: "config.providers.magpie.headers", parts: []string{"mapping", "null", "rerun"}},
+		{name: "headers collection value", key: "headers", value: "{X-Test: [one]}", path: "config.providers.magpie.headers.X-Test", parts: []string{"header", "scalar", "!!js", "rerun"}},
+		{name: "headers mapping value", key: "headers", value: "{X-Test: {nested: value}}", path: "config.providers.magpie.headers.X-Test", parts: []string{"header", "scalar", "mapping", "rerun"}},
+		{name: "headers duplicate case", key: "headers", value: "{Authorization: 'Bearer a', authorization: 'Bearer b'}", path: "config.providers.magpie.headers", parts: []string{"duplicate", "Authorization", "authorization", "rerun"}},
+		{name: "env headers scalar", key: "env_http_headers", value: "plain", path: "config.providers.magpie.env_http_headers", parts: []string{"mapping", "rerun"}},
+		{name: "env headers js", key: "env_http_headers", value: "{X-Test: !!js 'KEY'}", path: "config.providers.magpie.env_http_headers.X-Test", parts: []string{"environment", "dynamic", "rerun"}},
+		{name: "env headers bad name", key: "env_http_headers", value: "{X-Test: BAD-NAME}", path: "config.providers.magpie.env_http_headers.X-Test", parts: []string{"environment", "variable", "rerun"}},
+		{name: "env headers collection", key: "env_http_headers", value: "{X-Test: [KEY]}", path: "config.providers.magpie.env_http_headers.X-Test", parts: []string{"environment", "string", "sequence", "rerun"}},
+		{name: "env headers duplicate case", key: "env_http_headers", value: "{X-Test: KEY_ONE, x-test: KEY_TWO}", path: "config.providers.magpie.env_http_headers", parts: []string{"duplicate", "X-Test", "x-test", "rerun"}},
+	}
+	for _, tc := range cases {
+		for _, style := range []string{"block", "flow"} {
+			t.Run(tc.name+"/"+style, func(t *testing.T) {
+				profileText := dshProviderFieldsProfile(style, [][2]string{{tc.key, tc.value}})
+				lineNeedle := tc.key + ":"
+				if tc.key == "headers" || tc.key == "env_http_headers" {
+					lineNeedle = tc.key + ":"
+				}
+				parts := append([]string{tc.path}, tc.parts...)
+				runDSHRefusalCase(t, profileText, lineNeedle, parts)
+			})
+		}
+	}
+}
+
+func TestDSHProviderHeadersApiKeySupportedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			overrides := [][2]string{
+				{"baseURL", testServer.URL},
+				{"apiKey", "!!js 'process.env.OLD_KEY'"},
+				{"headers", "{Authorization: 'Bearer token', X-Custom: !!js 'process.env.CUSTOM'}"},
+				{"env_http_headers", "{X-Env: ENV_VAR_NAME}"},
+				{"retryPolicy", "{mode: normal, maxRetries: 5}"},
+			}
+			profileText := dshProviderFieldsProfile(style, overrides)
+			home, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("supported provider fields refused: %s", stderr)
+			}
+			rendered := readFile(t, profilePath)
+			for _, preserved := range []string{"X-Custom", "ENV_VAR_NAME", "process.env.CUSTOM", "retryPolicy"} {
+				if !strings.Contains(rendered, preserved) {
+					t.Errorf("supported provider field %q lost:\n%s", preserved, rendered)
+				}
+			}
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("supported provider fields render is not idempotent")
+			}
+		})
+	}
+}
+
+func TestDSHModelEntryTypesRefusedBlockAndFlow(t *testing.T) {
+	cases := []struct {
+		name         string
+		flowItems    string
+		blockItems   string
+		lineNeedle   string
+		blockLine    string
+		expectedPath string
+		parts        []string
+	}{
+		{name: "empty mapping", flowItems: "{}", blockItems: "          - {}\n", blockLine: "- {}", expectedPath: "models[0]", parts: []string{"id", "mapping", "rerun"}},
+		{name: "missing id", flowItems: "{label: keep}", blockItems: "          - label: keep\n", blockLine: "- label: keep", expectedPath: "models[0]", parts: []string{"id", "mapping", "rerun"}},
+		{name: "nested-only id", flowItems: "{config: {id: user/nested}}", blockItems: "          - config:\n              id: user/nested\n", blockLine: "- config:", expectedPath: "models[0]", parts: []string{"id", "direct", "rerun"}},
+		{name: "non-string id", flowItems: "{id: 123}", blockItems: "          - id: 123\n", blockLine: "- id: 123", expectedPath: "models[0].id", parts: []string{"string", "scalar", "rerun"}},
+		{name: "blank id", flowItems: `{id: ""}`, blockItems: "          - id: \"\"\n", blockLine: "- id:", expectedPath: "models[0].id", parts: []string{"string", "empty", "rerun"}},
+		{name: "whitespace id", flowItems: `{id: " user/x "}`, blockItems: "          - id: \" user/x \"\n", blockLine: "- id:", expectedPath: "models[0].id", parts: []string{"string", "whitespace", "rerun"}},
+		{name: "dynamic id", flowItems: "{id: !!js 'user/x'}", blockItems: "          - id: !!js 'user/x'\n", blockLine: "- id:", expectedPath: "models[0].id", parts: []string{"string", "dynamic", "rerun"}},
+		{name: "null id", flowItems: "{id: null}", blockItems: "          - id: null\n", blockLine: "- id: null", expectedPath: "models[0].id", parts: []string{"string", "null", "rerun"}},
+		{name: "sub-list", flowItems: "[user/keep]", blockItems: "          - [user/keep]\n", blockLine: "- [user/keep]", expectedPath: "models[0]", parts: []string{"string", "mapping", "sequence", "rerun"}},
+		{name: "non-string scalar", flowItems: "123", blockItems: "          - 123\n", blockLine: "- 123", expectedPath: "models[0]", parts: []string{"string", "mapping", "scalar", "rerun"}},
+		{name: "bool scalar", flowItems: "true", blockItems: "          - true\n", blockLine: "- true", expectedPath: "models[0]", parts: []string{"string", "mapping", "scalar", "rerun"}},
+		{name: "null item", flowItems: "null", blockItems: "          - null\n", blockLine: "- null", expectedPath: "models[0]", parts: []string{"string", "mapping", "null", "rerun"}},
+		{name: "empty string", flowItems: `""`, blockItems: "          - \"\"\n", blockLine: "-", expectedPath: "models[0]", parts: []string{"string", "empty", "rerun"}},
+		{name: "unknown tag", flowItems: "!custom user/keep", blockItems: "          - !custom user/keep\n", blockLine: "!custom user/keep", expectedPath: "models[0]", parts: []string{"string", "rerun"}},
+	}
+	for _, tc := range cases {
+		for _, style := range []string{"flow", "block"} {
+			t.Run(tc.name+"/"+style, func(t *testing.T) {
+				profileText := dshModelsListProfile(style, tc.flowItems, tc.blockItems)
+				lineNeedle := "models:"
+				if style == "block" {
+					lineNeedle = strings.Split(strings.TrimSuffix(tc.blockItems, "\n"), "\n")[0]
+				}
+				parts := append([]string{tc.expectedPath}, tc.parts...)
+				runDSHRefusalCase(t, profileText, lineNeedle, parts)
+			})
+		}
+	}
+}
+
+func TestDSHModelMetadataTypesRefusedBlockAndFlow(t *testing.T) {
+	numericBad := []struct {
+		name string
+		raw  string
+		kind string
+	}{
+		{name: "negative", raw: "-1", kind: "negative"},
+		{name: "quoted", raw: `"4096"`, kind: "scalar"},
+		{name: "float", raw: "1.5", kind: "float"},
+		{name: "bool", raw: "true", kind: "scalar"},
+		{name: "null", raw: "null", kind: "null"},
+		{name: "sequence", raw: "[1]", kind: "sequence"},
+		{name: "mapping", raw: "{value: 1}", kind: "mapping"},
+		{name: "js", raw: "!!js '1'", kind: "dynamic"},
+	}
+	for _, field := range []string{"contextWindow", "maxTokens"} {
+		for _, bad := range numericBad {
+			for _, style := range []string{"flow", "block"} {
+				t.Run(field+"/"+bad.name+"/"+style, func(t *testing.T) {
+					flowItems := "{id: user/keep, " + field + ": " + bad.raw + "}"
+					blockItems := "          - id: user/keep\n            " + field + ": " + bad.raw + "\n"
+					profileText := dshModelsListProfile(style, flowItems, blockItems)
+					lineNeedle := field + ":"
+					runDSHRefusalCase(t, profileText, lineNeedle, []string{
+						"config.providers.magpie.models[0]." + field, "integer", bad.kind, "rerun",
+					})
+				})
+			}
+		}
+	}
+	inputCases := []struct {
+		name       string
+		raw        string
+		kind       string
+		pathSuffix string
+		lineSuffix string
+	}{
+		{name: "scalar", raw: "text", kind: "scalar", pathSuffix: ".input"},
+		{name: "mapping", raw: "{value: text}", kind: "mapping", pathSuffix: ".input"},
+		{name: "item int", raw: "[1]", kind: "scalar", pathSuffix: ".input[0]", lineSuffix: "input:"},
+		{name: "item bool", raw: "[true]", kind: "scalar", pathSuffix: ".input[0]"},
+		{name: "item null", raw: "[null]", kind: "null", pathSuffix: ".input[0]"},
+		{name: "item mapping", raw: "[{a: b}]", kind: "mapping", pathSuffix: ".input[0]"},
+		{name: "item empty", raw: `[""]`, kind: "empty", pathSuffix: ".input[0]"},
+		{name: "item js", raw: "[!!js 'x']", kind: "dynamic", pathSuffix: ".input[0]"},
+	}
+	for _, tc := range inputCases {
+		for _, style := range []string{"flow", "block"} {
+			t.Run("input/"+tc.name+"/"+style, func(t *testing.T) {
+				flowItems := "{id: user/keep, input: " + tc.raw + "}"
+				blockItems := "          - id: user/keep\n            input: " + tc.raw + "\n"
+				profileText := dshModelsListProfile(style, flowItems, blockItems)
+				lineNeedle := "input:"
+				runDSHRefusalCase(t, profileText, lineNeedle, []string{
+					"config.providers.magpie.models[0]" + tc.pathSuffix, "string", tc.kind, "rerun",
+				})
+			})
+		}
+	}
+}
+
+func TestDSHModelMetadataTypesSupportedBlockAndFlow(t *testing.T) {
+	for _, style := range []string{"flow", "block"} {
+		t.Run(style, func(t *testing.T) {
+			flowItems := "{id: user/keep, contextWindow: 0, maxTokens: 0, input: []}, {id: user/other, contextWindow: 128000, maxTokens: 8192, input: ['text', \"image\"], customLabel: keep}, 'user/quoted'"
+			blockItems := "          - id: user/keep\n            contextWindow: 0\n            maxTokens: 0\n            input: []\n          - id: user/other\n            contextWindow: 128000\n            maxTokens: 8192\n            input:\n              - text\n              - image\n            customLabel: keep\n          - 'user/quoted'\n"
+			profileText := dshModelsListProfile(style, flowItems, blockItems)
+			home, profilePath, _ := setupDSHRefusalFixture(t, profileText)
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("supported model metadata refused: %s", stderr)
+			}
+			entries := yamlEntries(t, profilePath)
+			models, _ := valueAt(t, entries["llm-pi-ai"], "config.providers.magpie.models").([]any)
+			zero := findModelMap(t, models, "user/keep")
+			if zero == nil {
+				t.Fatalf("zero metadata model missing:\n%s", readFile(t, profilePath))
+			}
+			requireNumber(t, zero, "contextWindow", 0, "zero contextWindow")
+			requireNumber(t, zero, "maxTokens", 0, "zero maxTokens")
+			if input, ok := zero.Get("input"); !ok {
+				t.Fatal("empty input list was dropped")
+			} else if list, ok := input.([]any); !ok || len(list) != 0 {
+				t.Fatalf("empty input list = %#v", input)
+			}
+			other := findModelMap(t, models, "user/other")
+			if other == nil {
+				t.Fatalf("metadata model missing:\n%s", readFile(t, profilePath))
+			}
+			requireNumber(t, other, "contextWindow", 128000, "contextWindow")
+			requireNumber(t, other, "maxTokens", 8192, "maxTokens")
+			input, _ := valueAt(t, other, "input").([]any)
+			if len(input) != 2 || input[0] != "text" || input[1] != "image" {
+				t.Fatalf("input list = %#v", input)
+			}
+			requireString(t, other, "customLabel", "keep", "custom label")
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("supported model metadata render is not idempotent")
+			}
+		})
+	}
+}
+
+func TestDSHModelDuplicateIDsReportIndicesBlockAndFlow(t *testing.T) {
+	cases := []struct {
+		name        string
+		flowItems   string
+		blockItems  string
+		blockNeedle string
+		blockNth    int
+	}{
+		{name: "string and string", flowItems: "'user/dup', 'user/dup'", blockItems: "          - 'user/dup'\n          - 'user/dup'\n", blockNeedle: "- 'user/dup'", blockNth: 2},
+		{name: "string and mapping", flowItems: "'user/dup', {id: user/dup, label: keep}", blockItems: "          - 'user/dup'\n          - id: user/dup\n            label: keep\n", blockNeedle: "- id: user/dup", blockNth: 1},
+		{name: "mapping and mapping", flowItems: "{id: user/dup, label: one}, {id: user/dup, label: two}", blockItems: "          - id: user/dup\n            label: one\n          - id: user/dup\n            label: two\n", blockNeedle: "- id: user/dup", blockNth: 2},
+	}
+	for _, tc := range cases {
+		for _, style := range []string{"flow", "block"} {
+			t.Run(tc.name+"/"+style, func(t *testing.T) {
+				profileText := dshModelsListProfile(style, tc.flowItems, tc.blockItems)
+				lineNeedle := "models:"
+				if style == "block" {
+					lineNeedle = tc.blockNeedle
+				}
+				line := lineOfText(t, profileText, lineNeedle)
+				if style == "block" {
+					line = lineOfNthText(t, profileText, tc.blockNeedle, tc.blockNth)
+				}
+				home, profilePath, before := setupDSHRefusalFixture(t, profileText)
+				stderr, code := renderConfigStderr(t, testServer.URL)
+				if code != 0 {
+					t.Fatalf("exit code %d: %s", code, stderr)
+				}
+				assertDSHRefusalUnchanged(t, home, stderr, profilePath, line, []string{
+					"config.providers.magpie.models[1]", "duplicate", "user/dup", "indices 0 and 1", "remove or rename", "rerun",
+				})
+				assertDSHSnapshotUnchanged(t, home, before)
+				assertOtherToolsRendered(t, home)
+			})
+		}
+	}
+}
