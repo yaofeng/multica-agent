@@ -244,7 +244,15 @@ func (c Config) withDefaults() Config {
 	}
 	if c.RunCommand == nil {
 		c.RunCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, name, args...).CombinedOutput()
+			cmd := exec.CommandContext(ctx, name, args...)
+			// Probe with a minimal fixed environment so credentials, proxy
+			// settings or other host variables never reach a CLI version check.
+			cmd.Env = []string{
+				"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+				"LC_ALL=C",
+				"LANG=C",
+			}
+			return cmd.CombinedOutput()
 		}
 	}
 	if c.ReadFile == nil {

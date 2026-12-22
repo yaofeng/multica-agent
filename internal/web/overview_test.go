@@ -52,7 +52,7 @@ func TestCollectOverviewFieldsAndOrder(t *testing.T) {
 	}
 	for i, want := range []string{"multica", "claude", "codex", "dsh"} {
 		cli := overview.CLIs[i]
-		if cli.Name != want || !cli.Available || cli.Status != "可用" || cli.Path != "/usr/local/bin/"+want || cli.Version != want+" 1.0.0-test" {
+		if cli.Name != want || !cli.Available || cli.Status != "可用" || cli.Path != "/usr/local/bin/"+want || cli.Version != "1.0.0-test" {
 			t.Errorf("cli[%d] = %+v", i, cli)
 		}
 	}
@@ -123,7 +123,7 @@ func TestCollectOverviewCLIFailureIsolation(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("CLI probes did not run concurrently: %v", elapsed)
 	}
-	if overview.CLIs[0].Name != "multica" || !overview.CLIs[0].Available || overview.CLIs[0].Version != "multica 2.3.4" {
+	if overview.CLIs[0].Name != "multica" || !overview.CLIs[0].Available || overview.CLIs[0].Version != "2.3.4" {
 		t.Errorf("multica = %+v", overview.CLIs[0])
 	}
 	if overview.CLIs[1].Name != "claude" || overview.CLIs[1].Available || overview.CLIs[1].Status != "未找到" || overview.CLIs[1].Path != "" {
@@ -154,8 +154,13 @@ func TestProbeCLIVersionSanitizationAndPanic(t *testing.T) {
 		wantAvail  bool
 		wantVer    string
 	}{
-		{"normal", nil, "codex 0.9.0\n", nil, false, false, "可用", true, "codex 0.9.0"},
-		{"first line only and controls stripped", nil, "claude \x1b[31m1.2.3\x1b[0m\nsecond line", nil, false, false, "可用", true, "claude [31m1.2.3[0m"},
+		{"normal", nil, "codex 0.9.0\n", nil, false, false, "可用", true, "0.9.0"},
+		{"version keyword", nil, "multica version 0.0.0-stub\n", nil, false, false, "可用", true, "0.0.0-stub"},
+		{"suffix parentheses", nil, "gh version 2.107.0 (web test stub)\n", nil, false, false, "可用", true, "2.107.0"},
+		{"bare semver", nil, "v1.2.3\n", nil, false, false, "可用", true, "1.2.3"},
+		{"ansi color stripped", nil, "claude \x1b[31m1.2.3\x1b[0m\nsecond line", nil, false, false, "可用", true, "1.2.3"},
+		{"diagnostic first line then version", nil, "SYNTHETIC_SECRET_MARKER_7f3a\nclaude 1.2.4\n", nil, false, false, "可用", true, "1.2.4"},
+		{"unrecognized diagnostic only", nil, "SYNTHETIC_SECRET_MARKER_7f3a\n", nil, false, false, "可用", true, "未知"},
 		{"empty output", nil, "  \n", nil, false, false, "可用", true, "未知"},
 		{"lookup failure", errors.New("missing"), "", nil, false, false, "未找到", false, "未知"},
 		{"command failure", nil, "partial", errors.New("exit 1"), false, false, "检测失败", false, "未知"},
@@ -191,6 +196,75 @@ func TestProbeCLIVersionSanitizationAndPanic(t *testing.T) {
 	long := strings.Repeat("版", 200) + " tail"
 	if got := sanitizeVersion([]byte(long)); len([]rune(got)) != 160 {
 		t.Fatalf("long version rune length = %d", len([]rune(got)))
+	}
+	if got := parseVersion("claude", "claude 1.2.3 "+strings.Repeat("noise ", 100)); got != "1.2.3" {
+		t.Fatalf("parseVersion long suffix = %q", got)
+	}
+}
+
+func TestSuccessfulCLIProbeDoesNotExposeDiagnostics(t *testing.T) {
+	const marker = "SYNTHETIC_SECRET_MARKER_7f3a"
+	env := newTestEnv(t)
+	env.cfg.RunCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if filepath.Base(name) == "dsh" {
+			return []byte(marker + "\n"), nil
+		}
+		return []byte(marker + "\nclaude 1.2.3\n"), nil
+	}
+	srv, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, _ := loginSession(t, srv)
+
+	page := performRequest(srv, http.MethodGet, "/", nil, nil, session)
+	if page.Code != http.StatusOK {
+		t.Fatalf("page status = %d", page.Code)
+	}
+	if strings.Contains(page.Body.String(), marker) {
+		t.Fatal("overview page exposed CLI diagnostic output")
+	}
+	for _, name := range []string{"claude", "dsh"} {
+		api := performRequest(srv, http.MethodGet, "/api/overview/cli/"+name, nil, nil, session)
+		if api.Code != http.StatusOK {
+			t.Fatalf("%s probe status = %d", name, api.Code)
+		}
+		if strings.Contains(api.Body.String(), marker) {
+			t.Fatalf("%s probe API exposed CLI diagnostic output: %s", name, api.Body.String())
+		}
+		var info CLIInfo
+		if err := json.Unmarshal(api.Body.Bytes(), &info); err != nil {
+			t.Fatal(err)
+		}
+		want := "未知"
+		if name == "claude" {
+			want = "1.2.3"
+		}
+		if !info.Available || info.Version != want {
+			t.Fatalf("%s probe = %+v, want version %q", name, info, want)
+		}
+	}
+	full := performRequest(srv, http.MethodGet, "/api/overview", nil, nil, session)
+	if full.Code != http.StatusOK || strings.Contains(full.Body.String(), marker) {
+		t.Fatalf("full overview API exposed CLI diagnostic output: code=%d body=%s", full.Code, full.Body.String())
+	}
+}
+
+func TestDefaultCLIProbeUsesMinimalEnvironment(t *testing.T) {
+	env := newTestEnv(t)
+	dir := t.TempDir()
+	script := filepath.Join(dir, "claude")
+	content := "#!/bin/sh\nif [ -n \"$MULTICA_PROBE_SECRET_MARKER\" ]; then\n  echo \"$MULTICA_PROBE_SECRET_MARKER\"\n  exit 0\nfi\necho 'claude 1.2.3'\n"
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MULTICA_PROBE_SECRET_MARKER", "SYNTHETIC_SECRET_MARKER_7f3a")
+	cfg := env.cfg
+	cfg.RunCommand = nil
+	cfg.LookPath = func(string) (string, error) { return script, nil }
+	info := probeCLI(cfg, "claude")
+	if !info.Available || info.Status != "可用" || info.Version != "1.2.3" {
+		t.Fatalf("probe with default command = %+v", info)
 	}
 }
 
@@ -536,7 +610,7 @@ func TestOverviewPageShellDoesNotWaitForCLIProbes(t *testing.T) {
 	if err := json.Unmarshal(multica.Body.Bytes(), &info); err != nil {
 		t.Fatal(err)
 	}
-	if info.Name != "multica" || !info.Available || info.Version != "multica 1.0.0-test" {
+	if info.Name != "multica" || !info.Available || info.Version != "1.0.0-test" {
 		t.Fatalf("multica probe = %+v", info)
 	}
 
@@ -561,7 +635,7 @@ func TestOverviewPageShellDoesNotWaitForCLIProbes(t *testing.T) {
 		if err := json.Unmarshal(got.Body.Bytes(), &dsh); err != nil {
 			t.Fatal(err)
 		}
-		if !dsh.Available || dsh.Version != "dsh 9.9.9" {
+		if !dsh.Available || dsh.Version != "9.9.9" {
 			t.Fatalf("dsh probe = %+v", dsh)
 		}
 	case <-time.After(time.Second):
@@ -614,7 +688,7 @@ func TestOverviewCLIProbeRetryAfterFailure(t *testing.T) {
 	if err := json.Unmarshal(second.Body.Bytes(), &retried); err != nil {
 		t.Fatal(err)
 	}
-	if !retried.Available || retried.Status != "可用" || retried.Version != "codex 1.0.0-test" {
+	if !retried.Available || retried.Status != "可用" || retried.Version != "1.0.0-test" {
 		t.Fatalf("retried probe = %+v", retried)
 	}
 }

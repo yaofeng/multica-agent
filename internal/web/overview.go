@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -147,7 +148,40 @@ func sanitizeVersion(raw []byte) string {
 	return cleaned
 }
 
+var (
+	ansiEscapePattern  = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	versionLinePattern = regexp.MustCompile(`^(?:(?:[A-Za-z][A-Za-z0-9_.-]*)(?:\s+version)?\s+)?v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z][0-9A-Za-z.]*)?)(?:\s.*)?$`)
+)
+
+// parseVersion extracts only a semantic version token from probe output. Any
+// diagnostic, warning, color or environment detail around it is discarded, and
+// unrecognized output yields an empty string so callers show 未知.
+func parseVersion(name string, raw string) string {
+	cleaned := ansiEscapePattern.ReplaceAllString(raw, "")
+	for _, line := range strings.Split(cleaned, "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line == "" {
+			continue
+		}
+		// Strip remaining control characters before matching, but never return
+		// any part of the line other than the captured version token.
+		var builder strings.Builder
+		for _, r := range line {
+			if unicode.IsControl(r) {
+				continue
+			}
+			builder.WriteRune(r)
+		}
+		line = strings.TrimSpace(builder.String())
+		if match := versionLinePattern.FindStringSubmatch(line); match != nil {
+			return match[1]
+		}
+	}
+	return ""
+}
+
 func probeCLI(cfg Config, name string) CLIInfo {
+	cfg = cfg.withDefaults()
 	info := CLIInfo{Name: name, Version: "未知", Status: "未找到"}
 	path, err := cfg.LookPath(name)
 	if err != nil || strings.TrimSpace(path) == "" {
@@ -176,7 +210,7 @@ func probeCLI(cfg Config, name string) CLIInfo {
 	}
 	info.Available = true
 	info.Status = "可用"
-	if version := sanitizeVersion(output); version != "" {
+	if version := parseVersion(name, string(output)); version != "" {
 		info.Version = version
 	}
 	return info
