@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+#
+# Static regression checks for build script/version lock invariants.
+# Does not require Docker or downloaded offline assets.
+#
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+VERSIONS="$ROOT/scripts/versions.env"
+[ -f "$VERSIONS" ] || fail "scripts/versions.env is missing"
+# shellcheck disable=SC1090
+. "$VERSIONS"
+[ -n "${NODE_VERSION:-}" ] || fail "NODE_VERSION not locked in scripts/versions.env"
+[ -n "${GO_VERSION:-}" ] || fail "GO_VERSION not locked in scripts/versions.env"
+[ -n "${GO_SHA256:-}" ] || fail "GO_SHA256 not locked in scripts/versions.env"
+
+PREPARE="$ROOT/scripts/prepare.sh"
+DOCKERFILE="$ROOT/Dockerfile"
+START="$ROOT/start.sh"
+VERIFY="$ROOT/tests/verify-image.sh"
+
+grep -q 'scripts/versions.env' "$PREPARE" || fail "prepare.sh does not load scripts/versions.env"
+if grep -Eq '(GO_VERSION|GO_SHA256|NODE_VERSION):-.*' "$PREPARE"; then
+    fail "prepare.sh still allows environment overrides for locked toolchain versions"
+fi
+grep -q 'VENDOR_TMP' "$PREPARE" || fail "prepare.sh does not generate vendor in a temporary parent"
+grep -q ':/offline' "$PREPARE" || fail "prepare.sh does not mount a writable temporary parent at /offline"
+grep -q 'go mod vendor -o /offline/vendor' "$PREPARE" || fail "prepare.sh does not vendor into the mounted child path"
+if grep -Eq 'find \. -type f|find \./' "$PREPARE"; then
+    fail "prepare.sh source hash still walks the whole repository"
+fi
+grep -Eq 'find cmd internal -type f' "$PREPARE" || fail "prepare.sh hash does not limit scanning to cmd/internal"
+grep -q -- '-print0' "$PREPARE" || fail "prepare.sh hash does not use NUL-separated paths"
+grep -q -- '-0' "$PREPARE" || fail "prepare.sh hash does not consume NUL-separated paths"
+
+grep -q 'scripts/versions.env' "$DOCKERFILE" || fail "Dockerfile does not load scripts/versions.env"
+if grep -Eq 'go[0-9]+\.[0-9]+\.[0-9]+\.linux-amd64|ARG (GO_VERSION|NODE_VERSION)=' "$DOCKERFILE"; then
+    fail "Dockerfile still hardcodes toolchain versions or allows ARG overrides"
+fi
+
+grep -q 'scripts/versions.env' "$START" || fail "start.sh does not load scripts/versions.env"
+grep -q 'GO_VERSION' "$START" || fail "start.sh does not derive the Go tarball from GO_VERSION"
+if grep -q 'go1\.27\.5' "$START"; then
+    fail "start.sh still hardcodes the Go tarball version"
+fi
+
+grep -q 'scripts/versions.env' "$VERIFY" || fail "verify-image.sh does not load scripts/versions.env"
+grep -q 'GO_VERSION' "$VERIFY" || fail "verify-image.sh does not derive the Go tarball from GO_VERSION"
+if grep -q 'go1\.27\.5' "$VERIFY"; then
+    fail "verify-image.sh still hardcodes the Go tarball version"
+fi
+grep -q -- '--no-build.*offline\|offline.*--no-build\|verify helper' "$VERIFY" || fail "verify-image.sh does not document/check helper asset requirements"
+
+echo "PASS: build configuration invariants"

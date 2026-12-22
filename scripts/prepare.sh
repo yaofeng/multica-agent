@@ -13,9 +13,10 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 OFFLINE="$ROOT/offline"
 
-NODE_VERSION="${NODE_VERSION:-v24.24.0}"
-GO_VERSION="${GO_VERSION:-1.27.5}"
-GO_SHA256="${GO_SHA256:-174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91}"
+# Locked versions shared with Dockerfile, start.sh and tests/verify-image.sh.
+# shellcheck disable=SC1091
+. "$ROOT/scripts/versions.env"
+
 MULTICA_VERSION="${MULTICA_VERSION:-}"      # empty = resolve the latest release
 GH_VERSION="${GH_VERSION:-2.107.0}"         # GitHub CLI release to bundle
 NPM_PACKAGES=(
@@ -112,19 +113,23 @@ VENDOR_STAMP="$OFFLINE/.vendor.sha256"
 go_source_hash() {
     (
         cd "$ROOT"
-        printf '%s\n' "$GO_VERSION"
-        find . -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) \
-            -not -path './offline/*' -not -path './.git/*' -print \
-            | LC_ALL=C sort | xargs sha256sum
+        printf 'go-version=%s\n' "$GO_VERSION"
+        find cmd internal -type f -name '*.go' -print0 \
+            | LC_ALL=C sort -z \
+            | xargs -0 sha256sum
+        sha256sum go.mod go.sum
     ) | sha256sum | awk '{print $1}'
 }
 VENDOR_HASH="$(go_source_hash)"
 if [ "$FORCE" = 1 ] || [ ! -f "$VENDOR_DIR/modules.txt" ] \
         || [ "$(cat "$VENDOR_STAMP" 2>/dev/null || true)" != "$VENDOR_HASH" ]; then
     info "Preparing Go module vendor tree"
-    rm -rf "$VENDOR_DIR"
-    mkdir -p "$VENDOR_DIR"
-    docker run --rm --network host \
+    # Go 1.27's `go mod vendor` removes its output directory first, which fails
+    # if that path is a Linux bind-mount point. Mount a writable temporary
+    # parent at /offline and generate /offline/vendor as a child; only replace
+    # the cached tree and stamp after the generation and validation succeed.
+    VENDOR_TMP="$(mktemp -d "$OFFLINE/.vendor-tmp.XXXXXX")"
+    if ! docker run --rm --network host \
         -u "$(id -u):$(id -g)" \
         -e HOME=/tmp/home \
         -e GOTOOLCHAIN=local \
@@ -133,7 +138,7 @@ if [ "$FORCE" = 1 ] || [ ! -f "$VENDOR_DIR/modules.txt" ] \
         -v /etc/ssl/certs:/etc/ssl/certs:ro \
         -v "$ROOT:/src:ro" \
         -v "$GO_TARBALL:/tmp/go.tar.gz:ro" \
-        -v "$VENDOR_DIR:/offline/vendor" \
+        -v "$VENDOR_TMP:/offline" \
         ubuntu:24.04 bash -c '
             set -euo pipefail
             mkdir -p /tmp/home /tmp/goroot /tmp/gopath /tmp/gomodcache /tmp/gocache
@@ -150,8 +155,27 @@ if [ "$FORCE" = 1 ] || [ ! -f "$VENDOR_DIR/modules.txt" ] \
             go mod download
             go mod verify
             go mod vendor -o /offline/vendor
-        '
-    [ -f "$VENDOR_DIR/modules.txt" ] || die "go mod vendor did not produce modules.txt"
+        '; then
+        rm -rf "$VENDOR_TMP"
+        die "go mod vendor container failed; keeping the existing vendor cache"
+    fi
+    if [ ! -f "$VENDOR_TMP/vendor/modules.txt" ]; then
+        rm -rf "$VENDOR_TMP"
+        die "go mod vendor did not produce modules.txt; keeping the existing vendor cache"
+    fi
+    VENDOR_BACKUP=""
+    if [ -e "$VENDOR_DIR" ]; then
+        VENDOR_BACKUP="$OFFLINE/.vendor-previous.$$"
+        mv "$VENDOR_DIR" "$VENDOR_BACKUP"
+    fi
+    if ! mv "$VENDOR_TMP/vendor" "$VENDOR_DIR"; then
+        if [ -n "$VENDOR_BACKUP" ]; then
+            mv "$VENDOR_BACKUP" "$VENDOR_DIR" || true
+        fi
+        rm -rf "$VENDOR_TMP"
+        die "could not install the new Go vendor tree; keeping the existing vendor cache"
+    fi
+    rm -rf "$VENDOR_TMP" "$VENDOR_BACKUP"
     printf '%s\n' "$VENDOR_HASH" > "$VENDOR_STAMP"
     ok "Go vendor tree ready ($(du -sh "$VENDOR_DIR" | cut -f1))"
 else

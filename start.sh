@@ -5,9 +5,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Locked toolchain versions shared with scripts/prepare.sh and Dockerfile.
+# shellcheck disable=SC1091
+. "$PWD/scripts/versions.env"
+GO_TARBALL="offline/go/go${GO_VERSION}.linux-amd64.tar.gz"
+NODE_TARBALL="offline/node-${NODE_VERSION}-linux-x64.tar.xz"
+
 if [ ! -x offline/bin/multica ] || ! compgen -G "offline/gh/gh_*.deb" >/dev/null \
     || [ ! -d offline/npm-global ] || [ ! -d offline/debs ] \
-    || [ ! -f offline/go/go1.27.5.linux-amd64.tar.gz ] \
+    || [ ! -f "$GO_TARBALL" ] || [ ! -f "$NODE_TARBALL" ] \
     || [ ! -f offline/vendor/modules.txt ]; then
     echo "Offline assets missing — run ./scripts/prepare.sh first." >&2
     exit 1

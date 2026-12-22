@@ -9,19 +9,26 @@
 #
 # Usage:
 #   tests/verify-image.sh                  # build the image, then verify
-#   tests/verify-image.sh --no-build       # reuse $IMAGE
+#   tests/verify-image.sh --no-build       # reuse $IMAGE (still exports the
+#                                          # Go verify helper via Dockerfile)
 #   tests/verify-image.sh --refresh-models # regenerate the Codex catalog
 #                                          # fixture from the image's codex
 #
 # Environment:
 #   IMAGE=multica-runtime:latest           image tag to build/use
 #
-# Requires Docker on the host. The builder needs the offline assets from
-# ./scripts/prepare.sh. Output is PASS or FAIL; the exit status is 1 on failure.
+# Requires Docker on the host. Both modes need the offline Go toolchain and
+# vendor tree from ./scripts/prepare.sh to build/export the verify-helper
+# stage; building the image also needs the remaining offline assets. Output is
+# PASS or FAIL; the exit status is 1 on failure.
 #
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Locked toolchain versions shared with scripts/prepare.sh and Dockerfile.
+# shellcheck disable=SC1091
+. "$ROOT/scripts/versions.env"
+GO_TARBALL="$ROOT/offline/go/go${GO_VERSION}.linux-amd64.tar.gz"
 IMAGE="${IMAGE:-multica-runtime:latest}"
 NO_BUILD="${NO_BUILD:-0}"
 REFRESH_MODELS="${REFRESH_MODELS:-0}"
@@ -50,20 +57,25 @@ fail() {
 
 command -v docker >/dev/null 2>&1 || fail "docker CLI not found on this host"
 
+require_helper_assets() {
+    [ -f "$GO_TARBALL" ] \
+        || fail "offline Go toolchain missing ($GO_TARBALL); run ./scripts/prepare.sh first (verify-helper export needs it even with --no-build)"
+    [ -f "$ROOT/offline/vendor/modules.txt" ] \
+        || fail "offline Go vendor tree missing; run ./scripts/prepare.sh first (verify-helper export needs it even with --no-build)"
+}
+
 if [ "$NO_BUILD" = 0 ]; then
     [ -x "$ROOT/offline/bin/multica" ] \
         || fail "offline assets missing; run ./scripts/prepare.sh first"
     [ -n "$(find "$ROOT/offline/debs" -maxdepth 1 -name '*.deb' -print -quit 2>/dev/null)" ] \
         || fail "offline .deb files missing; run ./scripts/prepare.sh first"
-    [ -f "$ROOT/offline/go/go1.27.5.linux-amd64.tar.gz" ] \
-        || fail "offline Go toolchain missing; run ./scripts/prepare.sh first"
-    [ -f "$ROOT/offline/vendor/modules.txt" ] \
-        || fail "offline Go vendor tree missing; run ./scripts/prepare.sh first"
+    require_helper_assets
     echo "==> Building $IMAGE"
     docker build -t "$IMAGE" "$ROOT" || fail "docker build failed"
 else
     docker image inspect "$IMAGE" >/dev/null 2>&1 \
         || fail "image $IMAGE not found; drop --no-build or set IMAGE"
+    require_helper_assets
     echo "==> Reusing $IMAGE"
 fi
 
@@ -84,10 +96,6 @@ if docker exec "$NAME" test -e /magpie-verify 2>/dev/null; then
 fi
 
 echo "==> Exporting the verification helper from the build stage"
-[ -f "$ROOT/offline/go/go1.27.5.linux-amd64.tar.gz" ] \
-    || fail "offline Go toolchain missing; run ./scripts/prepare.sh first"
-[ -f "$ROOT/offline/vendor/modules.txt" ] \
-    || fail "offline Go vendor tree missing; run ./scripts/prepare.sh first"
 HELPER_DIR="$TMP/helper"
 mkdir -p "$HELPER_DIR"
 docker build --target verify-helper --output "type=local,dest=$HELPER_DIR" "$ROOT" \

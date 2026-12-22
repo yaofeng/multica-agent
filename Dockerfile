@@ -14,8 +14,6 @@
 # ---------------------------------------------------------------------------
 FROM ubuntu:24.04 AS build
 
-ARG GO_VERSION=1.27.5
-
 ENV PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GOTOOLCHAIN=local \
     GOPROXY=off \
@@ -25,12 +23,16 @@ ENV PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
     GOCACHE=/tmp/go-cache \
     GOPATH=/tmp/gopath
 
-# Keep the tarball name in sync with scripts/prepare.sh (GO_VERSION=1.27.5).
-COPY offline/go/go1.27.5.linux-amd64.tar.gz /tmp/go.tar.gz
+# Toolchain versions come from scripts/versions.env (shared with
+# scripts/prepare.sh, start.sh and tests/verify-image.sh).
+COPY scripts/versions.env /tmp/versions.env
+COPY offline/go/ /tmp/go/
 RUN --network=none \
-    tar -xzf /tmp/go.tar.gz -C /usr/local \
- && rm -f /tmp/go.tar.gz \
- && go version
+    . /tmp/versions.env \
+ && test -f "/tmp/go/go${GO_VERSION}.linux-amd64.tar.gz" \
+ && tar -xzf "/tmp/go/go${GO_VERSION}.linux-amd64.tar.gz" -C /usr/local \
+ && rm -rf /tmp/go /tmp/versions.env \
+ && test "$(go version)" = "go version go${GO_VERSION} linux/amd64"
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -59,7 +61,6 @@ COPY --from=build /out/magpie-verify /magpie-verify
 FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG NODE_VERSION=v24.24.0
 
 # npm/pnpm are used at runtime (e.g. installing the Multica DSH profile).
 # MULTICA_DSH_PROFILE_BUNDLE points the daemon at the bundle baked into the
@@ -91,9 +92,14 @@ RUN --network=none \
 # ---------------------------------------------------------------------------
 # 2. Node.js (dsh requires >= 24.9). Tarball was downloaded on the host.
 # ---------------------------------------------------------------------------
-COPY offline/node-${NODE_VERSION}-linux-x64.tar.xz /tmp/node.tar.xz
-RUN tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
- && rm -f /tmp/node.tar.xz \
+COPY scripts/versions.env /tmp/versions.env
+COPY offline/node-*-linux-x64.tar.xz /tmp/
+RUN --network=none \
+    . /tmp/versions.env \
+ && test -f "/tmp/node-${NODE_VERSION}-linux-x64.tar.xz" \
+ && tar -xJf "/tmp/node-${NODE_VERSION}-linux-x64.tar.xz" -C /usr/local --strip-components=1 \
+ && rm -f /tmp/versions.env /tmp/node-*.tar.xz \
+ && test "$(node --version)" = "$NODE_VERSION" \
  && node --version && npm --version
 
 # ---------------------------------------------------------------------------
