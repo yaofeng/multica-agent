@@ -2987,3 +2987,131 @@ func TestDSHSymlinkedRootDoesNotWriteThroughLink(t *testing.T) {
 	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
 	requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "Claude rendered despite symlinked .dsh root")
 }
+
+func TestRenderSecondPassWritesNothing(t *testing.T) {
+	duplicateModelsSetup := func(t *testing.T, home string) {
+		profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+		text := readFile(t, profilePath)
+		oldModels := `        models:
+          - id: user/magpie-only-model
+            contextWindow: 4096
+          - id: group/deepseek-v4.1-flash
+            contextWindow: 1
+            maxTokens: 1
+`
+		newModels := `        models:
+          - id: group/deepseek-v4.1-flash
+            contextWindow: 1
+            maxTokens: 1
+            customLabel: first
+          - id: group/deepseek-v4.1-flash
+            contextWindow: 2
+            maxTokens: 2
+            customLabel: second
+`
+		if !strings.Contains(text, oldModels) {
+			t.Fatal("fixture profile does not contain expected models block")
+		}
+		text = strings.Replace(text, oldModels, newModels, 1)
+		if err := os.WriteFile(profilePath, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	anchoredModelSetup := func(t *testing.T, home string) {
+		profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+		text := `# user profile comment: keep me
+- &shared-model
+  id: user/shared-model
+  contextWindow: 7
+  customLabel: shared
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        models:
+          - *shared-model
+          - id: user/magpie-only-model
+            contextWindow: 4096
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`
+		if err := os.WriteFile(profilePath, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	noKeyAddressChangeSetup := func(t *testing.T, home string) {
+		t.Setenv("MAGPIE_API_KEY", "")
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+		codexText := readFile(t, codexPath)
+		codexText = strings.Replace(codexText,
+			"experimental_bearer_token = \"old-token\"\n",
+			"http_headers = { Authorization = \"Bearer provider-old\", \"X-Custom\" = \"keep-provider\" }\n", 1)
+		if err := os.WriteFile(codexPath, []byte(codexText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dshPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+		dshText := readFile(t, dshPath)
+		dshText = strings.Replace(dshText,
+			"        headers:\n          Authorization: Bearer old-token\n    - id: mcp-magpie-vision",
+			"        headers:\n          Authorization: Bearer old-token\n          X-Api-Key: dsh-old-key\n    - id: mcp-magpie-vision", 1)
+		if err := os.WriteFile(dshPath, []byte(dshText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		claudePath := filepath.Join(home, ".claude.json")
+		claude := loadJSONFile(t, claudePath)
+		serversValue, _ := claude.Get("mcpServers")
+		servers, _ := serversValue.(*Map)
+		visionValue, _ := servers.Get("magpie-vision")
+		vision, _ := visionValue.(*Map)
+		visionHeadersValue, _ := vision.Get("headers")
+		visionHeaders, _ := visionHeadersValue.(*Map)
+		visionHeaders.Set("X-Api-Key", "claude-old-key")
+		if err := os.WriteFile(claudePath, []byte(dumpJSON(claude)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scenarios := []struct {
+		name  string
+		setup func(*testing.T, string)
+	}{
+		{name: "normal"},
+		{name: "duplicate model ids with different custom values", setup: duplicateModelsSetup},
+		{name: "model anchored outside referenced block", setup: anchoredModelSetup},
+		{name: "no key address change with retained credentials", setup: noKeyAddressChangeSetup},
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			home := setupTest(t)
+			if scenario.setup != nil {
+				scenario.setup(t, home)
+			}
+			if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+				t.Fatalf("first exit code %d: %s", code, stderr)
+			}
+			afterFirst := takeSnapshot(t, home)
+			if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+				t.Fatalf("second exit code %d: %s", code, stderr)
+			}
+			afterSecond := takeSnapshot(t, home)
+			if !reflect.DeepEqual(afterFirst, afterSecond) {
+				for path, entry := range afterSecond {
+					if previous, ok := afterFirst[path]; !ok || previous != entry {
+						t.Errorf("second render rewrote %s (before %v, after %v)", path, previous, entry)
+					}
+				}
+				for path := range afterFirst {
+					if _, ok := afterSecond[path]; !ok {
+						t.Errorf("second render removed %s", path)
+					}
+				}
+				t.Fatal("second render wrote files")
+			}
+		})
+	}
+}
