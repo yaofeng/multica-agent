@@ -49,7 +49,8 @@
 #
 # Environment:
 #   IMAGE         REQUIRED already-built image tag (this script never builds)
-#   WEB_BIND_ADDR published host address for the test fixture (default 127.0.0.1)
+#   WEB_BIND_ADDR published host address for the test fixture (default 127.0.0.1).
+#                 Tests connect to this address while sending loopback Host/SNI.
 #   WEB_PORT      host port (default: free ephemeral port on WEB_BIND_ADDR)
 #   E2E_TIMEOUT   setup/cleanup bound in seconds (default 120)
 #   E2E_KEEP_TMP  set to 1 to keep the temporary directory for debugging
@@ -523,7 +524,7 @@ assert_security_headers() {
 wait_http_ready() {
     local i code
     for i in $(seq 1 120); do
-        code="$(curl -sk --max-time 2 -o /dev/null -w '%{http_code}' "$URL" 2>/dev/null || true)"
+        code="$(web_curl --max-time 2 -o /dev/null -w '%{http_code}' "$URL" 2>/dev/null || true)"
         if [ "$code" = "200" ]; then
             return 0
         fi
@@ -733,7 +734,14 @@ PY
 )"
 fi
 URL="https://127.0.0.1:${WEB_PORT}/"
-printf '%s\n' "IMAGE=$IMAGE" "PROJECT=$PROJECT" "PORT=$WEB_PORT" "URL=$URL" "TMP=$TMP"
+# The admin server accepts only loopback Host/SNI and the certificate carries
+# loopback SANs, so tests always send 127.0.0.1 as Host/SNI while connecting to
+# the address Compose actually published (WEB_BIND_ADDR). This supports a LAN
+# bind address without weakening the Host whitelist or certificate checks.
+web_curl() {
+    curl -sk --resolve "127.0.0.1:${WEB_PORT}:${WEB_BIND_ADDR}" "$@"
+}
+printf '%s\n' "IMAGE=$IMAGE" "PROJECT=$PROJECT" "PORT=$WEB_PORT" "URL=$URL" "PUBLISH_ADDR=${WEB_BIND_ADDR}:${WEB_PORT}" "TMP=$TMP"
 
 mkdir -p \
     "$PROJECT_DIR/data/multica" \
@@ -932,7 +940,7 @@ DIGEST_MTIME="$(container_mtime_ns "secrets/web/web_admin_digest")"
 # Login page before authentication: no host/config details, strict headers.
 # ---------------------------------------------------------------------------
 SCOPE="login-page"
-curl -sk -D "$TMP/login.headers" -o "$TMP/login.html" -c "$TMP/jar1.txt" "$URL/"
+web_curl -D "$TMP/login.headers" -o "$TMP/login.html" -c "$TMP/jar1.txt" "$URL/"
 assert_eq "unauthenticated GET / returns 200" "200" "$(head -n1 "$TMP/login.headers" | awk '{print $2}')"
 assert_contains "login page shows the admin verification form" "进入管理台" "$TMP/login.html"
 assert_contains "login page has a disabled submit for empty input" 'id="login-submit"' "$TMP/login.html"
@@ -946,7 +954,7 @@ assert_not_contains "login page does not leak /workspace" "/workspace" "$TMP/log
 assert_not_contains "login page has no external resources" "https://" "$TMP/login.html"
 assert_true "login page has no inline script" bash -c '! grep -Fq "<script>" "$1"' _ "$TMP/login.html"
 assert_security_headers "login page" "$TMP/login.headers"
-curl -sk -D "$TMP/appjs.headers" -o "$TMP/app.js" "$URL/static/app.js"
+web_curl -D "$TMP/appjs.headers" -o "$TMP/app.js" "$URL/static/app.js"
 assert_eq "static app.js returns 200" "200" "$(head -n1 "$TMP/appjs.headers" | awk '{print $2}')"
 for needle in 'input.value.length === 0' 'if (pending)' 'pending = true' 'submit.disabled = pending ||' 'input.value = ""' 'response.status === 401' 'response.status === 429' 'Retry-After' '无法连接管理服务' '验证中…' 'window.location.assign("/")'; do
     assert_contains "app.js implements $needle" "$needle" "$TMP/app.js"
@@ -975,7 +983,7 @@ PRE_CSRF="$(extract_csrf_input "$TMP/login.html")"
 if [ -n "$PRE_CSRF" ]; then pass "login form carries a pre-session CSRF token"; else fail "login form carries a pre-session CSRF token"; fi
 
 # Unauthenticated API must not reveal configuration or host details.
-curl -sk -D "$TMP/api-unauth.headers" -o "$TMP/api-unauth.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/api-unauth.code"
+web_curl -D "$TMP/api-unauth.headers" -o "$TMP/api-unauth.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/api-unauth.code"
 assert_eq "unauthenticated /api/overview returns 401" "401" "$(cat "$TMP/api-unauth.code")"
 assert_contains "unauthenticated API returns a generic error" '"error":"unauthorized"' "$TMP/api-unauth.json"
 assert_not_contains "unauthenticated API does not leak host" "multica-docker" "$TMP/api-unauth.json"
@@ -983,16 +991,16 @@ assert_not_contains "unauthenticated API does not leak password" "$ADMIN_PASSWOR
 assert_security_headers "unauthenticated API" "$TMP/api-unauth.headers"
 
 # Host validation: reject non-loopback Host, accept loopback with host port.
-curl -sk -H "Host: evil.example" -o "$TMP/badhost.body" -w '%{http_code}' "$URL/" >"$TMP/badhost.code"
+web_curl -H "Host: evil.example" -o "$TMP/badhost.body" -w '%{http_code}' "$URL/" >"$TMP/badhost.code"
 assert_eq "Host mismatch returns 421" "421" "$(cat "$TMP/badhost.code")"
 assert_not_contains "bad Host response leaks no host details" "multica-docker" "$TMP/badhost.body"
-curl -sk -H "Host: localhost:${WEB_PORT}" -o "$TMP/localhost.html" -w '%{http_code}' "$URL/" >"$TMP/localhost.code"
+web_curl -H "Host: localhost:${WEB_PORT}" -o "$TMP/localhost.html" -w '%{http_code}' "$URL/" >"$TMP/localhost.code"
 assert_eq "loopback Host with the published port is accepted" "200" "$(cat "$TMP/localhost.code")"
 
 # Wrong password rate limit, including spoofed forwarding headers.
 SCOPE="login-rate-limit"
 for attempt in 1 2 3 4 5; do
-    code="$(curl -sk -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" \
+    code="$(web_curl -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" \
         -H "Origin: https://127.0.0.1:${WEB_PORT}" \
         -H "X-Forwarded-For: 198.51.100.${attempt}" \
         -H "X-Real-IP: 203.0.113.${attempt}" \
@@ -1004,7 +1012,7 @@ done
 assert_contains "wrong-password page reports the generic error" "管理凭据不正确" "$TMP/wrong.html"
 assert_not_contains "wrong-password page does not echo the password" "wrong-password-1" "$TMP/wrong.html"
 if grep -qi '^set-cookie: __Host-multica_session=' "$TMP/wrong.headers"; then fail "wrong password does not set a session cookie"; else pass "wrong password does not set a session cookie"; fi
-curl -sk -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" \
+web_curl -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" \
     -H "Origin: https://127.0.0.1:${WEB_PORT}" \
     -H "X-Forwarded-For: 203.0.113.250" \
     -H "X-Real-IP: 203.0.113.251" \
@@ -1023,9 +1031,9 @@ sleep 2.3
 
 SCOPE="login-session"
 # Cross-site login write is rejected even with a valid pre-session token.
-curl -sk -c "$TMP/jar-cross.txt" -o "$TMP/cross-pre.html" "$URL/" >/dev/null 2>&1
+web_curl -c "$TMP/jar-cross.txt" -o "$TMP/cross-pre.html" "$URL/" >/dev/null 2>&1
 CROSS_CSRF="$(extract_csrf_input "$TMP/cross-pre.html")"
-curl -sk -b "$TMP/jar-cross.txt" -c "$TMP/jar-cross.txt" \
+web_curl -b "$TMP/jar-cross.txt" -c "$TMP/jar-cross.txt" \
     -H "Origin: https://evil.example" \
     --data-urlencode "csrf_token=${CROSS_CSRF}" \
     --data-urlencode "password=${ADMIN_PASSWORD}" \
@@ -1034,7 +1042,7 @@ assert_eq "cross-origin login POST returns 403" "403" "$(cat "$TMP/cross-login.c
 if grep -qi '^set-cookie: __Host-multica_session=' "$TMP/cross-login.headers"; then fail "cross-origin login sets no session cookie"; else pass "cross-origin login sets no session cookie"; fi
 
 # Correct login after the rate-limit window using the container-read password.
-curl -sk -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" \
+web_curl -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" \
     -H "Origin: https://127.0.0.1:${WEB_PORT}" \
     --data-urlencode "csrf_token=${PRE_CSRF}" \
     --data-urlencode "password=${ADMIN_PASSWORD}" \
@@ -1068,7 +1076,7 @@ else
 fi
 
 SCOPE="overview"
-curl -sk -b "$TMP/jar1.txt" -D "$TMP/overview.headers" -o "$TMP/overview.html" -w '%{http_code}' "$URL/" >"$TMP/overview.code"
+web_curl -b "$TMP/jar1.txt" -D "$TMP/overview.headers" -o "$TMP/overview.html" -w '%{http_code}' "$URL/" >"$TMP/overview.code"
 assert_eq "authenticated GET / returns overview 200" "200" "$(cat "$TMP/overview.code")"
 assert_contains "overview shows the heading" "运行概览" "$TMP/overview.html"
 assert_contains "overview marks the state store ready" 'data-state-status="ready"' "$TMP/overview.html"
@@ -1095,7 +1103,7 @@ fi
 
 fetch_ready_overview_api() {
     local prefix="$1"
-    curl -sk -b "$TMP/jar1.txt" -D "$TMP/${prefix}.headers" -o "$TMP/${prefix}.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/${prefix}.code"
+    web_curl -b "$TMP/jar1.txt" -D "$TMP/${prefix}.headers" -o "$TMP/${prefix}.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/${prefix}.code"
 }
 fetch_ready_overview_api "api"
 assert_eq "authenticated /api/overview returns 200" "200" "$(cat "$TMP/api.code")"
@@ -1139,17 +1147,17 @@ fi
 
 # Cross-origin writes and logout CSRF.
 SCOPE="origin-csrf-logout"
-curl -sk -b "$TMP/jar1.txt" -H "Origin: https://evil.example" \
+web_curl -b "$TMP/jar1.txt" -H "Origin: https://evil.example" \
     --data-urlencode "csrf_token=${SESSION_CSRF}" \
     -D "$TMP/cross-logout.headers" -o "$TMP/cross-logout.body" -w '%{http_code}' "$URL/logout" >"$TMP/cross-logout.code"
 assert_eq "cross-origin logout POST returns 403" "403" "$(cat "$TMP/cross-logout.code")"
-curl -sk -b "$TMP/jar1.txt" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/still-auth.code"
+web_curl -b "$TMP/jar1.txt" -o /dev/null -w '%{http_code}' "$URL/api/overview" >"$TMP/still-auth.code"
 assert_eq "session survives rejected cross-origin logout" "200" "$(cat "$TMP/still-auth.code")"
-curl -sk -b "$TMP/jar1.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+web_curl -b "$TMP/jar1.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
     --data-urlencode "csrf_token=wrong-csrf" \
     -o /dev/null -w '%{http_code}' "$URL/logout" >"$TMP/bad-csrf.code"
 assert_eq "logout with wrong CSRF returns 403" "403" "$(cat "$TMP/bad-csrf.code")"
-curl -sk -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+web_curl -b "$TMP/jar1.txt" -c "$TMP/jar1.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
     --data-urlencode "csrf_token=${SESSION_CSRF}" \
     -D "$TMP/logout.headers" -o /dev/null -w '%{http_code}' "$URL/logout" >"$TMP/logout.code"
 assert_eq "logout returns 303" "303" "$(cat "$TMP/logout.code")"
@@ -1159,10 +1167,10 @@ if grep -i '^set-cookie: __Host-multica_session=' "$TMP/logout.headers" | grep -
 else
     fail "logout clears the session cookie"
 fi
-curl -sk -b "$TMP/jar1.txt" -o "$TMP/after-logout.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/after-logout.code"
+web_curl -b "$TMP/jar1.txt" -o "$TMP/after-logout.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/after-logout.code"
 assert_eq "logged-out session is rejected" "401" "$(cat "$TMP/after-logout.code")"
 assert_not_contains "logged-out API returns no overview data" "multica-docker" "$TMP/after-logout.json"
-curl -sk -b "$TMP/jar1.txt" -o "$TMP/after-logout.html" -w '%{http_code}' "$URL/" >"$TMP/after-logout-page.code"
+web_curl -b "$TMP/jar1.txt" -o "$TMP/after-logout.html" -w '%{http_code}' "$URL/" >"$TMP/after-logout-page.code"
 assert_eq "expired/logged-out page returns to verification" "200" "$(cat "$TMP/after-logout-page.code")"
 assert_contains "expired/logged-out page shows verification form" "进入管理台" "$TMP/after-logout.html"
 assert_not_contains "expired/logged-out page exposes no overview" "运行概览" "$TMP/after-logout.html"
@@ -1172,9 +1180,9 @@ assert_not_contains "expired/logged-out page exposes no overview" "运行概览"
 # ---------------------------------------------------------------------------
 SCOPE="recreate"
 # Log in again so an in-memory session exists across the recreate.
-curl -sk -c "$TMP/jar2.txt" -o "$TMP/pre2.html" "$URL/" >/dev/null 2>&1
+web_curl -c "$TMP/jar2.txt" -o "$TMP/pre2.html" "$URL/" >/dev/null 2>&1
 PRE2_CSRF="$(extract_csrf_input "$TMP/pre2.html")"
-curl -sk -b "$TMP/jar2.txt" -c "$TMP/jar2.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+web_curl -b "$TMP/jar2.txt" -c "$TMP/jar2.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
     --data-urlencode "csrf_token=${PRE2_CSRF}" \
     --data-urlencode "password=${ADMIN_PASSWORD}" \
     -D "$TMP/login2.headers" -o /dev/null -w '%{http_code}' "$URL/login" >"$TMP/login2.code"
@@ -1190,7 +1198,7 @@ assert_eq "private key is preserved across recreate" "$KEY_SHA" "$(container_sha
 assert_eq "password is preserved across recreate" "$PASSWORD_SHA" "$(container_sha "data/web-host/admin-password.txt")"
 assert_eq "digest is preserved across recreate" "$DIGEST_SHA" "$(container_sha "secrets/web/web_admin_digest")"
 assert_eq "master key is preserved across recreate" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
-curl -sk -b "$TMP/jar2.txt" -o "$TMP/recreate-api.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/recreate-api.code"
+web_curl -b "$TMP/jar2.txt" -o "$TMP/recreate-api.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/recreate-api.code"
 assert_eq "session from before recreate is invalid after recreate" "401" "$(cat "$TMP/recreate-api.code")"
 # Re-running web-init is idempotent and leaves cert/credentials/master/state intact.
 STATE_SHA="$(container_sha "data/web/state.json")"
@@ -1213,9 +1221,9 @@ assert_eq "master key mtime unchanged by second web-init" "$MASTER_MTIME" "$(con
 assert_eq "state snapshot bytes unchanged by second web-init" "$STATE_SHA" "$(container_sha "data/web/state.json")"
 assert_eq "state snapshot mtime unchanged by second web-init" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
 # Login still works with the preserved password (and new in-memory session).
-curl -sk -c "$TMP/jar3.txt" -o "$TMP/pre3.html" "$URL/" >/dev/null 2>&1
+web_curl -c "$TMP/jar3.txt" -o "$TMP/pre3.html" "$URL/" >/dev/null 2>&1
 PRE3_CSRF="$(extract_csrf_input "$TMP/pre3.html")"
-curl -sk -b "$TMP/jar3.txt" -c "$TMP/jar3.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+web_curl -b "$TMP/jar3.txt" -c "$TMP/jar3.txt" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
     --data-urlencode "csrf_token=${PRE3_CSRF}" \
     --data-urlencode "password=${ADMIN_PASSWORD}" \
     -o /dev/null -w '%{http_code}' "$URL/login" >"$TMP/login3.code"
@@ -1225,9 +1233,9 @@ capture_logs "after recreate"
 # Helpers for the real physical move / read-only scenarios.
 login_as_admin() {
     local prefix="$1" csrf code
-    curl -sk -c "$TMP/$prefix.jar" -o "$TMP/$prefix.pre.html" "$URL/" >/dev/null 2>&1
+    web_curl -c "$TMP/$prefix.jar" -o "$TMP/$prefix.pre.html" "$URL/" >/dev/null 2>&1
     csrf="$(extract_csrf_input "$TMP/$prefix.pre.html")"
-    curl -sk -b "$TMP/$prefix.jar" -c "$TMP/$prefix.jar" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
+    web_curl -b "$TMP/$prefix.jar" -c "$TMP/$prefix.jar" -H "Origin: https://127.0.0.1:${WEB_PORT}" \
         --data-urlencode "csrf_token=$csrf" \
         --data-urlencode "password=${ADMIN_PASSWORD}" \
         -D "$TMP/$prefix.login.headers" -o "$TMP/$prefix.login.body" -w '%{http_code}' "$URL/login" >"$TMP/$prefix.login.code"
@@ -1237,8 +1245,8 @@ login_as_admin() {
 
 fetch_overview_as() {
     local prefix="$1"
-    curl -sk -b "$TMP/$prefix.jar" -D "$TMP/$prefix.overview.headers" -o "$TMP/$prefix.overview.html" -w '%{http_code}' "$URL/" >"$TMP/$prefix.overview.code"
-    curl -sk -b "$TMP/$prefix.jar" -D "$TMP/$prefix.api.headers" -o "$TMP/$prefix.api.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/$prefix.api.code"
+    web_curl -b "$TMP/$prefix.jar" -D "$TMP/$prefix.overview.headers" -o "$TMP/$prefix.overview.html" -w '%{http_code}' "$URL/" >"$TMP/$prefix.overview.code"
+    web_curl -b "$TMP/$prefix.jar" -D "$TMP/$prefix.api.headers" -o "$TMP/$prefix.api.json" -w '%{http_code}' "$URL/api/overview" >"$TMP/$prefix.api.code"
     assert_eq "$prefix overview page returns 200" "200" "$(cat "$TMP/$prefix.overview.code")"
     assert_eq "$prefix overview API returns 200" "200" "$(cat "$TMP/$prefix.api.code")"
 }
@@ -1283,7 +1291,7 @@ PY
 
 assert_http_closed() {
     local desc="$1"
-    if curl -sk --max-time 2 -o /dev/null "$URL" 2>/dev/null; then
+    if web_curl --max-time 2 -o /dev/null "$URL" 2>/dev/null; then
         fail "$desc"
     else
         pass "$desc"

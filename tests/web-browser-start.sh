@@ -22,7 +22,11 @@
 # Environment:
 #   IMAGE            REQUIRED already-built image tag (this script never builds)
 #   WEB_PORT         host loopback port (default: a free ephemeral port)
-#   WEB_BIND_ADDR    host bind address (default: 127.0.0.1)
+#   WEB_BIND_ADDR    host address the port is published on (default: 127.0.0.1).
+#                    The admin server still accepts only loopback Host/SNI; the
+#                    readiness probe connects to WEB_BIND_ADDR while sending
+#                    127.0.0.1 as Host/SNI. Other machines must reach a loopback
+#                    port through local/SSH forwarding (see README.md).
 #   WEB_BROWSER_STATE state file written for stop (default: TMPDIR/multica-web-browser.state)
 #   TMPDIR           parent for the temporary deployment directory
 #
@@ -305,9 +309,16 @@ compose_cmd up -d --no-build >"$RUN_DIR/up.log" 2>&1 \
     || { sed -e 's/\(admin-password\|web_master\|password\)[^ ]*/<redacted>/g' "$RUN_DIR/up.log" >&2 || true; fail "docker compose up failed"; }
 
 URL="https://127.0.0.1:${WEB_PORT}/"
+PUBLISH_URL="https://${WEB_BIND_ADDR}:${WEB_PORT}/"
+# Connect to the address where Compose actually published the port, while
+# keeping loopback Host and TLS SNI so the admin Host whitelist and the
+# certificate's loopback SANs stay unchanged.
+probe_web() {
+    curl -sk --resolve "127.0.0.1:${WEB_PORT}:${WEB_BIND_ADDR}" "$@"
+}
 status="000"
 for _ in $(seq 1 120); do
-    status="$(curl -sk --max-time 2 -o /dev/null -w '%{http_code}' "$URL" || true)"
+    status="$(probe_web --max-time 2 -o /dev/null -w '%{http_code}' "$URL" || true)"
     if [ "$status" = "200" ]; then
         break
     fi
@@ -316,7 +327,7 @@ done
 if [ "$status" != "200" ]; then
     compose_cmd logs --no-color runtime >"$RUN_DIR/startup-failure.log" 2>&1 || true
     sed -e 's/\(admin-password\|web_master\|password\)[^ ]*/<redacted>/g' "$RUN_DIR/startup-failure.log" >&2 || true
-    fail "web admin did not become ready at $URL (last HTTP status: $status)"
+    fail "web admin did not become ready at $URL via $WEB_BIND_ADDR:${WEB_PORT} (last HTTP status: $status)"
 fi
 
 PASSWORD_FILE="$WEB_HOST_DIR/admin-password.txt"
@@ -334,9 +345,13 @@ mv "$STATE_FILE.tmp" "$STATE_FILE"
 printf 'WEB_BROWSER_PROJECT=%s\n' "$PROJECT"
 printf 'WEB_BROWSER_STATE=%s\n' "$STATE_FILE"
 printf 'WEB_BROWSER_URL=%s\n' "$URL"
+printf 'WEB_BROWSER_PUBLISH_URL=%s\n' "$PUBLISH_URL"
+printf 'WEB_BROWSER_PUBLISH_ADDR=%s\n' "${WEB_BIND_ADDR}:${WEB_PORT}"
 printf 'WEB_BROWSER_PASSWORD_FILE=%s\n' "$PASSWORD_FILE"
 printf 'WEB_BROWSER_PASSWORD_READ_CMD=%s\n' "$PASSWORD_READ_CMD"
 printf 'WEB_BROWSER_CERT_FILE=%s\n' "$TLS_DIR/admin.crt"
 printf 'WEB_BROWSER_RUN_DIR=%s\n' "$RUN_DIR"
+printf 'WEB_BROWSER_URL is the loopback address a browser opens (Host/SNI must stay loopback; other Host values return 421).\n'
+printf 'WEB_BROWSER_PUBLISH_URL/%s is where the port is actually published; from another machine forward this host loopback port to it and use SSH local forwarding (see README.md).\n' "WEB_BROWSER_PUBLISH_ADDR"
 printf 'Password files are 0600 owned by image uid 1000; on a host whose user is not 1000 run the PASSWORD_READ_CMD above (no sudo, no permission widening).\n'
 printf 'Stop with: tests/web-browser-stop.sh\n'

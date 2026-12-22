@@ -229,8 +229,23 @@ docker run --rm --entrypoint /bin/cat \
 ```
 
 管理台只监听容器内 `8443`，Compose 只把宿主机端口发布到 `127.0.0.1`，并允许
-宿主机端口与容器端口不同（Host 只接受 `localhost`、`127.0.0.1`、`[::1]` 及其
-端口形式）。
+宿主机端口与容器端口不同。管理台只回应回环 Host（`localhost`、`127.0.0.1`、
+`[::1]` 及其端口形式），其他 Host（包括局域网 IP）一律返回 421；证书也只含
+回环 SAN。测试或高级用法可用 `WEB_BIND_ADDR` 把端口发布到其他地址，但客户端仍
+必须发送回环 Host/SNI，例如就绪探测/curl 可连接实际发布地址：
+`curl -sk --resolve 127.0.0.1:18443:192.168.1.10 https://127.0.0.1:18443/`。
+端口发布到非回环地址时，本机浏览器仍打开 `https://127.0.0.1:18443/`；如果该
+回环端口没有监听，可先在部署主机把回环端口转发到实际发布地址（示例地址按实际
+替换）：
+
+```bash
+socat TCP-LISTEN:18443,bind=127.0.0.1,reuseaddr,fork TCP:192.168.1.10:18443
+```
+
+从另一台机器访问时，再用 SSH 本地端口转发接到部署主机的回环端口，例如
+`ssh -L 18443:127.0.0.1:18443 <user>@<host>`，然后在本机浏览器打开
+`https://127.0.0.1:18443/`（最后一段也可写在本机 shell 中执行；只需一条转发
+示例，避免把管理台暴露给非回环 Host）。
 
 **首次启动、三个真实 Compose 迁移场景与只读保护**（测试脚本按真实文件移动/
 恢复执行，并断言 `state.json` 字节和 mtime 不被改动；字节和 mtime 由同镜像一次性
@@ -627,8 +642,9 @@ Host 不符、跨站写请求、重建后会话失效；四个真实 Compose 文
 移走摘要来源、移走证书来源、移走主密钥来源，以及错主密钥、损坏快照、更高版本
 快照时状态只读且 `state.json` 字节和 mtime 不被覆盖；容器日志无口令和密钥；
 非 Web `docker compose config` 不含 `ports`、`secrets` 或 `./data/web`）。脚本
-默认只发布到 `127.0.0.1`，可用 `WEB_BIND_ADDR` 覆盖（仅测试夹具网络接口）并
-自动选空闲端口：
+默认只发布到 `127.0.0.1`，可用 `WEB_BIND_ADDR` 覆盖发布地址并自动选空闲端口；
+所有请求都通过 `--resolve` 连接实际发布地址，同时保持回环 Host/SNI，因此非回环
+`WEB_BIND_ADDR` 也可运行且不改 Host 白名单和证书：
 
 ```bash
 IMAGE=multica-runtime:ppy56-candidate tests/e2e-web-a.sh
@@ -643,10 +659,14 @@ rtx4090 的 UID 1001、无 sudo）时也能跑通：读取/比较容器生成文
 备份/写回文件和清理临时目录也用一次性容器完成。口令通过一次性容器读取后用于
 真实登录，全程不需要 sudo，也不放宽 0600/0700 权限。
 
-浏览器（ego-lite）验证用的常驻部署由一对脚本管理，启动后保持运行并打印 URL、
-口令文件路径、无需 sudo 的口令读取命令 `WEB_BROWSER_PASSWORD_READ_CMD` 和证书
-路径；项目名唯一，停止脚本只清理自己记录的项目和临时目录，并使用一次性容器清理
-UID 1000 属主的 0700 临时树：
+浏览器（ego-lite）验证用的常驻部署由一对脚本管理，启动后保持运行并打印回环
+浏览器地址 `WEB_BROWSER_URL`、端口实际发布地址 `WEB_BROWSER_PUBLISH_URL` /
+`WEB_BROWSER_PUBLISH_ADDR`、口令文件路径、无需 sudo 的口令读取命令
+`WEB_BROWSER_PASSWORD_READ_CMD` 和证书路径。就绪探测连接 `WEB_BIND_ADDR` 上的
+实际发布端口，但携带回环 Host/SNI；管理台只回应回环 Host（其他返回 421），
+非回环发布时从另一台机器访问需先在本机把回环端口转发到发布地址再经 SSH 本地
+端口转发访问（见上文 socat 示例）。项目名唯一，停止脚本只清理自己记录的项目和
+临时目录，并使用一次性容器清理 UID 1000 属主的 0700 临时树：
 
 ```bash
 IMAGE=multica-runtime:ppy56-candidate tests/web-browser-start.sh
