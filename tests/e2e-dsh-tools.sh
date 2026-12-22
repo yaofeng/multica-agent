@@ -21,6 +21,7 @@
 #
 # Usage:
 #   IMAGE=multica-runtime:<tag> tests/e2e-dsh-tools.sh
+#   tests/e2e-dsh-tools.sh --self-test
 #
 # Environment:
 #   IMAGE        REQUIRED already-built image tag (this script never builds)
@@ -28,7 +29,8 @@
 #   E2E_KEEP_TMP set to 1 to keep the temporary directory for debugging
 #
 # Requires Docker (daemon and compose plugin), Python 3, coreutils timeout and
-# the fake Magpie gateway in tests/.
+# the fake Magpie gateway in tests/. --self-test runs only the hermetic
+# evidence/cleanup helper negative controls without Docker or an image.
 #
 set -uo pipefail
 
@@ -52,44 +54,48 @@ usage() {
     awk 'NR == 1 { next } /^set / { exit } { sub(/^# ?/, ""); print }' "$0"
 }
 
+SELF_TEST=0
 for arg in "$@"; do
     case "$arg" in
         -h|--help) usage; exit 0 ;;
+        --self-test) SELF_TEST=1 ;;
         *) echo "unknown argument: $arg" >&2; usage >&2; exit 2 ;;
     esac
 done
 
-if [ -z "$IMAGE" ]; then
-    echo "FAIL: IMAGE must be explicitly set to an already-built image tag" >&2
-    exit 1
-fi
-if ! command -v docker >/dev/null 2>&1; then
-    echo "SKIP: docker CLI not found; Compose end-to-end test skipped"
-    exit 1
-fi
-if ! docker info >/dev/null 2>&1; then
-    echo "SKIP: Docker daemon is not available; Compose end-to-end test skipped"
-    exit 1
-fi
-if ! docker compose version >/dev/null 2>&1; then
-    echo "SKIP: Docker Compose plugin is not available; Compose end-to-end test skipped"
-    exit 1
-fi
 if ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL: python3 is required by this test" >&2
     exit 1
 fi
-if ! command -v timeout >/dev/null 2>&1; then
-    echo "FAIL: coreutils timeout is required for bounded cleanup and container runs" >&2
-    exit 1
-fi
-if [ ! -x "$GATEWAY_BIN" ]; then
-    echo "FAIL: fake Magpie gateway is missing or not executable: $GATEWAY_BIN" >&2
-    exit 1
-fi
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-    echo "FAIL: image $IMAGE not found; build it first or pass IMAGE=<tag> (this test never builds)" >&2
-    exit 1
+if [ "$SELF_TEST" != "1" ]; then
+    if [ -z "$IMAGE" ]; then
+        echo "FAIL: IMAGE must be explicitly set to an already-built image tag" >&2
+        exit 1
+    fi
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "SKIP: docker CLI not found; Compose end-to-end test skipped"
+        exit 1
+    fi
+    if ! docker info >/dev/null 2>&1; then
+        echo "SKIP: Docker daemon is not available; Compose end-to-end test skipped"
+        exit 1
+    fi
+    if ! docker compose version >/dev/null 2>&1; then
+        echo "SKIP: Docker Compose plugin is not available; Compose end-to-end test skipped"
+        exit 1
+    fi
+    if ! command -v timeout >/dev/null 2>&1; then
+        echo "FAIL: coreutils timeout is required for bounded cleanup and container runs" >&2
+        exit 1
+    fi
+    if [ ! -x "$GATEWAY_BIN" ]; then
+        echo "FAIL: fake Magpie gateway is missing or not executable: $GATEWAY_BIN" >&2
+        exit 1
+    fi
+    if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+        echo "FAIL: image $IMAGE not found; build it first or pass IMAGE=<tag> (this test never builds)" >&2
+        exit 1
+    fi
 fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/multica-e2e-dsh-tools.XXXXXX")"
@@ -102,31 +108,49 @@ import os
 import stat
 import sys
 
+def fail(message):
+    print("snapshot failed: " + message, file=sys.stderr)
+    sys.exit(1)
+
+
+def check_walk_error(error):
+    raise error
+
+
 out = {}
 for spec in sys.argv[1:]:
     label, root = spec.split("=", 1)
-    if not os.path.exists(root):
+    try:
+        root_stat = os.lstat(root)
+    except FileNotFoundError:
         out[label + ":<missing>"] = ["missing", 0, 0]
         continue
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
-        filenames.sort()
-        for name in filenames:
-            path = os.path.join(dirpath, name)
-            st = os.lstat(path)
-            rel = os.path.relpath(path, root)
-            key = label + ":" + rel
-            if stat.S_ISLNK(st.st_mode):
-                out[key] = ["symlink:" + os.readlink(path), st.st_mtime_ns, st.st_size]
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                out[key] = ["special:" + oct(st.st_mode), st.st_mtime_ns, st.st_size]
-                continue
-            digest = hashlib.sha256()
-            with open(path, "rb") as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            out[key] = [digest.hexdigest(), st.st_mtime_ns, st.st_size]
+    except OSError as exc:
+        fail(str(exc))
+    if not stat.S_ISDIR(root_stat.st_mode) and not os.path.isdir(root):
+        fail("not a directory: " + root)
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, onerror=check_walk_error):
+            dirnames.sort()
+            filenames.sort()
+            for name in filenames:
+                path = os.path.join(dirpath, name)
+                st = os.lstat(path)
+                rel = os.path.relpath(path, root)
+                key = label + ":" + rel
+                if stat.S_ISLNK(st.st_mode):
+                    out[key] = ["symlink:" + os.readlink(path), st.st_mtime_ns, st.st_size]
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    out[key] = ["special:" + oct(st.st_mode), st.st_mtime_ns, st.st_size]
+                    continue
+                digest = hashlib.sha256()
+                with open(path, "rb") as handle:
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                out[key] = [digest.hexdigest(), st.st_mtime_ns, st.st_size]
+    except OSError as exc:
+        fail(str(exc))
 print(json.dumps(out, sort_keys=True))
 PY
 
@@ -198,8 +222,18 @@ stop_gateway() {
     fi
 }
 
+with_timeout() {
+    local seconds="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 5 "$seconds" "$@"
+    else
+        "$@"
+    fi
+}
+
 cleanup_project() {
-    local scen="$1" project="$2" container="$3"
+    local scen="$1" project="$2" container="$3" rc=0
     if [ -f "$scen/compose.override.yml" ] && [ -d "$scen/project" ]; then
         local -a cleanup_env=(
             env
@@ -219,60 +253,91 @@ cleanup_project() {
         elif [ -n "$REAL_HOME" ] && [ -d "$REAL_HOME/.docker" ]; then
             cleanup_env+=(DOCKER_CONFIG="$REAL_HOME/.docker")
         fi
-        timeout -k 5 30 "${cleanup_env[@]}" docker compose \
+        if ! with_timeout 30 "${cleanup_env[@]}" docker compose \
             --project-directory "$scen/project" \
             --env-file "$TMP/empty.env" \
             -p "$project" \
             -f "$COMPOSE_FILE" \
             -f "$scen/compose.override.yml" \
-            down --timeout 10 --remove-orphans >/dev/null 2>&1 || true
+            down --timeout 10 --remove-orphans >/dev/null 2>&1; then
+            printf 'FAIL: cleanup helper failed: docker compose down for project %s\n' "$project" >&2
+            rc=1
+        fi
     fi
     if docker inspect "$container" >/dev/null 2>&1; then
         local label
         label="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$container" 2>/dev/null || true)"
         if [ "$label" = "$project" ]; then
-            timeout -k 5 15 docker rm -f "$container" >/dev/null 2>&1 || true
+            if ! with_timeout 15 docker rm -f "$container" >/dev/null 2>&1; then
+                printf 'FAIL: cleanup helper failed: docker rm -f container %s\n' "$container" >&2
+                rc=1
+            fi
         fi
     fi
+    return "$rc"
 }
 
 cleanup_all_projects() {
-    cleanup_project "$SCEN_REAL" "$PROJECT_REAL" "$CONTAINER_REAL"
-    cleanup_project "$SCEN_CODEX_LINK" "$PROJECT_CODEX_LINK" "$CONTAINER_CODEX_LINK"
-    cleanup_project "$SCEN_CLAUDE_LINK" "$PROJECT_CLAUDE_LINK" "$CONTAINER_CLAUDE_LINK"
-    cleanup_project "$SCEN_DSH_LINK" "$PROJECT_DSH_LINK" "$CONTAINER_DSH_LINK"
-    cleanup_project "$SCEN_HOST_LINK" "$PROJECT_HOST_LINK" "$CONTAINER_HOST_LINK"
-    cleanup_project "$SCEN_CLAUDE_RO" "$PROJECT_CLAUDE_RO" "$CONTAINER_CLAUDE_RO"
-    cleanup_project "$SCEN_EMPTY_CODEX" "$PROJECT_EMPTY_CODEX" "$CONTAINER_EMPTY_CODEX"
+    local rc=0
+    cleanup_project "$SCEN_REAL" "$PROJECT_REAL" "$CONTAINER_REAL" || rc=1
+    cleanup_project "$SCEN_CODEX_LINK" "$PROJECT_CODEX_LINK" "$CONTAINER_CODEX_LINK" || rc=1
+    cleanup_project "$SCEN_CLAUDE_LINK" "$PROJECT_CLAUDE_LINK" "$CONTAINER_CLAUDE_LINK" || rc=1
+    cleanup_project "$SCEN_DSH_LINK" "$PROJECT_DSH_LINK" "$CONTAINER_DSH_LINK" || rc=1
+    cleanup_project "$SCEN_HOST_LINK" "$PROJECT_HOST_LINK" "$CONTAINER_HOST_LINK" || rc=1
+    cleanup_project "$SCEN_CLAUDE_RO" "$PROJECT_CLAUDE_RO" "$CONTAINER_CLAUDE_RO" || rc=1
+    cleanup_project "$SCEN_EMPTY_CODEX" "$PROJECT_EMPTY_CODEX" "$CONTAINER_EMPTY_CODEX" || rc=1
+    return "$rc"
 }
 
 remove_tmp_tree() {
+    local target="${1:-$TMP}"
     # Containers create 0700 directories/files owned by image uid 1000 (for
     # example empty-codex/home/.codex/tmp/arg0-linux). On hosts whose test user
     # is not uid 1000 the host user cannot remove them. Remove the tree from a
     # disposable same-image container mounted on TMP so E2E_KEEP_TMP=0 works
     # regardless of host uid, then rmdir the empty host-owned directory.
-    if docker run --rm --user 0:0 --entrypoint /bin/sh \
-        -v "$TMP:/cleanup-target" "$IMAGE" \
+    if with_timeout 60 docker run --rm --user 0:0 --entrypoint /bin/sh \
+        -v "$target:/cleanup-target" "$IMAGE" \
         -c 'rm -rf /cleanup-target/* /cleanup-target/.[!.]* /cleanup-target/..?*' \
         >/dev/null 2>&1; then
-        rmdir "$TMP" 2>/dev/null || true
-        return 0
+        with_timeout 10 rmdir "$target" 2>/dev/null || true
+    else
+        with_timeout 30 chmod -R u+rwX "$target" 2>/dev/null || true
+        with_timeout 30 rm -rf "$target" 2>/dev/null || true
+        with_timeout 10 rmdir "$target" 2>/dev/null || true
     fi
-    chmod -R u+rwX "$TMP" 2>/dev/null || true
-    rm -rf "$TMP" 2>/dev/null || true
-    rmdir "$TMP" 2>/dev/null || true
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        printf 'FAIL: temporary cleanup left residual path: %s\n' "$target" >&2
+        return 1
+    fi
+    return 0
+}
+
+handle_tmp_cleanup() {
+    local target="${1:-$TMP}" keep="${2:-${E2E_KEEP_TMP:-0}}"
+    if [ "$keep" = "1" ]; then
+        if [ -e "$target" ] || [ -L "$target" ]; then
+            printf 'kept temporary directory: %s\n' "$target"
+            return 0
+        fi
+        printf 'FAIL: temporary directory missing before keep: %s\n' "$target" >&2
+        return 1
+    fi
+    remove_tmp_tree "$target"
 }
 
 cleanup() {
-    local status=$?
+    local status=$? cleanup_status=0
     trap - EXIT INT TERM
     stop_gateway
-    cleanup_all_projects
-    if [ "${E2E_KEEP_TMP:-0}" = "1" ]; then
-        printf 'kept temporary directory: %s\n' "$TMP"
-    else
-        remove_tmp_tree
+    if ! cleanup_all_projects; then
+        cleanup_status=1
+    fi
+    if ! handle_tmp_cleanup; then
+        cleanup_status=1
+    fi
+    if [ "$cleanup_status" -ne 0 ]; then
+        status=1
     fi
     exit "$status"
 }
@@ -312,10 +377,31 @@ assert_eq() {
 }
 
 snapshot() {
-    python3 "$TMP/snapshot.py" "$@"
+    local errfile="$TMP/.snapshot.err" out rc=0 detail
+    out="$(python3 "$TMP/snapshot.py" "$@" 2>"$errfile")" || rc=$?
+    if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+        detail="$(tr '\n' ' ' < "$errfile" 2>/dev/null | cut -c 1-200)"
+        printf 'ERROR:snapshot-failed:rc=%s:%s\n' "$rc" "$detail"
+        return 1
+    fi
+    if ! printf '%s' "$out" | python3 -c 'import json,sys; data=json.load(sys.stdin); sys.exit(0 if isinstance(data,dict) else 1)' >/dev/null 2>&1; then
+        printf 'ERROR:snapshot-invalid-json\n'
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+snapshot_values_usable() {
+    case "${1:-}" in ""|ERROR:*) return 1 ;; esac
+    case "${2:-}" in ""|ERROR:*) return 1 ;; esac
+    return 0
 }
 
 snapshot_changed_keys() {
+    if ! snapshot_values_usable "$1" "$2"; then
+        printf 'snapshot unavailable'
+        return 1
+    fi
     python3 - "$1" "$2" <<'PY'
 import json
 import sys
@@ -338,15 +424,23 @@ PY
 
 assert_snapshot_eq() {
     local desc="$1" before="$2" after="$3"
+    if ! snapshot_values_usable "$before" "$after"; then
+        fail "$desc" "snapshot unavailable: before=[${before:0:120}] after=[${after:0:120}]"
+        return
+    fi
     if [ "$before" = "$after" ]; then
         pass "$desc"
     else
-        fail "$desc" "changed entries: $(snapshot_changed_keys "$before" "$after")"
+        fail "$desc" "changed entries: $(snapshot_changed_keys "$before" "$after" || true)"
     fi
 }
 
 assert_snapshot_diff() {
     local desc="$1" before="$2" after="$3"
+    if ! snapshot_values_usable "$before" "$after"; then
+        fail "$desc" "snapshot unavailable: before=[${before:0:120}] after=[${after:0:120}]"
+        return
+    fi
     if [ "$before" != "$after" ]; then
         pass "$desc"
     else
@@ -1320,6 +1414,114 @@ run_empty_codex_scenario() {
     assert_eq "models.json mtime unchanged on second render" "$catalog_mtime" "$(file_mtime_ns "$catalog")"
 }
 
+run_helper_negative_controls() {
+    SCOPE="self-test"
+    local evidence="$TMP/self-test-evidence"
+    mkdir -p "$evidence/open" "$evidence/root/open"
+    printf 'control\n' > "$evidence/root/open/file.txt"
+
+    # A snapshot root that is not a directory must fail explicitly rather than
+    # yielding an empty snapshot.
+    : > "$evidence/not-a-directory"
+    local out rc=0
+    out="$(snapshot "root=$evidence/not-a-directory")" || rc=$?
+    assert_true "snapshot rejects a non-directory root with nonzero status" test "$rc" -ne 0
+    case "$out" in
+        ERROR:snapshot-failed:*) pass "snapshot reports a non-directory root as an explicit error" ;;
+        *) fail "snapshot reports a non-directory root as an explicit error" "got: $out" ;;
+    esac
+    if ! snapshot_values_usable "$out" "{}"; then
+        pass "unavailable snapshot values are rejected before comparison"
+    else
+        fail "unavailable snapshot values are rejected before comparison"
+    fi
+    if ! snapshot_values_usable "" ""; then
+        pass "empty snapshot values are rejected before comparison"
+    else
+        fail "empty snapshot values are rejected before comparison"
+    fi
+
+    # Unreadable subdirectories must not be silently skipped by os.walk.
+    if [ "$(id -u)" != "0" ]; then
+        mkdir -p "$evidence/root/blocked"
+        printf 'secret\n' > "$evidence/root/blocked/file.txt"
+        chmod 000 "$evidence/root/blocked"
+        rc=0
+        out="$(snapshot "root=$evidence/root")" || rc=$?
+        chmod 700 "$evidence/root/blocked"
+        assert_true "snapshot fails on an unreadable subdirectory traversal" test "$rc" -ne 0
+        case "$out" in
+            ERROR:snapshot-failed:*) pass "unreadable traversal produces an explicit snapshot error" ;;
+            *) fail "unreadable traversal produces an explicit snapshot error" "got: $out" ;;
+        esac
+    fi
+
+    # A cleanup helper failure must be reported and returned, not swallowed.
+    local stub="$TMP/self-test-bin"
+    mkdir -p "$stub"
+    cat > "$stub/docker" <<'SH'
+#!/bin/sh
+exit 1
+SH
+    chmod +x "$stub/docker"
+    local fake_scen="$TMP/self-test-cleanup-project"
+    mkdir -p "$fake_scen/project"
+    : > "$fake_scen/compose.override.yml"
+    rc=0
+    out="$(PATH="$stub:$PATH" cleanup_project "$fake_scen" "fake-project" "fake-container" 2>&1)" || rc=$?
+    assert_true "cleanup_project returns nonzero when Compose down fails" test "$rc" -ne 0
+    case "$out" in
+        *"cleanup helper failed"*"fake-project"*) pass "cleanup_project reports the failed Compose project" ;;
+        *) fail "cleanup_project reports the failed Compose project" "got: $out" ;;
+    esac
+
+    # Residual temporary trees must be reported with their path and return
+    # nonzero; E2E_KEEP_TMP=1 must report retention accurately.
+    local parent="$TMP/self-test-cleanup-parent"
+    local residual="$parent/residual"
+    mkdir -p "$residual"
+    printf 'leftover\n' > "$residual/file"
+    chmod 500 "$parent"
+    rc=0
+    out="$(handle_tmp_cleanup "$residual" 0 2>&1)" || rc=$?
+    if [ "$(id -u)" != "0" ]; then
+        assert_true "cleanup failure returns nonzero for a residual path" test "$rc" -ne 0
+        case "$out" in
+            *"$residual"*) pass "cleanup failure reports the residual path" ;;
+            *) fail "cleanup failure reports the residual path" "got: $out" ;;
+        esac
+    else
+        pass "cleanup failure residual-path control is covered on non-root hosts"
+    fi
+    chmod 700 "$parent" 2>/dev/null || true
+    rm -rf "$parent" 2>/dev/null || true
+
+    local kept="$TMP/self-test-kept"
+    mkdir -p "$kept"
+    rc=0
+    out="$(handle_tmp_cleanup "$kept" 1 2>&1)" || rc=$?
+    assert_eq "E2E_KEEP_TMP=1 reports success" "0" "$rc"
+    case "$out" in
+        "kept temporary directory: $kept") pass "E2E_KEEP_TMP=1 reports the retained path" ;;
+        *) fail "E2E_KEEP_TMP=1 reports the retained path" "got: $out" ;;
+    esac
+    if [ -d "$kept" ]; then
+        pass "E2E_KEEP_TMP=1 leaves the retained path in place"
+    else
+        fail "E2E_KEEP_TMP=1 leaves the retained path in place"
+    fi
+    rm -rf "$kept" 2>/dev/null || true
+}
+
+if [ "$SELF_TEST" = "1" ]; then
+    run_helper_negative_controls
+    printf '\nSUMMARY: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
+    if [ "$FAIL_COUNT" -ne 0 ]; then
+        exit 1
+    fi
+    exit 0
+fi
+
 SCOPE="gateway"
 start_gateway
 
@@ -1333,7 +1535,11 @@ run_empty_codex_scenario
 
 SCOPE="cleanup"
 stop_gateway
-cleanup_all_projects
+if cleanup_all_projects; then
+    pass "cleanup helpers stop and remove all test projects"
+else
+    fail "cleanup helpers stop and remove all test projects" "see cleanup diagnostics above"
+fi
 assert_true "no real-scenario containers remain" test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT_REAL" 2>/dev/null)"
 assert_true "no codex-link containers remain" test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT_CODEX_LINK" 2>/dev/null)"
 assert_true "no claude-link containers remain" test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT_CLAUDE_LINK" 2>/dev/null)"
