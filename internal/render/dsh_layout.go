@@ -47,12 +47,16 @@ type dshProviderPlan struct {
 	modelsChildBlock bool
 }
 
+func yamlKeyIsMerge(node *yaml.Node) bool {
+	return node != nil && node.Kind == yaml.ScalarNode && node.ShortTag() == "!!merge"
+}
+
 func yamlMappingHasDirectMergeKey(node *yaml.Node) (int, bool) {
 	if node == nil || node.Kind != yaml.MappingNode {
 		return 0, false
 	}
 	for index := 0; index+1 < len(node.Content); index += 2 {
-		if node.Content[index].Value == "<<" {
+		if yamlKeyIsMerge(node.Content[index]) {
 			return node.Content[index].Line, true
 		}
 	}
@@ -92,7 +96,7 @@ func findDSHAnchorOrAlias(node *yaml.Node, path string) (int, string, string, bo
 			if keyNode.Anchor != "" {
 				return keyNode.Line, keyPath, "YAML anchor is not allowed on a mapping key in managed DSH configuration", true
 			}
-			if keyNode.Value == "<<" {
+			if yamlKeyIsMerge(keyNode) {
 				return keyNode.Line, path, "YAML merge key \"<<\" determines managed ownership ambiguously", true
 			}
 			childPath := path

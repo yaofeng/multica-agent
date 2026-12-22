@@ -2586,3 +2586,185 @@ func TestDSHMultipleProfilesManageSameMCPServerWithoutGlobalDuplicate(t *testing
 		})
 	}
 }
+
+func TestDSHQuotedMergeKeyExtensionFieldsPreserved(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			home := setupTest(t)
+			globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+			profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
+			var globalText, profileText string
+			if style == "block" {
+				globalText = `# quoted merge-like key in extension fields
+- insert:
+    - id: mcp-user
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: user-mcp
+        transport: streamable-http
+        url: https://user.example/mcp
+        "<<": keep
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+        "<<": keep
+`
+				profileText = `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        apiKeyEnv: OLD_MAGPIE_KEY
+        baseURL: https://old.example
+        api: openai-completions
+        custom:
+          "<<": keep
+        models:
+          - id: user/keep
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`
+			} else {
+				globalText = `# quoted merge-like key in extension fields
+- insert:
+    - {id: mcp-user, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: user-mcp, transport: streamable-http, url: https://user.example/mcp, "<<": keep}}
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search, "<<": keep}}
+`
+				profileText = `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie: {apiKeyEnv: OLD_MAGPIE_KEY, baseURL: https://old.example, api: openai-completions, custom: {"<<": keep}, models: [{id: user/keep}]}
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: old-default
+`
+			}
+			if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(profilePath, []byte(profileText), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("quoted merge-like extension field was refused: %s", stderr)
+			}
+			items := yamlInsertItems(t, globalPath)
+			ordinary := items["user-mcp"]
+			if ordinary == nil {
+				t.Fatalf("ordinary MCP item missing:\n%s", readFile(t, globalPath))
+			}
+			requireString(t, ordinary, "config.url", "https://user.example/mcp", "ordinary MCP url preserved")
+			configVal, _ := ordinary.Get("config")
+			requireString(t, configVal, "<<", "keep", "ordinary item quoted extension field")
+			managed := items["magpie-web-search"]
+			if managed == nil {
+				t.Fatalf("managed MCP item missing:\n%s", readFile(t, globalPath))
+			}
+			requireString(t, managed, "config.url", testServer.URL+WebSearchPath, "managed MCP url updated")
+			managedConfig, _ := managed.Get("config")
+			requireString(t, managedConfig, "<<", "keep", "managed item quoted extension field")
+			entries := yamlEntries(t, profilePath)
+			llm := entries["llm-pi-ai"]
+			requireString(t, llm, "config.providers.magpie.baseURL", testServer.URL, "managed provider updated")
+			requireString(t, llm, "config.providers.magpie.custom.<<", "keep", "managed provider quoted extension field")
+			for _, path := range []string{globalPath, profilePath} {
+				rendered := readFile(t, path)
+				if !strings.Contains(rendered, `"<<": keep`) {
+					t.Errorf("quoted merge-like key was not preserved verbatim in %s:\n%s", path, rendered)
+				}
+			}
+			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
+			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
+			if secondCode != 0 {
+				t.Fatalf("second exit code %d: %s", secondCode, secondStderr)
+			}
+			if afterSecond := takeSnapshot(t, filepath.Join(home, ".dsh")); !reflect.DeepEqual(afterFirst, afterSecond) {
+				t.Fatal("quoted merge-like extension key render is not idempotent")
+			}
+		})
+	}
+}
+
+func TestDSHQuotedMergeLikeMappingDoesNotSupplyOwnership(t *testing.T) {
+	for _, style := range []string{"block", "flow"} {
+		t.Run(style, func(t *testing.T) {
+			home := setupTest(t)
+			globalPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+			var globalText string
+			if style == "block" {
+				globalText = `# quoted merge-like mapping is ordinary extension data
+- insert:
+    - id: user-tool
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        transport: streamable-http
+        url: https://user.example/mcp
+        "<<":
+          serverName: magpie-web-search
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`
+			} else {
+				globalText = `# quoted merge-like mapping is ordinary extension data
+- insert:
+    - {id: user-tool, name: '@deepseek-ai/dsh-mcp-client', config: {transport: streamable-http, url: https://user.example/mcp, "<<": {serverName: magpie-web-search}}}
+    - {id: mcp-magpie-web-search, name: '@deepseek-ai/dsh-mcp-client', config: {serverName: magpie-web-search, transport: streamable-http, url: https://old.example/mcp/magpie/web-search}}
+`
+			}
+			if err := os.WriteFile(globalPath, []byte(globalText), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stderr, code := renderConfigStderr(t, testServer.URL)
+			if code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr)
+			}
+			if strings.Contains(stderr, "refusing") {
+				t.Fatalf("quoted merge-like mapping was treated as merge ownership: %s", stderr)
+			}
+			var ordinary *Map
+			if list, ok := loadYAMLFile(t, globalPath).([]any); ok {
+				for _, rawEntry := range list {
+					entry, _ := rawEntry.(*Map)
+					insertValue, _ := entry.Get("insert")
+					items, _ := insertValue.([]any)
+					for _, rawItem := range items {
+						item, _ := rawItem.(*Map)
+						if id, _ := item.GetString("id"); id == "user-tool" {
+							ordinary = item
+						}
+					}
+				}
+			}
+			if ordinary == nil {
+				t.Fatalf("ordinary item missing:\n%s", readFile(t, globalPath))
+			}
+			configVal, _ := ordinary.Get("config")
+			mergeVal, ok := configVal.(*Map).Get("<<")
+			if !ok {
+				t.Fatalf("ordinary quoted extension mapping lost:\n%s", readFile(t, globalPath))
+			}
+			requireString(t, mergeVal, "serverName", "magpie-web-search", "ordinary quoted extension mapping")
+			rendered := readFile(t, globalPath)
+			if !strings.Contains(rendered, `"<<":`) {
+				t.Errorf("quoted merge-like mapping key not preserved:\n%s", rendered)
+			}
+			managed := yamlInsertItems(t, globalPath)["magpie-web-search"]
+			requireString(t, managed, "config.url", testServer.URL+WebSearchPath, "managed MCP url updated")
+		})
+	}
+}

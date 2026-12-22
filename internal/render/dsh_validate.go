@@ -138,7 +138,7 @@ func yamlLookupEffective(mapping *yaml.Node, key string, seen map[*yaml.Node]boo
 		if keyNode.Value == key {
 			return yamlEffectiveLookup{node: mapping.Content[index+1], keyLine: keyNode.Line}, true
 		}
-		if keyNode.Value == "<<" {
+		if yamlKeyIsMerge(keyNode) {
 			mergeValue = mapping.Content[index+1]
 			mergeLine = keyNode.Line
 		}
@@ -1970,7 +1970,7 @@ func findUnknownYAMLTagFailure(node *yaml.Node, path string) *dshLayoutError {
 			if failure := findUnknownYAMLTagFailure(keyNode, keyPath); failure != nil {
 				return failure
 			}
-			isMergeKey := keyNode != nil && (keyNode.ShortTag() == "!!merge" || keyNode.Value == "<<")
+			isMergeKey := yamlKeyIsMerge(keyNode)
 			if !isMergeKey && (keyNode == nil || keyNode.Kind != yaml.ScalarNode || keyNode.ShortTag() != "!!str" || !yamlScalarTextNonEmpty(keyNode.Value)) {
 				line := maxLine(keyNode.Line, 1)
 				return &dshLayoutError{
