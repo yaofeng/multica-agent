@@ -276,11 +276,31 @@ func cliExitCode(err error) int {
 	return -1
 }
 
-// classifyCLIError maps a command error and its raw in-memory output to a
-// fixed local failure classification. It extracts only the CLI debug markers
+type cliFailureKind int
+
+const (
+	cliFailureLogin cliFailureKind = iota
+	cliFailureQuery
+)
+
+// classifyCLIError maps a login command error and its raw in-memory output to
+// a fixed local failure classification. It extracts only the CLI debug markers
 // and a few fixed local sentences; raw output (which can contain server
-// response bodies) is never returned, logged or persisted.
+// response bodies) is never returned, logged or persisted. Login keeps the
+// measured exit-1 fallback to 服务端错误.
 func classifyCLIError(err error, stderr []byte, ctxErr error, cliUnavailable bool) FailureInfo {
+	return classifyCLIErrorFor(err, stderr, ctxErr, cliUnavailable, cliFailureLogin)
+}
+
+// classifyCLIQueryError classifies workspace and daemon query commands. For
+// these commands a markerless exit 1 is a local/unknown incomplete result
+// rather than evidence of a server error; only the fixed "No server
+// configured" sentence gets a dedicated configuration hint.
+func classifyCLIQueryError(err error, stderr []byte, ctxErr error, cliUnavailable bool) FailureInfo {
+	return classifyCLIErrorFor(err, stderr, ctxErr, cliUnavailable, cliFailureQuery)
+}
+
+func classifyCLIErrorFor(err error, stderr []byte, ctxErr error, cliUnavailable bool, kind cliFailureKind) FailureInfo {
 	if errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		return failureForClass(FailureTimeout)
 	}
@@ -333,6 +353,18 @@ func classifyCLIError(err error, stderr []byte, ctxErr error, cliUnavailable boo
 	case 3:
 		return failureForClass(FailureCredentialRejected)
 	case 1:
+		if kind == cliFailureQuery {
+			if strings.Contains(text, "no server configured") {
+				return FailureInfo{
+					Class:    FailureUnknown,
+					Reason:   "CLI 未配置服务地址。",
+					NextStep: "请检查服务地址与 profile 配置。",
+				}
+			}
+			info := failureForClass(FailureUnknown)
+			info.Reason = "命令未完成，未获得可识别的服务端响应。"
+			return info
+		}
 		return failureForClass(FailureServerError)
 	case 2:
 		switch {
@@ -478,26 +510,40 @@ func inheritedToken(cfg Config, profileCfg ProfileConfig) (token, source string,
 }
 
 // ValidateInheritedServerURL accepts the deployer-configured
-// MULTICA_SERVER_URL as approved, requiring only a valid HTTPS root.
+// MULTICA_SERVER_URL as approved without requiring the Web allowlist, while
+// still requiring a valid HTTPS root and rejecting loopback literals because
+// the login egress proxy cannot constrain loopback destinations.
 func ValidateInheritedServerURL(raw string) (CredentialTarget, error) {
 	target, err := ParseCredentialTarget(raw)
 	if err != nil {
 		return CredentialTarget{}, errors.New("MULTICA_SERVER_URL 必须是有效的 HTTPS 根地址。")
 	}
+	if isLoopbackTargetHost(target.Host) {
+		return CredentialTarget{}, errors.New("MULTICA_SERVER_URL 不能使用回环地址。")
+	}
 	return target, nil
 }
 
 // resolveMulticaTarget resolves and validates the canonical target for a
-// login attempt. Resolution failure is classified as 网络不可达; a private /
-// loopback / link-local result that is not verbatim allowlisted is
+// takeover login attempt. Resolution failure is classified as 网络不可达; a
+// private / loopback / link-local result that is not verbatim allowlisted is
 // 目标未获核准. Allowlisted targets still must resolve before dialing.
 func resolveMulticaTarget(cfg Config, target CredentialTarget) ([]string, string, error) {
+	return resolveMulticaTargetForMode(cfg, ConnectionModeTakeover, target)
+}
+
+// resolveMulticaTargetForMode applies the mode-specific target policy. In
+// inherited mode the deployer-configured MULTICA_SERVER_URL is pre-approved
+// (no Web allowlist needed), but loopback literals and loopback resolution
+// results are still rejected because the egress proxy cannot constrain them.
+func resolveMulticaTargetForMode(cfg Config, mode string, target CredentialTarget) ([]string, string, error) {
 	cfg = cfg.withDefaults()
 	if isLoopbackTargetHost(target.Host) {
 		return nil, FailureTargetNotApproved, errors.New("loopback targets cannot be constrained by the login egress proxy")
 	}
+	inheritedApproved := mode == ConnectionModeInherited
 	if ip := net.ParseIP(target.Host); ip != nil {
-		if isNonPublicIP(ip) && !targetAllowlisted(target, cfg.AllowedTargets) {
+		if isNonPublicIP(ip) && !inheritedApproved && !targetAllowlisted(target, cfg.AllowedTargets) {
 			return nil, FailureTargetNotApproved, errors.New("target is not public and not allowlisted")
 		}
 		return []string{ip.String()}, "", nil
@@ -519,7 +565,7 @@ func resolveMulticaTarget(cfg Config, target CredentialTarget) ([]string, string
 		if isLoopbackIP(ip) {
 			return nil, FailureTargetNotApproved, errors.New("target resolved to a loopback address")
 		}
-		if isNonPublicIP(ip) && !allowlisted {
+		if isNonPublicIP(ip) && !inheritedApproved && !allowlisted {
 			return nil, FailureTargetNotApproved, errors.New("target resolved to a non-public address")
 		}
 	}
@@ -528,10 +574,10 @@ func resolveMulticaTarget(cfg Config, target CredentialTarget) ([]string, string
 
 // checkTargetBeforeLogin re-resolves the target immediately before starting
 // the login CLI. Resolution failure is rejected locally so the PAT is never
-// handed to a CLI that cannot prove where it connects; a private result that
-// is not allowlisted is rejected as 目标未获核准.
-func checkTargetBeforeLogin(cfg Config, target CredentialTarget) *FailureInfo {
-	_, class, err := resolveMulticaTarget(cfg, target)
+// handed to a CLI that cannot prove where it connects; in takeover mode a
+// private result that is not allowlisted is rejected as 目标未获核准.
+func checkTargetBeforeLogin(cfg Config, mode string, target CredentialTarget) *FailureInfo {
+	_, class, err := resolveMulticaTargetForMode(cfg, mode, target)
 	if err == nil {
 		return nil
 	}
@@ -540,7 +586,11 @@ func checkTargetBeforeLogin(cfg Config, target CredentialTarget) *FailureInfo {
 		info.Reason = "目标域名无法解析，已在启动 CLI 前拒绝。"
 		info.NextStep = "请核对服务根地址、DNS 与网络后重试。"
 	} else if class == FailureTargetNotApproved {
-		info.Reason = "目标解析到非公网地址且不在核准名单中，已在启动 CLI 前拒绝。"
+		if mode == ConnectionModeInherited {
+			info.Reason = "继承配置的目标是回环地址，无法由登录出口代理约束，已在启动 CLI 前拒绝。"
+		} else {
+			info.Reason = "目标解析到非公网地址且不在核准名单中，已在启动 CLI 前拒绝。"
+		}
 	}
 	return &info
 }

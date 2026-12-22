@@ -1258,6 +1258,45 @@ func TestLoginExecTunnelsOnlyThroughProxyAndNeverLeaksPAT(t *testing.T) {
 	}
 }
 
+func TestLoginExecInheritedPrivateDeployerTargetThroughProxyWithoutAllowlist(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	logPath, _, stop := fakeMulticaWrapper(t, env, "tunnel")
+	defer stop()
+	target, err := ParseCredentialTarget("https://10.0.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.cfg.AllowedTargets = nil
+	env.cfg.ServerURL = target.String()
+	env.cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"10.0.0.5"}, nil }
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	if failure := restarted.runtime.loginExec(ConnectionModeInherited, target, "pat-inherited-private", "", "main", nil); failure != nil {
+		t.Fatalf("inherited private login failed: %+v", failure)
+	}
+	logText := string(mustReadFileBytes(t, logPath))
+	if !strings.Contains(logText, "proxy=http://127.0.0.1:") || !strings.Contains(logText, "server="+target.String()) {
+		t.Fatalf("inherited private login did not use egress proxy/target: %s", logText)
+	}
+	snapshot, _ := restarted.runtime.store.Snapshot()
+	if snapshot.LastLogin == nil || snapshot.LastLogin.Status != "成功" {
+		t.Fatalf("inherited login not recorded: %+v", snapshot.LastLogin)
+	}
+}
+
+func mustReadFileBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
 func TestLoginExecRejectsIgnoredProxyOtherTargetAndResolutionFailureWithoutTouchingProfile(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -1521,8 +1560,10 @@ func TestWorkspaceSelectionSixCasesAndManualChange(t *testing.T) {
 	}
 	srv, env := startBEnv(t, func(env *testEnv) {
 		env.cfg.MulticaCLI = script
+		// MULTICA_WORKSPACE must be ignored in takeover mode.
+		env.cfg.DefaultWorkspace = "env-default"
 		env.cfg.Environ = func() []string {
-			return []string{"PATH=/usr/bin:/bin", "MULTICA_TOKEN=leak", "MULTICA_SERVER_URL=https://inherited.example"}
+			return []string{"PATH=/usr/bin:/bin", "MULTICA_TOKEN=leak", "MULTICA_SERVER_URL=https://inherited.example", "MULTICA_WORKSPACE=env-default"}
 		}
 	})
 	target, _ := ParseCredentialTarget("https://example.test")
@@ -1537,9 +1578,29 @@ func TestWorkspaceSelectionSixCasesAndManualChange(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	setConfirmed := func(value string) {
+		t.Helper()
+		snapshot, err := srv.runtime.store.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved := snapshot.Connections.Multica.Saved
+		if saved == nil {
+			t.Fatal("missing saved record")
+		}
+		if err := srv.runtime.store.Update(func(st *State) error {
+			st.Runtime.Workspace = &WorkspaceSelection{
+				Value: value, Mode: ConnectionModeTakeover, Target: saved.Target,
+				Profile: "main", CredentialVersion: saved.CredentialVersion,
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	reset := func() {
 		_ = os.Remove(switchLog)
-		_ = srv.runtime.store.Update(func(st *State) error { st.Runtime.DefaultWorkspace = ""; return nil })
+		_ = srv.runtime.store.Update(func(st *State) error { st.Runtime.Workspace = nil; st.Runtime.DefaultWorkspace = ""; return nil })
 		srv.runtime.setWorkspaceState(workspaceState{})
 	}
 	// 0 workspaces.
@@ -1552,10 +1613,10 @@ func TestWorkspaceSelectionSixCasesAndManualChange(t *testing.T) {
 	if _, err := os.Stat(switchLog); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("switch invoked for zero workspaces")
 	}
-	// specified available.
+	// specified available (Web-confirmed binding).
 	reset()
 	writeList(`{"workspaces":[{"id":"w1","slug":"alpha"},{"id":"w2","slug":"beta"}]}`)
-	_ = srv.runtime.store.Update(func(st *State) error { st.Runtime.DefaultWorkspace = "alpha"; return nil })
+	setConfirmed("alpha")
 	res = srv.runtime.queryAndSelectWorkspacesLocked(true, nil)
 	if res.Failure != nil {
 		t.Fatalf("specified available: %+v", res)
@@ -1564,35 +1625,55 @@ func TestWorkspaceSelectionSixCasesAndManualChange(t *testing.T) {
 	if strings.TrimSpace(string(raw)) != "alpha|"+target.String() {
 		t.Fatalf("specified switch log = %q", raw)
 	}
+	if ws := srv.runtime.workspaceView(); ws.Specified != "alpha" {
+		t.Fatalf("specified state = %+v", ws)
+	}
 	// specified unavailable -> hint and reselect.
 	reset()
 	writeList(`{"workspaces":[{"id":"w1","slug":"alpha"}]}`)
-	_ = srv.runtime.store.Update(func(st *State) error { st.Runtime.DefaultWorkspace = "missing"; return nil })
+	setConfirmed("missing")
 	res = srv.runtime.queryAndSelectWorkspacesLocked(true, nil)
 	ws := srv.runtime.workspaceView()
 	if res.Failure != nil || !res.NeedsReselect || !ws.SpecifiedUnavailable || !strings.Contains(ws.Message, "指定的工作区不可用") {
 		t.Fatalf("specified unavailable result=%+v state=%+v", res, ws)
 	}
-	// one workspace auto selected.
+	// one workspace auto selected, but never recorded as specified.
 	reset()
 	writeList(`{"workspaces":[{"id":"only","slug":"only"}]}`)
+	before, _ := srv.runtime.store.Snapshot()
 	res = srv.runtime.queryAndSelectWorkspacesLocked(true, nil)
 	snapshot, _ := srv.runtime.store.Snapshot()
-	if res.Failure != nil || snapshot.Runtime.DefaultWorkspace != "only" || !strings.Contains(res.Message, "自动选择") {
-		t.Fatalf("single auto result=%+v default=%q", res, snapshot.Runtime.DefaultWorkspace)
+	if res.Failure != nil || snapshot.Runtime.Workspace != nil || snapshot.Revision != before.Revision || !strings.Contains(res.Message, "自动选择") {
+		t.Fatalf("single auto result=%+v selection=%+v revision=%d/%d", res, snapshot.Runtime.Workspace, before.Revision, snapshot.Revision)
 	}
-	// multiple workspaces leave default unset.
+	ws = srv.runtime.workspaceView()
+	if ws.Specified != "" || ws.AutoSelected != "only" {
+		t.Fatalf("single auto workspace state = %+v", ws)
+	}
+	raw, _ = os.ReadFile(switchLog)
+	if strings.TrimSpace(string(raw)) != "only|"+target.String() {
+		t.Fatalf("auto switch log = %q", raw)
+	}
+	view := srv.runtime.pageView()
+	if view.DefaultWorkspace != "" || view.Workspaces.Specified != "" || view.Workspaces.Current != "only" || view.Workspaces.AutoSelected != "only" {
+		t.Fatalf("auto page view default=%q workspaces=%+v", view.DefaultWorkspace, view.Workspaces)
+	}
+	// multiple workspaces leave default unset; MULTICA_WORKSPACE is ignored.
 	reset()
 	writeList(`{"workspaces":[{"id":"w1","slug":"alpha"},{"id":"w2","slug":"beta"}]}`)
 	res = srv.runtime.queryAndSelectWorkspacesLocked(true, nil)
 	snapshot, _ = srv.runtime.store.Snapshot()
-	if res.Failure != nil || snapshot.Runtime.DefaultWorkspace != "" || !strings.Contains(res.Message, "存在多个工作区") {
-		t.Fatalf("multiple result=%+v default=%q", res, snapshot.Runtime.DefaultWorkspace)
+	if res.Failure != nil || snapshot.Runtime.Workspace != nil || !strings.Contains(res.Message, "存在多个工作区") {
+		t.Fatalf("multiple result=%+v selection=%+v", res, snapshot.Runtime.Workspace)
+	}
+	view = srv.runtime.pageView()
+	if view.DefaultWorkspace != "" || view.Workspaces.Specified != "" {
+		t.Fatalf("takeover fell back to MULTICA_WORKSPACE: default=%q workspaces=%+v", view.DefaultWorkspace, view.Workspaces)
 	}
 	if _, err := os.Stat(switchLog); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("switch invoked for multiple workspaces without selection")
 	}
-	// manual change preview old/new then persist.
+	// manual change preview old/new then persist bound selection.
 	preview, err := srv.runtime.previewWorkspaceChange("beta")
 	if err != nil || preview.Old != "" || preview.New != "beta" || !preview.Changed {
 		t.Fatalf("manual preview = %+v err=%v", preview, err)
@@ -1601,12 +1682,346 @@ func TestWorkspaceSelectionSixCasesAndManualChange(t *testing.T) {
 		t.Fatalf("manual change: %v", err)
 	}
 	snapshot, _ = srv.runtime.store.Snapshot()
-	if snapshot.Runtime.DefaultWorkspace != "beta" {
-		t.Fatalf("manual default = %q", snapshot.Runtime.DefaultWorkspace)
+	saved := snapshot.Connections.Multica.Saved
+	selection := snapshot.Runtime.Workspace
+	if selection == nil || selection.Value != "beta" || selection.Mode != ConnectionModeTakeover ||
+		selection.Target != saved.Target || selection.Profile != "main" ||
+		selection.CredentialVersion != saved.CredentialVersion || selection.ConfirmedAt == "" {
+		t.Fatalf("manual selection = %+v saved=%+v", selection, saved)
+	}
+	view = srv.runtime.pageView()
+	if view.DefaultWorkspace != "beta" || view.Workspaces.Specified != "beta" || view.Workspaces.Current != "beta" {
+		t.Fatalf("manual page view default=%q workspaces=%+v", view.DefaultWorkspace, view.Workspaces)
 	}
 	if _, err := srv.runtime.previewWorkspaceChange("unknown"); err == nil {
 		t.Fatal("preview accepted workspace outside queried list")
 	}
+}
+
+func TestWorkspaceSelectionInvalidatesOnTargetProfileModeOrCredentialVersion(t *testing.T) {
+	listPath := filepath.Join(t.TempDir(), "workspaces.json")
+	switchLog := filepath.Join(t.TempDir(), "switch.log")
+	script := filepath.Join(t.TempDir(), "fake-ws-multica")
+	body := "#!/bin/sh\n" +
+		"if [ \"$3\" = \"workspace\" ] && [ \"$4\" = \"list\" ]; then cat " + listPath + "; exit 0; fi\n" +
+		"if [ \"$3\" = \"workspace\" ] && [ \"$4\" = \"switch\" ]; then echo \"$5\" >> " + switchLog + "; exit 0; fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(listPath, []byte(`{"workspaces":[{"id":"w1","slug":"alpha"},{"id":"w2","slug":"beta"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, env := startBEnv(t, func(env *testEnv) {
+		env.cfg.MulticaCLI = script
+		env.cfg.DefaultWorkspace = "env-default"
+	})
+	target, _ := ParseCredentialTarget("https://example.test")
+	saveTestConnection(t, srv, target.String(), "pat-one")
+	profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+	writeProfile := func(pat string) {
+		t.Helper()
+		_ = os.MkdirAll(filepath.Dir(profilePath), 0o700)
+		if err := os.WriteFile(profilePath, []byte(fmt.Sprintf(`{"token":%q,"server_url":%q}`, pat, target.String())), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeProfile("pat-one")
+	snapshot, _ := srv.runtime.store.Snapshot()
+	saved := snapshot.Connections.Multica.Saved
+	base := WorkspaceSelection{
+		Value: "beta", Mode: ConnectionModeTakeover, Target: saved.Target,
+		Profile: "main", CredentialVersion: saved.CredentialVersion,
+	}
+	queryNoSwitch := func(t *testing.T) {
+		t.Helper()
+		srv.runtime.setWorkspaceState(workspaceState{})
+		_ = os.Remove(switchLog)
+		res := srv.runtime.queryAndSelectWorkspacesLocked(true, nil)
+		if res.Failure != nil || !strings.Contains(res.Message, "存在多个工作区") {
+			t.Fatalf("stale selection result = %+v", res)
+		}
+		if _, err := os.Stat(switchLog); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale selection invoked switch: %s", mustReadFileString(t, switchLog))
+		}
+		if ws := srv.runtime.workspaceView(); ws.Specified != "" {
+			t.Fatalf("stale selection treated as specified: %+v", ws)
+		}
+		if view := srv.runtime.pageView(); view.DefaultWorkspace != "" {
+			t.Fatalf("stale selection shown as default: %q", view.DefaultWorkspace)
+		}
+		if snap, err := srv.runtime.store.Snapshot(); err != nil || snap.Runtime.DefaultWorkspace != "" {
+			t.Fatalf("legacy default_workspace survived parse: %q err=%v", snap.Runtime.DefaultWorkspace, err)
+		}
+	}
+	storeSelection := func(selection *WorkspaceSelection, legacy string) {
+		t.Helper()
+		if err := srv.runtime.store.Update(func(st *State) error {
+			st.Runtime.Workspace = selection
+			st.Runtime.DefaultWorkspace = legacy
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Legacy unbound default_workspace is ignored, including after re-save.
+	storeSelection(nil, "beta")
+	queryNoSwitch(t)
+	// Wrong target.
+	wrongTarget := base
+	wrongTarget.Target, _ = ParseCredentialTarget("https://other.example")
+	storeSelection(&wrongTarget, "")
+	queryNoSwitch(t)
+	// Wrong profile.
+	wrongProfile := base
+	wrongProfile.Profile = "work"
+	storeSelection(&wrongProfile, "")
+	queryNoSwitch(t)
+	// Wrong credential version.
+	wrongVersion := base
+	wrongVersion.CredentialVersion = saved.CredentialVersion + 100
+	storeSelection(&wrongVersion, "")
+	queryNoSwitch(t)
+	// Wrong mode.
+	wrongMode := base
+	wrongMode.Mode = ConnectionModeInherited
+	wrongMode.CredentialVersion = 0
+	storeSelection(&wrongMode, "")
+	queryNoSwitch(t)
+	// Matching binding is applied.
+	storeSelection(&base, "")
+	srv.runtime.setWorkspaceState(workspaceState{})
+	res := srv.runtime.queryAndSelectWorkspacesLocked(true, nil)
+	if res.Failure != nil || strings.TrimSpace(mustReadFileString(t, switchLog)) != "beta" {
+		t.Fatalf("matching selection result=%+v log=%q", res, mustReadFileString(t, switchLog))
+	}
+	// Saving a new account clears the old selection and never reuses it.
+	saveTestConnection(t, srv, target.String(), "pat-two")
+	snapshot, _ = srv.runtime.store.Snapshot()
+	if snapshot.Runtime.Workspace != nil {
+		t.Fatalf("connection change kept old workspace selection: %+v", snapshot.Runtime.Workspace)
+	}
+	writeProfile("pat-two")
+	queryNoSwitch(t)
+}
+
+func TestWorkspaceDisabledRejectsQueryAndSwitchWithConflict(t *testing.T) {
+	cliLog := filepath.Join(t.TempDir(), "cli.log")
+	script := filepath.Join(t.TempDir(), "fake-multica")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho invoked >> "+cliLog+"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := startBEnv(t, func(env *testEnv) {
+		env.cfg.MulticaCLI = script
+	})
+	if err := srv.runtime.store.Update(func(st *State) error {
+		st.Connections.Multica = ServiceConnectionState{Mode: ConnectionModeDisabled}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	session, csrf := newBAPISession(t, srv)
+	for _, call := range []struct {
+		path string
+		body any
+	}{
+		{"/api/multica/workspaces/query", map[string]any{}},
+		{"/api/multica/workspaces/preview", map[string]any{"workspace": "alpha"}},
+		{"/api/multica/workspaces/change", map[string]any{"workspace": "alpha"}},
+	} {
+		code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, call.path, call.body)
+		if code != http.StatusConflict {
+			t.Fatalf("%s status=%d body=%v, want 409", call.path, code, payload)
+		}
+		message, _ := payload["error"].(string)
+		if !strings.Contains(message, "已停用") {
+			t.Fatalf("%s error=%q, want disabled reason", call.path, message)
+		}
+	}
+	if _, err := os.Stat(cliLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("disabled mode invoked the CLI")
+	}
+	if _, err := srv.runtime.previewWorkspaceChange("alpha"); !errors.Is(err, ErrWorkspaceDisabled) {
+		t.Fatalf("preview in disabled mode err=%v, want ErrWorkspaceDisabled", err)
+	}
+	if err := srv.runtime.changeWorkspace("alpha"); !errors.Is(err, ErrWorkspaceDisabled) {
+		t.Fatalf("change in disabled mode err=%v, want ErrWorkspaceDisabled", err)
+	}
+	res := srv.runtime.queryAndSelectWorkspacesLocked(true, nil)
+	if !res.Disabled || res.Failure == nil || !strings.Contains(res.Message, "已停用") {
+		t.Fatalf("query in disabled mode result=%+v", res)
+	}
+	snapshot, _ := srv.runtime.store.Snapshot()
+	if snapshot.Runtime.Workspace != nil {
+		t.Fatalf("disabled mode wrote a selection: %+v", snapshot.Runtime.Workspace)
+	}
+}
+
+func TestInheritedDeployerTargetApprovedWithoutAllowlistButLoopbackHTTPSRequired(t *testing.T) {
+	for _, raw := range []string{"https://10.0.0.5", "https://192.168.1.10:8443/base", "https://internal.example"} {
+		if _, err := ValidateInheritedServerURL(raw); err != nil {
+			t.Errorf("ValidateInheritedServerURL rejected deployer target %s: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{"http://10.0.0.5", "https://127.0.0.1", "https://[::1]", "https://localhost"} {
+		if _, err := ValidateInheritedServerURL(raw); err == nil {
+			t.Errorf("ValidateInheritedServerURL accepted %s", raw)
+		}
+	}
+	target, err := ParseCredentialTarget("https://10.0.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{ResolveHostIP: func(string) ([]string, error) { return []string{"10.0.0.5"}, nil }}
+	if failure := checkTargetBeforeLogin(cfg, ConnectionModeInherited, target); failure != nil {
+		t.Fatalf("inherited deployer target rejected without allowlist: %+v", failure)
+	}
+	if failure := checkTargetBeforeLogin(cfg, ConnectionModeTakeover, target); failure == nil || failure.Class != FailureTargetNotApproved {
+		t.Fatalf("takeover private target without allowlist = %+v, want %s", failure, FailureTargetNotApproved)
+	}
+	// DNS resolution to a non-public address is approved for inherited, but a
+	// loopback resolution result is rejected in both modes.
+	dnsTarget, _ := ParseCredentialTarget("https://internal.example")
+	cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"10.2.3.4"}, nil }
+	if _, class, err := resolveMulticaTargetForMode(cfg, ConnectionModeInherited, dnsTarget); err != nil {
+		t.Fatalf("inherited private DNS rejected: class=%s err=%v", class, err)
+	}
+	if _, class, err := resolveMulticaTargetForMode(cfg, ConnectionModeTakeover, dnsTarget); err == nil || class != FailureTargetNotApproved {
+		t.Fatalf("takeover private DNS class=%q err=%v", class, err)
+	}
+	cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"127.0.0.1"}, nil }
+	if failure := checkTargetBeforeLogin(cfg, ConnectionModeInherited, dnsTarget); failure == nil || failure.Class != FailureTargetNotApproved {
+		t.Fatalf("inherited loopback resolution = %+v, want rejected", failure)
+	}
+	// The inherited login egress proxy accepts the approved private target and
+	// still dials the resolved address behind the proxy.
+	cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"10.0.0.5"}, nil }
+	var peer net.Conn
+	var peerMu sync.Mutex
+	cfg.DialProxy = func(context.Context, string, string) (net.Conn, error) {
+		server, client := net.Pipe()
+		peerMu.Lock()
+		peer = client
+		peerMu.Unlock()
+		return server, nil
+	}
+	proxy, err := startLoginEgressProxyWithContext(context.Background(), cfg, ConnectionModeInherited, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	conn, err := net.DialTimeout("tcp", strings.TrimPrefix(proxy.URL(), "http://"), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(conn, "CONNECT 10.0.0.5:443 HTTP/1.1\r\nHost: 10.0.0.5:443\r\n\r\n")
+	line, _ := bufio.NewReader(conn).ReadString('\n')
+	if !strings.Contains(line, "200") || !proxy.HadTunnel() {
+		t.Fatalf("inherited private proxy reply=%q tunnel=%v class=%q", line, proxy.HadTunnel(), proxy.RejectClass())
+	}
+	_ = conn.Close()
+	peerMu.Lock()
+	if peer != nil {
+		_ = peer.Close()
+	}
+	peerMu.Unlock()
+}
+
+func TestWorkspaceQueryClassificationExitOneAndInvalidList(t *testing.T) {
+	cases := []struct {
+		name     string
+		script   string
+		want     string
+		reason   string
+		nextStep string
+	}{
+		{
+			name:     "no server configured",
+			script:   `echo "No server configured. Run 'multica setup' first." >&2; exit 1`,
+			want:     FailureUnknown,
+			reason:   "CLI 未配置服务地址。",
+			nextStep: "请检查服务地址与 profile 配置。",
+		},
+		{
+			name:   "generic markerless exit one",
+			script: `echo "synthetic-local-error-marker" >&2; exit 1`,
+			want:   FailureUnknown,
+			reason: "命令未完成，未获得可识别的服务端响应。",
+		},
+		{
+			name:   "exit zero unparsable list",
+			script: `echo "synthetic-invalid-json-marker"; exit 0`,
+			want:   FailureServerError,
+			reason: "服务端返回了无效的工作区列表。",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, env := startBEnv(t, func(env *testEnv) {
+				env.cfg.MulticaCLI = filepath.Join(env.dir, "fake-multica")
+				writeFakeMultica(t, env.cfg.MulticaCLI, tc.script)
+			})
+			target, _ := ParseCredentialTarget("https://example.test")
+			saveTestConnection(t, srv, target.String(), "pat-ws")
+			profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+			_ = os.MkdirAll(filepath.Dir(profilePath), 0o700)
+			if err := os.WriteFile(profilePath, []byte(fmt.Sprintf(`{"token":"pat-ws","server_url":%q}`, target.String())), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			res := srv.runtime.queryAndSelectWorkspacesLocked(true, nil)
+			if res.Failure == nil {
+				t.Fatalf("result = %+v, want failure", res)
+			}
+			if res.Failure.Class != tc.want || res.Failure.Reason != tc.reason {
+				t.Fatalf("failure = %+v, want class=%q reason=%q", res.Failure, tc.want, tc.reason)
+			}
+			if tc.nextStep != "" && res.Failure.NextStep != tc.nextStep {
+				t.Fatalf("next step = %q, want %q", res.Failure.NextStep, tc.nextStep)
+			}
+			payload, _ := json.Marshal(res)
+			if strings.Contains(string(payload), "synthetic-") {
+				t.Fatalf("failure leaked raw CLI output: %s", payload)
+			}
+			// Login classification keeps its measured fallback unchanged.
+			loginInfo := classifyCLIError(errors.New("exit status 1"), []byte("No server configured. Run 'multica setup' first."), nil, false)
+			if loginInfo.Class != FailureServerError {
+				t.Fatalf("login fallback changed: %+v", loginInfo)
+			}
+		})
+	}
+	queryInfo := classifyCLIQueryError(errors.New("exit status 1"), []byte("No server configured. Run 'multica setup' first."), nil, false)
+	if queryInfo.Class != FailureUnknown || queryInfo.Reason != "CLI 未配置服务地址。" || queryInfo.NextStep != "请检查服务地址与 profile 配置。" {
+		t.Fatalf("query classifier fixed sentence = %+v", queryInfo)
+	}
+	queryInfo = classifyCLIQueryError(errors.New("exit status 1"), []byte("synthetic local failure"), nil, false)
+	if queryInfo.Class != FailureUnknown || queryInfo.Reason != "命令未完成，未获得可识别的服务端响应。" {
+		t.Fatalf("query classifier markerless exit 1 = %+v", queryInfo)
+	}
+	// Workspace switch shares the query fallback (exit 1 without a marker is
+	// not a server error), while exit 3 remains credential rejection.
+	srv, env := startBEnv(t, func(env *testEnv) {
+		writeFakeMultica(t, filepath.Join(env.dir, "fake-multica"), `echo "synthetic switch local error" >&2; exit 1`)
+	})
+	target, _ := ParseCredentialTarget("https://example.test")
+	failure := srv.runtime.switchWorkspaceCLI(ConnectionModeTakeover, target, "alpha")
+	if failure == nil || failure.Class != FailureUnknown || failure.Reason != "命令未完成，未获得可识别的服务端响应。" {
+		t.Fatalf("switch markerless exit 1 = %+v", failure)
+	}
+	writeFakeMultica(t, env.cfg.MulticaCLI, `echo "synthetic switch credential error" >&2; exit 3`)
+	failure = srv.runtime.switchWorkspaceCLI(ConnectionModeTakeover, target, "alpha")
+	if failure == nil || failure.Class != FailureCredentialRejected {
+		t.Fatalf("switch exit 3 = %+v", failure)
+	}
+}
+
+func mustReadFileString(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
 
 func TestLoopbackTargetsRejectedEvenWhenAllowlisted(t *testing.T) {
@@ -2583,7 +2998,8 @@ exit 3`)
 		}
 	}
 	if strings.Contains(env.stdout.String()+env.stderr.String(), bodyMarker) ||
-		strings.Contains(env.stdout.String()+env.stderr.String(), patMarker) {
+		strings.Contains(env.stdout.String()+env.stderr.String(), patMarker) ||
+		strings.Contains(env.stdout.String()+env.stderr.String(), stdoutMarker) {
 		t.Fatalf("server streams leaked CLI output: stdout=%q stderr=%q", env.stdout.String(), env.stderr.String())
 	}
 }

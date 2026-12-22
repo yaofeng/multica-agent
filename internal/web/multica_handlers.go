@@ -87,7 +87,8 @@ func (s *Server) writeRuntimeMutationError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusConflict, msg)
 		return
 	}
-	if errors.Is(err, ErrOperationConflict) || errors.Is(err, ErrConnectionChanged) || errors.Is(err, ErrRevisionChanged) {
+	if errors.Is(err, ErrOperationConflict) || errors.Is(err, ErrConnectionChanged) ||
+		errors.Is(err, ErrRevisionChanged) || errors.Is(err, ErrWorkspaceDisabled) {
 		writeJSONError(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -451,6 +452,10 @@ func (s *Server) handleWorkspacesQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 	result := s.runtime.queryAndSelectWorkspacesLocked(true, nil)
+	if result.Disabled {
+		writeJSONError(w, http.StatusConflict, result.Message)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"failure":        result.Failure,
 		"message":        result.Message,
@@ -475,6 +480,10 @@ func (s *Server) handleWorkspacePreview(w http.ResponseWriter, r *http.Request) 
 	}
 	preview, err := s.runtime.previewWorkspaceChange(req.Workspace)
 	if err != nil {
+		if errors.Is(err, ErrWorkspaceDisabled) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}

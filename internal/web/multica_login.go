@@ -190,7 +190,7 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 	if c.shutting.Load() {
 		return c.shutdownFailure()
 	}
-	if targetFailure := checkTargetBeforeLogin(c.cfg, target); targetFailure != nil {
+	if targetFailure := checkTargetBeforeLogin(c.cfg, mode, target); targetFailure != nil {
 		return targetFailure
 	}
 	if tempHome == "" {
@@ -209,7 +209,7 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 		info := failureForClass(FailureCLI)
 		return &info
 	}
-	proxy, proxyErr := startLoginEgressProxyWithContext(c.rootContext(), c.cfg, target)
+	proxy, proxyErr := startLoginEgressProxyWithContext(c.rootContext(), c.cfg, mode, target)
 	if proxyErr != nil {
 		info := failureForClass(FailureUnknown)
 		info.Reason = "无法启动登录出口代理，未执行登录。"
@@ -514,6 +514,7 @@ type WorkspaceOption struct {
 type workspaceState struct {
 	Options              []WorkspaceOption `json:"options"`
 	Specified            string            `json:"specified,omitempty"`
+	AutoSelected         string            `json:"auto_selected,omitempty"`
 	SpecifiedUnavailable bool              `json:"specified_unavailable"`
 	Message              string            `json:"message,omitempty"`
 	Queried              bool              `json:"queried"`
@@ -531,6 +532,23 @@ func (c *RuntimeController) setWorkspaceState(state workspaceState) {
 	c.workspaceMu.Lock()
 	defer c.workspaceMu.Unlock()
 	c.workspaces = state
+}
+
+var ErrWorkspaceDisabled = errors.New("Multica 已停用，不能查询或切换工作区。")
+
+// confirmedWorkspaceSelection returns the persisted Web-confirmed workspace
+// only when its binding exactly matches the current mode, canonical target,
+// profile and credential version. A change to any of those invalidates it.
+func confirmedWorkspaceSelection(snapshot State, mode string, target CredentialTarget, profile string, credentialVersion int64) string {
+	selection := snapshot.Runtime.Workspace
+	if selection == nil || selection.Value == "" {
+		return ""
+	}
+	if selection.Mode != mode || selection.Target != target || selection.Profile != profile ||
+		selection.CredentialVersion != credentialVersion {
+		return ""
+	}
+	return selection.Value
 }
 
 func workspaceCLIEnv(cfg Config, mode string, target CredentialTarget) []string {
@@ -613,6 +631,7 @@ type workspaceQueryResult struct {
 	Failure       *FailureInfo
 	Message       string
 	NeedsReselect bool
+	Disabled      bool
 }
 
 // queryAndSelectWorkspaces is step 2: query workspaces, apply specified value
@@ -641,9 +660,17 @@ func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard 
 	if mode == "" {
 		mode = ConnectionModeInherited
 	}
+	if mode == ConnectionModeDisabled {
+		info := FailureInfo{
+			Class: FailureUnknown, Reason: ErrWorkspaceDisabled.Error(),
+			NextStep: "如需使用工作区，请先恢复外部配置或保存连接。",
+		}
+		return workspaceQueryResult{Failure: &info, Message: info.Reason, Disabled: true}
+	}
 	profile := NormalizeRuntimeProfile(c.cfg.Profile)
 	profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
 	var target CredentialTarget
+	var credentialVersion int64
 	if mode == ConnectionModeTakeover {
 		effective := c.effectiveRecord(snapshot, profileCfg)
 		if effective == nil {
@@ -654,6 +681,7 @@ func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard 
 			return workspaceQueryResult{Failure: &info, Message: "待登录，无法查询工作区"}
 		}
 		target = effective.Target
+		credentialVersion = effective.CredentialVersion
 	} else {
 		inheritedTarget, parseErr := ValidateInheritedServerURL(c.cfg.ServerURL)
 		if parseErr != nil {
@@ -662,9 +690,9 @@ func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard 
 		}
 		target = inheritedTarget
 	}
-	specified := snapshot.Runtime.DefaultWorkspace
-	if specified == "" {
-		specified = c.cfg.DefaultWorkspace
+	specified := confirmedWorkspaceSelection(snapshot, mode, target, profile, credentialVersion)
+	if specified == "" && mode == ConnectionModeInherited {
+		specified = strings.TrimSpace(c.cfg.DefaultWorkspace)
 	}
 	if c.shutting.Load() {
 		info := c.shutdownFailure()
@@ -696,15 +724,15 @@ func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard 
 		ctxErr = ctx.Err()
 	}
 	if runErr != nil || ctxErr != nil {
-		info := classifyCLIError(runErr, stderr.buf.Bytes(), ctxErr, false)
+		info := classifyCLIQueryError(runErr, stderr.buf.Bytes(), ctxErr, false)
 		c.setWorkspaceState(workspaceState{Specified: specified, Message: "工作区查询失败，请重试。"})
 		return workspaceQueryResult{Failure: &info, Message: "工作区查询失败"}
 	}
 	options, parseErr := parseWorkspaceList(stdout.buf.Bytes())
 	if parseErr != nil {
-		info := FailureInfo{Class: FailureUnknown, Reason: "工作区列表无法解析。", NextStep: "请重试查询工作区。"}
-		c.setWorkspaceState(workspaceState{Specified: specified, Message: "工作区列表无法解析"})
-		return workspaceQueryResult{Failure: &info, Message: "工作区列表无法解析"}
+		info := FailureInfo{Class: FailureServerError, Reason: "服务端返回了无效的工作区列表。", NextStep: "请稍后重试。"}
+		c.setWorkspaceState(workspaceState{Specified: specified, Message: info.Reason})
+		return workspaceQueryResult{Failure: &info, Message: info.Reason}
 	}
 	state := workspaceState{Options: options, Specified: specified, Queried: true}
 	var result workspaceQueryResult
@@ -713,7 +741,10 @@ func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard 
 		c.setWorkspaceState(workspaceState{Options: options, Specified: specified, Queried: true, Message: info.Reason})
 		return workspaceQueryResult{Failure: info, Message: info.Reason}
 	}
-	selectAndPersist := func(option WorkspaceOption) (workspaceQueryResult, bool) {
+	// switchSelected only invokes the CLI. Confirmed selections are persisted
+	// exclusively by the manual change endpoint; an auto-selected unique
+	// workspace is never recorded as specified or bound to the connection.
+	switchSelected := func(option WorkspaceOption) (workspaceQueryResult, bool) {
 		if guard != nil {
 			if gerr := guard(); gerr != nil {
 				r := conflictResult()
@@ -730,18 +761,6 @@ func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard 
 				return r, false
 			}
 		}
-		if persistErr := c.store.UpdateWithKeyIfRevision(snapshot.Revision, func(_ []byte, st *State) error {
-			st.Runtime.DefaultWorkspace = option.Value
-			return nil
-		}); persistErr != nil {
-			if errors.Is(persistErr, ErrRevisionChanged) {
-				r := conflictResult()
-				return r, false
-			}
-			c.setWorkspaceState(workspaceState{Options: options, Specified: specified, Message: "工作区选择保存失败，请重试。"})
-			info := FailureInfo{Class: FailureUnknown, Reason: "工作区选择保存失败。", NextStep: "请重试选择工作区。"}
-			return workspaceQueryResult{Failure: &info, Message: "工作区选择保存失败"}, false
-		}
 		return workspaceQueryResult{}, true
 	}
 	switch {
@@ -756,7 +775,7 @@ func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard 
 			result.Message = state.Message
 			result.NeedsReselect = true
 		} else if doSwitch {
-			if conflict, ok := selectAndPersist(option); !ok {
+			if conflict, ok := switchSelected(option); !ok {
 				return conflict
 			}
 			state.Specified = option.Value
@@ -766,10 +785,10 @@ func (c *RuntimeController) queryAndSelectWorkspacesLocked(doSwitch bool, guard 
 	case len(options) == 1:
 		option := options[0]
 		if doSwitch {
-			if conflict, ok := selectAndPersist(option); !ok {
+			if conflict, ok := switchSelected(option); !ok {
 				return conflict
 			}
-			state.Specified = option.Value
+			state.AutoSelected = option.Value
 			state.Message = "已自动选择唯一工作区：" + option.Value
 			result.Message = state.Message
 		}
@@ -811,7 +830,7 @@ func (c *RuntimeController) switchWorkspaceCLI(mode string, target CredentialTar
 		ctxErr = ctx.Err()
 	}
 	if runErr != nil || ctxErr != nil {
-		info := classifyCLIError(runErr, errOut.buf.Bytes(), ctxErr, false)
+		info := classifyCLIQueryError(runErr, errOut.buf.Bytes(), ctxErr, false)
 		return &info
 	}
 	return nil
@@ -827,16 +846,41 @@ type WorkspaceChangePreview struct {
 
 func (c *RuntimeController) previewWorkspaceChange(newValue string) (WorkspaceChangePreview, error) {
 	newValue = strings.TrimSpace(newValue)
-	if newValue == "" {
-		return WorkspaceChangePreview{}, errors.New("请选择工作区。")
-	}
 	snapshot, err := c.store.Snapshot()
 	if err != nil {
 		return WorkspaceChangePreview{}, err
 	}
-	old := snapshot.Runtime.DefaultWorkspace
-	if old == "" {
-		old = c.cfg.DefaultWorkspace
+	mode := snapshot.Connections.Multica.Mode
+	if mode == "" {
+		mode = ConnectionModeInherited
+	}
+	if mode == ConnectionModeDisabled {
+		return WorkspaceChangePreview{}, ErrWorkspaceDisabled
+	}
+	if newValue == "" {
+		return WorkspaceChangePreview{}, errors.New("请选择工作区。")
+	}
+	profile := NormalizeRuntimeProfile(c.cfg.Profile)
+	profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
+	var target CredentialTarget
+	var credentialVersion int64
+	if mode == ConnectionModeTakeover {
+		effective := c.effectiveRecord(snapshot, profileCfg)
+		if effective == nil {
+			return WorkspaceChangePreview{}, errors.New("接管态尚无已生效登录，不能切换工作区。")
+		}
+		target = effective.Target
+		credentialVersion = effective.CredentialVersion
+	} else {
+		inheritedTarget, parseErr := ValidateInheritedServerURL(c.cfg.ServerURL)
+		if parseErr != nil {
+			return WorkspaceChangePreview{}, parseErr
+		}
+		target = inheritedTarget
+	}
+	old := confirmedWorkspaceSelection(snapshot, mode, target, profile, credentialVersion)
+	if old == "" && mode == ConnectionModeInherited {
+		old = strings.TrimSpace(c.cfg.DefaultWorkspace)
 	}
 	state := c.workspaceView()
 	if state.Queried && len(state.Options) > 0 {
@@ -848,7 +892,8 @@ func (c *RuntimeController) previewWorkspaceChange(newValue string) (WorkspaceCh
 }
 
 // changeWorkspace executes the confirmed manual change and persists it only
-// after success, keeping the old value on failure.
+// after success, keeping the old value on failure. The persisted value is
+// bound to the current mode, target, profile and credential version.
 func (c *RuntimeController) changeWorkspace(newValue string) error {
 	release, err := c.beginWrite()
 	if err != nil {
@@ -859,6 +904,7 @@ func (c *RuntimeController) changeWorkspace(newValue string) error {
 	if err != nil {
 		return err
 	}
+	newValue = strings.TrimSpace(newValue)
 	snapshot, err := c.store.Snapshot()
 	if err != nil {
 		return err
@@ -870,12 +916,14 @@ func (c *RuntimeController) changeWorkspace(newValue string) error {
 	profile := NormalizeRuntimeProfile(c.cfg.Profile)
 	profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
 	var target CredentialTarget
+	var credentialVersion int64
 	if mode == ConnectionModeTakeover {
 		effective := c.effectiveRecord(snapshot, profileCfg)
 		if effective == nil {
 			return errors.New("接管态尚无已生效登录，不能切换工作区。")
 		}
 		target = effective.Target
+		credentialVersion = effective.CredentialVersion
 	} else {
 		inheritedTarget, parseErr := ValidateInheritedServerURL(c.cfg.ServerURL)
 		if parseErr != nil {
@@ -886,8 +934,15 @@ func (c *RuntimeController) changeWorkspace(newValue string) error {
 	if failure := c.switchWorkspaceCLI(mode, target, newValue); failure != nil {
 		return fmt.Errorf("%s：%s", failure.Class, failure.Reason)
 	}
+	selection := &WorkspaceSelection{
+		Value: newValue, Mode: mode, Target: target, Profile: profile,
+		CredentialVersion: credentialVersion,
+		ConfirmedAt:       c.cfg.Now().UTC().Format(time.RFC3339Nano),
+	}
 	if err := c.store.UpdateWithKeyIfRevision(snapshot.Revision, func(_ []byte, st *State) error {
-		st.Runtime.DefaultWorkspace = newValue
+		copied := *selection
+		st.Runtime.Workspace = &copied
+		st.Runtime.DefaultWorkspace = ""
 		return nil
 	}); err != nil {
 		if errors.Is(err, ErrRevisionChanged) {
@@ -897,6 +952,7 @@ func (c *RuntimeController) changeWorkspace(newValue string) error {
 	}
 	c.workspaceMu.Lock()
 	c.workspaces.Specified = newValue
+	c.workspaces.AutoSelected = ""
 	c.workspaces.SpecifiedUnavailable = false
 	c.workspaces.Message = "默认工作区已更新：" + preview.Old + " → " + preview.New
 	c.workspaceMu.Unlock()

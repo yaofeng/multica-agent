@@ -74,6 +74,7 @@ type WorkspaceView struct {
 	Available            bool              `json:"available"`
 	Options              []WorkspaceOption `json:"options,omitempty"`
 	Specified            string            `json:"specified,omitempty"`
+	AutoSelected         string            `json:"auto_selected,omitempty"`
 	SpecifiedUnavailable bool              `json:"specified_unavailable"`
 	Message              string            `json:"message,omitempty"`
 	Queried              bool              `json:"queried"`
@@ -342,6 +343,10 @@ func (c *RuntimeController) applyPendingState(pending RuntimeModePending, expect
 	return c.store.UpdateWithKeyIfRevision(expectedRevision, func(_ []byte, state *State) error {
 		target := copyServiceConnection(pending.Snapshot)
 		if pending.Service == ServiceMultica {
+			if !serviceConnectionEqual(state.Connections.Multica, target) || pending.DeleteCredentials {
+				state.Runtime.Workspace = nil
+				state.Runtime.DefaultWorkspace = ""
+			}
 			state.Connections.Multica = target
 			if pending.DeleteCredentials {
 				deleteMulticaPATCredentials(state)
@@ -1016,10 +1021,6 @@ func (c *RuntimeController) buildPageView(probeVersion bool) MulticaPageView {
 				CredentialVersion: saved.CredentialVersion,
 			}
 		}
-		view.DefaultWorkspace = snapshot.Runtime.DefaultWorkspace
-		if view.DefaultWorkspace == "" {
-			view.DefaultWorkspace = cfg.DefaultWorkspace
-		}
 		view.LastLogin = snapshot.LastLogin
 		mode := snapshot.Connections.Multica.Mode
 		if mode == "" {
@@ -1048,17 +1049,34 @@ func (c *RuntimeController) buildPageView(probeVersion bool) MulticaPageView {
 			}
 			view.InheritedNote = "已恢复/处于继承外部配置模式：旧入口需等 Web 管理服务停止并释放运行锁后才会自动恢复使用。"
 		}
+		switch mode {
+		case ConnectionModeTakeover:
+			if effective != nil {
+				view.DefaultWorkspace = confirmedWorkspaceSelection(snapshot, mode, effective.Target, profile, effective.CredentialVersion)
+			}
+		case ConnectionModeInherited:
+			if inheritedTarget, targetErr := ValidateInheritedServerURL(cfg.ServerURL); targetErr == nil {
+				view.DefaultWorkspace = confirmedWorkspaceSelection(snapshot, mode, inheritedTarget, profile, 0)
+			}
+			if view.DefaultWorkspace == "" {
+				view.DefaultWorkspace = strings.TrimSpace(cfg.DefaultWorkspace)
+			}
+		}
 		c.daemon.SetContext(mode, daemonTarget)
 		view.Daemon = c.daemon.StatusView()
 		view.Status.DaemonRunning = view.Daemon.Running
 		ws := c.workspaceView()
-		view.Workspaces = WorkspaceView{
-			Current: view.DefaultWorkspace, Default: view.DefaultWorkspace, Source: "默认工作区",
-			Available: view.DefaultWorkspace != "", Options: ws.Options, Specified: ws.Specified,
-			SpecifiedUnavailable: ws.SpecifiedUnavailable, Message: ws.Message, Queried: ws.Queried,
+		currentWorkspace := view.DefaultWorkspace
+		workspaceSource := "默认工作区"
+		if currentWorkspace == "" && ws.AutoSelected != "" {
+			currentWorkspace = ws.AutoSelected
+			workspaceSource = "自动选择"
 		}
-		if view.Workspaces.Available {
-			view.Workspaces.Specified = view.DefaultWorkspace
+		view.Workspaces = WorkspaceView{
+			Current: currentWorkspace, Default: view.DefaultWorkspace, Source: workspaceSource,
+			Available: view.DefaultWorkspace != "", Options: ws.Options, Specified: view.DefaultWorkspace,
+			AutoSelected:         ws.AutoSelected,
+			SpecifiedUnavailable: ws.SpecifiedUnavailable, Message: ws.Message, Queried: ws.Queried,
 		}
 		if cleanup, ok, loadErr := LoadRuntimeProfileCleanup(RuntimeContractForHome(cfg.Home).Cleanup); loadErr == nil && ok {
 			view.ProfileCleanup = &ProfileCleanupView{

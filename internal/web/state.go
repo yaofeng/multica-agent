@@ -278,9 +278,25 @@ type ResultSummary struct {
 	CredentialVersion int64  `json:"credential_version,omitempty"`
 }
 
+// WorkspaceSelection is a Web-confirmed default workspace bound to the
+// connection context it was confirmed for. Any target, profile, mode or
+// credential-version change makes the recorded value stale and unusable.
+type WorkspaceSelection struct {
+	Value             string           `json:"value"`
+	Mode              string           `json:"mode"`
+	Target            CredentialTarget `json:"target"`
+	Profile           string           `json:"profile"`
+	CredentialVersion int64            `json:"credential_version,omitempty"`
+	ConfirmedAt       string           `json:"confirmed_at,omitempty"`
+}
+
 type RuntimeState struct {
-	LastStartedAt    string `json:"last_started_at,omitempty"`
-	DefaultWorkspace string `json:"default_workspace,omitempty"`
+	LastStartedAt string `json:"last_started_at,omitempty"`
+	// DefaultWorkspace is the legacy unbound field written by earlier builds.
+	// It is parsed for compatibility only, ignored, and cleared on read/write
+	// so an old auto-selected value can never be treated as a confirmed choice.
+	DefaultWorkspace string              `json:"default_workspace,omitempty"`
+	Workspace        *WorkspaceSelection `json:"workspace,omitempty"`
 }
 
 type State struct {
@@ -413,6 +429,40 @@ func credentialAAD(service, field string, target CredentialTarget, version int64
 	return string(raw), nil
 }
 
+func validateWorkspaceSelection(selection *WorkspaceSelection) error {
+	if selection == nil {
+		return nil
+	}
+	if strings.TrimSpace(selection.Value) == "" || strings.TrimSpace(selection.Value) != selection.Value {
+		return fmt.Errorf("%w: workspace selection value", ErrStateCorrupt)
+	}
+	if !validConnectionMode(selection.Mode) || selection.Mode == ConnectionModeDisabled {
+		return fmt.Errorf("%w: workspace selection mode", ErrStateCorrupt)
+	}
+	if err := selection.Target.Validate(); err != nil {
+		return fmt.Errorf("%w: workspace selection target", ErrStateCorrupt)
+	}
+	if !validRuntimeProfile(selection.Profile) {
+		return fmt.Errorf("%w: workspace selection profile", ErrStateCorrupt)
+	}
+	switch selection.Mode {
+	case ConnectionModeTakeover:
+		if selection.CredentialVersion <= 0 {
+			return fmt.Errorf("%w: workspace selection credential version", ErrStateCorrupt)
+		}
+	case ConnectionModeInherited:
+		if selection.CredentialVersion != 0 {
+			return fmt.Errorf("%w: workspace selection credential version", ErrStateCorrupt)
+		}
+	}
+	if selection.ConfirmedAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, selection.ConfirmedAt); err != nil {
+			return fmt.Errorf("%w: workspace selection timestamp", ErrStateCorrupt)
+		}
+	}
+	return nil
+}
+
 func validateConnectionRecord(service string, record *ConnectionRecord, credentials map[string]CredentialEnvelope) error {
 	if record == nil {
 		return nil
@@ -511,6 +561,12 @@ func parseState(raw []byte, key []byte) (*State, error) {
 	if err := validateServiceConnection(ServiceMagpie, state.Connections.Magpie, state.Credentials); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrStateCorrupt, err)
 	}
+	if err := validateWorkspaceSelection(state.Runtime.Workspace); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrStateCorrupt, err)
+	}
+	// Drop the legacy unbound field from the in-memory snapshot so later
+	// writes remove it and no caller can accidentally reuse it.
+	state.Runtime.DefaultWorkspace = ""
 	return &state, nil
 }
 
@@ -658,6 +714,12 @@ func copyState(state *State) State {
 	for key, envelope := range state.Credentials {
 		copied.Credentials[key] = envelope
 	}
+	if state.Runtime.Workspace != nil {
+		workspace := *state.Runtime.Workspace
+		copied.Runtime.Workspace = &workspace
+	} else {
+		copied.Runtime.Workspace = nil
+	}
 	copied.Sync = SyncState{
 		Targets:       append([]string(nil), state.Sync.Targets...),
 		Contents:      append([]string(nil), state.Sync.Contents...),
@@ -769,10 +831,16 @@ func (s *Store) PutLastLogin(summary *ResultSummary) error {
 	})
 }
 
-// PutDefaultWorkspace persists the confirmed default workspace choice.
-func (s *Store) PutDefaultWorkspace(workspace string) error {
+// PutWorkspaceSelection persists a Web-confirmed workspace choice bound to
+// its target, profile, mode and credential version. A nil selection clears it.
+func (s *Store) PutWorkspaceSelection(selection *WorkspaceSelection) error {
 	return s.Update(func(state *State) error {
-		state.Runtime.DefaultWorkspace = workspace
+		if selection == nil {
+			state.Runtime.Workspace = nil
+			return nil
+		}
+		copied := *selection
+		state.Runtime.Workspace = &copied
 		return nil
 	})
 }

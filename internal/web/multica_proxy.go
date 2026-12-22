@@ -28,6 +28,7 @@ import (
 // loopback targets are rejected before any login starts.
 type loginEgressProxy struct {
 	cfg      Config
+	mode     string
 	target   CredentialTarget
 	listener net.Listener
 	ctx      context.Context
@@ -43,17 +44,17 @@ type loginEgressProxy struct {
 }
 
 func startLoginEgressProxy(cfg Config, target CredentialTarget) (*loginEgressProxy, error) {
-	return startLoginEgressProxyWithContext(context.Background(), cfg, target)
+	return startLoginEgressProxyWithContext(context.Background(), cfg, ConnectionModeTakeover, target)
 }
 
-func startLoginEgressProxyWithContext(parent context.Context, cfg Config, target CredentialTarget) (*loginEgressProxy, error) {
+func startLoginEgressProxyWithContext(parent context.Context, cfg Config, mode string, target CredentialTarget) (*loginEgressProxy, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
 	proxy := &loginEgressProxy{
-		cfg: cfg.withDefaults(), target: target, listener: listener,
+		cfg: cfg.withDefaults(), mode: mode, target: target, listener: listener,
 		ctx: ctx, cancel: cancel,
 		conns: make(map[net.Conn]struct{}),
 	}
@@ -192,7 +193,7 @@ func (p *loginEgressProxy) handle(client net.Conn) {
 		writeProxyReject(client, http.StatusForbidden, "Forbidden")
 		return
 	}
-	addrs, class, resolveErr := resolveMulticaTarget(p.cfg, p.target)
+	addrs, class, resolveErr := resolveMulticaTargetForMode(p.cfg, p.mode, p.target)
 	if resolveErr != nil {
 		p.recordReject(class)
 		code := http.StatusBadGateway
