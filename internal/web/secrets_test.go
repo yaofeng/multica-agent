@@ -1190,14 +1190,42 @@ func TestRotateAdminPasswordRecoversCredentialStatesAndPreservesOtherArtifacts(t
 			for _, path := range preserved {
 				before[path] = snapshotFileState(t, path)
 			}
+			// Rotation must not prepare or tighten the TLS/state directories.
+			for _, dir := range []string{f.layout.TLSDir, f.layout.StateDir} {
+				if err := os.Chmod(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tlsBefore, err := os.Lstat(f.layout.TLSDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stateBefore, err := os.Lstat(f.layout.StateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := RotateAdminPassword(f.cfg, f.layout); err != nil {
 				t.Fatalf("RotateAdminPassword: %v", err)
 			}
 			for _, path := range preserved {
 				assertFileUnchanged(t, path, before[path])
 			}
-			for _, dir := range []string{f.layout.HostDir, f.layout.SecretsDir, f.layout.TLSDir, f.layout.StateDir} {
+			for _, dir := range []string{f.layout.HostDir, f.layout.SecretsDir} {
 				assertPerm(t, dir, 0o700)
+			}
+			tlsAfter, err := os.Lstat(f.layout.TLSDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stateAfter, err := os.Lstat(f.layout.StateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tlsAfter.Mode() != tlsBefore.Mode() || !tlsAfter.ModTime().Equal(tlsBefore.ModTime()) {
+				t.Fatalf("rotation changed TLS directory metadata: before=%v after=%v", tlsBefore, tlsAfter)
+			}
+			if stateAfter.Mode() != stateBefore.Mode() || !stateAfter.ModTime().Equal(stateBefore.ModTime()) {
+				t.Fatalf("rotation changed state directory metadata: before=%v after=%v", stateBefore, stateAfter)
 			}
 			assertPerm(t, f.passwordPath, 0o600)
 			assertPerm(t, f.digestPath, 0o600)
@@ -1220,6 +1248,37 @@ func TestRotateAdminPasswordRecoversCredentialStatesAndPreservesOtherArtifacts(t
 				t.Fatal("rotated digest still verifies an old password")
 			}
 		})
+	}
+}
+
+func TestRotateAdminPasswordOnlyPreparesPasswordAndDigestDirs(t *testing.T) {
+	env := newTestEnv(t)
+	cfg := env.cfg
+	cfg.Now = func() time.Time { return env.clock.Now() }
+	layout := testInitLayout(t.TempDir())
+	for _, dir := range []string{layout.HostDir, layout.SecretsDir} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := RotateAdminPassword(cfg, layout); err != nil {
+		t.Fatalf("RotateAdminPassword: %v", err)
+	}
+	for _, dir := range []string{layout.HostDir, layout.SecretsDir} {
+		assertPerm(t, dir, 0o700)
+	}
+	for _, dir := range []string{layout.TLSDir, layout.StateDir} {
+		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+			t.Fatalf("rotation prepared %s (err=%v), want only password/digest directories", dir, err)
+		}
+	}
+	password := strings.TrimSpace(string(mustRead(t, filepath.Join(layout.HostDir, "admin-password.txt"))))
+	digest, err := ParsePasswordDigest(string(mustRead(t, filepath.Join(layout.SecretsDir, "web_admin_digest"))))
+	if err != nil || !digest.Verify(password) {
+		t.Fatalf("rotation without TLS/state directories produced invalid pair: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(layout.HostDir, webInitLockFileName)); err != nil {
+		t.Fatalf("rotation did not keep deployment lock file: %v", err)
 	}
 }
 

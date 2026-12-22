@@ -667,7 +667,9 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 // original password and the mounted digest with a fresh matching pair,
 // persisting the password before the digest. Certificates, the master key,
 // state, and the optional multica_pat injection point are never modified.
-// Existing sessions are in-memory only, so the operator must restart the
+// Rotation prepares only the password and digest directories; it does not
+// create or tighten the TLS or state directories. Existing sessions are
+// in-memory only, so the operator must restart the
 // admin service afterwards for them to be invalidated.
 func RotateAdminPassword(cfg Config, layout InitLayout) error {
 	cfg = cfg.withDefaults()
@@ -696,7 +698,10 @@ func RotateAdminPassword(cfg Config, layout InitLayout) error {
 			return fmt.Errorf("refusing non-regular file %s", path)
 		}
 	}
-	for _, dir := range []string{layout.HostDir, layout.SecretsDir, layout.TLSDir, layout.StateDir} {
+	// Rotation only owns the password original and digest locations. The TLS
+	// and state directories may belong to other roles and must not be created,
+	// tightened or otherwise have their metadata changed by rotation.
+	for _, dir := range []string{layout.HostDir, layout.SecretsDir} {
 		if err := ensurePrivateDir(dir); err != nil {
 			return fmt.Errorf("directory %s: %w", dir, err)
 		}

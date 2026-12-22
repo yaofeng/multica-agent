@@ -177,6 +177,12 @@ grep -Fq 'takeover.json' "$README" || fail "README must document the per-service
 grep -Fq 'install -d -o 1000 -g 1000 -m 0700' "$README" || fail "README must show how to prepare 1000:1000 0700 directories"
 grep -Fq '421' "$README" || fail "README must document loopback Host restriction (421)"
 grep -Fq 'socat' "$README" || fail "README must document the local loopback forward example"
+grep -Fq 'data/web-host/.web-init.lock' "$README" || fail "README must document the deployment-local web-init lock"
+grep -Fq '只读降级' "$README" || fail "README must document serve read-only degradation"
+grep -Fq '不读取也不解析' "$README" || fail "README must state web-init does not parse the state snapshot"
+grep -Fq '它只准备口令所在' "$README" || fail "README must state rotation only prepares password/digest directories"
+grep -Fq '不是产品配置项' "$README" || fail "README must state WEB_BIND_ADDR is test-scripts-only"
+grep -Fq -- '--log-driver none' "$ROOT/tests/e2e-web-a.sh" || fail "e2e password readers must use --log-driver none"
 grep -Fq 'multica_pat' "$WEB_COMPOSE" || fail "web overlay comments must document the optional multica_pat injection point"
 if python3 - "$README" <<'PY'
 import re

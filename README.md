@@ -172,33 +172,54 @@ cp .env.example .env
    核对和告警，不 `chmod`/`chown`，root 运行也一样**，见下文 UID 规则），并判断
    是否首次初始化：**仅当 `data/web-host`、`secrets/web`、`secrets/web-tls`、
    `data/web` 四个 Web 目录都能检查且均为空**时，才通过覆盖层里的独立 `web-init`
-   Compose 服务执行初始化；`secrets/web/multica_pat` 是可选注入普通文件，不算
-   Web 初始化产物，它的存在不影响首次判定。已有任何 Web 初始化文件或目录内容
-   的部署都按已知部署处理：缺失口令、摘要或主密钥时只告警并提示恢复/显式轮换，
-   绝不自动重发口令、重建摘要或重新生成 state 主密钥；常规启动也从不写口令或
-   摘要；
+   Compose 服务执行初始化；普通文件（非符号链接）的 `secrets/web/multica_pat`
+   和 `data/web-host/.web-init.lock` 是可选注入/锁文件，不算 Web 初始化产物，它们
+   的存在不影响首次判定。已有任何 Web 初始化文件或目录内容的部署都按已知部署
+   处理：缺失口令、摘要或主密钥时只告警并提示恢复/显式轮换，绝不自动重发口令、
+   重建摘要或重新生成 state 主密钥；常规启动也从不写口令或摘要；
 3. 跳过强制 `multica login`，`docker compose up -d` 启动服务并跟随日志。入口在
    Web 模式下只清理空环境变量、初始化 gh，然后由 `tini` 托管
    `runtime-manager serve`；A 段只提供管理入口和只读概览，不渲染工具配置也不启动
    daemon。
 
-`web-init` 对管理口令与摘要执行**单向恢复**，对证书、主密钥和已有状态保持只读，
-并且只在真正首次初始化时生成缺失产物：
+`web-init` 负责**检查已有文件**并对管理口令与摘要执行**单向恢复**，对已有证书、
+主密钥和状态只读不覆盖，只在首次初始化或下列允许的补齐范围内生成缺失产物。它
+检查口令格式（口令原值须为生成器产出的 32 字节 base64url，占位/损坏的非空内容
+不会用来推导摘要）、摘要格式与口令/摘要匹配、已有证书合法性与证书/私钥成对性、
+主密钥格式，以及 `state.json` 是否存在；**`web-init` 不读取也不解析
+`state.json` 内容，不校验快照版本、完整性或主密钥是否与快照匹配**，这些问题由
+`serve` 的只读降级处理（见下文）。具体行为：
 
-- 真正首次初始化（四个 Web 目录均为空，忽略可选的 `secrets/web/multica_pat`）：
-  生成 `data/web-host/admin-password.txt`、`secrets/web/web_admin_digest`、
+- 真正首次初始化（四个 Web 目录均为空，忽略普通文件的
+  `secrets/web/multica_pat` 与 `data/web-host/.web-init.lock`）：生成
+  `data/web-host/admin-password.txt`、`secrets/web/web_admin_digest`、
   `secrets/web/web_master`、`secrets/web-tls/admin.crt` 与
   `secrets/web-tls/admin.key`；先持久化口令原值，再生成摘要，若在两步之间
   中断，后续显式 `web-init` 会走“只有口令”分支补出摘要；
-- 只有有效口令、缺少摘要：保留口令原文件的字节与 mtime，由它推导摘要；
+- 只有有效口令、缺少摘要：保留口令原文件的字节与 mtime，由它推导摘要；非空但
+  不是生成器格式的口令视为损坏，保留原文件、拒绝生成摘要，并提示从备份恢复或
+  显式轮换；
 - 只有有效摘要、缺少口令：保留摘要并提示从备份恢复原口令（现有运行中的服务
   仍可用该原口令验证），或用显式轮换；绝不凭摘要反推或重发原口令；
-- 口令与摘要不匹配、摘要损坏、已知部署同时缺少口令和摘要、证书/私钥不成对、
-  主密钥缺失或不匹配、`state.json` 损坏等：报错退出且不覆盖任何文件，提示从
-  备份恢复或显式轮换；
+- 口令与摘要不匹配、摘要损坏、已知部署同时缺少口令和摘要、证书/私钥只缺一半
+  或不成对、主密钥缺失但 `state.json` 已存在、主密钥格式损坏等：报错退出且不
+  覆盖任何文件，提示从备份恢复或显式轮换；
+- 允许的补齐范围：已有部署同时缺少证书和私钥时，显式 `web-init` 会生成一对新
+  的自签名证书/私钥（不覆盖、不修改任何其他文件，属于文档化的证书丢失恢复
+  路径）；只缺证书或只缺私钥时仍拒绝半对。没有 `state.json` 快照时，显式
+  `web-init` 可生成缺失的主密钥；存在快照而缺主密钥时拒绝生成；
 - 再次运行普通 `web-init` 是幂等的：不修改已有口令、摘要、证书、主密钥、状态或
   可选 `multica_pat`；`web-init` 只打印路径与恢复提示，不打印口令、摘要或密钥
   内容。
+
+**`serve` 的只读降级**：摘要或证书/私钥缺失、无效时，`serve` 关闭管理监听并记录
+`admin listener disabled`，进程保持存活且不会自动修复或覆盖文件；摘要与证书可用
+但状态存储失败时（主密钥缺失或与快照不匹配、`state.json` 损坏、版本高于当前
+程序等），管理台仍可登录，概览与 API 显示「需人工恢复 · 状态只读待恢复」及脱敏
+原因/恢复步骤，当前实例 uptime 等信息仍可读，期间不改写状态快照或自动生成
+主密钥；恢复正确文件并重启后回到正常状态。`web-init` 不校验也不修复快照内容；
+`serve` 会校验快照并按只读降级处理，但同样不修复或覆盖快照，二者职责边界按上文
+区分。
 
 显式维护命令（服务默认命令就是 `web-init`）：
 
@@ -209,10 +230,19 @@ docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-ini
 docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init web-init --rotate-admin-password
 ```
 
+普通 `web-init` 与 `--rotate-admin-password` 共用部署本地锁
+`data/web-host/.web-init.lock`（`1000:1000`、0600 普通文件，永不删除；目录
+洁净判断仅在它是普通文件时忽略它）：锁覆盖初始化/轮换的判定、读取和两次写入，
+并发调用会等待（有界，默认数秒），超时则明确失败并提示重试，不会并发写出
+不一致的口令/摘要对。
+
 显式轮换只替换口令原值与摘要，先写口令再写摘要；如果在两次写入之间被打断，
-两个文件可能不匹配，需要再执行一次 `--rotate-admin-password`。`serve` 只在启动
-时读取摘要，所以**轮换后、重启管理服务前**：旧口令仍能登录，新口令还不能用，
-既有会话也仍然有效。轮换输出会说明这一生效时间并打印具体重启命令；管理员执行
+两个文件可能不匹配，需要再执行一次 `--rotate-admin-password`。它只准备口令所在
+的 `data/web-host` 与摘要所在的 `secrets/web` 目录，不创建、不 `chmod`/`chown`
+也不改写 `secrets/web-tls` 与 `data/web` 的目录元数据；证书、私钥、主密钥、状态
+快照和可选 `multica_pat` 均保持字节与 mtime 不变。`serve` 只在启动时读取摘要，
+所以**轮换后、重启管理服务前**：旧口令仍能登录，新口令还不能用，既有会话也仍然
+有效。轮换输出会说明这一生效时间并打印具体重启命令；管理员执行
 下面的命令重启管理服务后，新口令才生效、既有会话失效：
 
 ```bash
@@ -331,8 +361,11 @@ docker run --rm --entrypoint /bin/cat \
 宿主机端口与容器端口不同：产品覆盖层固定 `MULTICA_WEB_LISTEN` 为 `:8443`，
 只把 `MULTICA_WEB_PORT` 作为宿主发布端口配置项。管理台只回应回环 Host（`localhost`、`127.0.0.1`、
 `[::1]` 及其端口形式），其他 Host（包括局域网 IP）一律返回 421；证书也只含
-回环 SAN。测试或高级用法可用 `WEB_BIND_ADDR` 把端口发布到其他地址，但客户端仍
-必须发送回环 Host/SNI，例如就绪探测/curl 可连接实际发布地址：
+回环 SAN。`WEB_BIND_ADDR` 只是测试脚本（`tests/e2e-web-a.sh`、
+`tests/web-browser-start.sh`）通过临时 Compose override 使用的测试配置，不是产品
+配置项：产品 `docker-compose.web.yml` 和 `start.sh` 始终只发布到 `127.0.0.1`。
+测试脚本用 `WEB_BIND_ADDR` 把端口发布到其他地址时，客户端仍必须发送回环
+Host/SNI，例如就绪探测/curl 可连接实际发布地址：
 `curl -sk --resolve 127.0.0.1:18443:192.168.1.10 https://127.0.0.1:18443/`。
 端口发布到非回环地址时，本机浏览器仍打开 `https://127.0.0.1:18443/`；如果该
 回环端口没有监听，可先在部署主机把回环端口转发到实际发布地址（示例地址按实际
@@ -756,7 +789,8 @@ Host 不符、跨站写请求、重建后会话失效；真实 Compose 文件和
 不含 `ports`、`secrets` 或 `./data/web`）。脚本默认只发布到 `127.0.0.1`，可用
 `WEB_BIND_ADDR` 覆盖发布地址并自动选空闲端口；所有请求都通过 `--resolve` 连接
 实际发布地址，同时保持回环 Host/SNI，因此非回环 `WEB_BIND_ADDR` 也可运行且
-不改 Host 白名单和证书：
+不改 Host 白名单和证书。这里的 `WEB_BIND_ADDR` 只属于这两个测试脚本的临时
+override，不是产品配置项：
 
 ```bash
 IMAGE=multica-runtime:ppy56-candidate tests/e2e-web-a.sh
