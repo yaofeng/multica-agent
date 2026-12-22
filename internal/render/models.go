@@ -60,10 +60,6 @@ func validateBaseURL(raw string) error {
 			return errors.New("URL path is ambiguous")
 		}
 	}
-	trimmed := strings.TrimRight(path, "/")
-	if trimmed == "/me" || strings.HasSuffix(trimmed, "/me") {
-		return errors.New("URL must be the service root, not the /me endpoint")
-	}
 	return nil
 }
 

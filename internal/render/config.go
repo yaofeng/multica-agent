@@ -78,9 +78,10 @@ func newHTTPClient() *http.Client {
 	} else {
 		clone = &http.Transport{}
 	}
-	// The renderer only talks to the configured Magpie gateway: ignore
-	// environment proxies, do not follow redirects, and enforce TLS >= 1.2.
-	clone.Proxy = nil
+	// Keep the legacy entry compatible with deployments that reach the gateway
+	// through HTTP_PROXY/HTTPS_PROXY/NO_PROXY. The legacy renderer does not
+	// follow redirects and enforces TLS >= 1.2.
+	clone.Proxy = http.ProxyFromEnvironment
 	clone.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	return &http.Client{
 		Timeout:   httpTimeout,

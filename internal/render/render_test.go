@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -933,7 +934,6 @@ func TestInvalidBaseURLIsRejectedWithoutWritesOrSecrets(t *testing.T) {
 	for _, base := range []string{
 		testServer.URL + "?token=secret",
 		testServer.URL + "#fragment",
-		testServer.URL + "/v1/magpie/me",
 	} {
 		_, stderr, code := renderConfig(t, base)
 		if code != 0 {
@@ -1190,5 +1190,80 @@ func assertCustomMCPFixture(t *testing.T, home string, withKey bool) {
 		if strings.Contains(readFile(t, path), "old-token") {
 			t.Errorf("stale token remains in %s", path)
 		}
+	}
+}
+
+func TestLegacyEntryAllowsPathEndingInMe(t *testing.T) {
+	home := setupTest(t)
+	base := testServer.URL + "/proxy/me"
+	_, stderr, code := renderConfig(t, base)
+	if code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	if strings.Contains(stderr, "invalid MAGPIE_BASE_URL") {
+		t.Fatalf("legacy entry rejected /me path prefix: %q", stderr)
+	}
+	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+	requireString(t, cfg, "model_providers.magpie.base_url", base+"/v1", "codex base with /me prefix")
+	for _, pair := range MCPServers {
+		requireString(t, cfg, "mcp_servers."+pair.Name+".url", base+pair.Path, "codex MCP with /me prefix")
+	}
+}
+
+func TestOldEntryHTTPClientHonorsEnvironmentProxy(t *testing.T) {
+	command := exec.Command(os.Args[0], "-test.run=^TestProxyHelperProcess$")
+	command.Env = buildTestEnv(map[string]string{
+		"MAGPIE_PROXY_HELPER": "1",
+		"HTTP_PROXY":          "http://proxy.example:3128",
+		"HTTPS_PROXY":         "http://secure-proxy.example:3129",
+		"NO_PROXY":            "no-proxy.example",
+		"http_proxy":          "",
+		"https_proxy":         "",
+		"no_proxy":            "",
+		"ALL_PROXY":           "",
+		"all_proxy":           "",
+	})
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("proxy helper failed: %v\n%s", err, output)
+	}
+}
+
+func TestProxyHelperProcess(t *testing.T) {
+	if os.Getenv("MAGPIE_PROXY_HELPER") != "1" {
+		t.Skip("subprocess helper")
+	}
+	client := newHTTPClient()
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok || transport.Proxy == nil {
+		t.Fatal("renderer HTTP client has no environment proxy function")
+	}
+	cases := []struct {
+		target string
+		want   string
+	}{
+		{"http://magpie.example/v1/models", "http://proxy.example:3128"},
+		{"https://magpie.example/v1/models", "http://secure-proxy.example:3129"},
+		{"http://no-proxy.example/v1/models", ""},
+	}
+	for _, testCase := range cases {
+		request, err := http.NewRequest(http.MethodGet, testCase.target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxyURL, err := transport.Proxy(request)
+		if err != nil {
+			t.Fatalf("proxy lookup for %s: %v", testCase.target, err)
+		}
+		got := ""
+		if proxyURL != nil {
+			got = proxyURL.String()
+		}
+		if got != testCase.want {
+			t.Errorf("proxy for %s = %q, want %q", testCase.target, got, testCase.want)
+		}
+	}
+	if transport.TLSClientConfig == nil || transport.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		t.Errorf("TLS minimum version = %v, want TLS 1.2 or newer", transport.TLSClientConfig)
 	}
 }
