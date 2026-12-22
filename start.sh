@@ -209,6 +209,7 @@ web_dir_pristine() {
 
 WEB_FIRST_INIT=0
 WEB_DIRS_INSPECTABLE=0
+WEB_UNINSPECTABLE_DIRS=""
 if [ "$WEB_ENABLED" = 1 ]; then
     # Host layout: password original, secrets directory, TLS directory, state
     # directory. All directories are created here so bind mounts never rely on
@@ -218,10 +219,16 @@ if [ "$WEB_ENABLED" = 1 ]; then
     ensure_web_host_dir "$PWD/secrets/web"
     ensure_web_host_dir "$PWD/secrets/web-tls"
     ensure_web_host_dir "$PWD/data/web"
-    if [ -r "$PWD/data/web-host" ] && [ -x "$PWD/data/web-host" ] \
-        && [ -r "$PWD/secrets/web" ] && [ -x "$PWD/secrets/web" ] \
-        && [ -r "$PWD/secrets/web-tls" ] && [ -x "$PWD/secrets/web-tls" ] \
-        && [ -r "$PWD/data/web" ] && [ -x "$PWD/data/web" ]; then
+    for web_dir in data/web-host secrets/web secrets/web-tls data/web; do
+        if [ ! -r "$PWD/$web_dir" ] || [ ! -x "$PWD/$web_dir" ]; then
+            if [ -z "$WEB_UNINSPECTABLE_DIRS" ]; then
+                WEB_UNINSPECTABLE_DIRS="$web_dir"
+            else
+                WEB_UNINSPECTABLE_DIRS="$WEB_UNINSPECTABLE_DIRS $web_dir"
+            fi
+        fi
+    done
+    if [ -z "$WEB_UNINSPECTABLE_DIRS" ]; then
         WEB_DIRS_INSPECTABLE=1
         # Auto-initialize only on a genuinely first start: all four managed Web
         # directories must be empty (secrets/web may contain the optional
@@ -281,7 +288,7 @@ if [ "$WEB_ENABLED" = 1 ]; then
             echo "  docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init" >&2
         fi
     else
-        echo "WARNING: cannot inspect $PWD/data/web or $PWD/secrets/web (owned by another user). Skipping automatic web-init; see the UID rules in README.md." >&2
+        echo "WARNING: cannot inspect the following Web directories (current user cannot read or enter): $WEB_UNINSPECTABLE_DIRS. Skipping automatic web-init; see the UID rules in README.md." >&2
         echo "Run explicit first initialization (or recovery) after the Web directories are prepared:" >&2
         echo "  docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init" >&2
         echo "For a lost or mismatched admin password/digest, run explicit rotation:" >&2

@@ -34,6 +34,8 @@ file_has_line() { grep -Fqx -- "$2" "$1" 2>/dev/null; }
 file_lacks_path() { ! grep -Fq -- "$2" "$1" 2>/dev/null; }
 file_lacks_line() { ! grep -Fqx -- "$2" "$1" 2>/dev/null; }
 file_lacks_regex() { ! grep -Eiq -- "$2" "$1" 2>/dev/null; }
+file_has_token() { grep -Eq "(^|[[:space:]])$2([[:space:]]|[.;]|$)" "$1" 2>/dev/null; }
+file_lacks_token() { ! file_has_token "$@"; }
 warning_block_matching() {
     awk -v pat="$2" '
         /^WARNING: / { printing = index($0, pat) > 0; if (printing) print; next }
@@ -283,6 +285,30 @@ write_leaf_stat_map() {
         printf '%s\t%s\t%s\n' "$project/$rel" "$mode" "$owner" >>"$map"
     done
 }
+write_unreadable_bash_env() {
+    local file="$1"
+    cat >"$file" <<'ENVFILE'
+[() {
+    local neg=0 arg1="${1:-}" arg2="${2:-}" arg3="${3:-}" target=""
+    if [[ "$arg1" == "!" ]]; then
+        neg=1
+        arg1="$arg2"
+        arg2="$arg3"
+    fi
+    if [[ "$arg1" == "-r" || "$arg1" == "-x" ]]; then
+        target="${arg2:-}"
+        if [ -n "$target" ] && [ -n "${UNREADABLE_DIRS:-}" ]; then
+            case ":$UNREADABLE_DIRS:" in
+                *":$target:"*)
+                    if [ "$neg" = 1 ]; then return 0; else return 1; fi
+                    ;;
+            esac
+        fi
+    fi
+    builtin [ "$@"
+}
+ENVFILE
+}
 
 printf '== Existing directories owned by current UID 1001 warn only on Linux\n'
 PROJECT_OWN_UID1001="$TMP/project-existing-own-uid1001"
@@ -427,24 +453,64 @@ setup_project "$PROJECT_UNREADABLE"
 make_web_dirs "$PROJECT_UNREADABLE"
 UNREADABLE_DIR="$PROJECT_UNREADABLE/secrets/web"
 chmod 000 "$UNREADABLE_DIR"
-cat >"$TMP/unreadable-bash-env" <<'ENVFILE'
-[() {
-    if { [[ "${1:-}" == "-r" ]] || [[ "${1:-}" == "-x" ]]; } && [[ "${2:-}" == "$UNREADABLE_DIR" ]]; then
-        return 1
-    fi
-    builtin [ "$@"
-}
-ENVFILE
+write_unreadable_bash_env "$TMP/unreadable-bash-env"
 rc=0
-BASH_ENV="$TMP/unreadable-bash-env" UNREADABLE_DIR="$UNREADABLE_DIR" \
+BASH_ENV="$TMP/unreadable-bash-env" UNREADABLE_DIRS="$UNREADABLE_DIR" \
     run_start "$PROJECT_UNREADABLE" "$TMP/unreadable.log" || rc=$?
 check "start.sh succeeds with an unreadable Web directory" test "$rc" -eq 0
 check "unreadable Web directory skips automatic web-init" file_lacks_path "$TMP/docker.log" "--profile web-init"
 check "unreadable branch warns that directories cannot be inspected" grep -Fq "cannot inspect" "$TMP/unreadable.log"
+grep -F "cannot inspect" "$TMP/unreadable.log" >"$TMP/unreadable-warning.log" || true
+check "unreadable branch names the actual uninspectable directory" file_has_token "$TMP/unreadable-warning.log" "secrets/web"
+check "unreadable branch omits data/web" file_lacks_token "$TMP/unreadable-warning.log" "data/web"
+check "unreadable branch omits data/web-host" file_lacks_token "$TMP/unreadable-warning.log" "data/web-host"
+check "unreadable branch omits secrets/web-tls" file_lacks_token "$TMP/unreadable-warning.log" "secrets/web-tls"
+check "unreadable branch does not attribute a foreign owner" file_lacks_regex "$TMP/unreadable-warning.log" 'owned by|another user'
 check "unreadable branch prints the explicit first-init command directly" grep -Fqx "  docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init" "$TMP/unreadable.log"
 check "unreadable branch prints the explicit rotation command" grep -Fq -- "web-init --rotate-admin-password" "$TMP/unreadable.log"
 check "unreadable Web directory mode is left unchanged" test "$(mode_of "$UNREADABLE_DIR")" = "0"
 check "unreadable Web directory does not create password" test ! -e "$PROJECT_UNREADABLE/data/web-host/admin-password.txt"
+
+printf '== Multiple uninspectable Web directories are all listed in the warning\n'
+PROJECT_UNREADABLE_MULTI="$TMP/project-unreadable-multi"
+setup_project "$PROJECT_UNREADABLE_MULTI"
+make_web_dirs "$PROJECT_UNREADABLE_MULTI"
+write_unreadable_bash_env "$TMP/unreadable-multi-bash-env"
+rc=0
+BASH_ENV="$TMP/unreadable-multi-bash-env" \
+    UNREADABLE_DIRS="$PROJECT_UNREADABLE_MULTI/data/web-host:$PROJECT_UNREADABLE_MULTI/data/web" \
+    run_start "$PROJECT_UNREADABLE_MULTI" "$TMP/unreadable-multi.log" || rc=$?
+check "start.sh succeeds with multiple unreadable Web directories" test "$rc" -eq 0
+check "multiple unreadable Web directories skip automatic web-init" file_lacks_path "$TMP/docker.log" "--profile web-init"
+grep -F "cannot inspect" "$TMP/unreadable-multi.log" >"$TMP/unreadable-multi-warning.log" || true
+check "multiple-unreadable warning names data/web-host" file_has_token "$TMP/unreadable-multi-warning.log" "data/web-host"
+check "multiple-unreadable warning names data/web" file_has_token "$TMP/unreadable-multi-warning.log" "data/web"
+check "multiple-unreadable warning omits readable secrets/web" file_lacks_token "$TMP/unreadable-multi-warning.log" "secrets/web"
+check "multiple-unreadable warning omits readable secrets/web-tls" file_lacks_token "$TMP/unreadable-multi-warning.log" "secrets/web-tls"
+check "multiple-unreadable warning does not attribute a foreign owner" file_lacks_regex "$TMP/unreadable-multi-warning.log" 'owned by|another user'
+check "multiple-unreadable warning leaves chmod/chown logs empty" test ! -s "$TMP/chmod.log" -a ! -s "$TMP/chown.log"
+
+printf '== Current-user own unreadable directory is listed without foreign-owner attribution\n'
+PROJECT_OWN_UNREADABLE="$TMP/project-own-unreadable"
+setup_project "$PROJECT_OWN_UNREADABLE"
+make_web_dirs "$PROJECT_OWN_UNREADABLE"
+write_leaf_stat_map "$PROJECT_OWN_UNREADABLE" "$TMP/stat-map.tsv" 700 "1001:1001"
+OWN_UNREADABLE_DIR="$PROJECT_OWN_UNREADABLE/data/web"
+OWN_UNREADABLE_MODE="$(mode_of "$OWN_UNREADABLE_DIR")"
+write_unreadable_bash_env "$TMP/own-unreadable-bash-env"
+rc=0
+BASH_ENV="$TMP/own-unreadable-bash-env" UNREADABLE_DIRS="$OWN_UNREADABLE_DIR" \
+    START_UID=1001 START_UNAME=Darwin \
+    run_start "$PROJECT_OWN_UNREADABLE" "$TMP/own-unreadable.log" "$TMP/stat-map.tsv" || rc=$?
+check "start.sh succeeds with a current-user-owned unreadable directory" test "$rc" -eq 0
+check "current-user unreadable directory skips automatic web-init" file_lacks_path "$TMP/docker.log" "--profile web-init"
+grep -F "cannot inspect" "$TMP/own-unreadable.log" >"$TMP/own-unreadable-warning.log" || true
+check "current-user unreadable warning names the actual data/web directory" file_has_token "$TMP/own-unreadable-warning.log" "data/web"
+check "current-user unreadable warning omits readable directories" file_lacks_regex "$TMP/own-unreadable-warning.log" 'web-host|secrets/web'
+check "current-user unreadable warning does not claim another owner" file_lacks_regex "$TMP/own-unreadable-warning.log" 'owned by|another user'
+check "current-user unreadable directory emits no pre-existing directory warning" file_lacks_path "$TMP/own-unreadable.log" "WARNING: pre-existing"
+check "current-user unreadable directory mode is left unchanged" test "$(mode_of "$OWN_UNREADABLE_DIR")" = "$OWN_UNREADABLE_MODE"
+check "current-user unreadable directory is not chmodded or chowned" test ! -s "$TMP/chmod.log" -a ! -s "$TMP/chown.log"
 
 printf '== Existing init artifact suppresses automatic web-init\n'
 PROJECT_EXISTING="$TMP/project-existing"
