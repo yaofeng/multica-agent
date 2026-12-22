@@ -349,7 +349,8 @@ func TestInitializeSecretsFillsOnlyMissingParts(t *testing.T) {
 			t.Fatal(err)
 		}
 		passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
-		if err := writePrivateFileAtomic(passwordPath, []byte(" synthetic-known-password \n")); err != nil {
+		knownPassword := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0xab}, 32))
+		if err := writePrivateFileAtomic(passwordPath, []byte(" "+knownPassword+" \n")); err != nil {
 			t.Fatal(err)
 		}
 		beforePassword := snapshotFileState(t, passwordPath)
@@ -358,7 +359,7 @@ func TestInitializeSecretsFillsOnlyMissingParts(t *testing.T) {
 		}
 		assertFileUnchanged(t, passwordPath, beforePassword)
 		digest, err := ParsePasswordDigest(string(mustRead(t, filepath.Join(layout.SecretsDir, "web_admin_digest"))))
-		if err != nil || !digest.Verify("synthetic-known-password") {
+		if err != nil || !digest.Verify(knownPassword) {
 			t.Fatalf("derived digest does not verify existing password: %v", err)
 		}
 		if _, err := LoadMasterKey(filepath.Join(layout.SecretsDir, "web_master")); err != nil {
@@ -366,6 +367,41 @@ func TestInitializeSecretsFillsOnlyMissingParts(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(layout.TLSDir, "admin.crt")); err != nil {
 			t.Fatalf("certificate not generated: %v", err)
+		}
+	})
+
+	t.Run("corrupt password without digest preserves file and refuses digest", func(t *testing.T) {
+		cfg, _ := newCfg(t)
+		root := t.TempDir()
+		layout := testInitLayout(root)
+		if err := os.MkdirAll(layout.HostDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+		corrupt := "not-a-generated-32-byte-base64url-password\n"
+		if err := writePrivateFileAtomic(passwordPath, []byte(corrupt)); err != nil {
+			t.Fatal(err)
+		}
+		beforePassword := snapshotFileState(t, passwordPath)
+		err := InitializeSecrets(cfg, layout)
+		if err == nil {
+			t.Fatal("InitializeSecrets accepted a corrupt password-only file")
+		}
+		for _, needle := range []string{"password", "restore", "--rotate-admin-password"} {
+			if !strings.Contains(err.Error(), needle) {
+				t.Fatalf("corrupt password-only error = %v, want %q", err, needle)
+			}
+		}
+		assertFileUnchanged(t, passwordPath, beforePassword)
+		for _, path := range []string{
+			filepath.Join(layout.SecretsDir, "web_admin_digest"),
+			filepath.Join(layout.SecretsDir, "web_master"),
+			filepath.Join(layout.TLSDir, "admin.crt"),
+			filepath.Join(layout.TLSDir, "admin.key"),
+		} {
+			if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+				t.Fatalf("corrupt password-only refusal created %s (err=%v)", path, statErr)
+			}
 		}
 	})
 

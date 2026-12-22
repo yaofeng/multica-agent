@@ -64,6 +64,16 @@ func GeneratePasswordDigest(password string, iterations int) (string, error) {
 		base64.StdEncoding.EncodeToString(hash)), nil
 }
 
+// validGeneratedPassword reports whether password is exactly one generated
+// admin password: base64url (unpadded) encoding of 32 random bytes.
+func validGeneratedPassword(password string) bool {
+	if password == "" {
+		return false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(password)
+	return err == nil && len(decoded) == passwordBytes
+}
+
 func ParsePasswordDigest(text string) (PasswordDigest, error) {
 	trimmed := strings.TrimSpace(text)
 	parts := strings.Split(trimmed, "$")
@@ -352,6 +362,9 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 		password = strings.TrimSpace(string(raw))
 		if password == "" {
 			return errors.New("existing admin password file is empty; restore it from backup or run web-init with --rotate-admin-password to explicitly rotate")
+		}
+		if !digestExists && !validGeneratedPassword(password) {
+			return errors.New("existing admin password file is corrupt: expected a generated 32-byte base64url password; restore it from backup or run web-init with --rotate-admin-password to explicitly rotate")
 		}
 	}
 	var digest PasswordDigest
