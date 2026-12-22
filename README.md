@@ -166,10 +166,13 @@ cp .env.example .env
 
 1. 传入 `-f docker-compose.yml -f docker-compose.web.yml` 叠加 Web 覆盖层（基础
    `docker-compose.yml` 不变，不开 Web 的用户不会发布端口或挂载 Web 路径）；
-2. 创建宿主目录（只对本次新建的 Web 专用叶目录 `data/web-host`、`secrets/web`、
-   `secrets/web-tls`、`data/web` 设置 0700，以 root 运行时再 `chown 1000:1000`；
-   共享父目录 `secrets` 缺失时仅创建，不初始化其属主/模式。**任何已存在目录都只
-   核对和告警，不 `chmod`/`chown`，root 运行也一样**，见下文 UID 规则），并判断
+2. 创建宿主目录（共享父目录 `secrets` 缺失时仅创建，不初始化其属主/模式；本次
+   新建的 Web 专用叶目录 `data/web-host`、`secrets/web`、`secrets/web-tls`、
+   `data/web` 在 root 下设为 0700 并 `chown 1000:1000`，在宿主 UID 1000 下设为
+   0700；若由既非 root 也非 UID 1000 的用户新建，只告警属主为当前用户、Linux
+   容器内 UID 1000 可能无法写入并指向管理员准备命令，不拒绝启动也不
+   `chmod`/`chown`。**任何已存在目录都只核对和告警，不 `chmod`/`chown`，root
+   运行也一样**，见下文 UID 规则），并判断
    是否首次初始化：**仅当 `data/web-host`、`secrets/web`、`secrets/web-tls`、
    `data/web` 四个 Web 目录都能检查且均为空**时，才通过覆盖层里的独立 `web-init`
    Compose 服务执行初始化；普通文件（非符号链接）的 `secrets/web/multica_pat`
@@ -259,12 +262,16 @@ docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-rec
 
 **Linux UID 规则**：镜像以基础镜像的 `ubuntu` 用户（UID/GID 1000）运行，生成的
 Web 文件属主为 `1000:1000`，与经典模式 `./data/multica` 的要求相同。`start.sh`
-只初始化本次运行新建的 Web 专用叶目录：设为 0700，若以 root 运行再把新目录
-`chown 1000:1000`；共享父目录 `secrets` 缺失时只创建，不改其属主或模式。任何
-已存在的目录（包括共享父目录和四个 Web 叶目录），无论属主是不是当前用户、
-也无论 `start.sh` 是否以 root 运行，都只核对并告警、不执行 `chmod`/`chown`，
-其属主和模式保持原样；`start.sh` 也不做 UID 映射或提权。已有目录不符合
-`1000:1000`、0700 时，需由宿主管理员把 `secrets`（父目录）和四个 Web 目录准备为
+只初始化本次运行新建的 Web 专用叶目录：以 root 运行时设为 0700 并把新目录
+`chown 1000:1000`；以宿主 UID 1000 运行时设为 0700；以既不是 root 也不是
+UID 1000 的用户运行时保留当前用户属主和创建时的模式，不 `chmod`/`chown`，只
+立即告警属主为当前用户、Linux 容器内 UID 1000 可能无法写入，并指向下面的管理员
+准备命令（Docker Desktop 支持这种属主，启动不会因此被拒绝）。共享父目录
+`secrets` 缺失时只创建，不改其属主或模式。任何已存在的目录（包括共享父目录和
+四个 Web 叶目录），无论属主是不是当前用户、也无论 `start.sh` 是否以 root 运行，
+都只核对并告警、不执行 `chmod`/`chown`，其属主和模式保持原样；`start.sh` 也不做
+UID 映射或提权。已有目录不符合 `1000:1000`、0700，或新建目录在 Linux 上无法被
+容器 UID 1000 写入时，需由宿主管理员把 `secrets`（父目录）和四个 Web 目录准备为
 `1000:1000`、0700，例如由管理员/root 执行：
 
 ```bash
@@ -279,11 +286,20 @@ install -d -o 1000 -g 1000 -m 0700 \
 - `start.sh` 以 root 运行：新建的 Web 叶目录由 `start.sh` 初始化为 `1000:1000`、
   0700，空目录会自动运行首次 `web-init`；任何已存在目录仍只核对告警、不
   `chmod`/`chown`，属主或模式不符合时需管理员先准备好。
-- 宿主用户既不是 root 也不是 UID 1000：若无法读取或进入 `1000:1000`、0700 的
-  Web 目录，`start.sh` 会跳过自动 `web-init`，直接打印显式首次初始化命令
-  `docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init`（以及口令轮换命令），不对目录做任何权限修改。请先按上面的
-  `install -d -o 1000 -g 1000 -m 0700` 由管理员准备目录，再按提示显式执行首次
-  初始化；之后重新启动容器。
+- 宿主用户既不是 root 也不是 UID 1000：按目录是否已存在分两种情况。
+  - **目录尚不存在，首次由当前用户创建**：`start.sh` 仍会创建四个 Web 叶目录并
+    继续启动；每个新建叶目录都会立即告警属主是当前用户、Linux 容器内 UID 1000
+    可能无法写入，并指向上面的 `install -d -o 1000 -g 1000 -m 0700` 准备命令。
+    `start.sh` 不拒绝启动，也不对它们执行 `chmod`/`chown`；Docker Desktop 支持
+    这种属主，在 macOS/Windows 上通常可直接用空目录自动执行首次 `web-init`。
+    在 Linux 上若容器内 UID 1000 无法写入，请先由宿主管理员执行上面的准备命令，
+    再按提示显式执行首次初始化或重新运行 `./start.sh`。
+  - **目录已存在，但当前用户不可读/不可进入，或属主是其他用户（例如
+    `1000:1000` 且当前用户无法遍历）**：`start.sh` 不会自动执行 `web-init`，也
+    不会对已有目录做任何 `chmod`/`chown`；它会告警并直接打印显式首次初始化命令
+    `docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init`（以及口令轮换命令）。请先按上面的
+    `install -d -o 1000 -g 1000 -m 0700` 由管理员准备目录，再按提示显式执行首次
+    初始化；之后重新启动容器。
 
 准备后重新运行 `./start.sh`。
 

@@ -3,11 +3,13 @@
 # Hermetic regression checks for start.sh Web directory preparation.
 #
 # Runs start.sh in a temporary project with stubbed Docker/id/stat/chown log
-# helpers. Simulates uid 0 so the root branch is exercised even when the test
-# runs unprivileged. Verifies that pre-existing Web directories (including a
-# foreign-owned shared secrets parent) keep their mode and owner and are never
-# passed to chmod/chown, while newly created Web leaf directories are still
-# initialized to 0700 (and chown 1000:1000 under root).
+# helpers. Simulates uid 0 by default so the root branch is exercised even
+# when the test runs unprivileged, and START_UID=1001 exercises a non-root,
+# non-container-uid host user. Verifies that pre-existing Web directories
+# (including a foreign-owned shared secrets parent) keep their mode and owner
+# and are never passed to chmod/chown, while newly created Web leaf directories
+# are initialized to 0700 (and chown 1000:1000 under root), or only warned
+# about for a non-root non-UID-1000 creator.
 #
 set -euo pipefail
 
@@ -47,8 +49,8 @@ mkdir -p "$STUBS"
 cat >"$STUBS/id" <<'STUB'
 #!/usr/bin/env bash
 case "${1:-}" in
-    -u) printf '0\n'; exit 0 ;;
-    -g) printf '0\n'; exit 0 ;;
+    -u) printf '%s\n' "${STUB_UID:-0}"; exit 0 ;;
+    -g) printf '%s\n' "${STUB_UID:-0}"; exit 0 ;;
 esac
 exec "$REAL_ID" "$@"
 STUB
@@ -82,6 +84,14 @@ STUB
 cat >"$STUBS/docker" <<'STUB'
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >>"$DOCKER_LOG"
+if [ "${DOCKER_FAIL_WEB_INIT:-0}" = 1 ]; then
+    case " $* " in
+        *" --profile web-init "*)
+            echo "synthetic web-init failure" >&2
+            exit 1
+            ;;
+    esac
+fi
 exit 0
 STUB
 chmod +x "$STUBS/id" "$STUBS/stat" "$STUBS/chmod" "$STUBS/chown" "$STUBS/docker"
@@ -113,8 +123,9 @@ run_start() {
     : >"$TMP/docker.log"
     PATH="$STUBS:$PATH" \
         REAL_ID="$REAL_ID" REAL_STAT="$REAL_STAT" REAL_CHMOD="$REAL_CHMOD" \
+        STUB_UID="${START_UID:-0}" \
         STAT_MAP="${3:-}" CHMOD_LOG="$TMP/chmod.log" CHOWN_LOG="$TMP/chown.log" \
-        DOCKER_LOG="$TMP/docker.log" \
+        DOCKER_LOG="$TMP/docker.log" DOCKER_FAIL_WEB_INIT="${FAIL_WEB_INIT:-0}" \
         "$project/start.sh" >"$log" 2>&1
 }
 
@@ -178,6 +189,38 @@ done
 check "shared secrets parent was not chmodded when newly created" file_lacks_line "$TMP/chmod.log" "chmod 700 $PROJECT_NEW/secrets"
 check "shared secrets parent was not chowned when newly created" file_lacks_line "$TMP/chown.log" "chown 1000:1000 $PROJECT_NEW/secrets"
 check "newly created secrets parent exists" test -d "$PROJECT_NEW/secrets"
+
+printf '== Non-root non-UID-1000 newly created leaf dirs warn but still start\n'
+PROJECT_UID1001="$TMP/project-uid1001"
+setup_project "$PROJECT_UID1001"
+rc=0
+START_UID=1001 run_start "$PROJECT_UID1001" "$TMP/uid1001.log" || rc=$?
+check "start.sh succeeds when UID 1001 creates Web leaf directories" test "$rc" -eq 0
+for rel in data/web-host secrets/web secrets/web-tls data/web; do
+    dir="$PROJECT_UID1001/$rel"
+    check "UID 1001 newly created $rel exists" test -d "$dir"
+    check "UID 1001 newly created $rel warning names the directory" grep -Fq "$dir" "$TMP/uid1001.log"
+    check "UID 1001 newly created $rel is not passed to chmod" file_lacks_path "$TMP/chmod.log" "$dir"
+    check "UID 1001 newly created $rel is not passed to chown" file_lacks_path "$TMP/chown.log" "$dir"
+done
+check "UID 1001 warning says the directory is owned by the current user" grep -Fq "owned by the current user" "$TMP/uid1001.log"
+check "UID 1001 warning explains container UID 1000 may not write on Linux" grep -Fq "container uid 1000 may not be able to write" "$TMP/uid1001.log"
+check "UID 1001 warning points to the administrator prepare command" grep -Fq "install -d -o 1000 -g 1000 -m 0700" "$TMP/uid1001.log"
+check "UID 1001 warning points to README.md" grep -Fq "README.md" "$TMP/uid1001.log"
+check "UID 1001 created-directory path does not invoke chmod at all" test ! -s "$TMP/chmod.log"
+check "UID 1001 created-directory path does not invoke chown at all" test ! -s "$TMP/chown.log"
+check "UID 1001 newly created empty directories still trigger automatic first init" grep -Fq -- '--profile web-init' "$TMP/docker.log"
+
+printf '== Automatic first web-init failure includes permission troubleshooting\n'
+PROJECT_INIT_FAIL="$TMP/project-init-fail"
+setup_project "$PROJECT_INIT_FAIL"
+rc=0
+FAIL_WEB_INIT=1 run_start "$PROJECT_INIT_FAIL" "$TMP/init-fail.log" || rc=$?
+check "start.sh exits nonzero when automatic web-init fails" test "$rc" -ne 0
+check "automatic web-init failure keeps the existing recovery message" grep -Fq "ERROR: web-init failed. Fix the reported problem, then run the explicit web-init command from README.md." "$TMP/init-fail.log"
+check "automatic web-init failure appends permission troubleshooting" grep -Fq "permission" "$TMP/init-fail.log"
+check "automatic web-init failure appends the administrator prepare command" grep -Fq "install -d -o 1000 -g 1000 -m 0700" "$TMP/init-fail.log"
+check "automatic web-init failure permission hint points to README.md" grep -Fq "README.md" "$TMP/init-fail.log"
 
 file_fingerprint() {
     python3 -c 'import hashlib, os, sys; st = os.stat(sys.argv[1]); print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest(), st.st_mtime_ns)' "$1"

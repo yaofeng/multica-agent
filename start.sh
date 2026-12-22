@@ -105,12 +105,26 @@ ensure_web_parent_dir() {
     fi
 }
 
-# Initialize only a Web leaf directory created by this run: 0700, and under
-# root also hand it to image uid 1000. Pre-existing directories are never
+# Warn when this non-root, non-UID-1000 host user creates a Web leaf directory.
+# Docker Desktop accepts that owner, so startup continues without changing
+# ownership or mode; on Linux the administrator can prepare the directories
+# with the documented install command.
+warn_current_user_owned_web_dir() {
+    local dir="$1" uid="$2"
+    echo "WARNING: newly created $dir is owned by the current user (uid $uid), not container uid 1000; on Linux container uid 1000 may not be able to write it." >&2
+    echo "         Docker Desktop supports this owner, so startup continues; ownership and mode are left unchanged." >&2
+    echo "         If container uid 1000 cannot write it on Linux, prepare the Web directories as the host administrator with:" >&2
+    echo "         install -d -o 1000 -g 1000 -m 0700 secrets data/web-host secrets/web secrets/web-tls data/web" >&2
+    echo "         See README.md (Linux UID rules) for details." >&2
+}
+
+# Initialize only a Web leaf directory created by this run: 0700 and, under
+# root, hand it to image uid 1000. A non-root, non-UID-1000 creator only warns
+# and keeps its existing owner/mode. Pre-existing directories are never
 # chmodded or chowned, even when start.sh runs as root; mismatches are reported
 # so the host administrator can prepare them explicitly.
 ensure_web_host_dir() {
-    local dir="$1" mode owner created=0
+    local dir="$1" mode owner created=0 uid
     if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
         echo "ERROR: $dir must be a real directory (not a file or symlink)." >&2
         exit 1
@@ -123,16 +137,19 @@ ensure_web_host_dir() {
         created=1
     fi
     if [ "$created" = 1 ]; then
-        if [ "$(id -u)" = "0" ]; then
+        uid="$(id -u)"
+        if [ "$uid" = "0" ]; then
             # A root-run start must hand newly created Web leaf directories to
             # the image user (1000) so web-init and serve can write them.
             chmod 700 "$dir" || { echo "ERROR: could not set mode 0700 on $dir." >&2; exit 1; }
             chown 1000:1000 "$dir" || { echo "ERROR: could not set owner 1000:1000 on $dir." >&2; exit 1; }
-        elif [ -O "$dir" ]; then
-            chmod 700 "$dir" || { echo "ERROR: could not set mode 0700 on $dir." >&2; exit 1; }
-        else
+        elif [ ! -O "$dir" ]; then
             echo "ERROR: could not initialize ownership of newly created $dir." >&2
             exit 1
+        elif [ "$uid" = "1000" ]; then
+            chmod 700 "$dir" || { echo "ERROR: could not set mode 0700 on $dir." >&2; exit 1; }
+        else
+            warn_current_user_owned_web_dir "$dir" "$uid"
         fi
         return 0
     fi
@@ -208,6 +225,9 @@ if [ "$WEB_ENABLED" = 1 ]; then
         echo "==> First initialization: web admin credentials, certificate and state key"
         if ! compose --profile web-init run --rm --no-deps web-init; then
             echo "ERROR: web-init failed. Fix the reported problem, then run the explicit web-init command from README.md." >&2
+            echo "If the failure is a permission problem on Linux, container uid 1000 may not be able to write the Web directories." >&2
+            echo "Prepare them as the host administrator with the command from README.md, then rerun ./start.sh:" >&2
+            echo "  install -d -o 1000 -g 1000 -m 0700 secrets data/web-host secrets/web secrets/web-tls data/web" >&2
             exit 1
         fi
     elif [ "$WEB_DIRS_INSPECTABLE" = 1 ]; then
