@@ -1254,7 +1254,7 @@ YAML
 }
 
 cleanup() {
-    local status=$? cleanup_status=0 containers
+    local status=$? cleanup_status=0 containers ps_rc=0
     trap - EXIT INT TERM
     if [ -f "$OVERRIDE_FILE" ] && [ -d "$PROJECT_DIR" ]; then
         if ! with_timeout 30 env HOME="$HOME_DIR" WORKSPACE_DIR="$WORKSPACE_DIR" \
@@ -1274,8 +1274,11 @@ cleanup() {
             cleanup_status=1
         fi
     fi
-    containers="$(with_timeout 15 docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" 2>/dev/null || true)"
-    if [ -n "$containers" ]; then
+    containers="$(with_timeout 15 docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" 2>/dev/null)" || ps_rc=$?
+    if [ "$ps_rc" -ne 0 ]; then
+        printf 'FAIL: cleanup helper failed: docker ps for project %s could not confirm containers were cleaned up\n' "$PROJECT" >&2
+        cleanup_status=1
+    elif [ -n "$containers" ]; then
         # shellcheck disable=SC2086
         if ! with_timeout 15 docker rm -f $containers >/dev/null 2>&1; then
             printf 'FAIL: cleanup helper failed: docker rm -f containers for project %s\n' "$PROJECT" >&2
@@ -1289,6 +1292,49 @@ cleanup() {
         status=1
     fi
     exit "$status"
+}
+
+prepare_self_test_docker_stub() {
+    local bin="$TMP/self-test-bin"
+    mkdir -p "$bin"
+    cat >"$bin/docker" <<'DOCKER_STUB'
+#!/bin/sh
+if [ -n "${DOCKER_STUB_LOG:-}" ]; then
+    printf '%s\n' "$*" >> "$DOCKER_STUB_LOG"
+fi
+case "${1:-}" in
+    run)
+        if [ "${DOCKER_STUB_RUN_RC:-0}" != "0" ]; then
+            exit "${DOCKER_STUB_RUN_RC}"
+        fi
+        prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "-v" ]; then
+                case "$arg" in
+                    *:/cleanup-target)
+                        source_dir="${arg%:/cleanup-target}"
+                        rm -rf "$source_dir"/* "$source_dir"/.[!.]* "$source_dir"/..?* 2>/dev/null || true
+                        ;;
+                esac
+            fi
+            prev="$arg"
+        done
+        exit 0
+        ;;
+    ps)
+        exit "${DOCKER_STUB_PS_RC:-0}"
+        ;;
+    rm)
+        exit "${DOCKER_STUB_RM_RC:-0}"
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+DOCKER_STUB
+    chmod 0755 "$bin/docker"
+    PATH="$bin:$PATH"
+    export PATH
 }
 
 run_helper_negative_controls() {
@@ -1311,18 +1357,58 @@ run_helper_negative_controls() {
     esac
     rm -f "$redirect_headers" 2>/dev/null || true
 
+    local docker_log="$TMP/self-test-docker.log"
+    : > "$docker_log"
+    export DOCKER_STUB_LOG="$docker_log"
+    local rc=0 out
+
+    local container_ok="$TMP/self-test-container-ok"
+    mkdir -p "$container_ok/sub"
+    printf 'container cleanup\n' >"$container_ok/sub/file"
+    rc=0
+    out="$(DOCKER_STUB_RUN_RC=0; export DOCKER_STUB_RUN_RC; handle_tmp_cleanup "$container_ok" 0 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] && [ ! -e "$container_ok" ]; then
+        pass "container cleanup path succeeds and removes the temporary tree"
+    else
+        fail "container cleanup path succeeds and removes the temporary tree"
+    fi
+    if grep -Fq -- "run --rm --user 0:0" "$docker_log" \
+        && grep -Fq -- "-v $container_ok:/cleanup-target" "$docker_log"; then
+        pass "container cleanup path invokes the docker stub for the temporary tree"
+    else
+        fail "container cleanup path invokes the docker stub for the temporary tree"
+    fi
+
+    local fallback_tree="$TMP/self-test-fallback"
+    mkdir -p "$fallback_tree/sub"
+    printf 'fallback cleanup\n' >"$fallback_tree/sub/file"
+    : > "$docker_log"
+    rc=0
+    out="$(DOCKER_STUB_RUN_RC=1; export DOCKER_STUB_RUN_RC; handle_tmp_cleanup "$fallback_tree" 0 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] && [ ! -e "$fallback_tree" ]; then
+        pass "fallback cleanup removes the temporary tree when docker fails"
+    else
+        fail "fallback cleanup removes the temporary tree when docker fails"
+    fi
+    if grep -Fq -- "run --rm --user 0:0" "$docker_log"; then
+        pass "fallback cleanup attempts the docker stub first"
+    else
+        fail "fallback cleanup attempts the docker stub first"
+    fi
+
     local parent="$TMP/self-test-cleanup-parent"
     local residual="$parent/residual"
     mkdir -p "$residual"
     printf 'leftover\n' >"$residual/file"
     chmod 500 "$parent"
-    local rc=0 out
-    out="$(handle_tmp_cleanup "$residual" 0 2>&1)" || rc=$?
+    : > "$docker_log"
+    rc=0
+    out="$(DOCKER_STUB_RUN_RC=1; export DOCKER_STUB_RUN_RC; handle_tmp_cleanup "$residual" 0 2>&1)" || rc=$?
     if [ "$(id -u)" != "0" ]; then
         assert_true "cleanup failure returns nonzero for a residual path" test "$rc" -ne 0
         case "$out" in
             *"$residual"*) pass "cleanup failure reports the residual path" ;;
-            *) fail "cleanup failure reports the residual path" "got: $out" ;;
+            *) fail "cleanup failure reports the residual path" ;;
         esac
     else
         pass "cleanup failure residual-path control is covered on non-root hosts"
@@ -1332,6 +1418,7 @@ run_helper_negative_controls() {
 
     local kept="$TMP/self-test-kept"
     mkdir -p "$kept"
+    : > "$docker_log"
     rc=0
     out="$(handle_tmp_cleanup "$kept" 1 2>&1)" || rc=$?
     assert_eq "E2E_KEEP_TMP=1 reports success" "0" "$rc"
@@ -1343,6 +1430,11 @@ run_helper_negative_controls() {
         pass "E2E_KEEP_TMP=1 leaves the retained path in place"
     else
         fail "E2E_KEEP_TMP=1 leaves the retained path in place"
+    fi
+    if [ ! -s "$docker_log" ]; then
+        pass "E2E_KEEP_TMP=1 does not invoke docker"
+    else
+        fail "E2E_KEEP_TMP=1 does not invoke docker"
     fi
     rm -rf "$kept" 2>/dev/null || true
 
@@ -1363,16 +1455,40 @@ run_helper_negative_controls() {
     mkdir -p "$cleaned/sub"
     printf 'cleanup\n' >"$cleaned/sub/file"
     rc=0
-    out="$(handle_tmp_cleanup "$cleaned" 0 2>&1)" || rc=$?
+    out="$(DOCKER_STUB_RUN_RC=0; export DOCKER_STUB_RUN_RC; handle_tmp_cleanup "$cleaned" 0 2>&1)" || rc=$?
     assert_eq "E2E_KEEP_TMP=0 returns success when cleanup completes" "0" "$rc"
     if [ ! -e "$cleaned" ]; then
         pass "E2E_KEEP_TMP=0 removes the temporary tree"
     else
         fail "E2E_KEEP_TMP=0 removes the temporary tree"
     fi
+
+    local cleanup_tmp="$TMP/self-test-cleanup-ps"
+    mkdir -p "$cleanup_tmp"
+    local cleanup_rc=0 cleanup_out=""
+    cleanup_out="$(
+        DOCKER_STUB_PS_RC=1
+        E2E_KEEP_TMP=1
+        export DOCKER_STUB_PS_RC E2E_KEEP_TMP
+        TMP="$cleanup_tmp"
+        cleanup 2>&1
+    )" || cleanup_rc=$?
+    if [ "$cleanup_rc" -ne 0 ]; then
+        pass "cleanup returns nonzero when docker ps cannot confirm container cleanup"
+    else
+        fail "cleanup returns nonzero when docker ps cannot confirm container cleanup"
+    fi
+    case "$cleanup_out" in
+        *"FAIL: cleanup helper failed: docker ps for project"*"could not confirm containers were cleaned up"*)
+            pass "cleanup reports why docker ps could not confirm container cleanup" ;;
+        *)
+            fail "cleanup reports why docker ps could not confirm container cleanup" ;;
+    esac
+    rm -rf "$cleanup_tmp" 2>/dev/null || true
 }
 
 if [ "$SELF_TEST" = "1" ]; then
+    prepare_self_test_docker_stub
     run_helper_negative_controls
     printf '\nSUMMARY: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
     self_test_status=0
