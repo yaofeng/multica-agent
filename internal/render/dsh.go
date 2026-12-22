@@ -522,9 +522,15 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 		r.warnDSHLayoutRefusal(path, failure)
 		return false, fileTransactionEntry{}
 	}
+	if failure := dshMultipleDocumentFailure(text); failure != nil {
+		return refuse(failure)
+	}
 
 	originalData, parseErr := ensurePatchList(text)
 	if parseErr != nil {
+		if failure := dshPatchRootFailure(text); failure != nil {
+			return refuse(failure)
+		}
 		if strings.Contains(parseErr.Error(), "duplicate mapping key") {
 			if root, nodeErr := parseYAMLNode(text); nodeErr == nil {
 				if keyPath, line, keyName, ok := findDuplicateYAMLKey(root, ""); ok {
@@ -549,7 +555,13 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 	}
 	doc := newDSHLineDoc(text)
 	lines := doc.Lines()
+	if failure := validateDSHPatchStructure(lines, root); failure != nil {
+		return refuse(failure)
+	}
 	if failure := validateDSHManagedOwnership(lines, root); failure != nil {
+		return refuse(failure)
+	}
+	if failure := validateDSHManagedPluginNames(lines, root); failure != nil {
 		return refuse(failure)
 	}
 	spans := yamlTopLevelEntries(lines, root)
@@ -1632,7 +1644,15 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 		file.exists = true
 		return found, file
 	}
+	if failure := dshMultipleDocumentFailure(text); failure != nil {
+		r.warnDSHLayoutRefusal(path, failure)
+		return fail()
+	}
 	if _, err := ensurePatchList(text); err != nil {
+		if failure := dshPatchRootFailure(text); failure != nil {
+			r.warnDSHLayoutRefusal(path, failure)
+			return fail()
+		}
 		r.warnDSHLayoutRefusal(path, &dshLayoutError{
 			line:        1,
 			path:        "insert",
@@ -1653,7 +1673,15 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 	}
 	doc := newDSHLineDoc(text)
 	lines := doc.Lines()
+	if failure := validateDSHPatchStructure(lines, root); failure != nil {
+		r.warnDSHLayoutRefusal(path, failure)
+		return fail()
+	}
 	if failure := validateDSHManagedOwnership(lines, root); failure != nil {
+		r.warnDSHLayoutRefusal(path, failure)
+		return fail()
+	}
+	if failure := validateDSHManagedPluginNames(lines, root); failure != nil {
 		r.warnDSHLayoutRefusal(path, failure)
 		return fail()
 	}

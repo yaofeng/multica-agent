@@ -650,3 +650,239 @@ func validateDSHManagedOwnership(lines []string, root *yaml.Node) *dshLayoutErro
 	}
 	return fallback
 }
+
+func dshMultipleDocumentFailure(text string) *dshLayoutError {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	decoder := yaml.NewDecoder(strings.NewReader(text))
+	count := 0
+	for {
+		var document yaml.Node
+		err := decoder.Decode(&document)
+		if err != nil {
+			if err.Error() == "EOF" {
+				break
+			}
+			return nil
+		}
+		if document.Kind == 0 {
+			continue
+		}
+		count++
+		if count > 1 {
+			break
+		}
+	}
+	if count <= 1 {
+		return nil
+	}
+	lines := newDSHLineDoc(text).Lines()
+	line := 1
+	for index, rawLine := range lines {
+		if rawLine == "---" || strings.HasPrefix(rawLine, "--- ") || strings.HasPrefix(rawLine, "---\t") {
+			line = index + 1
+		}
+	}
+	return &dshLayoutError{
+		line:        line,
+		path:        "[1]",
+		reason:      "patch file must contain a single YAML document; multiple documents are not supported",
+		remediation: "keep one top-level YAML sequence document and rerun",
+	}
+}
+
+func dshPatchRootFailure(text string) *dshLayoutError {
+	root, err := parseYAMLNode(text)
+	if err != nil || root == nil || root.Kind == yaml.SequenceNode {
+		return nil
+	}
+	return &dshLayoutError{
+		line:        maxLine(root.Line, 1),
+		path:        "$",
+		reason:      fmt.Sprintf("patch file root must be a YAML sequence of mapping items (got %s)", dshOwnershipNodeKindDescription(root)),
+		remediation: "write the patch file as a top-level YAML sequence of mappings and rerun",
+	}
+}
+
+func dshRootIsEmptyDocument(root *yaml.Node) bool {
+	return root == nil || root.Kind == 0 || (root.Kind == yaml.DocumentNode && len(root.Content) == 0)
+}
+
+func validateDSHPatchStructure(lines []string, root *yaml.Node) *dshLayoutError {
+	if dshRootIsEmptyDocument(root) {
+		return nil
+	}
+	if root.Kind != yaml.SequenceNode {
+		return &dshLayoutError{
+			line:        maxLine(root.Line, 1),
+			path:        "$",
+			reason:      fmt.Sprintf("patch file root must be a YAML sequence of mapping items (got %s)", dshOwnershipNodeKindDescription(root)),
+			remediation: "write the patch file as a top-level YAML sequence of mappings and rerun",
+		}
+	}
+	for topIndex, rawTop := range root.Content {
+		topStart := rawTop.Line
+		if start := yamlSequenceItemStartLine(lines, rawTop); start >= 0 {
+			topStart = start + 1
+		}
+		resolvedTop := followYAMLNodeAlias(rawTop)
+		if resolvedTop == nil || resolvedTop.Kind != yaml.MappingNode {
+			return &dshLayoutError{
+				line:        maxLine(topStart, rawTop.Line),
+				path:        fmt.Sprintf("[%d]", topIndex),
+				reason:      fmt.Sprintf("top-level patch item must be a YAML mapping (got %s)", dshOwnershipNodeKindDescription(resolvedTop)),
+				remediation: "write each top-level patch item as a YAML mapping and rerun",
+			}
+		}
+		insertNode, hasInsert := yamlMappingLookup(resolvedTop, "insert")
+		if !hasInsert {
+			continue
+		}
+		insertLine := yamlMappingKeyNodeLine(resolvedTop, "insert")
+		if insertLine == 0 {
+			insertLine = topStart
+		}
+		resolvedInsert := followYAMLNodeAlias(insertNode)
+		if resolvedInsert == nil || resolvedInsert.Kind != yaml.SequenceNode {
+			return &dshLayoutError{
+				line:        maxLine(insertLine, topStart),
+				path:        fmt.Sprintf("[%d].insert", topIndex),
+				reason:      fmt.Sprintf("insert must be a YAML list of mapping items (got %s)", dshOwnershipNodeKindDescription(resolvedInsert)),
+				remediation: "write insert as a YAML list of mapping items or remove the key and rerun",
+			}
+		}
+		for itemIndex, rawItem := range resolvedInsert.Content {
+			itemStart := rawItem.Line
+			if start := yamlSequenceItemStartLine(lines, rawItem); start >= 0 {
+				itemStart = start + 1
+			}
+			resolvedItem := followYAMLNodeAlias(rawItem)
+			if resolvedItem == nil || resolvedItem.Kind != yaml.MappingNode {
+				return &dshLayoutError{
+					line:        maxLine(itemStart, rawItem.Line),
+					path:        fmt.Sprintf("[%d].insert[%d]", topIndex, itemIndex),
+					reason:      fmt.Sprintf("insert item must be a YAML mapping (got %s)", dshOwnershipNodeKindDescription(resolvedItem)),
+					remediation: "write every insert item as a YAML mapping and rerun",
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func managedPluginNameForID(id string) string {
+	switch id {
+	case "llm-pi-ai":
+		return "@deepseek-ai/dsh-llm-pi-ai"
+	case "agent-default-model":
+		return "@deepseek-ai/dsh-agent-default-model"
+	default:
+		return ""
+	}
+}
+
+func validateDSHManagedPluginName(mapping *yaml.Node, expected, path string, fallbackLine int) *dshLayoutError {
+	found, ok := yamlLookupEffective(mapping, "name", nil)
+	if !ok {
+		return nil
+	}
+	line := maxLine(found.keyLine, fallbackLine)
+	if found.node != nil {
+		if found.node.Kind == yaml.AliasNode {
+			return &dshLayoutError{
+				line:        maxLine(found.node.Line, line),
+				path:        path + ".name",
+				reason:      "cross-boundary YAML alias is not allowed in a managed plugin name",
+				remediation: fmt.Sprintf("remove the alias and write name as the direct plugin string %q, then rerun", expected),
+			}
+		}
+		if found.node.Anchor != "" {
+			return &dshLayoutError{
+				line:        maxLine(found.node.Line, line),
+				path:        path + ".name",
+				reason:      "YAML anchor is not allowed in a managed plugin name",
+				remediation: fmt.Sprintf("remove the anchor and write name as the direct plugin string %q, then rerun", expected),
+			}
+		}
+		line = maxLine(line, found.node.Line)
+	}
+	if found.viaMerge {
+		return &dshLayoutError{
+			line:        maxLine(found.mergeLine, line),
+			path:        path + ".name",
+			reason:      "YAML merge key \"<<\" supplies a managed plugin name and makes ownership ambiguous",
+			remediation: fmt.Sprintf("remove the merge key and write name as the direct plugin string %q, then rerun", expected),
+		}
+	}
+	resolved := followYAMLNodeAlias(found.node)
+	text, valid := yamlScalarStringValue(resolved)
+	if !valid {
+		return &dshLayoutError{
+			line:        line,
+			path:        path + ".name",
+			reason:      fmt.Sprintf("managed plugin name must be a string matching plugin %q or missing (got %s)", expected, dshOwnershipNodeKindDescription(resolved)),
+			remediation: fmt.Sprintf("set name to %q or remove the name key and rerun", expected),
+		}
+	}
+	if text != expected {
+		return &dshLayoutError{
+			line:        line,
+			path:        path + ".name",
+			reason:      fmt.Sprintf("conflicting plugin name %q: managed entry requires plugin %q; refusing to overwrite another plugin name", text, expected),
+			remediation: fmt.Sprintf("set name to %q or remove the name key and rerun", expected),
+		}
+	}
+	return nil
+}
+
+func validateDSHManagedPluginNames(lines []string, root *yaml.Node) *dshLayoutError {
+	if dshRootIsEmptyDocument(root) || root.Kind != yaml.SequenceNode {
+		return nil
+	}
+	for _, rawTop := range root.Content {
+		top := followYAMLNodeAlias(rawTop)
+		if top == nil || top.Kind != yaml.MappingNode {
+			continue
+		}
+		if idNode, hasID := yamlMappingLookup(top, "id"); hasID {
+			if id, ok := yamlScalarStringValue(followYAMLNodeAlias(idNode)); ok {
+				if expected := managedPluginNameForID(id); expected != "" {
+					startLine := rawTop.Line
+					if start := yamlSequenceItemStartLine(lines, rawTop); start >= 0 {
+						startLine = start + 1
+					}
+					if failure := validateDSHManagedPluginName(top, expected, "id="+id, startLine); failure != nil {
+						return failure
+					}
+				}
+			}
+		}
+		insertNode, hasInsert := yamlMappingLookup(top, "insert")
+		if !hasInsert {
+			continue
+		}
+		sequence := followYAMLNodeAlias(insertNode)
+		if sequence == nil || sequence.Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, rawItem := range sequence.Content {
+			item := followYAMLNodeAlias(rawItem)
+			if item == nil || item.Kind != yaml.MappingNode {
+				continue
+			}
+			owner := quickDSHMCPOwner(item)
+			if owner == "" {
+				continue
+			}
+			itemLine := rawItem.Line
+			if start := yamlSequenceItemStartLine(lines, rawItem); start >= 0 {
+				itemLine = start + 1
+			}
+			if failure := validateDSHManagedPluginName(item, "@deepseek-ai/dsh-mcp-client", "insert[id=mcp-"+owner+"]", itemLine); failure != nil {
+				return failure
+			}
+		}
+	}
+	return nil
+}
