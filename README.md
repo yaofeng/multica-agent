@@ -285,8 +285,9 @@ MAGPIE_DEFAULT_MODEL=group/deepseek-v4.1-flash
   provider、模型、MCP server、其他 settings 字段以及文件里的注释都保留。
   DSH 中其他 provider 及其默认项保持不变；DSH 已存在的 Magpie MCP 条目（包括
   profile 的 `cordis.patch.yml` 里的条目）原位更新，四个 MCP 条目中缺失的那些
-  才追加到全局 `~/.dsh/cordis.patch.yml`。局部块解析失败时跳过该块并告警，不会
-  按空对象覆盖。
+  才追加到全局 `~/.dsh/cordis.patch.yml`。局部块解析失败时跳过对应阶段并告警
+  （DSH MCP 任意条目解析失败会中止整个 DSH MCP 阶段，不写全局补充），不会按空
+  对象覆盖。
 - 模型列表来自 `$MAGPIE_BASE_URL/v1/models`，按 id 合并：同名模型更新
   context window、max tokens、输入模态；新模型追加；**不删除**已有模型，
   所以用户手工加在 `magpie` provider 下的模型也会保留。
@@ -298,7 +299,10 @@ MAGPIE_DEFAULT_MODEL=group/deepseek-v4.1-flash
 - 所有写文件都先检查路径和类型（拒绝符号链接、目录等非普通文件目标和父目录链接），
   在同目录用独占临时文件写入后原子替换；写入失败与内容未变化分别返回，未变化时
   不重写（mtime 也不变）。DSH 扫描 profile 时跳过符号链接的 profiles 目录、profile
-  目录和 patch 文件。任一工具渲染失败只会打印警告，容器继续启动。
+  目录和 patch 文件。受控路径（`~/.codex`、`~/.claude`、`~/.dsh` 等）不能包含
+  符号链接；若为了兼容把 `~/.codex` 或 `~/.claude` 做成软链接，请改为直接挂载
+  真实目录，否则渲染器会跳过相关路径并告警。任一工具渲染失败只会打印警告，容器
+  继续启动。
 - Codex 写入前先校验 `config.toml` 与 `models.json` 候选；已有 `models.json`
   损坏、不是对象或合并不合法时只跳过 Codex（其他工具继续）并告警；目录文件缺失
   且无法取得内置模板时降级为只写 TOML 并告警。TOML 按解析后的键路径/值区间修改，
