@@ -119,15 +119,115 @@
     updateButton();
   }
 
-  function initRefresh() {
+  function initOverview() {
+    var list = document.querySelector("[data-cli-list]");
+    if (!list) {
+      return;
+    }
+    var rows = list.querySelectorAll(".cli-row");
     var refresh = document.getElementById("refresh");
+    var redirecting = false;
+
+    function showLoading(row) {
+      var version = row.querySelector(".cli-version");
+      var path = row.querySelector(".cli-path");
+      var status = row.querySelector(".cli-status");
+      var retry = row.querySelector(".cli-retry");
+      row.setAttribute("data-cli-state", "loading");
+      row.setAttribute("aria-busy", "true");
+      if (version) {
+        version.textContent = "检测中…";
+      }
+      if (path) {
+        path.textContent = "—";
+      }
+      if (status) {
+        status.textContent = "检测中";
+        status.className = "cli-status end muted";
+      }
+      if (retry) {
+        retry.hidden = true;
+      }
+    }
+
+    function showResult(row, info) {
+      var version = row.querySelector(".cli-version");
+      var path = row.querySelector(".cli-path");
+      var status = row.querySelector(".cli-status");
+      var retry = row.querySelector(".cli-retry");
+      var available = !!(info && info.available);
+      row.setAttribute("data-cli-state", available ? "ready" : "failed");
+      row.setAttribute("aria-busy", "false");
+      if (version) {
+        version.textContent = info && info.version ? info.version : "未知";
+      }
+      if (path) {
+        path.textContent = info && info.path ? info.path : "—";
+      }
+      if (status) {
+        status.textContent = info && info.status ? info.status : "检测失败";
+        status.className = "cli-status end " + (available ? "ok" : "risk");
+      }
+      if (retry) {
+        retry.hidden = available;
+      }
+    }
+
+    function showFailure(row) {
+      showResult(row, { available: false, version: "未知", path: "", status: "检测失败" });
+    }
+
+    function loadRow(row) {
+      var name = row.getAttribute("data-cli-name");
+      showLoading(row);
+      if (!window.fetch || !window.encodeURIComponent) {
+        showFailure(row);
+        return;
+      }
+      fetch("/api/overview/cli/" + window.encodeURIComponent(name), {
+        credentials: "same-origin",
+        headers: { "Accept": "application/json" }
+      }).then(function (response) {
+        if (response.status === 401) {
+          if (!redirecting) {
+            redirecting = true;
+            window.location.assign("/");
+          }
+          return null;
+        }
+        if (!response.ok) {
+          throw new Error("probe failed");
+        }
+        return response.json();
+      }).then(function (info) {
+        if (info) {
+          showResult(row, info);
+        }
+      }).catch(function () {
+        if (!redirecting) {
+          showFailure(row);
+        }
+      });
+    }
+
+    rows.forEach(function (row) {
+      var retry = row.querySelector(".cli-retry");
+      if (retry) {
+        retry.addEventListener("click", function () {
+          loadRow(row);
+        });
+      }
+      loadRow(row);
+    });
     if (refresh) {
       refresh.addEventListener("click", function () {
-        window.location.reload();
+        rows.forEach(function (row) {
+          loadRow(row);
+        });
       });
     }
   }
 
   initLogin();
-  initRefresh();
+  initOverview();
 })();

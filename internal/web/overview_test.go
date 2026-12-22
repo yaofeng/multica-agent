@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -253,7 +256,7 @@ func TestOverviewHTMLAndAPIUseLiveDataWithoutSecrets(t *testing.T) {
 	body := html.Body.String()
 	for _, want := range []string{
 		"运行概览", "runtime-test-host", "ubuntu", "dev-test", "main", "ws-default", "/workspace",
-		"可写", "multica", "claude", "codex", "dsh", "1.0.0-test", "暂无记录", "未启动", "刷新",
+		"可写", "multica", "claude", "codex", "dsh", "data-cli-list", "检测中", "暂无记录", "未启动", "刷新",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("overview HTML missing %q", want)
@@ -473,5 +476,194 @@ func TestOverviewHTMLShowsManualRecoveryPriorityAndEmptyStates(t *testing.T) {
 		if strings.Contains(body, forbidden) || strings.Contains(api.Body.String(), forbidden) {
 			t.Errorf("read-only overview HTML/API contains forbidden %q", forbidden)
 		}
+	}
+}
+
+func TestOverviewPageShellDoesNotWaitForCLIProbes(t *testing.T) {
+	env := newTestEnv(t)
+	release := make(chan struct{})
+	var calls int32
+	env.cfg.CLIProbeTimeout = 5 * time.Second
+	env.cfg.RunCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		atomic.AddInt32(&calls, 1)
+		if filepath.Base(name) == "dsh" {
+			select {
+			case <-release:
+				return []byte("dsh 9.9.9\n"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return []byte(filepath.Base(name) + " 1.0.0-test\n"), nil
+	}
+	srv, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, _ := loginSession(t, srv)
+
+	start := time.Now()
+	page := performRequest(srv, http.MethodGet, "/", nil, nil, session)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("overview page shell waited for CLI probes: %v", elapsed)
+	}
+	if page.Code != http.StatusOK {
+		t.Fatalf("overview page status = %d", page.Code)
+	}
+	body := page.Body.String()
+	for _, want := range []string{
+		"运行概览", "runtime-test-host", "可写", "data-cli-list",
+		`data-cli-name="multica"`, `data-cli-name="claude"`, `data-cli-name="codex"`, `data-cli-name="dsh"`,
+		`data-cli-state="loading"`, "检测中", "cli-retry", "/static/app.js",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("overview shell missing %q", want)
+		}
+	}
+	if strings.Contains(body, "1.0.0-test") || strings.Contains(body, "9.9.9") {
+		t.Fatal("overview shell included probe output instead of loading the shell first")
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("GET / invoked %d CLI probes synchronously", got)
+	}
+
+	// A completed CLI is available while another probe is still blocked.
+	multica := performRequest(srv, http.MethodGet, "/api/overview/cli/multica", nil, nil, session)
+	if multica.Code != http.StatusOK {
+		t.Fatalf("multica probe status = %d body=%s", multica.Code, multica.Body.String())
+	}
+	var info CLIInfo
+	if err := json.Unmarshal(multica.Body.Bytes(), &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.Name != "multica" || !info.Available || info.Version != "multica 1.0.0-test" {
+		t.Fatalf("multica probe = %+v", info)
+	}
+
+	slowDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		slowDone <- performRequest(srv, http.MethodGet, "/api/overview/cli/dsh", nil, nil, session)
+	}()
+	select {
+	case got := <-slowDone:
+		t.Fatalf("blocked probe returned before release: %d", got.Code)
+	case <-time.After(80 * time.Millisecond):
+	}
+	// While dsh is blocked its own request is independent; a retry after
+	// release succeeds.
+	close(release)
+	select {
+	case got := <-slowDone:
+		if got.Code != http.StatusOK {
+			t.Fatalf("dsh probe status = %d", got.Code)
+		}
+		var dsh CLIInfo
+		if err := json.Unmarshal(got.Body.Bytes(), &dsh); err != nil {
+			t.Fatal(err)
+		}
+		if !dsh.Available || dsh.Version != "dsh 9.9.9" {
+			t.Fatalf("dsh probe = %+v", dsh)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("dsh probe did not finish after release")
+	}
+
+	unauth := performRequest(srv, http.MethodGet, "/api/overview/cli/multica", nil, nil)
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized CLI probe status = %d", unauth.Code)
+	}
+	unknown := performRequest(srv, http.MethodGet, "/api/overview/cli/unknown", nil, nil, session)
+	if unknown.Code != http.StatusNotFound {
+		t.Fatalf("unknown CLI probe status = %d", unknown.Code)
+	}
+	js := performRequest(srv, http.MethodGet, "/static/app.js", nil, nil)
+	for _, want := range []string{
+		`data-cli-list`, `.cli-row`, `/api/overview/cli/`, `.cli-retry`,
+		`response.status === 401`, `window.location.assign("/")`,
+	} {
+		if !strings.Contains(js.Body.String(), want) {
+			t.Errorf("overview script missing independent probe/retry behavior %q", want)
+		}
+	}
+}
+
+func TestOverviewCLIProbeRetryAfterFailure(t *testing.T) {
+	env := newTestEnv(t)
+	var attempts int32
+	env.cfg.RunCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if filepath.Base(name) == "codex" && atomic.AddInt32(&attempts, 1) == 1 {
+			return []byte("diagnostic failure"), errors.New("exit status 1")
+		}
+		return []byte(filepath.Base(name) + " 1.0.0-test\n"), nil
+	}
+	srv, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, _ := loginSession(t, srv)
+	first := performRequest(srv, http.MethodGet, "/api/overview/cli/codex", nil, nil, session)
+	var failed CLIInfo
+	if err := json.Unmarshal(first.Body.Bytes(), &failed); err != nil {
+		t.Fatal(err)
+	}
+	if failed.Available || failed.Status != "检测失败" || failed.Version != "未知" {
+		t.Fatalf("first probe = %+v", failed)
+	}
+	second := performRequest(srv, http.MethodGet, "/api/overview/cli/codex", nil, nil, session)
+	var retried CLIInfo
+	if err := json.Unmarshal(second.Body.Bytes(), &retried); err != nil {
+		t.Fatal(err)
+	}
+	if !retried.Available || retried.Status != "可用" || retried.Version != "codex 1.0.0-test" {
+		t.Fatalf("retried probe = %+v", retried)
+	}
+}
+
+func TestExpiredSessionLogoutReturnsToVerificationAndReauthEntersOverview(t *testing.T) {
+	srv, env := newTestServer(t)
+	session, _ := loginSession(t, srv)
+	csrf := overviewCSRF(t, srv, session)
+	env.clock.Advance(DefaultSessionIdle + time.Second)
+
+	// The expired browser logout goes back to the verification page rather
+	// than ending on a plain-text 401.
+	logout := performRequest(srv, http.MethodPost, "/logout", url.Values{"csrf_token": {csrf}},
+		map[string]string{"Origin": "https://127.0.0.1:18443"}, session)
+	if logout.Code != http.StatusSeeOther || logout.Header().Get("Location") != "/" {
+		t.Fatalf("expired logout status=%d location=%q body=%.200s", logout.Code, logout.Header().Get("Location"), logout.Body.String())
+	}
+	if cleared := cookieByName(logout, sessionCookieName); cleared == nil || cleared.MaxAge >= 0 {
+		t.Fatalf("expired logout did not clear session cookie: %+v", cleared)
+	}
+	// Expired API requests keep returning 401 JSON.
+	api := performRequest(srv, http.MethodGet, "/api/overview", nil, nil, session)
+	if api.Code != http.StatusUnauthorized || !strings.Contains(api.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("expired API status=%d type=%q", api.Code, api.Header().Get("Content-Type"))
+	}
+	cliAPI := performRequest(srv, http.MethodGet, "/api/overview/cli/multica", nil, nil, session)
+	if cliAPI.Code != http.StatusUnauthorized {
+		t.Fatalf("expired CLI API status=%d", cliAPI.Code)
+	}
+	loginPage := performRequest(srv, http.MethodGet, "/", nil, nil, session)
+	if loginPage.Code != http.StatusOK || !strings.Contains(loginPage.Body.String(), "进入管理台") ||
+		strings.Contains(loginPage.Body.String(), "data-cli-list") {
+		t.Fatalf("expired page did not return only the verification page: status=%d body=%.300s", loginPage.Code, loginPage.Body.String())
+	}
+	// Re-verification lands only on the overview shell.
+	pre, loginCSRF := getLoginPreSession(t, srv)
+	relogin := performRequest(srv, http.MethodPost, "/login", url.Values{
+		"csrf_token": {loginCSRF}, "password": {testAdminPassword},
+	}, map[string]string{"Origin": "https://127.0.0.1:18443"}, pre)
+	if relogin.Code != http.StatusSeeOther || relogin.Header().Get("Location") != "/" {
+		t.Fatalf("relogin status=%d location=%q", relogin.Code, relogin.Header().Get("Location"))
+	}
+	newSession := cookieByName(relogin, sessionCookieName)
+	if newSession == nil {
+		t.Fatal("relogin did not issue session")
+	}
+	overview := performRequest(srv, http.MethodGet, "/", nil, nil, newSession)
+	if overview.Code != http.StatusOK || !strings.Contains(overview.Body.String(), "data-cli-list") ||
+		strings.Contains(overview.Body.String(), "进入管理台") {
+		t.Fatalf("post-verification page was not the overview: status=%d", overview.Code)
 	}
 }

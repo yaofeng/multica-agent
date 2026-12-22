@@ -55,8 +55,14 @@
 </article>
 <article>
 <h3>命令行工具</h3>
-<div class="cli-list">
-{{range .Overview.CLIs}}<div class="row item"><b>{{.Name}}</b><span>{{.Version}}</span><code>{{if .Path}}{{.Path}}{{else}}—{{end}}</code><span class="{{if .Available}}ok{{else}}risk{{end}} end">{{.Status}}</span></div>
+<div class="cli-list" data-cli-list>
+{{range .Overview.CLIs}}<div class="row item cli-row" data-cli-name="{{.Name}}" data-cli-state="loading">
+<b>{{.Name}}</b>
+<span class="cli-version" aria-live="polite">{{if .Version}}{{.Version}}{{else}}检测中…{{end}}</span>
+<code class="cli-path">{{if .Path}}{{.Path}}{{else}}—{{end}}</code>
+<span class="cli-status end {{if .Available}}ok{{else if eq .Status "检测中"}}muted{{else}}risk{{end}}">{{if .Status}}{{.Status}}{{else}}检测中{{end}}</span>
+<button type="button" class="cli-retry" hidden>重试</button>
+</div>
 {{end}}</div>
 <footer><button type="button" id="refresh">刷新</button></footer>
 </article>

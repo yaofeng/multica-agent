@@ -143,6 +143,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /login", s.handleLogin)
 	mux.HandleFunc("POST /logout", s.handleLogout)
 	mux.HandleFunc("GET /api/overview", s.handleOverviewAPI)
+	mux.HandleFunc("GET /api/overview/cli/{name}", s.handleOverviewCLIAPI)
 	mux.HandleFunc("GET /multica", s.handlePlaceholder("Multica", "multica"))
 	mux.HandleFunc("GET /magpie", s.handlePlaceholder("Magpie", "magpie"))
 	mux.HandleFunc("GET /sync", s.handlePlaceholder("工具同步", "sync"))
@@ -367,7 +368,7 @@ func (s *Server) renderLogin(w http.ResponseWriter, r *http.Request, status int,
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if session, ok := s.sessionFromRequest(r); ok {
 		s.renderTemplate(w, http.StatusOK, s.overviewTmpl, overviewPageData{
-			Overview: CollectOverviewWithState(s.cfg, s.stateErr),
+			Overview: CollectOverviewShellWithState(s.cfg, s.stateErr),
 			CSRF:     session.csrfToken,
 		})
 		return
@@ -453,10 +454,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	session, ok := s.sessionFromRequest(r)
 	if !ok {
+		// A browser submitting the logout form after the session expired is
+		// returned to the management verification page. Expired API requests
+		// keep their 401 response.
 		if _, err := r.Cookie(sessionCookieName); err == nil {
 			s.clearCookie(w, sessionCookieName)
 		}
-		writeTextError(w, http.StatusUnauthorized, "unauthorized")
+		s.clearCookie(w, preSessionCookieName)
+		w.Header().Set("Location", "/")
+		w.WriteHeader(http.StatusSeeOther)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maximumFormBytes)
@@ -486,6 +492,31 @@ func (s *Server) handleOverviewAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(CollectOverviewWithState(s.cfg, s.stateErr))
+}
+
+func (s *Server) handleOverviewCLIAPI(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.sessionFromRequest(r); !ok {
+		if _, err := r.Cookie(sessionCookieName); err == nil {
+			s.clearCookie(w, sessionCookieName)
+		}
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	name := r.PathValue("name")
+	known := false
+	for _, candidate := range cliNames {
+		if candidate == name {
+			known = true
+			break
+		}
+	}
+	if !known {
+		writeJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(probeCLI(s.cfg.withDefaults(), name))
 }
 
 func (s *Server) handlePlaceholder(title, active string) http.HandlerFunc {

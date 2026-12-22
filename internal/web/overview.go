@@ -224,10 +224,40 @@ func CollectOverview(cfg Config) Overview {
 	return CollectOverviewWithState(cfg, nil)
 }
 
+// CollectOverviewShellWithState returns the fast page shell (state, host,
+// uptime and mount checks) without invoking any CLI probes. The overview page
+// renders this immediately and loads each CLI independently.
+func CollectOverviewShellWithState(cfg Config, stateErr error) Overview {
+	overview := collectOverviewBase(cfg, stateErr)
+	overview.CLIs = make([]CLIInfo, len(cliNames))
+	for index, name := range cliNames {
+		overview.CLIs[index] = CLIInfo{Name: name, Version: "检测中…", Status: "检测中"}
+	}
+	return overview
+}
+
 // CollectOverviewWithState also reports the sanitized state-store status. A
 // read-only store is classified as requiring manual recovery while uptime and
 // all other runtime details remain available from the current process.
 func CollectOverviewWithState(cfg Config, stateErr error) Overview {
+	overview := collectOverviewBase(cfg, stateErr)
+	cfg = cfg.withDefaults()
+
+	overview.CLIs = make([]CLIInfo, len(cliNames))
+	var wait sync.WaitGroup
+	for index, name := range cliNames {
+		wait.Add(1)
+		go func(index int, name string) {
+			defer wait.Done()
+			overview.CLIs[index] = probeCLI(cfg, name)
+		}(index, name)
+	}
+	wait.Wait()
+	return overview
+}
+
+// collectOverviewBase gathers only local, fast read-only runtime details.
+func collectOverviewBase(cfg Config, stateErr error) Overview {
 	cfg = cfg.withDefaults()
 	now := cfg.Now()
 	overview := Overview{
@@ -285,16 +315,5 @@ func CollectOverviewWithState(cfg Config, stateErr error) Overview {
 		overview.Mounts = append(overview.Mounts, status)
 	}
 	overview.TotalMounts = len(overview.Mounts)
-
-	overview.CLIs = make([]CLIInfo, len(cliNames))
-	var wait sync.WaitGroup
-	for index, name := range cliNames {
-		wait.Add(1)
-		go func(index int, name string) {
-			defer wait.Done()
-			overview.CLIs[index] = probeCLI(cfg, name)
-		}(index, name)
-	}
-	wait.Wait()
 	return overview
 }

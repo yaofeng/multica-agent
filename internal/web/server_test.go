@@ -541,8 +541,8 @@ func TestLoginRotationLogoutAndSessionDestroyedOnRestart(t *testing.T) {
 	if cleared == nil || cleared.MaxAge >= 0 {
 		t.Fatalf("logout did not clear session cookie: %+v", cleared)
 	}
-	if got := performRequest(srv, http.MethodPost, "/logout", url.Values{"csrf_token": {csrf2Session}}, headers); got.Code != http.StatusUnauthorized {
-		t.Fatalf("logout without session status = %d", got.Code)
+	if got := performRequest(srv, http.MethodPost, "/logout", url.Values{"csrf_token": {csrf2Session}}, headers); got.Code != http.StatusSeeOther || got.Header().Get("Location") != "/" {
+		t.Fatalf("logout without session status=%d location=%q", got.Code, got.Header().Get("Location"))
 	}
 	if got := performRequest(srv, http.MethodGet, "/api/overview", nil, nil, session2); got.Code != http.StatusUnauthorized {
 		t.Fatalf("logged-out session status = %d", got.Code)
