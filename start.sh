@@ -160,6 +160,10 @@ web_dir_pristine() {
             && [ -f "$dir/$entry" ] && [ ! -L "$dir/$entry" ]; then
             continue
         fi
+        if [ "$dir" = "$PWD/data/web-host" ] && [ "$entry" = ".web-init.lock" ] \
+            && [ -f "$dir/$entry" ] && [ ! -L "$dir/$entry" ]; then
+            continue
+        fi
         return 1
     done <<<"$entries"
     return 0
@@ -211,6 +215,10 @@ if [ "$WEB_ENABLED" = 1 ]; then
         if [ -L "$PWD/secrets/web/multica_pat" ] \
             || { [ -e "$PWD/secrets/web/multica_pat" ] && [ ! -f "$PWD/secrets/web/multica_pat" ]; }; then
             echo "WARNING: $PWD/secrets/web/multica_pat is not a regular file; treating it as existing deployment content and skipping automatic web-init. Leave it unchanged or replace it with a regular file." >&2
+        fi
+        if [ -L "$PWD/data/web-host/.web-init.lock" ] \
+            || { [ -e "$PWD/data/web-host/.web-init.lock" ] && [ ! -f "$PWD/data/web-host/.web-init.lock" ]; }; then
+            echo "WARNING: $PWD/data/web-host/.web-init.lock is not a regular file; treating it as existing content and skipping automatic web-init. Leave it unchanged or replace it with a regular file." >&2
         fi
         missing=""
         for path in \

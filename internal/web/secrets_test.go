@@ -6,9 +6,11 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -246,7 +248,7 @@ func TestInitializeSecretsCreatesPrivateIdempotentFiles(t *testing.T) {
 		assertPerm(t, dir, 0o700)
 	}
 	expectedFiles := map[string][]string{
-		layout.HostDir:    {"admin-password.txt"},
+		layout.HostDir:    {".web-init.lock", "admin-password.txt"},
 		layout.SecretsDir: {"web_admin_digest", "web_master"},
 		layout.TLSDir:     {"admin.crt", "admin.key"},
 		layout.StateDir:   {},
@@ -1308,5 +1310,201 @@ func TestRunInitRotationCLIOutputsOnlyPathsAndRestartGuidance(t *testing.T) {
 	}
 	if code := RunInit(cfg, []string{"--rotate-admin-password", "--unknown"}); code != 2 {
 		t.Fatalf("web-init unknown argument exit code = %d, want 2", code)
+	}
+}
+
+func holdWebInitLockFile(t *testing.T, path string) *os.File {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("opening lock file %s: %v", path, err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		t.Fatalf("holding lock file %s: %v", path, err)
+	}
+	return file
+}
+
+func releaseWebInitLockFile(t *testing.T, file *os.File) {
+	t.Helper()
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_UN); err != nil {
+		_ = file.Close()
+		t.Fatalf("unlocking lock file: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("closing lock file: %v", err)
+	}
+}
+
+func TestWebInitAndRotationShareDeploymentLock(t *testing.T) {
+	env := newTestEnv(t)
+	cfg := env.cfg
+	cfg.Now = func() time.Time { return env.clock.Now() }
+	layout := testInitLayout(t.TempDir())
+	if err := InitializeSecrets(cfg, layout); err != nil {
+		t.Fatalf("initial InitializeSecrets: %v", err)
+	}
+	lockPath := filepath.Join(layout.HostDir, webInitLockFileName)
+	passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+	digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
+	oldPassword := strings.TrimSpace(string(mustRead(t, passwordPath)))
+
+	holder := holdWebInitLockFile(t, lockPath)
+	initDone := make(chan error, 1)
+	rotateDone := make(chan error, 1)
+	go func() { initDone <- InitializeSecrets(cfg, layout) }()
+	go func() { rotateDone <- RotateAdminPassword(cfg, layout) }()
+
+	// While the deployment lock is held by another process, neither ordinary
+	// web-init nor rotation may read the decision and write files.
+	select {
+	case err := <-initDone:
+		t.Fatalf("InitializeSecrets completed while the deployment lock was held: %v", err)
+	case err := <-rotateDone:
+		t.Fatalf("RotateAdminPassword completed while the deployment lock was held: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if got := strings.TrimSpace(string(mustRead(t, passwordPath))); got != oldPassword {
+		releaseWebInitLockFile(t, holder)
+		t.Fatal("rotation wrote a password while the deployment lock was held")
+	}
+	releaseWebInitLockFile(t, holder)
+
+	for _, result := range []struct {
+		name string
+		done chan error
+	}{{"InitializeSecrets", initDone}, {"RotateAdminPassword", rotateDone}} {
+		select {
+		case err := <-result.done:
+			if err != nil {
+				t.Fatalf("%s after lock release: %v", result.name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not finish after lock release", result.name)
+		}
+	}
+
+	finalPassword := strings.TrimSpace(string(mustRead(t, passwordPath)))
+	digest, err := ParsePasswordDigest(string(mustRead(t, digestPath)))
+	if err != nil || !digest.Verify(finalPassword) {
+		t.Fatalf("final credential pair after concurrent operations is inconsistent: %v", err)
+	}
+	if finalPassword == oldPassword {
+		t.Fatal("rotation did not replace the password")
+	}
+	info, err := os.Lstat(lockPath)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		t.Fatalf("deployment lock file after operations: info=%v err=%v", info, err)
+	}
+	check, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("opening lock file for release check: %v", err)
+	}
+	defer check.Close()
+	if err := syscall.Flock(int(check.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("deployment lock was still held after operations completed: %v", err)
+	}
+	_ = syscall.Flock(int(check.Fd()), syscall.LOCK_UN)
+}
+
+func TestWebInitLockWaitIsBoundedAndExplicit(t *testing.T) {
+	env := newTestEnv(t)
+	cfg := env.cfg
+	cfg.Now = func() time.Time { return env.clock.Now() }
+	layout := testInitLayout(t.TempDir())
+	if err := InitializeSecrets(cfg, layout); err != nil {
+		t.Fatalf("initial InitializeSecrets: %v", err)
+	}
+	lockPath := filepath.Join(layout.HostDir, webInitLockFileName)
+	passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+	digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
+	beforePassword := snapshotFileState(t, passwordPath)
+	beforeDigest := snapshotFileState(t, digestPath)
+
+	oldWait := webInitLockWait
+	webInitLockWait = 120 * time.Millisecond
+	defer func() { webInitLockWait = oldWait }()
+	holder := holdWebInitLockFile(t, lockPath)
+	defer releaseWebInitLockFile(t, holder)
+
+	for _, op := range []struct {
+		name string
+		run  func() error
+	}{
+		{"InitializeSecrets", func() error { return InitializeSecrets(cfg, layout) }},
+		{"RotateAdminPassword", func() error { return RotateAdminPassword(cfg, layout) }},
+	} {
+		start := time.Now()
+		err := op.run()
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatalf("%s succeeded while deployment lock was held", op.name)
+		}
+		if !strings.Contains(err.Error(), "another web-init or password rotation is in progress") || !strings.Contains(err.Error(), "retry") {
+			t.Fatalf("%s lock contention error = %v, want explicit retry guidance", op.name, err)
+		}
+		if elapsed < 80*time.Millisecond || elapsed > time.Second {
+			t.Fatalf("%s lock wait elapsed = %v, want bounded wait", op.name, elapsed)
+		}
+	}
+	assertFileUnchanged(t, passwordPath, beforePassword)
+	assertFileUnchanged(t, digestPath, beforeDigest)
+}
+
+func TestRotateAdminPasswordReleasesLockAfterSecondWriteFailure(t *testing.T) {
+	env := newTestEnv(t)
+	cfg := env.cfg
+	cfg.Now = func() time.Time { return env.clock.Now() }
+	layout := testInitLayout(t.TempDir())
+	if err := InitializeSecrets(cfg, layout); err != nil {
+		t.Fatalf("initial InitializeSecrets: %v", err)
+	}
+	passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
+	digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
+	oldPassword := strings.TrimSpace(string(mustRead(t, passwordPath)))
+
+	originalWrite := rotateAtomicWrite
+	failDigest := true
+	var writes []string
+	rotateAtomicWrite = func(path string, data []byte) error {
+		writes = append(writes, filepath.Base(path))
+		if failDigest && filepath.Base(path) == "web_admin_digest" {
+			return errors.New("synthetic digest write failure")
+		}
+		return originalWrite(path, data)
+	}
+	defer func() { rotateAtomicWrite = originalWrite }()
+
+	err := RotateAdminPassword(cfg, layout)
+	if err == nil || !strings.Contains(err.Error(), "digest file") || !strings.Contains(err.Error(), "synthetic digest write failure") {
+		t.Fatalf("second-write failure error = %v, want digest file failure", err)
+	}
+	if len(writes) != 2 || writes[0] != "admin-password.txt" || writes[1] != "web_admin_digest" {
+		t.Fatalf("rotation write order = %v, want password then digest", writes)
+	}
+	partialPassword := strings.TrimSpace(string(mustRead(t, passwordPath)))
+	if partialPassword == oldPassword || partialPassword == "" {
+		t.Fatal("password was not written before the failed digest write")
+	}
+
+	// The lock must have been released even though the second write failed, so
+	// an explicit retry can complete a fresh consistent pair.
+	failDigest = false
+	if err := RotateAdminPassword(cfg, layout); err != nil {
+		t.Fatalf("rotation retry after second-write failure: %v", err)
+	}
+	finalPassword := strings.TrimSpace(string(mustRead(t, passwordPath)))
+	digest, err := ParsePasswordDigest(string(mustRead(t, digestPath)))
+	if err != nil || !digest.Verify(finalPassword) {
+		t.Fatalf("final pair after retry is inconsistent: %v", err)
+	}
+	if finalPassword == partialPassword {
+		t.Fatal("retry did not generate a new password")
+	}
+	lockPath := filepath.Join(layout.HostDir, webInitLockFileName)
+	info, err := os.Lstat(lockPath)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		t.Fatalf("lock file after failed second write + retry: info=%v err=%v", info, err)
 	}
 }

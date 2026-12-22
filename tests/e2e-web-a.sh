@@ -1285,7 +1285,8 @@ assert_meta "data/web directory" "data/web" "1000:1000" "700"
 assert_meta "data/web-host directory" "data/web-host" "1000:1000" "700"
 assert_meta "secrets/web directory" "secrets/web" "1000:1000" "700"
 assert_meta "secrets/web-tls directory" "secrets/web-tls" "1000:1000" "700"
-assert_eq "web-host directory contains only the password original" "admin-password.txt" "$(container_ls "data/web-host")"
+assert_meta "web-init lock file" "data/web-host/.web-init.lock" "1000:1000" "600"
+assert_eq "web-host directory contains only the lock file and password original" "$(printf '.web-init.lock\nadmin-password.txt')" "$(container_ls "data/web-host")"
 assert_eq "secrets/web directory contains digest, master key and preserved PAT" "$(printf 'multica_pat\nweb_admin_digest\nweb_master')" "$(container_ls "secrets/web")"
 assert_eq "multica_pat bytes unchanged by first web-init" "$PAT_SHA" "$(container_sha "secrets/web/multica_pat")"
 assert_eq "multica_pat mtime unchanged by first web-init" "$PAT_MTIME" "$(container_mtime_ns "secrets/web/multica_pat")"
@@ -1717,7 +1718,7 @@ assert_http_closed() {
 # ---------------------------------------------------------------------------
 SCOPE="move-digest"
 assert_true "digest source can be physically moved out" fixture_move "project/secrets/web/web_admin_digest" "moved/web_admin_digest"
-assert_eq "secrets/web contains only the master key while digest is moved" "web_master" "$(container_ls "secrets/web")"
+assert_eq "secrets/web contains the PAT and master key while digest is moved" "$(printf 'multica_pat\nweb_master')" "$(container_ls "secrets/web")"
 STATE_SHA="$(container_sha "data/web/state.json")"
 STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
 capture_logs "before moving digest"
@@ -1844,8 +1845,8 @@ if fixture_remove "project/data/web-host/admin-password.txt"; then
 else
     fail "original password source can be removed from the deployment directory"
 fi
-assert_eq "data/web-host is empty when only the digest remains" "" "$(container_ls "data/web-host")"
-assert_eq "secrets/web still contains the digest and master key" "$(printf 'web_admin_digest\nweb_master')" "$(container_ls "secrets/web")"
+assert_eq "data/web-host keeps only the lock file when the digest remains" ".web-init.lock" "$(container_ls "data/web-host")"
+assert_eq "secrets/web still contains the PAT, digest and master key" "$(printf 'multica_pat\nweb_admin_digest\nweb_master')" "$(container_ls "secrets/web")"
 login_as_admin "digest-only-live" "$PASSWORD_BACKUP_DIR"
 capture_logs "before digest-only refused"
 if run_web_init "$TMP/init-digest-only-refused.log"; then
@@ -1859,7 +1860,7 @@ if grep -Fqi 'restore the original admin password from backup' "$TMP/init-digest
 else
     fail "digest-only refusal guides restoring the original password or explicit rotation" "$(failure_detail "$TMP/init-digest-only-refused.log" "$LINENO")"
 fi
-assert_eq "digest-only refusal does not recreate the password file" "" "$(container_ls "data/web-host")"
+assert_eq "digest-only refusal does not recreate the password file" ".web-init.lock" "$(container_ls "data/web-host")"
 assert_eq "digest-only refusal leaves digest bytes unchanged" "$DIGEST_SHA" "$(container_sha "secrets/web/web_admin_digest")"
 assert_eq "digest-only refusal leaves digest mtime unchanged" "$DIGEST_MTIME" "$(container_mtime_ns "secrets/web/web_admin_digest")"
 assert_eq "digest-only refusal leaves certificate unchanged" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
@@ -2089,8 +2090,8 @@ if fixture_remove "project/data/web-host/admin-password.txt" \
 else
     fail "password and digest sources removed while retaining initialized artifacts"
 fi
-assert_eq "data/web-host is empty when password and digest are missing" "" "$(container_ls "data/web-host")"
-assert_eq "secrets/web contains only the master key when digest is missing" "web_master" "$(container_ls "secrets/web")"
+assert_eq "data/web-host keeps only the lock file when password and digest are missing" ".web-init.lock" "$(container_ls "data/web-host")"
+assert_eq "secrets/web contains the PAT and master key when digest is missing" "$(printf 'multica_pat\nweb_master')" "$(container_ls "secrets/web")"
 login_as_admin "both-live-old" "$PASSWORD_BACKUP_DIR"
 capture_logs "before both-missing refused"
 if run_web_init "$TMP/init-missing-both-refused.log"; then
@@ -2105,8 +2106,8 @@ if grep -Fqi 'initialized deployment' "$TMP/init-missing-both-refused.log" \
 else
     fail "both-missing refusal identifies an initialized deployment and guides restore or rotation" "$(failure_detail "$TMP/init-missing-both-refused.log" "$LINENO")"
 fi
-assert_eq "both-missing refusal does not recreate the password file" "" "$(container_ls "data/web-host")"
-assert_eq "both-missing refusal does not recreate the digest" "web_master" "$(container_ls "secrets/web")"
+assert_eq "both-missing refusal does not recreate the password file" ".web-init.lock" "$(container_ls "data/web-host")"
+assert_eq "both-missing refusal does not recreate the digest" "$(printf 'multica_pat\nweb_master')" "$(container_ls "secrets/web")"
 assert_eq "both-missing refusal leaves certificate unchanged" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
 assert_eq "both-missing refusal leaves private key unchanged" "$KEY_SHA" "$(container_sha "secrets/web-tls/admin.key")"
 assert_eq "both-missing refusal leaves master key unchanged" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
@@ -2182,7 +2183,7 @@ SCOPE="move-master"
 STATE_SHA="$(container_sha "data/web/state.json")"
 STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
 assert_true "master key source can be physically moved out" fixture_move "project/secrets/web/web_master" "moved/web_master"
-assert_eq "secrets/web contains only the digest while master is moved" "web_admin_digest" "$(container_ls "secrets/web")"
+assert_eq "secrets/web contains the PAT and digest while master is moved" "$(printf 'multica_pat\nweb_admin_digest')" "$(container_ls "secrets/web")"
 capture_logs "before moving master"
 compose_cmd up -d --no-build --force-recreate >"$TMP/move-master.up.log" 2>&1 \
     && pass "compose starts with master key source moved" \
@@ -2200,7 +2201,7 @@ else
     pass "web-init refuses to re-key state when master is missing"
 fi
 assert_true "web-init error says to restore the master key from backup" grep -Fqi 'restore the master key from backup' "$TMP/init-missing-master.log"
-assert_eq "secrets/web still contains only the digest after refused init" "web_admin_digest" "$(container_ls "secrets/web")"
+assert_eq "secrets/web still contains the PAT and digest after refused init" "$(printf 'multica_pat\nweb_admin_digest')" "$(container_ls "secrets/web")"
 assert_eq "password bytes unchanged after refused missing-master init" "$PASSWORD_SHA" "$(container_sha "data/web-host/admin-password.txt")"
 assert_eq "certificate bytes unchanged after refused missing-master init" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
 assert_eq "state snapshot bytes unchanged after refused missing-master init" "$STATE_SHA" "$(container_sha "data/web/state.json")"
@@ -2318,6 +2319,71 @@ login_as_admin "version-restored"
 fetch_overview_as "version-restored"
 assert_eq "restored state snapshot is valid version 1 state" "ok" "$(state_contract_check)"
 capture_logs "higher-version restored"
+
+# ---------------------------------------------------------------------------
+# Concurrent rotations: web-init and rotation share the deployment lock, so
+# two simultaneous explicit rotations serialize into a consistent pair and a
+# restart activates the final rotated password.
+# ---------------------------------------------------------------------------
+SCOPE="concurrent-rotation"
+CERT_SHA="$(container_sha "secrets/web-tls/admin.crt")"
+CERT_MTIME="$(container_mtime_ns "secrets/web-tls/admin.crt")"
+KEY_SHA="$(container_sha "secrets/web-tls/admin.key")"
+KEY_MTIME="$(container_mtime_ns "secrets/web-tls/admin.key")"
+MASTER_SHA="$(container_sha "secrets/web/web_master")"
+MASTER_MTIME="$(container_mtime_ns "secrets/web/web_master")"
+STATE_SHA="$(container_sha "data/web/state.json")"
+STATE_MTIME="$(container_mtime_ns "data/web/state.json")"
+assert_meta "web-init lock before concurrent rotation" "data/web-host/.web-init.lock" "1000:1000" "600"
+if fixture_copy "project/data/web-host/admin-password.txt" "password-backup/admin-password.txt"; then
+    pass "password backed up before concurrent rotation"
+else
+    fail "password backed up before concurrent rotation"
+fi
+rotate1_status=0
+compose_cmd --profile web-init run --rm --no-deps web-init web-init --rotate-admin-password \
+    >"$TMP/init-concurrent-rotate-1.log" 2>&1 &
+rotate1_pid=$!
+rotate2_status=0
+compose_cmd --profile web-init run --rm --no-deps web-init web-init --rotate-admin-password \
+    >"$TMP/init-concurrent-rotate-2.log" 2>&1 &
+rotate2_pid=$!
+wait "$rotate1_pid" || rotate1_status=$?
+wait "$rotate2_pid" || rotate2_status=$?
+assert_eq "first concurrent rotation succeeds" "0" "$rotate1_status"
+assert_eq "second concurrent rotation succeeds" "0" "$rotate2_status"
+assert_eq "concurrent rotations leave a valid password format" "ok" "$(password_format_check "$WEB_HOST_DIR")"
+assert_eq "concurrent rotations leave a valid digest format" "ok" "$(digest_format_check)"
+assert_eq "concurrent rotations leave a matching password and digest" "ok" "$(password_matches_digest_check "$WEB_HOST_DIR")"
+assert_eq "concurrent rotations produce a password different from before" "ok" "$(fixture_files_differ "password-backup/admin-password.txt" "project/data/web-host/admin-password.txt")"
+assert_eq "concurrent rotations preserve the certificate bytes" "$CERT_SHA" "$(container_sha "secrets/web-tls/admin.crt")"
+assert_eq "concurrent rotations preserve the certificate mtime" "$CERT_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.crt")"
+assert_eq "concurrent rotations preserve the private key bytes" "$KEY_SHA" "$(container_sha "secrets/web-tls/admin.key")"
+assert_eq "concurrent rotations preserve the private key mtime" "$KEY_MTIME" "$(container_mtime_ns "secrets/web-tls/admin.key")"
+assert_eq "concurrent rotations preserve the master key bytes" "$MASTER_SHA" "$(container_sha "secrets/web/web_master")"
+assert_eq "concurrent rotations preserve the master key mtime" "$MASTER_MTIME" "$(container_mtime_ns "secrets/web/web_master")"
+assert_eq "concurrent rotations preserve the state snapshot bytes" "$STATE_SHA" "$(container_sha "data/web/state.json")"
+assert_eq "concurrent rotations preserve the state snapshot mtime" "$STATE_MTIME" "$(container_mtime_ns "data/web/state.json")"
+assert_eq "concurrent rotations preserve the PAT bytes" "$PAT_SHA" "$(container_sha "secrets/web/multica_pat")"
+assert_eq "concurrent rotations preserve the PAT mtime" "$PAT_MTIME" "$(container_mtime_ns "secrets/web/multica_pat")"
+assert_meta "web-init lock after concurrent rotation" "data/web-host/.web-init.lock" "1000:1000" "600"
+assert_eq "concurrent rotation log 1 does not print the old password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "init-concurrent-rotate-1.log")"
+assert_eq "concurrent rotation log 2 does not print the old password" "ok" "$(password_absent_from_files "$PASSWORD_BACKUP_DIR" "init-concurrent-rotate-2.log")"
+assert_eq "concurrent rotation log 1 does not print the new password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "init-concurrent-rotate-1.log")"
+assert_eq "concurrent rotation log 2 does not print the new password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "init-concurrent-rotate-2.log")"
+compose_cmd up -d --no-build --force-recreate >"$TMP/after-concurrent.up.log" 2>&1 \
+    && pass "compose restarts after concurrent rotations" \
+    || fail "compose restarts after concurrent rotations" "$(failure_detail "$TMP/after-concurrent.up.log" "$LINENO")"
+if wait_http_ready; then pass "admin endpoint is ready after concurrent rotations"; else fail "admin endpoint is ready after concurrent rotations"; fi
+assert_eq "old password login is rejected after concurrent rotations restart" "401" "$(attempt_login_with "concurrent-old" "$PASSWORD_BACKUP_DIR")"
+login_as_admin "concurrent-after"
+fetch_overview_as "concurrent-after"
+if fixture_remove "password-backup/admin-password.txt"; then
+    pass "concurrent rotation password backup cleaned inside the test tree"
+else
+    fail "concurrent rotation password backup cleaned inside the test tree"
+fi
+capture_logs "concurrent rotation"
 
 # ---------------------------------------------------------------------------
 # Logs and residual checks

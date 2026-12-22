@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -29,6 +30,20 @@ const (
 	masterKeyBytes       = 32
 	passwordBytes        = 32
 	maximumDigestFileLen = 4096
+)
+
+const (
+	webInitLockFileName = ".web-init.lock"
+	webInitLockPoll     = 25 * time.Millisecond
+)
+
+// webInitLockWait is the bounded wait for the deployment-local web-init lock.
+// It is a variable so tests can shorten the timeout; production keeps it
+// long enough for a normal PBKDF2/certificate initialization while still
+// failing explicitly instead of hanging behind a stuck process.
+var (
+	webInitLockWait   = 2 * time.Second
+	rotateAtomicWrite = writePrivateFileAtomic
 )
 
 // PasswordDigest is the host-generated verifier mounted read-only into the
@@ -257,6 +272,81 @@ func (l InitLayout) validate() error {
 	return nil
 }
 
+type webInitLock struct {
+	file *os.File
+}
+
+func (l *webInitLock) release() {
+	if l == nil || l.file == nil {
+		return
+	}
+	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
+	_ = l.file.Close()
+}
+
+// acquireWebInitLock takes the deployment-local lock shared by ordinary
+// web-init and password rotation. The lock file lives in the host-only
+// password directory, is never deleted, and is exempt from pristine checks
+// only while it remains an exact regular file.
+func acquireWebInitLock(layout InitLayout) (*webInitLock, error) {
+	dir := layout.HostDir
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("refusing symlink host directory %s", dir)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("host directory %s is not a directory", dir)
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("host directory %s: %w", dir, err)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("host directory %s: %w", dir, err)
+		}
+	} else {
+		return nil, fmt.Errorf("host directory %s: %w", dir, err)
+	}
+
+	path := filepath.Join(dir, webInitLockFileName)
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("refusing symlink web-init lock %s", path)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("refusing non-regular web-init lock %s", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("checking web-init lock %s: %w", path, err)
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("opening web-init lock %s: %w", path, err)
+	}
+	deadline := time.Now().Add(webInitLockWait)
+	for {
+		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			_ = file.Close()
+			return nil, fmt.Errorf("locking web-init lock %s: %w", path, err)
+		}
+		if time.Now().After(deadline) {
+			_ = file.Close()
+			return nil, fmt.Errorf("another web-init or password rotation is in progress (lock %s is held); retry after it finishes", path)
+		}
+		time.Sleep(webInitLockPoll)
+	}
+	if err := ensurePrivateFileMode(path); err != nil {
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = file.Close()
+		return nil, fmt.Errorf("web-init lock mode: %w", err)
+	}
+	return &webInitLock{file: file}, nil
+}
+
 func existingRegularFile(path string) (bool, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -357,6 +447,11 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 	if err := layout.validate(); err != nil {
 		return err
 	}
+	lock, err := acquireWebInitLock(layout)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
 	if err := validateOptionalPAT(layout.SecretsDir); err != nil {
 		return err
 	}
@@ -457,7 +552,7 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 				dir         string
 				ignoreNames []string
 			}{
-				{layout.HostDir, nil},
+				{layout.HostDir, []string{webInitLockFileName}},
 				{layout.SecretsDir, []string{RuntimePATSecretName}},
 				{layout.TLSDir, nil},
 				{layout.StateDir, nil},
@@ -579,6 +674,11 @@ func RotateAdminPassword(cfg Config, layout InitLayout) error {
 	if err := layout.validate(); err != nil {
 		return err
 	}
+	lock, err := acquireWebInitLock(layout)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
 	passwordPath := filepath.Join(layout.HostDir, "admin-password.txt")
 	digestPath := filepath.Join(layout.SecretsDir, "web_admin_digest")
 	for _, path := range []string{passwordPath, digestPath} {
@@ -605,14 +705,14 @@ func RotateAdminPassword(cfg Config, layout InitLayout) error {
 	if err != nil {
 		return fmt.Errorf("password: %w", err)
 	}
-	if err := writePrivateFileAtomic(passwordPath, []byte(generated+"\n")); err != nil {
+	if err := rotateAtomicWrite(passwordPath, []byte(generated+"\n")); err != nil {
 		return fmt.Errorf("password file: %w", err)
 	}
 	digestText, err := GeneratePasswordDigest(generated, digestIterations)
 	if err != nil {
 		return fmt.Errorf("password digest: %w", err)
 	}
-	if err := writePrivateFileAtomic(digestPath, []byte(digestText+"\n")); err != nil {
+	if err := rotateAtomicWrite(digestPath, []byte(digestText+"\n")); err != nil {
 		return fmt.Errorf("digest file: %w", err)
 	}
 	for _, path := range []string{passwordPath, digestPath} {

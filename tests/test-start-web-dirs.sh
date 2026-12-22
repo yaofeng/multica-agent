@@ -235,6 +235,19 @@ check "multica_pat symlink target is unchanged" test "$(python3 -c 'import os, s
 check "multica_pat symlink target content is preserved" test "$(file_fingerprint "$TMP/outside-pat")" = "$OUTSIDE_BEFORE"
 check "refused multica_pat symlink did not create password" test ! -e "$PROJECT_PAT_LINK/data/web-host/admin-password.txt"
 
+printf '== Interrupted first-init lock file stays exempt and does not block auto-init\n'
+PROJECT_LOCK="$TMP/project-lock"
+setup_project "$PROJECT_LOCK"
+make_web_dirs "$PROJECT_LOCK"
+printf '' >"$PROJECT_LOCK/data/web-host/.web-init.lock"
+chmod 600 "$PROJECT_LOCK/data/web-host/.web-init.lock"
+LOCK_BEFORE="$(file_fingerprint "$PROJECT_LOCK/data/web-host/.web-init.lock")"
+rc=0
+run_start "$PROJECT_LOCK" "$TMP/lock.log" || rc=$?
+check "start.sh succeeds with a leftover regular lock file" test "$rc" -eq 0
+check "leftover regular lock file still allows automatic first init" grep -Fq -- '--profile web-init' "$TMP/docker.log"
+check "leftover lock file is preserved" test "$(file_fingerprint "$PROJECT_LOCK/data/web-host/.web-init.lock")" = "$LOCK_BEFORE"
+
 printf '== Unreadable Web directory prints explicit first-init command\n'
 PROJECT_UNREADABLE="$TMP/project-unreadable"
 setup_project "$PROJECT_UNREADABLE"
