@@ -300,7 +300,7 @@ func NormalizeRuntimeProfile(profile string) string {
 }
 
 func runtimeProfileConflictRecovery(recordedProfile, requestedProfile string) string {
-	return fmt.Sprintf("manual recovery required: set the legacy entry's MULTICA_PROFILE to %q to match takeover.json profile %q, or restore takeover.json with profile %q if that is the intended profile; switching profiles does not restore legacy login/daemon while multica is takeover or disabled",
+	return fmt.Sprintf("manual recovery required: restart the legacy entry with MULTICA_PROFILE=%q to match takeover.json profile %q, or re-verify in Web and explicitly switch to profile %q; editing the marker by hand is not a recovery; switching MULTICA_PROFILE does not restore legacy login/daemon while multica is takeover or disabled",
 		recordedProfile, recordedProfile, requestedProfile)
 }
 

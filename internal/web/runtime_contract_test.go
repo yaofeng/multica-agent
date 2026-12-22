@@ -441,9 +441,14 @@ func TestRuntimeLegacyStartupDecisionMulticaTakeoverOrDisabledBlocksAndReportsCo
 					t.Fatalf("conflict profiles = (recorded %q, requested %q), want (main, dev)",
 						decision.RecordedProfile, decision.RequestedProfile)
 				}
-				for _, needle := range []string{"manual recovery", "MULTICA_PROFILE", `"main"`, `"dev"`} {
+				for _, needle := range []string{"manual recovery", "MULTICA_PROFILE", `"main"`, `"dev"`, "restart the legacy entry", "re-verify in Web", "explicitly switch"} {
 					if !strings.Contains(decision.Recovery, needle) {
 						t.Fatalf("recovery %q missing %q", decision.Recovery, needle)
+					}
+				}
+				for _, forbidden := range []string{"restore takeover.json", "rewrite takeover.json", "edit takeover.json", "change takeover.json"} {
+					if strings.Contains(strings.ToLower(decision.Recovery), forbidden) {
+						t.Fatalf("recovery %q must not suggest rewriting the marker (%q)", decision.Recovery, forbidden)
 					}
 				}
 			}

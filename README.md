@@ -285,7 +285,10 @@ docker run --rm --user 1000:1000 --entrypoint /bin/cat \
 2. `multica` 为 `takeover` 或 `disabled` 时，换 profile 或锁空闲都不会恢复旧
    入口的登录和 daemon；只有这两种模式下，标记 profile 与入口请求 profile
    不一致才报告冲突，语义结果同时给出记录值、请求值和恢复操作，供 Web 显示
-   「需人工恢复」；
+   「需人工恢复」。恢复方式只有两种：用标记里的 profile 重启旧入口
+   （设置对应的 `MULTICA_PROFILE`），或在 Web 中重新校验管理员后显式切换
+   profile；不通过手改 `takeover.json` 恢复，单独切换 `MULTICA_PROFILE` 也不会
+   在 `takeover`/`disabled` 模式下恢复旧入口登录或 daemon；
 3. `magpie` 的模式约束共享工具挂载的渲染，与 profile 无关，任何 profile 都不
    产生 Magpie profile 冲突；活跃 `runtime.lock` 内核 flock 仍是全局互斥，
    **任何 profile** 、两个服务在锁被持有期间都不得并行持有或启动旧路径。
