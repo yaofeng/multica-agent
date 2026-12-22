@@ -432,6 +432,9 @@ func locateDSHProviderPlan(lines []string, entry yamlEntrySpan) (*dshProviderPla
 		if comment := inlineLineComment(lines[magpieSpan.keyLine]); comment != "" && plan.magpieComment == "" {
 			plan.magpieComment = comment
 		}
+		if failure := validateDSHProviderModelsType(magpieNode, magpiePath); failure != nil {
+			return nil, failure
+		}
 		return plan, nil
 	}
 	if magpieNode.Kind != yaml.MappingNode {
@@ -467,7 +470,60 @@ func locateDSHProviderPlan(lines []string, entry yamlEntrySpan) (*dshProviderPla
 			}
 		}
 	}
+	if failure := validateDSHProviderModelsType(magpieNode, magpiePath); failure != nil {
+		return nil, failure
+	}
 	return plan, nil
+}
+
+func yamlMappingKeyNodeLine(mapping *yaml.Node, key string) int {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return 0
+	}
+	for index := 0; index+1 < len(mapping.Content); index += 2 {
+		if mapping.Content[index].Value == key {
+			return mapping.Content[index].Line
+		}
+	}
+	return 0
+}
+
+func yamlNodeKindLabel(node *yaml.Node) string {
+	if node == nil {
+		return "missing"
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		return "mapping"
+	case yaml.SequenceNode:
+		return "sequence"
+	case yaml.ScalarNode:
+		if yamlScalarIsNull(node) || node.ShortTag() == "!!null" {
+			return "null"
+		}
+		return "scalar"
+	case yaml.AliasNode:
+		return "alias"
+	default:
+		return "unknown"
+	}
+}
+
+func validateDSHProviderModelsType(magpieNode *yaml.Node, magpiePath string) *dshLayoutError {
+	modelsNode, hasModels := yamlMappingLookup(magpieNode, "models")
+	if !hasModels || modelsNode == nil {
+		return nil
+	}
+	if modelsNode.Kind == yaml.SequenceNode {
+		return nil
+	}
+	line := maxLine(yamlMappingKeyNodeLine(magpieNode, "models"), modelsNode.Line)
+	return &dshLayoutError{
+		line:        line,
+		path:        magpiePath + ".models",
+		reason:      fmt.Sprintf("models is not a YAML list (unsupported type: %s); refusing rather than treating it as empty", yamlNodeKindLabel(modelsNode)),
+		remediation: "write models as a YAML list such as [] or [{id: local, label: keep}] and rerun",
+	}
 }
 
 func findFlowSequenceEnd(lines []string, startLine, startCol int) (int, error) {

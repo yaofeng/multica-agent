@@ -549,6 +549,9 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 	}
 	doc := newDSHLineDoc(text)
 	lines := doc.Lines()
+	if failure := validateDSHManagedOwnership(lines, root); failure != nil {
+		return refuse(failure)
+	}
 	spans := yamlTopLevelEntries(lines, root)
 	if len(spans) == 0 {
 		doc.DropMatchingLines(func(line string) bool { return emptyFlowRe.MatchString(line) })
@@ -597,6 +600,11 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 		}
 		existingProvider = providerMapFromEntry(entry)
 		modelsLine := dshProviderModelsLine(lines, providerSpan)
+		plan, layoutErr := locateDSHProviderPlan(lines, providerSpan)
+		if layoutErr != nil {
+			return refuse(layoutErr)
+		}
+		providerPlan = plan
 		if duplicateID, duplicate := duplicateModelIDInProvider(existingProvider); duplicate {
 			return refuse(&dshLayoutError{
 				line:        modelsLine,
@@ -614,11 +622,6 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 				remediation: "fix the duplicate model entries or model list response and rerun",
 			})
 		}
-		plan, layoutErr := locateDSHProviderPlan(lines, providerSpan)
-		if layoutErr != nil {
-			return refuse(layoutErr)
-		}
-		providerPlan = plan
 	} else if create {
 		providerDesired = r.buildProvider(nil)
 	}
@@ -1650,6 +1653,10 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool) (map[string]
 	}
 	doc := newDSHLineDoc(text)
 	lines := doc.Lines()
+	if failure := validateDSHManagedOwnership(lines, root); failure != nil {
+		r.warnDSHLayoutRefusal(path, failure)
+		return fail()
+	}
 	spans := yamlMCPItemSpans(lines, root)
 	seen := make(map[string]bool)
 	plans := make([]dshMCPItemPlan, 0, len(spans))
