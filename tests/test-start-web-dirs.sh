@@ -8,8 +8,8 @@
 # non-container-uid host user. Verifies that pre-existing Web directories
 # (including a foreign-owned shared secrets parent) keep their mode and owner
 # and are never passed to chmod/chown, while newly created Web leaf directories
-# are initialized to 0700 (and chown 1000:1000 under root), or only warned
-# about for a non-root non-UID-1000 creator.
+# are initialized to 0700 (and chown 1000:1000 under root), while a non-root
+# non-UID-1000 creator keeps ownership, gets mode 0700, and is still warned.
 #
 set -euo pipefail
 
@@ -200,14 +200,16 @@ for rel in data/web-host secrets/web secrets/web-tls data/web; do
     dir="$PROJECT_UID1001/$rel"
     check "UID 1001 newly created $rel exists" test -d "$dir"
     check "UID 1001 newly created $rel warning names the directory" grep -Fq "$dir" "$TMP/uid1001.log"
-    check "UID 1001 newly created $rel is not passed to chmod" file_lacks_path "$TMP/chmod.log" "$dir"
+    check "UID 1001 newly created $rel is chmodded to 0700" file_has_line "$TMP/chmod.log" "chmod 700 $dir"
     check "UID 1001 newly created $rel is not passed to chown" file_lacks_path "$TMP/chown.log" "$dir"
+    check "UID 1001 newly created $rel has mode 0700" test "$(mode_of "$dir")" = "700"
 done
 check "UID 1001 warning says the directory is owned by the current user" grep -Fq "owned by the current user" "$TMP/uid1001.log"
+check "UID 1001 warning says ownership is unchanged and mode has been set to 0700" grep -Fq "ownership is unchanged and mode has been set to 0700" "$TMP/uid1001.log"
 check "UID 1001 warning explains container UID 1000 may not write on Linux" grep -Fq "container uid 1000 may not be able to write" "$TMP/uid1001.log"
 check "UID 1001 warning points to the administrator prepare command" grep -Fq "install -d -o 1000 -g 1000 -m 0700" "$TMP/uid1001.log"
 check "UID 1001 warning points to README.md" grep -Fq "README.md" "$TMP/uid1001.log"
-check "UID 1001 created-directory path does not invoke chmod at all" test ! -s "$TMP/chmod.log"
+check "UID 1001 created-directory path chmods all four directories to 0700" test "$(grep -Fc -- 'chmod 700 ' "$TMP/chmod.log" 2>/dev/null || true)" -eq 4
 check "UID 1001 created-directory path does not invoke chown at all" test ! -s "$TMP/chown.log"
 check "UID 1001 newly created empty directories still trigger automatic first init" grep -Fq -- '--profile web-init' "$TMP/docker.log"
 

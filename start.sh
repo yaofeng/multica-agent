@@ -106,23 +106,24 @@ ensure_web_parent_dir() {
 }
 
 # Warn when this non-root, non-UID-1000 host user creates a Web leaf directory.
-# Docker Desktop accepts that owner, so startup continues without changing
-# ownership or mode; on Linux the administrator can prepare the directories
-# with the documented install command.
+# The directory keeps its owner and already has mode 0700; Docker Desktop
+# accepts that owner, so startup continues. On Linux the administrator can
+# prepare the directories with the documented install command.
 warn_current_user_owned_web_dir() {
     local dir="$1" uid="$2"
     echo "WARNING: newly created $dir is owned by the current user (uid $uid), not container uid 1000; on Linux container uid 1000 may not be able to write it." >&2
-    echo "         Docker Desktop supports this owner, so startup continues; ownership and mode are left unchanged." >&2
+    echo "         Docker Desktop supports this owner, so startup continues; ownership is unchanged and mode has been set to 0700." >&2
     echo "         If container uid 1000 cannot write it on Linux, prepare the Web directories as the host administrator with:" >&2
     echo "         install -d -o 1000 -g 1000 -m 0700 secrets data/web-host secrets/web secrets/web-tls data/web" >&2
     echo "         See README.md (Linux UID rules) for details." >&2
 }
 
-# Initialize only a Web leaf directory created by this run: 0700 and, under
-# root, hand it to image uid 1000. A non-root, non-UID-1000 creator only warns
-# and keeps its existing owner/mode. Pre-existing directories are never
-# chmodded or chowned, even when start.sh runs as root; mismatches are reported
-# so the host administrator can prepare them explicitly.
+# Initialize only a Web leaf directory created by this run: always chmod 0700
+# (failure aborts startup), and under root hand it to image uid 1000. A
+# non-root, non-UID-1000 creator keeps its existing owner and only warns, with
+# mode already set to 0700. Pre-existing directories are never chmodded or
+# chowned, even when start.sh runs as root; mismatches are reported so the host
+# administrator can prepare them explicitly.
 ensure_web_host_dir() {
     local dir="$1" mode owner created=0 uid
     if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
@@ -138,17 +139,15 @@ ensure_web_host_dir() {
     fi
     if [ "$created" = 1 ]; then
         uid="$(id -u)"
+        chmod 700 "$dir" || { echo "ERROR: could not set mode 0700 on $dir." >&2; exit 1; }
         if [ "$uid" = "0" ]; then
             # A root-run start must hand newly created Web leaf directories to
             # the image user (1000) so web-init and serve can write them.
-            chmod 700 "$dir" || { echo "ERROR: could not set mode 0700 on $dir." >&2; exit 1; }
             chown 1000:1000 "$dir" || { echo "ERROR: could not set owner 1000:1000 on $dir." >&2; exit 1; }
         elif [ ! -O "$dir" ]; then
             echo "ERROR: could not initialize ownership of newly created $dir." >&2
             exit 1
-        elif [ "$uid" = "1000" ]; then
-            chmod 700 "$dir" || { echo "ERROR: could not set mode 0700 on $dir." >&2; exit 1; }
-        else
+        elif [ "$uid" != "1000" ]; then
             warn_current_user_owned_web_dir "$dir" "$uid"
         fi
         return 0
