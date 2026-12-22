@@ -215,6 +215,10 @@ if grep -Eq 'container_cat_file|ADMIN_PASSWORD|MASTER_VALUE|DIGEST_LINE|KEY_CONT
     fail "e2e-web-a.sh must not capture password, digest, master key or private key in host variables"
 fi
 grep -Fq 'remove_tmp_tree' "$E2E_WEB" || fail "e2e-web-a.sh must clean up container-owned temp trees in a container"
+grep -Fq 'handle_tmp_cleanup' "$E2E_WEB" || fail "e2e-web-a.sh must centralize bounded temporary cleanup handling"
+grep -Fq 'temporary cleanup left residual path' "$E2E_WEB" || fail "e2e-web-a.sh cleanup must report residual paths"
+grep -Fq 'kept temporary directory:' "$E2E_WEB" || fail "e2e-web-a.sh must report the retained E2E_KEEP_TMP=1 path"
+grep -Fq -- '--self-test' "$E2E_WEB" || fail "e2e-web-a.sh must provide hermetic cleanup self-tests"
 grep -Fq 'web-init' "$E2E_WEB" || fail "e2e-web-a.sh must exercise the web-init Compose service"
 grep -Fq -- '--rotate-admin-password' "$E2E_WEB" || fail "e2e-web-a.sh must exercise explicit password rotation"
 grep -Fq 'digest-only-password-missing' "$E2E_WEB" || fail "e2e-web-a.sh must cover digest-only recovery"

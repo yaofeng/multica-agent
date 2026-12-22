@@ -61,6 +61,7 @@
 #
 # Usage:
 #   IMAGE=multica-runtime:<tag> tests/e2e-web-a.sh
+#   tests/e2e-web-a.sh --self-test
 #
 # Environment:
 #   IMAGE         REQUIRED already-built image tag (this script never builds)
@@ -71,7 +72,8 @@
 #   E2E_KEEP_TMP  set to 1 to keep the temporary directory for debugging
 #
 # Requires Docker (daemon and compose plugin), Python 3, curl and coreutils
-# timeout.
+# timeout. --self-test runs only the hermetic cleanup helper negative controls
+# without Docker or an image.
 #
 set -uo pipefail
 
@@ -90,44 +92,48 @@ usage() {
     awk 'NR == 1 { next } /^set / { exit } { sub(/^# ?/, ""); print }' "$0"
 }
 
+SELF_TEST=0
 for arg in "$@"; do
     case "$arg" in
         -h|--help) usage; exit 0 ;;
+        --self-test) SELF_TEST=1 ;;
         *) echo "unknown argument: $arg" >&2; usage >&2; exit 2 ;;
     esac
 done
 
-if [ -z "$IMAGE" ]; then
-    echo "FAIL: IMAGE must be explicitly set to an already-built image tag" >&2
-    exit 1
-fi
-if ! command -v docker >/dev/null 2>&1; then
-    echo "SKIP: docker CLI not found; Compose end-to-end test skipped"
-    exit 1
-fi
-if ! docker info >/dev/null 2>&1; then
-    echo "SKIP: Docker daemon is not available; Compose end-to-end test skipped"
-    exit 1
-fi
-if ! docker compose version >/dev/null 2>&1; then
-    echo "SKIP: Docker Compose plugin is not available; Compose end-to-end test skipped"
-    exit 1
-fi
 if ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL: python3 is required by this test" >&2
     exit 1
 fi
-if ! command -v curl >/dev/null 2>&1; then
-    echo "FAIL: curl is required by this test" >&2
-    exit 1
-fi
-if ! command -v timeout >/dev/null 2>&1; then
-    echo "FAIL: coreutils timeout is required for bounded cleanup and container runs" >&2
-    exit 1
-fi
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-    echo "FAIL: image $IMAGE not found; build it first or pass IMAGE=<tag> (this test never builds)" >&2
-    exit 1
+if [ "$SELF_TEST" != "1" ]; then
+    if [ -z "$IMAGE" ]; then
+        echo "FAIL: IMAGE must be explicitly set to an already-built image tag" >&2
+        exit 1
+    fi
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "SKIP: docker CLI not found; Compose end-to-end test skipped"
+        exit 1
+    fi
+    if ! docker info >/dev/null 2>&1; then
+        echo "SKIP: Docker daemon is not available; Compose end-to-end test skipped"
+        exit 1
+    fi
+    if ! docker compose version >/dev/null 2>&1; then
+        echo "SKIP: Docker Compose plugin is not available; Compose end-to-end test skipped"
+        exit 1
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "FAIL: curl is required by this test" >&2
+        exit 1
+    fi
+    if ! command -v timeout >/dev/null 2>&1; then
+        echo "FAIL: coreutils timeout is required for bounded cleanup and container runs" >&2
+        exit 1
+    fi
+    if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+        echo "FAIL: image $IMAGE not found; build it first or pass IMAGE=<tag> (this test never builds)" >&2
+        exit 1
+    fi
 fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/multica-e2e-web-a.XXXXXX")"
@@ -940,17 +946,51 @@ with open(path, "w", encoding="utf-8") as handle:
 ' "$version" >/dev/null 2>&1
 }
 
+with_timeout() {
+    local seconds="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 5 "$seconds" "$@"
+    else
+        "$@"
+    fi
+}
+
 remove_tmp_tree() {
-    if docker run --rm --user 0:0 --entrypoint /bin/sh \
-        -v "$TMP:/cleanup-target" "$IMAGE" \
+    local target="${1:-$TMP}"
+    # Containers create 0700 directories/files owned by image uid 1000. On
+    # hosts whose test user is not uid 1000 the host user cannot remove them.
+    # Remove the tree from a disposable same-image container mounted on target
+    # so E2E_KEEP_TMP=0 works regardless of host uid, then rmdir the empty
+    # host-owned directory.
+    if with_timeout 60 docker run --rm --user 0:0 --entrypoint /bin/sh \
+        -v "$target:/cleanup-target" "$IMAGE" \
         -c 'rm -rf /cleanup-target/* /cleanup-target/.[!.]* /cleanup-target/..?*' \
         >/dev/null 2>&1; then
-        rmdir "$TMP" 2>/dev/null || true
-        return 0
+        with_timeout 10 rmdir "$target" 2>/dev/null || true
+    else
+        with_timeout 30 chmod -R u+rwX "$target" 2>/dev/null || true
+        with_timeout 30 rm -rf "$target" 2>/dev/null || true
+        with_timeout 10 rmdir "$target" 2>/dev/null || true
     fi
-    chmod -R u+rwX "$TMP" 2>/dev/null || true
-    rm -rf "$TMP" 2>/dev/null || true
-    rmdir "$TMP" 2>/dev/null || true
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        printf 'FAIL: temporary cleanup left residual path: %s\n' "$target" >&2
+        return 1
+    fi
+    return 0
+}
+
+handle_tmp_cleanup() {
+    local target="${1:-$TMP}" keep="${2:-${E2E_KEEP_TMP:-0}}"
+    if [ "$keep" = "1" ]; then
+        if [ -e "$target" ] || [ -L "$target" ]; then
+            printf 'kept temporary directory: %s\n' "$target"
+            return 0
+        fi
+        printf 'FAIL: temporary directory missing before keep: %s\n' "$target" >&2
+        return 1
+    fi
+    remove_tmp_tree "$target"
 }
 
 # ---------------------------------------------------------------------------
@@ -1199,10 +1239,10 @@ YAML
 }
 
 cleanup() {
-    local status=$?
+    local status=$? cleanup_status=0 containers
     trap - EXIT INT TERM
     if [ -f "$OVERRIDE_FILE" ] && [ -d "$PROJECT_DIR" ]; then
-        timeout -k 5 30 env HOME="$HOME_DIR" WORKSPACE_DIR="$WORKSPACE_DIR" \
+        if ! with_timeout 30 env HOME="$HOME_DIR" WORKSPACE_DIR="$WORKSPACE_DIR" \
             COMPOSE_PROJECT_NAME="$PROJECT" MULTICA_WEB_MODE=1 MULTICA_WEB_PORT="$WEB_PORT" \
             MULTICA_PROFILE=main MULTICA_DEVICE_NAME=multica-docker MULTICA_WORKSPACE="" \
             MULTICA_TOKEN="" GH_TOKEN="" DEEPSEEK_API_KEY="" DEEPSEEK_BASE_URL="" \
@@ -1214,21 +1254,102 @@ cleanup() {
             -f "$COMPOSE_FILE" \
             -f "$WEB_COMPOSE_FILE" \
             -f "$OVERRIDE_FILE" \
-            down --timeout 10 --remove-orphans >/dev/null 2>&1 || true
+            down --timeout 10 --remove-orphans >/dev/null 2>&1; then
+            printf 'FAIL: cleanup helper failed: docker compose down for project %s\n' "$PROJECT" >&2
+            cleanup_status=1
+        fi
     fi
-    local containers
-    containers="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" 2>/dev/null || true)"
+    containers="$(with_timeout 15 docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" 2>/dev/null || true)"
     if [ -n "$containers" ]; then
         # shellcheck disable=SC2086
-        timeout -k 5 15 docker rm -f $containers >/dev/null 2>&1 || true
+        if ! with_timeout 15 docker rm -f $containers >/dev/null 2>&1; then
+            printf 'FAIL: cleanup helper failed: docker rm -f containers for project %s\n' "$PROJECT" >&2
+            cleanup_status=1
+        fi
     fi
-    if [ "${E2E_KEEP_TMP:-0}" = "1" ]; then
-        printf 'kept temporary directory: %s\n' "$TMP"
-    else
-        remove_tmp_tree
+    if ! handle_tmp_cleanup; then
+        cleanup_status=1
+    fi
+    if [ "$cleanup_status" -ne 0 ]; then
+        status=1
     fi
     exit "$status"
 }
+
+run_helper_negative_controls() {
+    SCOPE="self-test"
+    local parent="$TMP/self-test-cleanup-parent"
+    local residual="$parent/residual"
+    mkdir -p "$residual"
+    printf 'leftover\n' >"$residual/file"
+    chmod 500 "$parent"
+    local rc=0 out
+    out="$(handle_tmp_cleanup "$residual" 0 2>&1)" || rc=$?
+    if [ "$(id -u)" != "0" ]; then
+        assert_true "cleanup failure returns nonzero for a residual path" test "$rc" -ne 0
+        case "$out" in
+            *"$residual"*) pass "cleanup failure reports the residual path" ;;
+            *) fail "cleanup failure reports the residual path" "got: $out" ;;
+        esac
+    else
+        pass "cleanup failure residual-path control is covered on non-root hosts"
+    fi
+    chmod 700 "$parent" 2>/dev/null || true
+    rm -rf "$parent" 2>/dev/null || true
+
+    local kept="$TMP/self-test-kept"
+    mkdir -p "$kept"
+    rc=0
+    out="$(handle_tmp_cleanup "$kept" 1 2>&1)" || rc=$?
+    assert_eq "E2E_KEEP_TMP=1 reports success" "0" "$rc"
+    case "$out" in
+        "kept temporary directory: $kept") pass "E2E_KEEP_TMP=1 reports the retained path" ;;
+        *) fail "E2E_KEEP_TMP=1 reports the retained path" "got: $out" ;;
+    esac
+    if [ -d "$kept" ]; then
+        pass "E2E_KEEP_TMP=1 leaves the retained path in place"
+    else
+        fail "E2E_KEEP_TMP=1 leaves the retained path in place"
+    fi
+    rm -rf "$kept" 2>/dev/null || true
+
+    local missing="$TMP/self-test-kept-missing"
+    rc=0
+    out="$(handle_tmp_cleanup "$missing" 1 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        pass "E2E_KEEP_TMP=1 fails when the retained path is missing"
+    else
+        fail "E2E_KEEP_TMP=1 fails when the retained path is missing"
+    fi
+    case "$out" in
+        *"$missing"*) pass "missing retained-path control reports the path" ;;
+        *) fail "missing retained-path control reports the path" "got: $out" ;;
+    esac
+
+    local cleaned="$TMP/self-test-cleaned"
+    mkdir -p "$cleaned/sub"
+    printf 'cleanup\n' >"$cleaned/sub/file"
+    rc=0
+    out="$(handle_tmp_cleanup "$cleaned" 0 2>&1)" || rc=$?
+    assert_eq "E2E_KEEP_TMP=0 returns success when cleanup completes" "0" "$rc"
+    if [ ! -e "$cleaned" ]; then
+        pass "E2E_KEEP_TMP=0 removes the temporary tree"
+    else
+        fail "E2E_KEEP_TMP=0 removes the temporary tree"
+    fi
+}
+
+if [ "$SELF_TEST" = "1" ]; then
+    run_helper_negative_controls
+    printf '\nSUMMARY: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
+    self_test_status=0
+    if [ "$FAIL_COUNT" -ne 0 ]; then
+        self_test_status=1
+    fi
+    rm -rf "$TMP" 2>/dev/null || true
+    exit "$self_test_status"
+fi
+
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
