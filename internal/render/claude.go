@@ -100,7 +100,13 @@ func (r *Renderer) renderClaude() (bool, error) {
 		servers.Set(server.Name, entry)
 	}
 
-	changed := r.writeIfChanged(settingsPath, dumpJSON(settings), 0o600)
-	userChanged := r.writeIfChanged(userConfigPath, dumpJSON(userConfig), 0o600)
-	return changed || userChanged, nil
+	settingsChanged, settingsErr := r.writeIfChanged(settingsPath, dumpJSON(settings), 0o600)
+	if settingsErr != nil {
+		r.warnf("cannot write %s: %v", settingsPath, settingsErr)
+	}
+	userChanged, userErr := r.writeIfChanged(userConfigPath, dumpJSON(userConfig), 0o600)
+	if userErr != nil {
+		r.warnf("cannot write %s: %v", userConfigPath, userErr)
+	}
+	return settingsChanged || userChanged, nil
 }

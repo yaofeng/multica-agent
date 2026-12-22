@@ -380,7 +380,7 @@ func (r *Renderer) writeCodexCatalogPlan(plan codexCatalogPlan) (bool, error) {
 	if !plan.writeTarget {
 		return false, nil
 	}
-	return r.writeIfChangedErr(plan.path, plan.rendered, 0o600)
+	return r.writeIfChanged(plan.path, plan.rendered, 0o600)
 }
 
 func (r *Renderer) rollbackCodexCatalogPlan(plan codexCatalogPlan) {
@@ -388,7 +388,7 @@ func (r *Renderer) rollbackCodexCatalogPlan(plan codexCatalogPlan) {
 		return
 	}
 	if plan.existed {
-		if _, err := r.writeIfChangedErr(plan.path, plan.before, 0o600); err != nil {
+		if _, err := r.writeIfChanged(plan.path, plan.before, 0o600); err != nil {
 			r.warnf("cannot restore Codex model catalog %s: %v", plan.path, err)
 		}
 		return
@@ -616,7 +616,7 @@ func (r *Renderer) renderCodex() (bool, error) {
 		r.warnf("cannot write Codex model catalog %s: %v", catalogPlan.path, err)
 		return false, nil
 	}
-	changed, err := r.writeIfChangedErr(path, rendered, 0o600)
+	changed, err := r.writeIfChanged(path, rendered, 0o600)
 	if err != nil {
 		r.warnf("cannot write %s: %v", path, err)
 		if catalogChanged {

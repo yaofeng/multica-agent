@@ -12,54 +12,116 @@ import (
 
 // writeIfChanged atomically writes text unless the target already has exactly
 // that content. Existing file modes are preserved; new files use newMode.
-func (r *Renderer) writeIfChanged(path, text string, newMode os.FileMode) bool {
-	changed, err := r.writeIfChangedErr(path, text, newMode)
-	if err != nil {
-		r.warnf("cannot write %s: %v", path, err)
-		return false
-	}
-	return changed
-}
-
-// writeIfChangedErr writes text atomically when it differs from the current
-// file and reports whether the file changed. Errors are returned so callers
-// coordinating multiple files can avoid partial updates.
-func (r *Renderer) writeIfChangedErr(path, text string, newMode os.FileMode) (bool, error) {
-	old, err := os.ReadFile(path)
-	oldExists := true
-	if err != nil {
-		if os.IsNotExist(err) {
-			oldExists = false
-		} else {
-			return false, err
+// It refuses symlinked targets, symlinked parent directories, and non-regular
+// targets so shared host directories cannot redirect writes. The temporary
+// file is created exclusively in the target directory with os.CreateTemp.
+func (r *Renderer) writeIfChanged(path, text string, newMode os.FileMode) (bool, error) {
+	targetInfo, err := os.Lstat(path)
+	oldExists := false
+	switch {
+	case err == nil:
+		if targetInfo.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("refusing to write symlink %s", path)
 		}
-	}
-	if oldExists && string(old) == text {
-		return false, nil
+		if !targetInfo.Mode().IsRegular() {
+			return false, fmt.Errorf("refusing to write non-regular file %s", path)
+		}
+		oldExists = true
+	case os.IsNotExist(err):
+	default:
+		return false, err
 	}
 	mode := newMode
 	if oldExists {
-		if info, statErr := os.Stat(path); statErr == nil {
-			mode = info.Mode().Perm()
+		old, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return false, readErr
 		}
+		if string(old) == text {
+			return false, nil
+		}
+		mode = targetInfo.Mode().Perm()
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := ensureSafeParentDir(dir); err != nil {
 		return false, err
 	}
-	tmp := filepath.Join(filepath.Dir(path), fmt.Sprintf(".%s.tmp.%d", filepath.Base(path), os.Getpid()))
-	if err := os.WriteFile(tmp, []byte(text), mode); err != nil {
-		_ = os.Remove(tmp)
+	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp.*")
+	if err != nil {
 		return false, err
 	}
-	if err := os.Chmod(tmp, mode); err != nil {
-		_ = os.Remove(tmp)
+	tmpName := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+	}
+	if _, err := tmpFile.WriteString(text); err != nil {
+		cleanup()
 		return false, err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	if err := tmpFile.Chmod(mode); err != nil {
+		cleanup()
+		return false, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return false, err
+	}
+	// Re-check the target immediately before replacement to avoid following a
+	// symlink or replacing a non-regular file created after the first check.
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			_ = os.Remove(tmpName)
+			return false, fmt.Errorf("refusing to replace unsafe target %s", path)
+		}
+	} else if !os.IsNotExist(err) {
+		_ = os.Remove(tmpName)
+		return false, err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
 		return false, err
 	}
 	return true, nil
+}
+
+// ensureSafeParentDir checks the nearest existing parent path and creates
+// missing directories. It rejects symlinked or non-directory ancestors that
+// it encounters, including the direct parent when it already exists.
+func ensureSafeParentDir(dir string) error {
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write under symlink directory %s", dir)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("refusing to write under non-directory %s", dir)
+		}
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	current := dir
+	for {
+		parent := filepath.Dir(current)
+		if parent == current {
+			break
+		}
+		info, err := os.Lstat(parent)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to write under symlink directory %s", parent)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("refusing to write under non-directory %s", parent)
+			}
+			break
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		current = parent
+	}
+	return os.MkdirAll(dir, 0o755)
 }
 
 func parseJSONOrdered(data []byte) (any, error) {

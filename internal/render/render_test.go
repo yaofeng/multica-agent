@@ -1941,3 +1941,210 @@ func TestDSHMCPSubblockParseFailureDoesNotOverwrite(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteIfChangedDoesNotReusePredictableTempSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "settings.json")
+	victim := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(victim, []byte("victim"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	predictable := filepath.Join(dir, fmt.Sprintf(".settings.json.tmp.%d", os.Getpid()))
+	if err := os.Symlink(victim, predictable); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	renderer := NewRenderer(Config{})
+	changed, err := renderer.writeIfChanged(target, "new", 0o600)
+	if err != nil {
+		t.Fatalf("writeIfChanged: %v", err)
+	}
+	if !changed {
+		t.Fatal("writeIfChanged reported no change")
+	}
+	if got := readFile(t, target); got != "new" {
+		t.Fatalf("target content = %q, want new", got)
+	}
+	if info, err := os.Lstat(target); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		t.Fatalf("target is not a regular file after write: %v, %v", info, err)
+	}
+	if got := readFile(t, victim); got != "victim" {
+		t.Fatalf("victim was modified through predictable temp symlink: %q", got)
+	}
+}
+
+func TestWriteIfChangedRejectsSymlinkTarget(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("victim"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "settings.json")
+	if err := os.Symlink(victim, target); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	renderer := NewRenderer(Config{})
+	changed, err := renderer.writeIfChanged(target, "new", 0o600)
+	if err == nil {
+		t.Fatal("writeIfChanged followed and replaced a symlink target")
+	}
+	if changed {
+		t.Fatal("writeIfChanged reported change on symlink rejection")
+	}
+	if got := readFile(t, victim); got != "victim" {
+		t.Fatalf("symlink target victim modified: %q", got)
+	}
+	if info, err := os.Lstat(target); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("target symlink was replaced: %v, %v", info, err)
+	}
+}
+
+func TestWriteIfChangedRejectsSymlinkParent(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.Mkdir(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(dir, "linked")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	target := filepath.Join(linkDir, "settings.json")
+	renderer := NewRenderer(Config{})
+	changed, err := renderer.writeIfChanged(target, "new", 0o600)
+	if err == nil {
+		t.Fatal("writeIfChanged wrote through a symlinked parent directory")
+	}
+	if changed {
+		t.Fatal("writeIfChanged reported change on parent symlink rejection")
+	}
+	if _, statErr := os.Lstat(filepath.Join(realDir, "settings.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("file was created through symlinked parent: %v", statErr)
+	}
+}
+
+func TestWriteIfChangedSeparatesUnchangedFromFailure(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "settings.json")
+	if err := os.WriteFile(target, []byte("same"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	renderer := NewRenderer(Config{})
+	changed, err := renderer.writeIfChanged(target, "same", 0o600)
+	if err != nil || changed {
+		t.Fatalf("unchanged write = (%v, %v), want (false, nil)", changed, err)
+	}
+	changed, err = renderer.writeIfChanged(dir, "new", 0o600)
+	if err == nil {
+		t.Fatal("writing over a directory should fail")
+	}
+	if changed {
+		t.Fatal("failed write reported a change")
+	}
+}
+
+func dshEligiblePackageJSON() string {
+	return `{"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base"]}}}`
+}
+
+func TestDSHRejectsSymlinkedProfilesAndPatches(t *testing.T) {
+	t.Run("profile directory symlink", func(t *testing.T) {
+		home := setupTest(t)
+		outside := filepath.Join(t.TempDir(), "outside-profile")
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outside, "package.json"), []byte(dshEligiblePackageJSON()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outsidePatch := filepath.Join(outside, "cordis.patch.yml")
+		original := "# outside profile must stay untouched\n- id: user-entry\n  config: {}\n"
+		if err := os.WriteFile(outsidePatch, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(home, ".dsh", "profiles", "linked-profile")
+		if err := os.Symlink(outside, linkDir); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if got := readFile(t, outsidePatch); got != original {
+			t.Fatalf("symlinked profile patch was modified:\n%s", got)
+		}
+		if !strings.Contains(stderr, "skipping DSH profile") {
+			t.Errorf("expected DSH profile symlink skip warning, got %q", stderr)
+		}
+	})
+
+	t.Run("patch file symlink", func(t *testing.T) {
+		home := setupTest(t)
+		outsidePatch := filepath.Join(t.TempDir(), "outside-patch.yml")
+		original := `# outside patch must stay untouched
+- insert:
+    - id: mcp-magpie-web-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: magpie-web-search
+        transport: streamable-http
+        url: https://old.example/mcp/magpie/web-search
+`
+		if err := os.WriteFile(outsidePatch, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		profileDir := filepath.Join(home, ".dsh", "profiles", "linked-patch")
+		if err := os.MkdirAll(profileDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(profileDir, "package.json"), []byte(dshEligiblePackageJSON()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsidePatch, filepath.Join(profileDir, "cordis.patch.yml")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if got := readFile(t, outsidePatch); got != original {
+			t.Fatalf("symlinked patch file was modified:\n%s", got)
+		}
+		if !strings.Contains(stderr, "skipping DSH profile patch") {
+			t.Errorf("expected DSH patch symlink skip warning, got %q", stderr)
+		}
+	})
+
+	t.Run("profiles root symlink", func(t *testing.T) {
+		home := setupTest(t)
+		profilesRoot := filepath.Join(home, ".dsh", "profiles")
+		if err := os.RemoveAll(profilesRoot); err != nil {
+			t.Fatal(err)
+		}
+		outsideRoot := filepath.Join(t.TempDir(), "outside-profiles")
+		outsideProfile := filepath.Join(outsideRoot, "multica")
+		if err := os.MkdirAll(outsideProfile, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsidePatch := filepath.Join(outsideProfile, "cordis.patch.yml")
+		original := "# outside profiles root must stay untouched\n- id: user-entry\n  config: {}\n"
+		if err := os.WriteFile(outsidePatch, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideRoot, profilesRoot); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		_, stderr, code := renderConfig(t, testServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if got := readFile(t, outsidePatch); got != original {
+			t.Fatalf("patch under symlinked profiles root was modified:\n%s", got)
+		}
+		if !strings.Contains(stderr, "skipping DSH profiles directory") {
+			t.Errorf("expected DSH profiles root symlink skip warning, got %q", stderr)
+		}
+	})
+}
