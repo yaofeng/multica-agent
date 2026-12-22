@@ -558,11 +558,8 @@ func dshProviderWriteLocation(lines []string, span yamlEntrySpan, plan *dshProvi
 	line := span.start + 1
 	if plan != nil && plan.hasMagpie {
 		line = plan.magpieSpan.keyLine + 1
-	}
-	for index := span.start; index < span.end && index < len(lines); index++ {
-		if strings.HasPrefix(strings.TrimSpace(lines[index]), "baseURL:") {
-			line = index + 1
-			break
+		if baseURLSpan, ok := yamlMappingKeySpan(lines, plan.magpieNode, plan.magpieSpan.endLine, "baseURL"); ok {
+			line = baseURLSpan.keyLine + 1
 		}
 	}
 	return dshWriteLocation{
@@ -571,13 +568,12 @@ func dshProviderWriteLocation(lines []string, span yamlEntrySpan, plan *dshProvi
 	}
 }
 
-func dshDefaultWriteLocation(lines []string, span yamlEntrySpan) dshWriteLocation {
+func dshDefaultWriteLocation(span yamlEntrySpan, plan *dshDefaultPlan) dshWriteLocation {
 	line := span.start + 1
-	for index := span.start; index < span.end && index < len(lines); index++ {
-		if strings.HasPrefix(strings.TrimSpace(lines[index]), "model:") {
-			line = index + 1
-			break
-		}
+	if plan != nil && plan.hasModel {
+		line = plan.modelSpan.keyLine + 1
+	} else if plan != nil && plan.configNode != nil {
+		line = plan.configSpan.keyLine + 1
 	}
 	return dshWriteLocation{
 		line: line,
@@ -842,6 +838,7 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 	if defaultExists {
 		defaultIndex = defaultSpans[0].index
 	}
+	var defaultPlan *dshDefaultPlan
 	if manageDefault && r.cfg.DefaultModel != "" && defaultExists {
 		span := defaultSpans[0]
 		var entry any
@@ -849,15 +846,17 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool) (
 			entry = originalData[span.index]
 		}
 		if entryProviderValue(entry) == Provider {
-			if _, layoutErr := locateDSHDefaultPlan(lines, span); layoutErr != nil {
+			plan, layoutErr := locateDSHDefaultPlan(lines, span)
+			if layoutErr != nil {
 				return refuse(layoutErr)
 			}
+			defaultPlan = plan
 		}
 	}
 
 	var defaultLoc dshWriteLocation
 	if defaultExists {
-		defaultLoc = dshDefaultWriteLocation(lines, defaultSpans[0])
+		defaultLoc = dshDefaultWriteLocation(defaultSpans[0], defaultPlan)
 	}
 	var providerLoc dshWriteLocation
 	providerUpdated := false
