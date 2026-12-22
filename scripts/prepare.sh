@@ -1101,6 +1101,10 @@ clean_apt_stage() {
     fi
     return 0
 }
+apt_stage_non_owner_entries() {
+    local stage="$1"
+    find "$stage" ! -user "$(id -u)" -print 2>/dev/null || true
+}
 run_apt_download() {
     # Every attempt starts from a completely fresh directory. If the previous
     # attempt or a failed cleanup left root-owned partial data behind, refuse
@@ -1124,10 +1128,35 @@ run_apt_download() {
         -e APT_RETRIES="$APT_RETRIES" -e APT_TIMEOUT="$APT_TIMEOUT" \
         ubuntu:24.04 bash -c '
             set -euo pipefail
-            cleanup_apt_partial() {
-                rm -rf /debs/partial || true
+            cleanup_apt_stage_entries() {
+                mount_uid="$(stat -c "%u" /debs)" || return 1
+                mount_gid="$(stat -c "%g" /debs)" || return 1
+                rm -rf /debs/partial /debs/lock || return 1
+                if [ -e /debs/partial ] || [ -L /debs/partial ] || [ -e /debs/lock ] || [ -L /debs/lock ]; then
+                    echo "prepare: could not remove /debs/partial or /debs/lock" >&2
+                    return 1
+                fi
+                offender="$(find /debs -mindepth 1 ! -user "${mount_uid}" -print)" || return 1
+                if [ -n "$offender" ]; then
+                    chown -R -- "${mount_uid}:${mount_gid}" /debs || return 1
+                    offender="$(find /debs -mindepth 1 ! -user "${mount_uid}" -print)" || return 1
+                    if [ -n "$offender" ]; then
+                        echo "prepare: /debs still contains entries not owned by mount uid ${mount_uid}: ${offender}" >&2
+                        return 1
+                    fi
+                fi
+                return 0
             }
-            trap cleanup_apt_partial EXIT
+            on_apt_exit() {
+                status=$?
+                trap - EXIT
+                if ! cleanup_apt_stage_entries; then
+                    echo "prepare: failed to clean /debs or restore ownership on exit" >&2
+                    status=1
+                fi
+                exit "$status"
+            }
+            trap on_apt_exit EXIT
             printf "Acquire::Retries \"%s\";\nAcquire::http::Timeout \"%s\";\nAcquire::https::Timeout \"%s\";\nAPT::Update::Error-Mode \"any\";\n" \
                 "$APT_RETRIES" "$APT_TIMEOUT" "$APT_TIMEOUT" \
                 > /etc/apt/apt.conf.d/99multica-retries
@@ -1142,12 +1171,13 @@ run_apt_download() {
                 echo "prepare: apt-get download failed for ${APT_MIRROR}" >&2
                 exit 1
             fi
-            # apt leaves a root/_apt-owned 0700 "partial" dir the host build
-            # context cannot read; clear it on every exit path (the EXIT trap
-            # also covers update/download failures) and verify it is gone.
-            rm -rf /debs/partial
-            if [ -e /debs/partial ] || [ -L /debs/partial ]; then
-                echo "prepare: could not clear /debs/partial" >&2
+            # apt leaves root/_apt-owned entries ("partial" and "lock") the
+            # host user cannot read and downloaded .debs owned by root; clear
+            # both entries, restore ownership to the mount directory owner and
+            # verify on every exit path (the EXIT trap covers update/download
+            # failures as well).
+            if ! cleanup_apt_stage_entries; then
+                echo "prepare: could not clean /debs or restore ownership" >&2
                 exit 1
             fi
             count=0
@@ -1171,6 +1201,19 @@ run_apt_download() {
         clean_apt_stage "$APT_STAGE" || true
         return 1
     fi
+    if [ -e "$APT_STAGE/lock" ] || [ -L "$APT_STAGE/lock" ]; then
+        warn "Apt staging directory still contains lock after container exit; refusing package set"
+        clean_apt_stage "$APT_STAGE" || true
+        return 1
+    fi
+    local non_owner first_entry
+    non_owner="$(apt_stage_non_owner_entries "$APT_STAGE")"
+    if [ -n "$non_owner" ]; then
+        first_entry="${non_owner%%$'\n'*}"
+        warn "Apt staging directory contains entries not owned by the current user ($(id -u)): ${first_entry}; refusing package set"
+        clean_apt_stage "$APT_STAGE" || true
+        return 1
+    fi
     return 0
 }
 if [ "$FORCE" = 1 ] || ! deb_cache_ready "$OFFLINE/debs"; then
@@ -1180,6 +1223,14 @@ if [ "$FORCE" = 1 ] || ! deb_cache_ready "$OFFLINE/debs"; then
     fi
     if [ -e "$APT_STAGE/partial" ] || [ -L "$APT_STAGE/partial" ]; then
         die "Apt staging directory ${APT_STAGE} still contains partial; keeping the existing package directory and stamp"
+    fi
+    if [ -e "$APT_STAGE/lock" ] || [ -L "$APT_STAGE/lock" ]; then
+        die "Apt staging directory ${APT_STAGE} still contains lock; keeping the existing package directory and stamp"
+    fi
+    NON_OWNER_ENTRIES="$(apt_stage_non_owner_entries "$APT_STAGE")"
+    if [ -n "$NON_OWNER_ENTRIES" ]; then
+        FIRST_NON_OWNER="${NON_OWNER_ENTRIES%%$'\n'*}"
+        die "Apt staging directory ${APT_STAGE} contains entries not owned by the current user ($(id -u)): ${FIRST_NON_OWNER}; keeping the existing package directory and stamp"
     fi
     DEB_COUNT="$(find "$APT_STAGE" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')"
     [ "$DEB_COUNT" -ge 100 ] || die "Only ${DEB_COUNT} .deb files downloaded; keeping the existing package directory and stamp"

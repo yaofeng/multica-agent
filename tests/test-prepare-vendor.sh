@@ -37,7 +37,8 @@ mkdir -p "$FAKEBIN"
 REAL_MV="$(command -v mv)"
 REAL_RM="$(command -v rm)"
 REAL_CP="$(command -v cp)"
-export REAL_MV REAL_RM REAL_CP
+REAL_FIND="$(command -v find)"
+export REAL_MV REAL_RM REAL_CP REAL_FIND
 
 cat > "$FAKEBIN/docker" <<'DOCKER'
 #!/usr/bin/env bash
@@ -116,6 +117,10 @@ case "${1:-}" in
             if [ "${FAKE_APT_LEAVE_PARTIAL:-0}" = 1 ]; then
                 mkdir -p "$debs_host/partial"
                 printf 'root-owned-leftover\n' > "$debs_host/partial/leftover.deb"
+            fi
+            if [ "${FAKE_APT_LEAVE_LOCK:-0}" = 1 ]; then
+                printf 'lock\n' > "$debs_host/lock"
+                chmod 0640 "$debs_host/lock"
             fi
             exit 0
         fi
@@ -603,6 +608,23 @@ case "$url" in
 esac
 CURL
 chmod +x "$FAKEBIN/docker" "$FAKEBIN/mv" "$FAKEBIN/rm" "$FAKEBIN/cp" "$FAKEBIN/git" "$FAKEBIN/npm" "$FAKEBIN/curl"
+
+cat > "$FAKEBIN/find" <<'FIND'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${FAKE_APT_NON_OWNER:-0}" = 1 ]; then
+    previous=""
+    for arg in "$@"; do
+        if [ "$previous" = "!" ] && [ "$arg" = "-user" ]; then
+            printf '%s\n' "${FAKE_APT_NON_OWNER_PATH:-${1:-}/non-owner-entry}"
+            exit 0
+        fi
+        previous="$arg"
+    done
+fi
+exec "$REAL_FIND" "$@"
+FIND
+chmod +x "$FAKEBIN/find"
 
 make_repo() {
     local root="$1"
@@ -1865,6 +1887,13 @@ fi
 [ ! -e "$repo/offline/debs/partial-001.deb" ] || { cat "$log" >&2; echo "FAIL apt-retry: partial failed-attempt deb survived" >&2; exit 1; }
 [ "$(find "$repo/offline/debs" -maxdepth 1 -name 'new-*.deb' | wc -l | tr -d ' ')" = "100" ] || { cat "$log" >&2; echo "FAIL apt-retry: new package set not installed" >&2; exit 1; }
 [ "$(cat "$repo/offline/debs/.packages.sha256")" = "$(SHA256 "$repo/scripts/packages.txt")" ] || { echo "FAIL apt-retry: apt stamp mismatch" >&2; exit 1; }
+[ ! -e "$repo/offline/debs/lock" ] || { cat "$log" >&2; echo "FAIL apt-retry: lock survived in package directory" >&2; exit 1; }
+[ ! -e "$repo/offline/debs/partial" ] || { cat "$log" >&2; echo "FAIL apt-retry: partial survived in package directory" >&2; exit 1; }
+non_owner="$(find "$repo/offline/debs" ! -user "$(id -u)" -print)"
+[ -z "$non_owner" ] || { cat "$log" >&2; echo "FAIL apt-retry: non-current-user entries in package directory: $non_owner" >&2; exit 1; }
+cp -a "$repo/offline/debs" "$WORK/apt-retry-copy" || { cat "$log" >&2; echo "FAIL apt-retry: cp -a of package directory failed" >&2; exit 1; }
+cmp -s "$repo/offline/debs/new-001.deb" "$WORK/apt-retry-copy/new-001.deb" || { echo "FAIL apt-retry: copied package differs" >&2; exit 1; }
+assert_log_has_no_shell_errors "$log" || exit 1
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS apt-retry: transient failure recovered and complete package set replaced"
 
@@ -1972,6 +2001,45 @@ grep -q 'partial' "$log" || { cat "$log" >&2; echo "FAIL apt-leftover-partial: p
 [ "$(cat "$repo/offline/debs/.packages.sha256")" = "old-stamp" ] || { echo "FAIL apt-leftover-partial: old stamp changed" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS apt-leftover-partial: partial left after container exit is refused"
+
+repo="$WORK/apt-leftover-lock"
+make_repo "$repo"
+printf 'old-stamp\n' > "$repo/offline/debs/.packages.sha256"
+printf 'old-marker\n' > "$repo/offline/debs/old-marker.deb"
+log="$WORK/apt-leftover-lock.log"
+if run_prepare "$repo" "$log" FAKE_APT_LEAVE_LOCK=1; then
+    cat "$log" >&2
+    echo "FAIL apt-leftover-lock: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'still contains lock' "$log" || { cat "$log" >&2; echo "FAIL apt-leftover-lock: lock cleanup failure not reported" >&2; exit 1; }
+grep -q 'keeping the existing package directory and stamp' "$log" || { cat "$log" >&2; echo "FAIL apt-leftover-lock: preservation message missing" >&2; exit 1; }
+[ -f "$repo/offline/debs/old-marker.deb" ] || { cat "$log" >&2; echo "FAIL apt-leftover-lock: old package dir changed" >&2; exit 1; }
+[ "$(find "$repo/offline/debs" -maxdepth 1 -name 'pkg-*.deb' | wc -l | tr -d ' ')" = "100" ] || { cat "$log" >&2; echo "FAIL apt-leftover-lock: old package set changed" >&2; exit 1; }
+[ "$(cat "$repo/offline/debs/.packages.sha256")" = "old-stamp" ] || { echo "FAIL apt-leftover-lock: old stamp changed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS apt-leftover-lock: lock left after container exit is refused"
+
+repo="$WORK/apt-non-owner"
+make_repo "$repo"
+printf 'old-stamp\n' > "$repo/offline/debs/.packages.sha256"
+printf 'old-marker\n' > "$repo/offline/debs/old-marker.deb"
+log="$WORK/apt-non-owner.log"
+fake_owner_entry="$WORK/fake-root-owned-entry"
+if run_prepare "$repo" "$log" \
+    FAKE_APT_NON_OWNER=1 FAKE_APT_NON_OWNER_PATH="$fake_owner_entry"; then
+    cat "$log" >&2
+    echo "FAIL apt-non-owner: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q 'not owned by the current user' "$log" || { cat "$log" >&2; echo "FAIL apt-non-owner: ownership refusal not reported" >&2; exit 1; }
+grep -Fq "$fake_owner_entry" "$log" || { cat "$log" >&2; echo "FAIL apt-non-owner: offending entry not reported" >&2; exit 1; }
+grep -q 'keeping the existing package directory and stamp' "$log" || { cat "$log" >&2; echo "FAIL apt-non-owner: preservation message missing" >&2; exit 1; }
+[ -f "$repo/offline/debs/old-marker.deb" ] || { cat "$log" >&2; echo "FAIL apt-non-owner: old package dir changed" >&2; exit 1; }
+[ "$(find "$repo/offline/debs" -maxdepth 1 -name 'pkg-*.deb' | wc -l | tr -d ' ')" = "100" ] || { cat "$log" >&2; echo "FAIL apt-non-owner: old package set changed" >&2; exit 1; }
+[ "$(cat "$repo/offline/debs/.packages.sha256")" = "old-stamp" ] || { echo "FAIL apt-non-owner: old stamp changed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS apt-non-owner: staging entries not owned by the current user are refused"
 
 # 7. Second-failure restore path: cleanup errors and unverified restores must not
 #    embed the backup inside a leftover vendor directory or claim success.
