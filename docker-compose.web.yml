@@ -13,9 +13,11 @@ services:
   runtime:
     environment:
       MULTICA_WEB_MODE: "1"
-      MULTICA_WEB_LISTEN: ${MULTICA_WEB_LISTEN:-:8443}
+      # The product overlay fixes the container listener; only the loopback
+      # host publish port (MULTICA_WEB_PORT) is configurable.
+      MULTICA_WEB_LISTEN: ":8443"
     ports:
-      # Loopback-only host port; it may differ from the container listen port.
+      # Loopback-only host port; it may differ from the fixed container port.
       - "127.0.0.1:${MULTICA_WEB_PORT:-18443}:8443"
     volumes:
       # Encrypted state snapshot and its lock file only.

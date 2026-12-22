@@ -90,6 +90,10 @@ if grep -Fq './data/web' "$ROOT/docker-compose.yml"; then
     fail "base docker-compose.yml must not mount ./data/web"
 fi
 grep -Fq '127.0.0.1:' "$WEB_COMPOSE" || fail "web overlay must publish on 127.0.0.1"
+grep -Fq 'MULTICA_WEB_LISTEN: ":8443"' "$WEB_COMPOSE" || fail "web overlay must fix the container listen port at 8443"
+if grep -Fq 'MULTICA_WEB_LISTEN:' "$WEB_COMPOSE" && grep -Fq '${MULTICA_WEB_LISTEN' "$WEB_COMPOSE"; then
+    fail "web overlay must not override the fixed listener with MULTICA_WEB_LISTEN"
+fi
 if grep -Fq '0.0.0.0' "$WEB_COMPOSE"; then
     fail "web overlay must not publish on all interfaces"
 fi

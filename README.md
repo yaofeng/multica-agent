@@ -310,7 +310,8 @@ docker run --rm --entrypoint /bin/cat \
 ```
 
 管理台只监听容器内 `8443`，Compose 只把宿主机端口发布到 `127.0.0.1`，并允许
-宿主机端口与容器端口不同。管理台只回应回环 Host（`localhost`、`127.0.0.1`、
+宿主机端口与容器端口不同：产品覆盖层固定 `MULTICA_WEB_LISTEN` 为 `:8443`，
+只把 `MULTICA_WEB_PORT` 作为宿主发布端口配置项。管理台只回应回环 Host（`localhost`、`127.0.0.1`、
 `[::1]` 及其端口形式），其他 Host（包括局域网 IP）一律返回 421；证书也只含
 回环 SAN。测试或高级用法可用 `WEB_BIND_ADDR` 把端口发布到其他地址，但客户端仍
 必须发送回环 Host/SNI，例如就绪探测/curl 可连接实际发布地址：
