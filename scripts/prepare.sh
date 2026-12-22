@@ -94,7 +94,17 @@ if [ ! -f "$GO_TARBALL" ] || [ "$FORCE" = 1 ]; then
         rm -f "$tmp"
         die "Could not download Go ${GO_VERSION}"
     fi
-    mv "$tmp" "$GO_TARBALL"
+    # Verify before replacing the cached tarball so a corrupt download never
+    # overwrites a previously verified package.
+    downloaded_sha="$(sha256sum "$tmp" | awk '{print $1}')"
+    if [ "$downloaded_sha" != "$GO_SHA256" ]; then
+        rm -f "$tmp"
+        die "Go tarball checksum mismatch (expected ${GO_SHA256}, got ${downloaded_sha}); keeping the existing Go tarball"
+    fi
+    if ! mv -f "$tmp" "$GO_TARBALL"; then
+        rm -f "$tmp"
+        die "Could not install the verified Go tarball"
+    fi
 fi
 GO_ACTUAL="$(sha256sum "$GO_TARBALL" | awk '{print $1}')"
 if [ "$GO_ACTUAL" != "$GO_SHA256" ]; then
@@ -163,20 +173,58 @@ if [ "$FORCE" = 1 ] || [ ! -f "$VENDOR_DIR/modules.txt" ] \
         rm -rf "$VENDOR_TMP"
         die "go mod vendor did not produce modules.txt; keeping the existing vendor cache"
     fi
-    VENDOR_BACKUP=""
-    if [ -e "$VENDOR_DIR" ]; then
-        VENDOR_BACKUP="$OFFLINE/.vendor-previous.$$"
-        mv "$VENDOR_DIR" "$VENDOR_BACKUP"
-    fi
-    if ! mv "$VENDOR_TMP/vendor" "$VENDOR_DIR"; then
-        if [ -n "$VENDOR_BACKUP" ]; then
-            mv "$VENDOR_BACKUP" "$VENDOR_DIR" || true
-        fi
+    VENDOR_STAMP_TMP="$(mktemp "$OFFLINE/.vendor.sha256.tmp.XXXXXX")"
+    if ! printf '%s\n' "$VENDOR_HASH" > "$VENDOR_STAMP_TMP"; then
+        rm -f "$VENDOR_STAMP_TMP"
         rm -rf "$VENDOR_TMP"
-        die "could not install the new Go vendor tree; keeping the existing vendor cache"
+        die "could not write the temporary Go vendor stamp; keeping the existing vendor cache"
     fi
-    rm -rf "$VENDOR_TMP" "$VENDOR_BACKUP"
-    printf '%s\n' "$VENDOR_HASH" > "$VENDOR_STAMP"
+    if [ -d "$VENDOR_STAMP" ] || [ -L "$VENDOR_STAMP" ]; then
+        rm -f "$VENDOR_STAMP_TMP"
+        rm -rf "$VENDOR_TMP"
+        die "Go vendor stamp path $VENDOR_STAMP is not a regular file; keeping the existing vendor cache"
+    fi
+    VENDOR_BACKUP=""
+    if [ -e "$VENDOR_DIR" ] || [ -L "$VENDOR_DIR" ]; then
+        VENDOR_BACKUP="$OFFLINE/.vendor-previous.$$"
+        if ! mv "$VENDOR_DIR" "$VENDOR_BACKUP"; then
+            rm -f "$VENDOR_STAMP_TMP"
+            rm -rf "$VENDOR_TMP"
+            die "could not move the existing Go vendor cache aside; keeping the existing vendor cache"
+        fi
+    fi
+    restore_vendor_backup() {
+        if [ -z "$VENDOR_BACKUP" ]; then
+            rm -rf "$VENDOR_DIR" || true
+            return 0
+        fi
+        rm -rf "$VENDOR_DIR" || true
+        if mv "$VENDOR_BACKUP" "$VENDOR_DIR"; then
+            VENDOR_BACKUP=""
+            return 0
+        fi
+        printf '\033[1;31m ✗\033[0m could not restore the previous Go vendor cache; backup location: %s\n' "$VENDOR_BACKUP" >&2
+        return 1
+    }
+    fail_vendor_install() {
+        local message="$1"
+        rm -f "$VENDOR_STAMP_TMP"
+        rm -rf "$VENDOR_TMP"
+        if restore_vendor_backup; then
+            die "$message; restored the previous Go vendor cache"
+        fi
+        die "$message; could not restore the previous Go vendor cache; backup location: $VENDOR_BACKUP"
+    }
+    if ! mv "$VENDOR_TMP/vendor" "$VENDOR_DIR"; then
+        fail_vendor_install "could not install the new Go vendor tree"
+    fi
+    if ! mv -f "$VENDOR_STAMP_TMP" "$VENDOR_STAMP"; then
+        fail_vendor_install "could not atomically replace the Go vendor stamp"
+    fi
+    rm -rf "$VENDOR_TMP"
+    if [ -n "$VENDOR_BACKUP" ]; then
+        rm -rf "$VENDOR_BACKUP"
+    fi
     ok "Go vendor tree ready ($(du -sh "$VENDOR_DIR" | cut -f1))"
 else
     ok "Go vendor tree already present"
