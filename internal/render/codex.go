@@ -424,32 +424,84 @@ func hasNonEmptyStringValue(value any) bool {
 	return ok && strings.TrimSpace(text) != ""
 }
 
+func isCredentialHeaderName(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	return lower == "authorization" || lower == "proxy-authorization" ||
+		lower == "cookie" || lower == "x-api-key" || lower == "api-key" ||
+		lower == "x-auth-token" || strings.Contains(lower, "secret") ||
+		strings.HasSuffix(lower, "token") || strings.HasSuffix(lower, "api-key")
+}
+
 func hasCredentialHeader(headers map[string]any) bool {
+	return mapHasRetainedCredentialHeaders(headers, false)
+}
+
+func mapHasRetainedCredentialHeaders(headers map[string]any, skipAuthorization bool) bool {
 	for key, raw := range headers {
-		if !hasNonEmptyStringValue(raw) {
+		if skipAuthorization && equalFoldASCII(strings.TrimSpace(key), "Authorization") {
 			continue
 		}
-		lower := strings.ToLower(strings.TrimSpace(key))
-		if lower == "authorization" || lower == "proxy-authorization" ||
-			lower == "cookie" || lower == "x-api-key" || lower == "api-key" ||
-			lower == "x-auth-token" || strings.Contains(lower, "secret") ||
-			strings.HasSuffix(lower, "token") || strings.HasSuffix(lower, "api-key") {
+		if !hasNonEmptyStringValue(raw) || !isCredentialHeaderName(key) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func renderMapHasRetainedCredentialHeaders(headers *Map, skipAuthorization bool) bool {
+	if headers == nil {
+		return false
+	}
+	for _, key := range headers.Keys() {
+		if skipAuthorization && equalFoldASCII(strings.TrimSpace(key), "Authorization") {
+			continue
+		}
+		value, _ := headers.Get(key)
+		nonEmpty := false
+		switch typed := value.(type) {
+		case string:
+			nonEmpty = strings.TrimSpace(typed) != ""
+		case JsExpr:
+			nonEmpty = strings.TrimSpace(string(typed)) != ""
+		}
+		if nonEmpty && isCredentialHeaderName(key) {
 			return true
 		}
 	}
 	return false
 }
 
-func codexMCPHasExistingCredentials(config map[string]any, server string) bool {
-	value, ok := getPath(config, "mcp_servers."+server+".http_headers")
-	if !ok {
-		return false
+func rawMapsHaveRetainedCredentialHeaders(config map[string]any, pathPrefix string, withKey bool) bool {
+	for _, field := range []string{"http_headers", "env_http_headers"} {
+		value, ok := getPath(config, pathPrefix+"."+field)
+		if !ok {
+			continue
+		}
+		headers, ok := value.(map[string]any)
+		if !ok {
+			continue
+		}
+		skipAuthorization := withKey && field == "http_headers"
+		if mapHasRetainedCredentialHeaders(headers, skipAuthorization) {
+			return true
+		}
 	}
-	headers, ok := value.(map[string]any)
-	if !ok {
-		return false
+	return false
+}
+
+func codexProviderHasRetainedCredentials(config map[string]any, withKey bool) bool {
+	providerPath := "model_providers." + Provider
+	if !withKey {
+		if value, ok := getPath(config, providerPath+".experimental_bearer_token"); ok && hasNonEmptyStringValue(value) {
+			return true
+		}
 	}
-	return hasCredentialHeader(headers)
+	return rawMapsHaveRetainedCredentialHeaders(config, providerPath, false)
+}
+
+func codexMCPHasRetainedCredentials(config map[string]any, server string, withKey bool) bool {
+	return rawMapsHaveRetainedCredentialHeaders(config, "mcp_servers."+server, withKey)
 }
 
 func sameServiceBase(a, b string) bool {
@@ -541,17 +593,13 @@ func (r *Renderer) renderCodex() (bool, error) {
 	}
 
 	providerBasePath := "model_providers." + Provider + ".base_url"
-	providerTokenPath := "model_providers." + Provider + ".experimental_bearer_token"
 	providerTargetBase := r.cfg.BaseURL + "/v1"
 	providerConflicted := false
-	if r.cfg.APIKey == "" {
-		existingBase, hasBase := getPath(config, providerBasePath)
-		existingToken, hasToken := getPath(config, providerTokenPath)
-		baseChanged := !hasBase || !sameServiceBase(configString(existingBase), providerTargetBase)
-		if baseChanged && hasToken && hasNonEmptyStringValue(existingToken) {
-			r.warnf("skipping Codex model_providers.%s update: changing base_url would send the existing experimental_bearer_token to the new address", Provider)
-			providerConflicted = true
-		}
+	existingBase, hasBase := getPath(config, providerBasePath)
+	baseChanged := !hasBase || !sameServiceBase(configString(existingBase), providerTargetBase)
+	if baseChanged && codexProviderHasRetainedCredentials(config, r.cfg.APIKey != "") {
+		r.warnf("skipping Codex model_providers.%s update: changing base_url would send existing credentials to the new address", Provider)
+		providerConflicted = true
 	}
 	if !providerConflicted {
 		providerManaged := []tomlKV{
@@ -575,7 +623,7 @@ func (r *Renderer) renderCodex() (bool, error) {
 	for _, server := range MCPServers {
 		targetURL := r.cfg.BaseURL + server.Path
 		serverPath := "mcp_servers." + server.Name
-		if r.cfg.APIKey == "" && codexMCPHasExistingCredentials(config, server.Name) {
+		if codexMCPHasRetainedCredentials(config, server.Name, r.cfg.APIKey != "") {
 			existingURL, hasURL := getPath(config, serverPath+".url")
 			if !hasURL || configString(existingURL) != targetURL {
 				r.warnf("skipping Codex MCP server %s update: changing url would send existing credentials to the new address", server.Name)

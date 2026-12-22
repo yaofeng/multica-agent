@@ -2148,3 +2148,151 @@ func TestDSHRejectsSymlinkedProfilesAndPatches(t *testing.T) {
 		}
 	})
 }
+
+func TestNoKeyAddressChangeSkipsAllRetainedCredentialHeaders(t *testing.T) {
+	home := setupTest(t)
+	t.Setenv("MAGPIE_API_KEY", "")
+
+	codexPath := filepath.Join(home, ".codex", "config.toml")
+	codexText := readFile(t, codexPath)
+	codexText = strings.Replace(codexText,
+		"experimental_bearer_token = \"old-token\"\n",
+		"http_headers = { Authorization = \"Bearer provider-old\", \"X-Custom\" = \"keep-provider\" }\n", 1)
+	codexText = strings.Replace(codexText,
+		"[mcp_servers.magpie-hub]\nurl = \"https://old.example/mcp/magpie/hub\"\nstartup_timeout_sec = 17\nhttp_headers = { Authorization = \"Bearer old-token\" }",
+		"[mcp_servers.magpie-hub]\nurl = \"https://old.example/mcp/magpie/hub\"\nstartup_timeout_sec = 17\nenv_http_headers = { Authorization = \"OLD_HUB_TOKEN\" }", 1)
+	if err := os.WriteFile(codexPath, []byte(codexText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dshPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+	dshText := readFile(t, dshPath)
+	dshText = strings.Replace(dshText,
+		"        headers:\n          Authorization: Bearer old-token\n    - id: mcp-magpie-vision",
+		"        headers:\n          Authorization: Bearer old-token\n          X-Api-Key: dsh-old-key\n    - id: mcp-magpie-vision", 1)
+	if err := os.WriteFile(dshPath, []byte(dshText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	claudePath := filepath.Join(home, ".claude.json")
+	claude := loadJSONFile(t, claudePath)
+	serversValue, _ := claude.Get("mcpServers")
+	servers, _ := serversValue.(*Map)
+	visionValue, _ := servers.Get("magpie-vision")
+	vision, _ := visionValue.(*Map)
+	visionHeadersValue, _ := vision.Get("headers")
+	visionHeaders, _ := visionHeadersValue.(*Map)
+	visionHeaders.Set("X-Api-Key", "claude-old-key")
+	if err := os.WriteFile(claudePath, []byte(dumpJSON(claude)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if !strings.Contains(strings.ToLower(stderr), "warning") {
+		t.Fatalf("expected credential conflict warnings, got %q", stderr)
+	}
+
+	cfg := loadTOMLFile(t, codexPath)
+	requireString(t, cfg, "model_providers.magpie.base_url", "https://old.example/v1", "provider with http auth keeps old base URL")
+	requireString(t, cfg, "model_providers.magpie.http_headers.Authorization", "Bearer provider-old", "provider old auth header kept with old base URL")
+	requireString(t, cfg, "model_providers.magpie.http_headers.X-Custom", "keep-provider", "provider custom header preserved")
+	requireString(t, cfg, "mcp_servers.magpie-hub.url", "https://old.example/mcp/magpie/hub", "env_http_headers conflict keeps old MCP URL")
+	requireString(t, cfg, "mcp_servers.magpie-hub.env_http_headers.Authorization", "OLD_HUB_TOKEN", "env_http_headers credential preserved with old URL")
+	requireString(t, cfg, "mcp_servers.magpie-web-search.url", "https://old.example/mcp/magpie/web-search", "web-search old URL kept")
+	requireString(t, cfg, "mcp_servers.magpie-vision.url", testServer.URL+"/mcp/magpie/vision", "new vision MCP still created")
+
+	dshItems := yamlInsertItems(t, dshPath)
+	webSearch := dshItems["magpie-web-search"]
+	if webSearch == nil {
+		t.Fatal("missing dsh web-search item")
+	}
+	requireString(t, webSearch, "config.url", "https://old.example/mcp/magpie/web-search", "dsh header conflict keeps old URL")
+	requireString(t, webSearch, "config.headers.X-Api-Key", "dsh-old-key", "dsh old credential header preserved with old URL")
+	requireString(t, webSearch, "config.headers.Authorization", "Bearer old-token", "dsh old Authorization preserved when update skipped")
+	visionItem := dshItems["magpie-vision"]
+	if visionItem == nil {
+		t.Fatal("missing dsh vision item")
+	}
+	requireString(t, visionItem, "config.url", testServer.URL+"/mcp/magpie/vision", "dsh item without retained credentials updates URL")
+	requireMissing(t, visionItem, "config.headers.Authorization", "dsh Authorization removed without key")
+
+	claudeUser := loadJSONFile(t, claudePath)
+	requireString(t, claudeUser, "mcpServers.magpie-vision.url", "https://old.example/mcp/magpie/vision", "claude header conflict keeps old URL")
+	requireString(t, claudeUser, "mcpServers.magpie-vision.headers.X-Api-Key", "claude-old-key", "claude old credential header preserved with old URL")
+	requireString(t, claudeUser, "mcpServers.magpie-vision.headers.Authorization", "Bearer old-token", "claude old Authorization preserved when update skipped")
+	requireString(t, claudeUser, "mcpServers.magpie-image-gen.url", testServer.URL+"/mcp/magpie/image", "claude entry without retained credentials updates URL")
+	requireMissing(t, claudeUser, "mcpServers.magpie-image-gen.headers.Authorization", "claude Authorization removed without key")
+}
+
+func TestWithKeySkipsMCPUpdatesRetainingOldCredentialHeaders(t *testing.T) {
+	home := setupTest(t)
+
+	codexPath := filepath.Join(home, ".codex", "config.toml")
+	codexText := readFile(t, codexPath)
+	codexText = strings.Replace(codexText,
+		"[mcp_servers.magpie-hub]\nurl = \"https://old.example/mcp/magpie/hub\"\nstartup_timeout_sec = 17\nhttp_headers = { Authorization = \"Bearer old-token\" }",
+		"[mcp_servers.magpie-hub]\nurl = \"https://old.example/mcp/magpie/hub\"\nstartup_timeout_sec = 17\nhttp_headers = { Authorization = \"Bearer old-token\", \"X-Api-Key\" = \"old-hub-key\" }", 1)
+	if err := os.WriteFile(codexPath, []byte(codexText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dshPath := filepath.Join(home, ".dsh", "cordis.patch.yml")
+	dshText := readFile(t, dshPath)
+	dshText = strings.Replace(dshText,
+		"        headers:\n          Authorization: Bearer old-token\n    - id: mcp-magpie-vision",
+		"        headers:\n          Authorization: Bearer old-token\n          X-Api-Key: dsh-old-key\n    - id: mcp-magpie-vision", 1)
+	if err := os.WriteFile(dshPath, []byte(dshText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	claudePath := filepath.Join(home, ".claude.json")
+	claude := loadJSONFile(t, claudePath)
+	serversValue, _ := claude.Get("mcpServers")
+	servers, _ := serversValue.(*Map)
+	visionValue, _ := servers.Get("magpie-vision")
+	vision, _ := visionValue.(*Map)
+	visionHeadersValue, _ := vision.Get("headers")
+	visionHeaders, _ := visionHeadersValue.(*Map)
+	visionHeaders.Set("X-Api-Key", "claude-old-key")
+	if err := os.WriteFile(claudePath, []byte(dumpJSON(claude)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, stderr, code := renderConfig(t, testServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	if !strings.Contains(strings.ToLower(stderr), "warning") {
+		t.Fatalf("expected credential conflict warnings, got %q", stderr)
+	}
+
+	cfg := loadTOMLFile(t, codexPath)
+	requireString(t, cfg, "mcp_servers.magpie-hub.url", "https://old.example/mcp/magpie/hub", "with-key codex custom header conflict keeps old URL")
+	requireString(t, cfg, "mcp_servers.magpie-hub.http_headers.X-Api-Key", "old-hub-key", "with-key codex old custom credential kept only at old URL")
+	requireMissing(t, cfg, "mcp_servers.magpie-hub.bearer_token_env_var", "skipped codex server not given managed env ref")
+	requireString(t, cfg, "mcp_servers.magpie-web-search.url", testServer.URL+"/mcp/magpie/web-search", "codex server with only managed Authorization updates URL")
+	requireMissing(t, cfg, "mcp_servers.magpie-web-search.http_headers.Authorization", "managed Authorization removed after key added")
+	requireString(t, cfg, "mcp_servers.magpie-web-search.bearer_token_env_var", APIKeyEnv, "updated codex server uses managed env ref")
+
+	dshItems := yamlInsertItems(t, dshPath)
+	webSearch := dshItems["magpie-web-search"]
+	requireString(t, webSearch, "config.url", "https://old.example/mcp/magpie/web-search", "with-key dsh custom header conflict keeps old URL")
+	requireString(t, webSearch, "config.headers.X-Api-Key", "dsh-old-key", "with-key dsh old custom credential kept only at old URL")
+	requireString(t, webSearch, "config.headers.Authorization", "Bearer old-token", "skipped dsh item keeps old Authorization")
+	visionItem := dshItems["magpie-vision"]
+	requireString(t, visionItem, "config.url", testServer.URL+"/mcp/magpie/vision", "dsh server with only managed Authorization updates URL")
+	visionAuth, _ := getPath(visionItem, "config.headers.Authorization")
+	if expr, ok := visionAuth.(JsExpr); !ok || !strings.Contains(string(expr), APIKeyEnv) {
+		t.Errorf("dsh updated Authorization = %#v, want managed env expression", visionAuth)
+	}
+
+	claudeUser := loadJSONFile(t, claudePath)
+	requireString(t, claudeUser, "mcpServers.magpie-vision.url", "https://old.example/mcp/magpie/vision", "with-key claude custom header conflict keeps old URL")
+	requireString(t, claudeUser, "mcpServers.magpie-vision.headers.X-Api-Key", "claude-old-key", "with-key claude old custom credential kept only at old URL")
+	requireString(t, claudeUser, "mcpServers.magpie-vision.headers.Authorization", "Bearer old-token", "skipped claude item keeps old Authorization")
+	requireString(t, claudeUser, "mcpServers.magpie-image-gen.url", testServer.URL+"/mcp/magpie/image", "claude server with only managed Authorization updates URL")
+	requireString(t, claudeUser, "mcpServers.magpie-image-gen.headers.Authorization", "Bearer "+testKey, "claude updated Authorization uses new key")
+}

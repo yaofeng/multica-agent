@@ -74,8 +74,17 @@ func (r *Renderer) renderClaude() (bool, error) {
 				entry = existing.Clone()
 			}
 		}
+		targetURL := r.cfg.BaseURL + server.Path
+		addressChanged := true
+		if existing, exists := servers.Get(server.Name); exists {
+			if existingEntry, ok := existing.(*Map); ok {
+				if currentURL, ok := existingEntry.GetString("url"); ok && currentURL == targetURL {
+					addressChanged = false
+				}
+			}
+		}
 		entry.Set("type", "http")
-		entry.Set("url", r.cfg.BaseURL+server.Path)
+		entry.Set("url", targetURL)
 		var headers *Map
 		if value, exists := entry.Get("headers"); exists {
 			if headersMap, ok := value.(*Map); ok {
@@ -95,6 +104,13 @@ func (r *Renderer) renderClaude() (bool, error) {
 				entry.Delete("headers")
 			} else {
 				entry.Set("headers", headers)
+			}
+		}
+		if addressChanged && renderMapHasRetainedCredentialHeaders(headers, r.cfg.APIKey != "") {
+			_, existed := servers.Get(server.Name)
+			if existed {
+				r.warnf("skipping Claude MCP server %s update: changing url would send existing credentials to the new address", server.Name)
+				continue
 			}
 		}
 		servers.Set(server.Name, entry)

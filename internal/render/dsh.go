@@ -689,6 +689,14 @@ func isMCPItemMatch(item insertItemSpan, server string) bool {
 	return (item.hasID && item.id == "mcp-"+server) || (item.hasServer && item.serverName == server)
 }
 
+func dshMCPAddressChanged(existing *Map, targetURL string) bool {
+	value, exists := getPath(existing, "config.url")
+	if !exists {
+		return true
+	}
+	return configString(value) != targetURL
+}
+
 func mcpPath(server string) string {
 	for _, entry := range MCPServers {
 		if entry.Name == server {
@@ -842,6 +850,15 @@ func (r *Renderer) updateMCPInFile(path string) (map[string]bool, bool) {
 					continue
 				}
 				merged := r.mergeMCPItem(existing, server.Name)
+				if dshMCPAddressChanged(existing, r.cfg.BaseURL+mcpPath(server.Name)) {
+					mergedHeaders, _ := getPath(merged, "config.headers")
+					headers, _ := mergedHeaders.(*Map)
+					if renderMapHasRetainedCredentialHeaders(headers, r.cfg.APIKey != "") {
+						r.warnf("skipping DSH MCP item %s in %s update: changing url would send existing credentials to the new address", server.Name, path)
+						found[server.Name] = true
+						continue
+					}
+				}
 				patched, itemChanged, supported := patchMCPItemBlock(lines[item.start:item.end], itemIndent, existing, merged)
 				if !supported {
 					r.warnf("cannot update MCP item %s in %s; leaving it unchanged", server.Name, path)
