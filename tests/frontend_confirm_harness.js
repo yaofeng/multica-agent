@@ -1,0 +1,883 @@
+#!/usr/bin/env node
+/*
+ * Deterministic fake-DOM harness for internal/web/static/app.js.
+ *
+ * Runs with Node (including the runtime image) and with JavaScriptCore's jsc
+ * for local diagnostics.  It uses virtual timers and a scripted fetch mock so
+ * confirmation-dialog races, bounded requests, expired tokens, and preview
+ * ordering can be exercised without a browser or a live server.
+ */
+(function () {
+  "use strict";
+
+  function loadSource() {
+    var path = "internal/web/static/app.js";
+    if (typeof process !== "undefined" && process.argv && process.argv[2]) {
+      path = process.argv[2];
+    } else if (typeof scriptArgs !== "undefined" && scriptArgs.length > 0 && scriptArgs[0] !== "--") {
+      path = scriptArgs[0];
+    } else if (typeof scriptArgs !== "undefined" && scriptArgs.length > 1) {
+      path = scriptArgs[1];
+    }
+    if (typeof require === "function") {
+      return require("fs").readFileSync(path, "utf8");
+    }
+    return readFile(path);
+  }
+
+  var APP_SOURCE = loadSource();
+
+  function assert(condition, message) {
+    if (!condition) {
+      throw new Error(message || "assertion failed");
+    }
+  }
+
+  function assertContains(haystack, needle, message) {
+    if (String(haystack).indexOf(needle) === -1) {
+      throw new Error((message || "missing text") + ": expected " + JSON.stringify(needle) + " in " + JSON.stringify(String(haystack)));
+    }
+  }
+
+  function assertNotContains(haystack, needle, message) {
+    if (String(haystack).indexOf(needle) !== -1) {
+      throw new Error((message || "unexpected text") + ": did not expect " + JSON.stringify(needle) + " in " + JSON.stringify(String(haystack)));
+    }
+  }
+
+  function FakeElement(env, id, tagName) {
+    this.env = env;
+    this.id = id || "";
+    this.tagName = (tagName || "DIV").toUpperCase();
+    this.attributes = {};
+    this.listeners = {};
+    this.children = [];
+    this.textContent = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.value = "";
+    this.isConnected = true;
+    this._open = false;
+  }
+  FakeElement.prototype.addEventListener = function (type, fn) {
+    if (!this.listeners[type]) {
+      this.listeners[type] = [];
+    }
+    this.listeners[type].push(fn);
+  };
+  FakeElement.prototype.removeEventListener = function (type, fn) {
+    var list = this.listeners[type] || [];
+    this.listeners[type] = list.filter(function (item) { return item !== fn; });
+  };
+  FakeElement.prototype.setAttribute = function (name, value) {
+    this.attributes[name] = String(value);
+    if (name === "open" && this.id === "confirm-dialog") {
+      this._open = true;
+    }
+  };
+  FakeElement.prototype.getAttribute = function (name) {
+    if (Object.prototype.hasOwnProperty.call(this.attributes, name)) {
+      return this.attributes[name];
+    }
+    return null;
+  };
+  FakeElement.prototype.removeAttribute = function (name) {
+    delete this.attributes[name];
+    if (name === "open" && this.id === "confirm-dialog") {
+      this._open = false;
+    }
+  };
+  FakeElement.prototype.hasAttribute = function (name) {
+    return Object.prototype.hasOwnProperty.call(this.attributes, name);
+  };
+  FakeElement.prototype.appendChild = function (child) {
+    this.children.push(child);
+    child.parentNode = this;
+    return child;
+  };
+  Object.defineProperty(FakeElement.prototype, "lastChild", {
+    get: function () {
+      return this.children.length ? this.children[this.children.length - 1] : this;
+    }
+  });
+  FakeElement.prototype.dispatchEvent = function (event) {
+    event = event || {};
+    event.target = event.target || this;
+    event.currentTarget = this;
+    if (!event.preventDefault) {
+      event.preventDefault = function () { event.defaultPrevented = true; };
+    }
+    var list = (this.listeners[event.type] || []).slice();
+    for (var i = 0; i < list.length; i++) {
+      list[i].call(this, event);
+    }
+    return !event.defaultPrevented;
+  };
+  FakeElement.prototype.click = function () {
+    this.dispatchEvent({ type: "click" });
+  };
+
+  function FakeDialog(env, id) {
+    FakeElement.call(this, env, id, "DIALOG");
+  }
+  FakeDialog.prototype = Object.create(FakeElement.prototype);
+  FakeDialog.prototype.constructor = FakeDialog;
+  Object.defineProperty(FakeDialog.prototype, "open", {
+    get: function () { return !!this._open; },
+    set: function (value) { this._open = !!value; }
+  });
+  FakeDialog.prototype.showModal = function () {
+    if (this._open) {
+      throw new Error("dialog already open");
+    }
+    if (this.env.failShowModal) {
+      throw new Error("synthetic showModal failure");
+    }
+    this._open = true;
+    this.attributes.open = "";
+  };
+  FakeDialog.prototype.close = function () {
+    if (!this._open) {
+      return;
+    }
+    this._open = false;
+    delete this.attributes.open;
+    if (this.env.dropCloseEvents > 0) {
+      this.env.dropCloseEvents--;
+      return;
+    }
+    var self = this;
+    this.env.setTimeout(function () {
+      self.dispatchEvent({ type: "close" });
+    }, 0);
+  };
+  FakeDialog.prototype.nativeClose = function () {
+    if (!this._open) {
+      return;
+    }
+    this._open = false;
+    delete this.attributes.open;
+    this.dispatchEvent({ type: "close" });
+  };
+  FakeDialog.prototype.pressEscape = function () {
+    var event = { type: "cancel" };
+    this.dispatchEvent(event);
+    return !!event.defaultPrevented;
+  };
+
+  function FakeAbortController() {
+    this.signal = { aborted: false, reason: null };
+  }
+  FakeAbortController.prototype.abort = function () {
+    this.signal.aborted = true;
+  };
+
+  function responseFor(status, data) {
+    status = status || 200;
+    return {
+      ok: status >= 200 && status < 300,
+      status: status,
+      redirected: false,
+      json: function () { return Promise.resolve(data || {}); },
+      text: function () { return Promise.resolve(JSON.stringify(data || {})); }
+    };
+  }
+
+  function createEnv(options) {
+    options = options || {};
+    var env = {
+      now: 0,
+      nextTimer: 1,
+      timers: {},
+      requests: [],
+      windowListeners: {},
+      reloads: 0,
+      assigns: [],
+      historyCalls: [],
+      failShowModal: false,
+      dropCloseEvents: 0,
+      elements: {},
+      handle: null
+    };
+
+    env.setTimeout = function (fn, ms) {
+      var id = env.nextTimer++;
+      env.timers[id] = { at: env.now + Math.max(0, ms || 0), fn: fn, order: id };
+      return id;
+    };
+    env.clearTimeout = function (id) {
+      delete env.timers[id];
+    };
+    env.flush = async function (rounds) {
+      var count = rounds || 40;
+      for (var i = 0; i < count; i++) {
+        await Promise.resolve();
+      }
+    };
+    env.advance = async function (ms) {
+      var target = env.now + Math.max(0, ms || 0);
+      await env.flush();
+      var guard = 0;
+      while (guard++ < 10000) {
+        var nextId = null;
+        var next = null;
+        Object.keys(env.timers).forEach(function (key) {
+          var timer = env.timers[key];
+          if (timer.at <= target) {
+            if (!next || timer.at < next.at || (timer.at === next.at && timer.order < next.order)) {
+              next = timer;
+              nextId = key;
+            }
+          }
+        });
+        if (!next) {
+          break;
+        }
+        env.now = next.at;
+        delete env.timers[nextId];
+        next.fn();
+        await env.flush();
+      }
+      env.now = target;
+      await env.flush();
+    };
+
+    env.el = function (id, tagName) {
+      if (!env.elements[id]) {
+        var el = new FakeElement(env, id, tagName);
+        env.elements[id] = el;
+      }
+      return env.elements[id];
+    };
+
+    env.window = {};
+    env.window.setTimeout = env.setTimeout;
+    env.window.clearTimeout = env.clearTimeout;
+    env.window.addEventListener = function (type, fn) {
+      if (!env.windowListeners[type]) {
+        env.windowListeners[type] = [];
+      }
+      env.windowListeners[type].push(fn);
+    };
+    env.window.dispatchEvent = function (event) {
+      event = event || {};
+      var list = (env.windowListeners[event.type] || []).slice();
+      for (var i = 0; i < list.length; i++) {
+        list[i].call(env.window, event);
+      }
+    };
+    env.window.location = {
+      assign: function (url) { env.assigns.push(url); },
+      reload: function () { env.reloads++; }
+    };
+    env.window.history = {
+      replaceState: function (_state, _title, url) { env.historyCalls.push(url); }
+    };
+    env.window.AbortController = FakeAbortController;
+    env.window.URLSearchParams = undefined;
+    env.window.encodeURIComponent = encodeURIComponent;
+
+    var csrfMeta = new FakeElement(env, "csrf-meta", "META");
+    csrfMeta.setAttribute("name", "csrf-token");
+    csrfMeta.setAttribute("content", "csrf-test-value");
+
+    env.document = {
+      readyState: "complete",
+      body: new FakeElement(env, "body", "BODY"),
+      documentElement: new FakeElement(env, "html", "HTML"),
+      getElementById: function (id) { return env.elements[id] || null; },
+      querySelector: function (selector) {
+        if (selector === 'meta[name="csrf-token"]') {
+          return csrfMeta;
+        }
+        return null;
+      },
+      createElement: function (tag) {
+        return new FakeElement(env, "", tag);
+      }
+    };
+
+    env.el("multica-page", "MAIN");
+    env.el("connection-form", "FORM");
+    var target = env.el("multica-target", "INPUT");
+    target.value = "https://example.test";
+    env.el("multica-pat", "INPUT");
+    env.el("connection-preview");
+    env.el("connection-error");
+    env.el("dirty-hint");
+    env.el("dirty-dialog");
+    env.el("open-login", "BUTTON");
+    env.el("action-error");
+    env.el("action-status");
+    env.el("step-list", "OL");
+    env.el("login-empty");
+    env.el("workspace-error");
+    env.el("workspace-select", "SELECT");
+    env.el("workspace-query", "BUTTON");
+    env.el("workspace-change", "BUTTON");
+    env.el("daemon-error");
+    env.el("daemon-start", "BUTTON");
+    env.el("daemon-stop", "BUTTON");
+    env.el("daemon-restart", "BUTTON");
+    env.el("retry-step-1", "BUTTON");
+    env.el("retry-step-2", "BUTTON");
+    env.el("retry-step-3", "BUTTON");
+    env.el("cleanup-retry", "BUTTON");
+    env.el("cleanup-error");
+    env.el("open-clear", "BUTTON");
+    env.el("open-restore", "BUTTON");
+    env.el("confirm-title");
+    env.el("confirm-body");
+    env.el("confirm-warning");
+    var checkWrap = env.el("confirm-check-wrap");
+    checkWrap.appendChild({ textContent: " 我确认" });
+    env.el("confirm-check", "INPUT");
+    env.el("confirm-ok", "BUTTON");
+    env.el("confirm-cancel", "BUTTON");
+    env.dialog = new FakeDialog(env, "confirm-dialog");
+    env.elements["confirm-dialog"] = env.dialog;
+
+    env.respond = options.respond || function () {
+      return { status: 404, data: { error: "unexpected request" } };
+    };
+    env.fetch = function (path, init) {
+      init = init || {};
+      var entry = {
+        path: path,
+        method: init.method || "GET",
+        body: {},
+        signal: init.signal || null,
+        index: env.requests.length
+      };
+      if (init.body) {
+        try {
+          entry.body = JSON.parse(init.body);
+        } catch (e) {
+          entry.body = { _raw: init.body };
+        }
+      }
+      env.requests.push(entry);
+      var deferred = null;
+      function makeDeferred() {
+        if (!deferred) {
+          deferred = new Promise(function (resolve, reject) {
+            entry.resolve = function (status, data) { resolve(responseFor(status, data)); };
+            entry.reject = function (err) { reject(err || new Error("synthetic network failure")); };
+          });
+        }
+        return deferred;
+      }
+      var result;
+      try {
+        result = env.respond(entry);
+      } catch (e) {
+        return Promise.reject(e);
+      }
+      if (result && result.defer) {
+        return makeDeferred();
+      }
+      if (result && result.hang) {
+        return makeDeferred();
+      }
+      if (result && result.reject) {
+        return Promise.reject(result.reject);
+      }
+      if (result && result.promise) {
+        return result.promise;
+      }
+      if (!result) {
+        result = { status: 200, data: {} };
+      }
+      return Promise.resolve(responseFor(result.status, result.data));
+    };
+
+    env.load = function () {
+      globalThis.window = env.window;
+      globalThis.document = env.document;
+      globalThis.fetch = env.fetch;
+      new Function(APP_SOURCE)();
+    };
+
+    env.requestsTo = function (path) {
+      return env.requests.filter(function (req) { return req.path === path; });
+    };
+
+    return env;
+  }
+
+  function loginConfirmResponse(token, extra) {
+    var preview = {
+      target: "https://example.test",
+      profile: "main",
+      credential_source: "Web 保存的 PAT",
+      impact: "仅测试",
+      daemon_running: false
+    };
+    if (extra) {
+      Object.keys(extra).forEach(function (key) { preview[key] = extra[key]; });
+    }
+    return {
+      status: 200,
+      data: { confirm_token: token, preview: preview }
+    };
+  }
+
+  function baseResponder(env, tokens) {
+    var nextToken = 0;
+    return function (req) {
+      if (req.path === "/api/multica/login/confirm" && req.method === "POST") {
+        nextToken++;
+        return loginConfirmResponse((tokens || "tok") + nextToken);
+      }
+      if (req.path === "/api/multica/confirm/cancel" && req.method === "POST") {
+        return { status: 200, data: { status: "cancelled", cancelled: true, expired: false } };
+      }
+      if (req.path === "/api/multica/login" && req.method === "POST") {
+        return { status: 202, data: { operation_id: "op-1", operation: { steps: [] } } };
+      }
+      if (req.path.indexOf("/api/multica/operations/") === 0) {
+        return { defer: true };
+      }
+      return { status: 404, data: { error: "unexpected " + req.method + " " + req.path } };
+    };
+  }
+
+  async function openLoginRound(env) {
+    env.el("open-login").click();
+    await env.flush();
+  }
+
+  var scenarios = [];
+
+  function scenario(name, fn) {
+    scenarios.push({ name: name, fn: fn });
+  }
+
+  // ---- Existing four sequences and batch-6 confirmation scenarios ----
+
+  scenario("slow preview double click starts one flow", async function () {
+    var env = createEnv();
+    var pending = [];
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        pending.push(req);
+        return { defer: true };
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/multica/login") {
+        return { status: 202, data: { operation_id: "op-1", operation: { steps: [] } } };
+      }
+      if (req.path.indexOf("/api/multica/operations/") === 0) {
+        return { defer: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("open-login").click();
+    env.el("open-login").click();
+    env.el("open-login").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/login/confirm").length === 1, "double click issued multiple preview requests");
+    assert(!env.dialog.open, "dialog opened before preview");
+    pending[0].resolve(200, loginConfirmResponse("slow-token"));
+    await env.flush();
+    assert(env.dialog.open, "dialog did not open after slow preview");
+    env.el("confirm-cancel").click();
+    await env.flush();
+  });
+
+  scenario("late old close does not cancel a new round", async function () {
+    var env = createEnv();
+    env.respond = baseResponder(env, "late");
+    env.load();
+    await openLoginRound(env);
+    assert(env.dialog.open, "first dialog not open");
+    env.el("confirm-cancel").click();
+    await env.flush();
+    assert(!env.dialog.open, "first dialog did not close");
+    assert(env.requestsTo("/api/multica/login/confirm").length === 1, "first cancel did not finish round");
+    // The old round's close event is still queued (timer 0). Open a new round
+    // before it arrives, then deliver the stale close event.
+    await openLoginRound(env);
+    assert(env.dialog.open, "new dialog not open");
+    assert(env.requestsTo("/api/multica/login/confirm").length === 2, "entry not usable after first round");
+    await env.advance(0);
+    assert(env.dialog.open, "late old close cancelled the new round");
+    assert(env.requestsTo("/api/multica/confirm/cancel").length === 1, "late close cancelled the new token");
+    env.el("confirm-ok").click();
+    await env.flush();
+    var logins = env.requestsTo("/api/multica/login");
+    assert(logins.length === 1, "new round did not execute after late close");
+    assert(logins[0].body.confirm_token === "late2", "new round submitted wrong token");
+  });
+
+  scenario("lost old close: new page close and native close both settle", async function () {
+    var env = createEnv();
+    env.respond = baseResponder(env, "lost");
+    env.load();
+    // Round 1 closes from the page, but its close event is lost.
+    await openLoginRound(env);
+    env.dropCloseEvents = 1;
+    env.el("confirm-cancel").click();
+    await env.flush();
+    assert(!env.dialog.open, "round1 dialog did not close");
+    // Round 2 closes from the page; busy must release and the entry be usable.
+    await openLoginRound(env);
+    assert(env.dialog.open, "round2 dialog not open");
+    env.el("confirm-cancel").click();
+    await env.flush();
+    assert(!env.dialog.open, "round2 page close did not close dialog");
+    assert(env.requestsTo("/api/multica/confirm/cancel").length === 2, "round2 page close did not cancel token");
+    // Round 3 closes natively (close event only, no cancel event).  The new
+    // round still settles and its token is cancelled like a page cancel.
+    await openLoginRound(env);
+    assert(env.dialog.open, "round3 dialog not open");
+    env.dialog.nativeClose();
+    await env.flush();
+    assert(!env.dialog.open, "round3 native close left dialog open");
+    assert(env.requestsTo("/api/multica/confirm/cancel").length === 3, "round3 native close did not cancel token");
+    var before = env.requestsTo("/api/multica/login/confirm").length;
+    await openLoginRound(env);
+    assert(env.requestsTo("/api/multica/login/confirm").length === before + 1, "entry stayed busy after native close");
+    assert(env.dialog.open, "new round after native close did not open");
+    env.el("confirm-cancel").click();
+    await env.flush();
+  });
+
+  scenario("pagehide settles active round and BFCache return restores entry", async function () {
+    var env = createEnv();
+    var pendingPreview = [];
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        if (pendingPreview.length === 0) {
+          pendingPreview.push(req);
+          return { defer: true };
+        }
+        return loginConfirmResponse("bfcache-token-" + env.requestsTo("/api/multica/login/confirm").length);
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    // Page hidden while a preview request is in flight: flow must be released.
+    env.el("open-login").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/login/confirm").length === 1, "preview request missing");
+    env.window.dispatchEvent({ type: "pagehide" });
+    env.window.dispatchEvent({ type: "pageshow" });
+    pendingPreview[0].resolve(200, loginConfirmResponse("stale-preview"));
+    await env.flush();
+    assert(!env.dialog.open, "stale preview opened a dialog after pagehide");
+    // Entry is usable after BFCache return.
+    await openLoginRound(env);
+    assert(env.dialog.open, "entry not usable after pagehide with pending preview");
+    assert(env.requestsTo("/api/multica/login/confirm").length === 2, "second preview request missing");
+    // Page hidden while a dialog is active: round must settle and release busy.
+    var cancelsBefore = env.requestsTo("/api/multica/confirm/cancel").length;
+    env.window.dispatchEvent({ type: "pagehide" });
+    await env.flush();
+    assert(!env.dialog.open, "pagehide left dialog open");
+    env.window.dispatchEvent({ type: "pageshow" });
+    await env.flush();
+    assert(env.requestsTo("/api/multica/confirm/cancel").length === cancelsBefore, "pagehide round sent a late cancel request");
+    await openLoginRound(env);
+    assert(env.dialog.open, "entry not usable after BFCache return");
+    assert(env.requestsTo("/api/multica/login/confirm").length === 3, "third preview request missing");
+    env.el("confirm-cancel").click();
+    await env.flush();
+  });
+
+  scenario("preview timeout releases busy", async function () {
+    var env = createEnv();
+    var first = true;
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        if (first) {
+          first = false;
+          return { hang: true };
+        }
+        return loginConfirmResponse("after-timeout");
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("open-login").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/login/confirm").length === 1, "hanging preview not started");
+    // Before the bound, another click must still be busy.
+    env.el("open-login").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/login/confirm").length === 1, "flow not busy while preview pending");
+    await env.advance(10000);
+    assertContains(env.el("action-error").textContent, "无法连接管理服务", "preview timeout error missing");
+    assert(env.el("action-error").hidden === false, "preview timeout error hidden");
+    await openLoginRound(env);
+    assert(env.requestsTo("/api/multica/login/confirm").length === 2, "busy not released after preview timeout");
+    assert(env.dialog.open, "dialog did not open after preview timeout");
+    env.el("confirm-cancel").click();
+    await env.flush();
+  });
+
+  scenario("cancel timeout releases busy", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        return loginConfirmResponse("cancel-hang-" + env.requestsTo("/api/multica/login/confirm").length);
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { hang: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await openLoginRound(env);
+    env.el("confirm-cancel").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/confirm/cancel").length === 1, "cancel request missing");
+    env.el("open-login").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/login/confirm").length === 1, "entry not busy while cancel pending");
+    await env.advance(10000);
+    assertContains(env.el("action-error").textContent, "注销失败", "cancel timeout failure message missing");
+    await openLoginRound(env);
+    assert(env.requestsTo("/api/multica/login/confirm").length === 2, "busy not released after cancel timeout");
+    assert(env.dialog.open, "dialog did not open after cancel timeout");
+  });
+
+  scenario("cancel failure is reported and releases busy", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        return loginConfirmResponse("cancel-fail-" + env.requestsTo("/api/multica/login/confirm").length);
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "failed", cancelled: false, expired: false } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await openLoginRound(env);
+    env.el("confirm-cancel").click();
+    await env.flush();
+    assertContains(env.el("action-error").textContent, "注销失败", "cancel failure not shown");
+    assertNotContains(env.el("action-error").textContent, "已失效", "cancel failure mislabeled expired");
+    await openLoginRound(env);
+    assert(env.dialog.open, "busy not released after cancel failure");
+    assert(env.requestsTo("/api/multica/login/confirm").length === 2, "entry not usable after cancel failure");
+  });
+
+  scenario("expired token cancel and Esc are not failures", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        return loginConfirmResponse("expired-" + env.requestsTo("/api/multica/login/confirm").length);
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "expired", cancelled: false, expired: true } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await openLoginRound(env);
+    env.el("confirm-cancel").click();
+    await env.flush();
+    assertContains(env.el("action-error").textContent, "已失效", "expired cancel message missing");
+    assertNotContains(env.el("action-error").textContent, "注销失败", "expired cancel labeled failure");
+    // Esc goes through the same cancel path and gets the same non-failure text.
+    env.el("action-error").textContent = "";
+    await openLoginRound(env);
+    env.dialog.pressEscape();
+    await env.flush();
+    assertContains(env.el("action-error").textContent, "已失效", "expired Esc message missing");
+    assertNotContains(env.el("action-error").textContent, "注销失败", "expired Esc labeled failure");
+    await openLoginRound(env);
+    assert(env.dialog.open, "busy not released after expired cancel/Esc");
+  });
+
+  scenario("display failure cancels token and releases busy", async function () {
+    var env = createEnv();
+    var cancelTokenSeen = "";
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        return loginConfirmResponse("display-fail");
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        cancelTokenSeen = req.body.confirm_token || "";
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.failShowModal = true;
+    await openLoginRound(env);
+    assert(cancelTokenSeen === "display-fail", "display failure did not cancel the issued token");
+    assertContains(env.el("action-error").textContent, "无法显示确认框", "display failure message missing");
+    assert(!env.dialog.open, "dialog open after display failure");
+    env.failShowModal = false;
+    await openLoginRound(env);
+    assert(env.dialog.open, "busy not released after display failure");
+    env.el("confirm-cancel").click();
+    await env.flush();
+  });
+
+  scenario("display failure plus cancel failure reports both", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        return loginConfirmResponse("display-fail-cancel-fail");
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "failed", cancelled: false, expired: false } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.failShowModal = true;
+    await openLoginRound(env);
+    assertContains(env.el("action-error").textContent, "确认框未显示", "display-failure cancel-failure combined message missing");
+    assertContains(env.el("action-error").textContent, "注销失败", "display-failure cancel-failure lost failure word");
+    env.failShowModal = false;
+    await openLoginRound(env);
+    assert(env.dialog.open, "busy not released after display+cancel failure");
+  });
+
+  scenario("execution timeout reports unknown result without retry prompt", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        return loginConfirmResponse("exec-timeout-" + env.requestsTo("/api/multica/login/confirm").length);
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/multica/login") {
+        return { hang: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await openLoginRound(env);
+    env.el("confirm-ok").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/login").length === 1, "execution request missing");
+    await env.advance(10000);
+    var error = env.el("action-error").textContent;
+    assertContains(error, "结果未知", "execution timeout did not report unknown result");
+    assertNotContains(error, "重试", "execution timeout induced a retry");
+    assert(env.requestsTo("/api/multica/login").length === 1, "execution timeout retried automatically");
+    await openLoginRound(env);
+    assert(env.requestsTo("/api/multica/login/confirm").length === 2, "busy not released after execution timeout");
+    assert(env.dialog.open, "entry not usable after execution timeout");
+  });
+
+  scenario("daemon error without classification is shown verbatim", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/daemon/start") {
+        return { status: 502, data: { error: "脚本缺少分类的原始错误" } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("daemon-start").click();
+    await env.flush();
+    assert(env.el("daemon-error").textContent === "脚本缺少分类的原始错误",
+      "daemon error box altered unclassified error: " + JSON.stringify(env.el("daemon-error").textContent));
+    assertNotContains(env.el("daemon-error").textContent, "未识别", "daemon error box still adds unknown prefix");
+  });
+
+  scenario("daemon stop execution timeout reports unknown result", async function () {
+    var env = createEnv();
+    var prepareCount = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/multica/daemon/stop/prepare") {
+        prepareCount++;
+        return { status: 200, data: { confirm_token: "daemon-stop-" + prepareCount, impact: "停止 daemon" } };
+      }
+      if (req.path === "/api/multica/daemon/stop") {
+        return { hang: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("daemon-stop").click();
+    await env.flush();
+    assert(env.dialog.open, "daemon stop dialog not open");
+    env.el("confirm-ok").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/daemon/stop").length === 1, "daemon stop request missing");
+    await env.advance(10000);
+    assertContains(env.el("daemon-error").textContent, "结果未知", "daemon stop timeout did not report unknown result");
+    assertNotContains(env.el("daemon-error").textContent, "重试", "daemon stop timeout induced retry");
+    env.el("daemon-stop").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/daemon/stop/prepare").length === 2, "busy not released after daemon stop timeout");
+  });
+
+  scenario("daemon classified failure still shows class and error", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/daemon/start") {
+        return { status: 500, data: { error: "有分类", failure: { class: "FailureServer" } } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("daemon-start").click();
+    await env.flush();
+    assert(env.el("daemon-error").textContent === "FailureServer：有分类", "classified daemon failure formatting changed");
+  });
+
+  async function main() {
+    var failures = 0;
+    for (var i = 0; i < scenarios.length; i++) {
+      try {
+        await scenarios[i].fn();
+        if (typeof print === "function") {
+          print("PASS: " + scenarios[i].name);
+        } else {
+          console.log("PASS: " + scenarios[i].name);
+        }
+      } catch (err) {
+        failures++;
+        var msg = "FAIL: " + scenarios[i].name + ": " + (err && err.stack ? err.stack : err);
+        if (typeof print === "function") {
+          print(msg);
+        } else {
+          console.error(msg);
+        }
+      }
+    }
+    if (failures > 0) {
+      if (typeof quit === "function") {
+        quit(1);
+      } else {
+        process.exitCode = 1;
+      }
+      return;
+    }
+    if (typeof print === "function") {
+      print("PASS: frontend harness complete (" + scenarios.length + " scenarios)");
+    } else {
+      console.log("PASS: frontend harness complete (" + scenarios.length + " scenarios)");
+    }
+  }
+
+  main().catch(function (err) {
+    if (typeof print === "function") {
+      print("FAIL: harness crashed: " + (err && err.stack ? err.stack : err));
+      quit(1);
+      return;
+    }
+    console.error("FAIL: harness crashed: " + (err && err.stack ? err.stack : err));
+    process.exitCode = 1;
+  });
+})();

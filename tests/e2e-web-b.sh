@@ -20,6 +20,9 @@
 #   - clear disables Multica without stopping the running daemon; restore
 #     returns to inherited and lets the old entry login again
 #   - logs, state.json, pages and API responses contain no synthetic PATs
+#   - fake-DOM frontend harness runs with node inside the runtime image and
+#     covers confirmation-dialog races, bounded requests, expired tokens and
+#     preview ordering; a missing node or failing scenario fails this script
 #
 # The fake CLI is mounted read-only into the temporary container override; it
 # is never copied into, or expected in, the product image.
@@ -493,6 +496,20 @@ wait_inherited_startup() {
     [ "$done" = 1 ] || fail "inherited startup login/daemon did not finish"
 }
 
+run_frontend_harness() {
+    docker exec -i -u ubuntu "$NAME" sh -c 'cat > /tmp/e2e/frontend_confirm_harness.js' \
+        < "$ROOT/tests/frontend_confirm_harness.js" \
+        || fail "copy frontend confirmation harness into $NAME"
+    docker exec -i -u ubuntu "$NAME" sh -c 'cat > /tmp/e2e/frontend_app.js' \
+        < "$ROOT/internal/web/static/app.js" \
+        || fail "copy frontend app.js into $NAME"
+    docker exec -u ubuntu "$NAME" sh -c '
+        command -v node >/dev/null 2>&1 || { echo "node is required for frontend harness" >&2; exit 127; }
+        node /tmp/e2e/frontend_confirm_harness.js /tmp/e2e/frontend_app.js
+    ' || fail "frontend confirmation harness failed"
+    pass "frontend confirmation harness scenarios"
+}
+
 wait_takeover_daemon() {
     local done=0
     for _ in $(seq 1 150); do
@@ -544,6 +561,7 @@ docker run -d --name "$TARGET_CONTAINER" --network "$NETWORK" \
     --entrypoint /bin/sleep "$IMAGE" 3600 >/dev/null || fail "start target container $TARGET_CONTAINER"
 start_target_listener
 run_main_container
+run_frontend_harness
 
 docker exec -u ubuntu "$NAME" sh -c '
 set -e
