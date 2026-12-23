@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"sync"
@@ -10,6 +11,53 @@ import (
 	"testing"
 	"time"
 )
+
+func TestDrainPTYOutputBeforeCloseWaitsForReaderAndBoundsWait(t *testing.T) {
+	t.Run("waits for reader before closing master", func(t *testing.T) {
+		master, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.WriteString("tail-output"); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		readDone := make(chan struct{})
+		var output string
+		go func() {
+			defer close(readDone)
+			time.Sleep(50 * time.Millisecond)
+			data, _ := io.ReadAll(master)
+			output = string(data)
+		}()
+		if !drainPTYOutputBeforeClose(master, readDone, time.Second) {
+			t.Fatal("drainPTYOutputBeforeClose reported timeout while reader finished before bound")
+		}
+		if output != "tail-output" {
+			t.Fatalf("drained output = %q, want tail-output", output)
+		}
+	})
+
+	t.Run("closes master after bounded wait", func(t *testing.T) {
+		master, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		readDone := make(chan struct{})
+		started := time.Now()
+		if drainPTYOutputBeforeClose(master, readDone, 50*time.Millisecond) {
+			t.Fatal("drainPTYOutputBeforeClose reported drain while reader was still blocked")
+		}
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Fatalf("drainPTYOutputBeforeClose took %v, want bounded close", elapsed)
+		}
+	})
+}
 
 func startPTYTestProcess(t *testing.T, exe string, args []string, env []string) (*os.File, *exec.Cmd) {
 	t.Helper()
@@ -27,6 +75,24 @@ func startPTYTestProcess(t *testing.T, exe string, args []string, env []string) 
 	}
 	_ = slave.Close()
 	return master, cmd
+}
+
+const ptyDrainTimeout = 500 * time.Millisecond
+
+// drainPTYOutputBeforeClose waits a bounded time for the master reader to
+// finish so output written before child exit is not lost, then closes master.
+// It reports whether the reader finished before the close.
+func drainPTYOutputBeforeClose(master *os.File, readDone <-chan struct{}, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-readDone:
+		_ = master.Close()
+		return true
+	case <-timer.C:
+	}
+	_ = master.Close()
+	return false
 }
 
 func runPTYTestProcess(t *testing.T, master *os.File, cmd *exec.Cmd, input []byte, timeout time.Duration) (string, error, bool) {
@@ -49,11 +115,19 @@ func runPTYTestProcess(t *testing.T, master *os.File, cmd *exec.Cmd, input []byt
 			}
 		}
 	}()
+	closeMaster := func() {
+		if drainPTYOutputBeforeClose(master, readDone, ptyDrainTimeout) {
+			return
+		}
+		select {
+		case <-readDone:
+		case <-time.After(ptyDrainTimeout):
+		}
+	}
 	if len(input) > 0 {
 		if _, err := master.Write(input); err != nil {
 			_ = cmd.Process.Kill()
-			_ = master.Close()
-			<-readDone
+			closeMaster()
 			return "", err, false
 		}
 	}
@@ -67,18 +141,13 @@ func runPTYTestProcess(t *testing.T, master *os.File, cmd *exec.Cmd, input []byt
 		timedOut = true
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Process.Kill()
-		_ = master.Close()
 		select {
 		case waitErr = <-waitCh:
 		case <-time.After(2 * time.Second):
 			waitErr = errors.New("timed out waiting for pty process")
 		}
 	}
-	_ = master.Close()
-	select {
-	case <-readDone:
-	case <-time.After(500 * time.Millisecond):
-	}
+	closeMaster()
 	mu.Lock()
 	text := output.String()
 	mu.Unlock()
