@@ -547,7 +547,7 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		}
 	}
 	mainGone := func() bool {
-		return mainExited() || lifecycle.isReaped()
+		return mainExited() || lifecycle.exitedOrReaped()
 	}
 	waitCleanup := func() error {
 		remaining := time.Until(deadline)

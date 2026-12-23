@@ -105,23 +105,26 @@ func signalProcessGroupMember(identity processGroupMemberIdentity, sig syscall.S
 	return nil
 }
 
-func waitProcessGroupIdentityExit(identity processGroupMemberIdentity) {
+func waitProcessGroupIdentityExit(identity processGroupMemberIdentity) (bool, error) {
 	if !identity.native || identity.handle < 0 {
-		return
+		return false, errProcessGroupIdentityUnavailable
 	}
 	fd := identity.handle
 	for {
 		var readfds syscall.FdSet
 		word := fd / 64
 		if word < 0 || word >= len(readfds.Bits) {
-			return
+			return false, nil
 		}
 		readfds.Bits[word] |= 1 << (uint(fd) % 64)
-		_, err := syscall.Select(fd+1, &readfds, nil, nil, nil)
+		n, err := syscall.Select(fd+1, &readfds, nil, nil, nil)
 		if err == syscall.EINTR {
 			continue
 		}
-		return
+		if err != nil {
+			return false, err
+		}
+		return n > 0, nil
 	}
 }
 

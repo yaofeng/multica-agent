@@ -30,17 +30,29 @@ type processGroupMemberIdentity struct {
 
 // processGroupLifecycle holds the fixed identity of one daemon main process
 // until its process-group cleanup ends (including a retained generation).
-// The mutex serialises the "main not reaped + fixed identity still held" check
-// with sending numeric process-group signals, and with marking the main
-// process reaped. Ownership proof itself runs outside this mutex.
+// The mutex serialises the numeric-group-signal permission check (fixed
+// identity still held, exit not observed, main not reaped, and numeric group
+// signals not disabled by degradation) with sending numeric process-group
+// signals and with exit-observation, reap, and degradation transitions.
+// Ownership proof itself runs outside this mutex.
 type processGroupLifecycle struct {
 	mu            sync.Mutex
 	ops           processGroupOps
 	identity      processGroupMemberIdentity
 	identityHeld  bool
 	closeExplicit bool
-	reaped        bool
-	exited        <-chan struct{}
+	// exitObserved records that the native main-process identity reported
+	// exit before Wait reaped it; it closes numeric group signals without
+	// claiming the kernel has reaped the child.
+	exitObserved bool
+	// reaped records that Wait returned and reaped the main process.
+	reaped bool
+	// groupSignalsDisabled closes this generation's numeric group-signal
+	// window when native exit observation is unavailable or fails. It is set
+	// under mu before Wait is called and leaves identityHeld untouched until
+	// process-group cleanup is confirmed.
+	groupSignalsDisabled bool
+	exited               <-chan struct{}
 }
 
 func newProcessGroupLifecycle(ops processGroupOps, identity processGroupMemberIdentity, held bool, exited <-chan struct{}, closeExplicit bool) *processGroupLifecycle {
@@ -53,13 +65,54 @@ func newProcessGroupLifecycle(ops processGroupOps, identity processGroupMemberId
 	}
 }
 
-func (l *processGroupLifecycle) hasIdentity() bool {
+func (l *processGroupLifecycle) groupSignalsAllowedLocked() bool {
+	if !l.identityHeld || l.reaped || l.exitObserved || l.groupSignalsDisabled {
+		return false
+	}
+	if l.exited != nil {
+		select {
+		case <-l.exited:
+			return false
+		default:
+		}
+	}
+	return true
+}
+
+func (l *processGroupLifecycle) groupSignalsAllowed() bool {
 	if l == nil {
 		return false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.identityHeld && !l.reaped
+	return l.groupSignalsAllowedLocked()
+}
+
+func (l *processGroupLifecycle) numericGroupSignalsDisabled() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.groupSignalsDisabled
+}
+
+func (l *processGroupLifecycle) markExitObserved() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.exitObserved = true
+	l.mu.Unlock()
+}
+
+func (l *processGroupLifecycle) disableGroupSignals() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.groupSignalsDisabled = true
+	l.mu.Unlock()
 }
 
 func (l *processGroupLifecycle) markReaped() {
@@ -71,9 +124,14 @@ func (l *processGroupLifecycle) markReaped() {
 	l.mu.Unlock()
 }
 
-// awaitNativeExit blocks until the native main-process identity reports exit
-// and then marks the main process reaped before Wait can reap it. For test
-// identities this is a no-op; Wait marks reaped on return instead.
+// awaitNativeExit waits for the native main-process identity to report exit.
+// If exit is observed, it closes the numeric group-signal window under the
+// lifecycle lock before Wait can reap the main process. When the wait is
+// unavailable or fails (including a descriptor outside the select set), it
+// disables numeric group signals for this generation under the same lock
+// before Wait is called and keeps the fixed identity until cleanup is
+// confirmed; during that period the stop path can still signal only the main
+// process handle. Wait marks the main process reaped on return.
 func (l *processGroupLifecycle) awaitNativeExit() {
 	if l == nil {
 		return
@@ -81,21 +139,26 @@ func (l *processGroupLifecycle) awaitNativeExit() {
 	l.mu.Lock()
 	identity := l.identity
 	held := l.identityHeld
+	ops := l.ops
 	l.mu.Unlock()
-	if !held || !identity.native {
+	if !held {
 		return
 	}
-	waitProcessGroupIdentityExit(identity)
-	l.markReaped()
+	observed, _ := ops.waitIdentityExit(identity)
+	if observed {
+		l.markExitObserved()
+		return
+	}
+	l.disableGroupSignals()
 }
 
-func (l *processGroupLifecycle) isReaped() bool {
+func (l *processGroupLifecycle) exitedOrReaped() bool {
 	if l == nil {
 		return false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.reaped {
+	if l.reaped || l.exitObserved {
 		return true
 	}
 	if l.exited != nil {
@@ -130,12 +193,12 @@ func (l *processGroupLifecycle) signalOwnedGroup(identity processGroupIdentity, 
 		return false
 	}
 	ops = ops.withDefaults()
-	if !l.hasIdentity() {
+	if !l.groupSignalsAllowed() {
 		return false
 	}
 	// Ownership proof is deliberately outside the lifecycle mutex so a
-	// concurrent Wait/reap can proceed; the recheck and send below share the
-	// mutex with the reap-side transition.
+	// concurrent Wait/reap/degradation can proceed; the recheck and send below
+	// share the mutex with those transitions.
 	if !ops.owned(identity.pid, identity.marker) {
 		return false
 	}
@@ -144,15 +207,8 @@ func (l *processGroupLifecycle) signalOwnedGroup(identity processGroupIdentity, 
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.reaped || !l.identityHeld {
+	if !l.groupSignalsAllowedLocked() {
 		return false
-	}
-	if l.exited != nil {
-		select {
-		case <-l.exited:
-			return false
-		default:
-		}
 	}
 	err := ops.signal(identity.pid, sig)
 	return err == nil || errors.Is(err, syscall.ESRCH)
@@ -200,11 +256,12 @@ type processGroupOps struct {
 	// before the lifecycle guard is acquired for signalling.
 	afterProof func()
 
-	listMembers    func(pid int) ([]int, error)
-	openIdentity   func(pid int) (processGroupMemberIdentity, error)
-	memberOwned    func(identity processGroupMemberIdentity, marker string) bool
-	signalIdentity func(identity processGroupMemberIdentity, sig syscall.Signal) error
-	closeIdentity  func(identity processGroupMemberIdentity)
+	listMembers      func(pid int) ([]int, error)
+	openIdentity     func(pid int) (processGroupMemberIdentity, error)
+	memberOwned      func(identity processGroupMemberIdentity, marker string) bool
+	signalIdentity   func(identity processGroupMemberIdentity, sig syscall.Signal) error
+	closeIdentity    func(identity processGroupMemberIdentity)
+	waitIdentityExit func(identity processGroupMemberIdentity) (bool, error)
 }
 
 func defaultProcessGroupOps() processGroupOps {
@@ -217,11 +274,12 @@ func defaultProcessGroupOps() processGroupOps {
 		signal: func(pid int, sig syscall.Signal) error {
 			return syscall.Kill(-pid, sig)
 		},
-		listMembers:    listProcessGroupMembers,
-		openIdentity:   openProcessGroupMemberIdentity,
-		memberOwned:    processGroupMemberHoldsMarker,
-		signalIdentity: signalProcessGroupMember,
-		closeIdentity:  closeProcessGroupMemberIdentity,
+		listMembers:      listProcessGroupMembers,
+		openIdentity:     openProcessGroupMemberIdentity,
+		memberOwned:      processGroupMemberHoldsMarker,
+		signalIdentity:   signalProcessGroupMember,
+		closeIdentity:    closeProcessGroupMemberIdentity,
+		waitIdentityExit: waitProcessGroupIdentityExit,
 	}
 }
 
@@ -250,6 +308,9 @@ func (ops processGroupOps) withDefaults() processGroupOps {
 	}
 	if ops.closeIdentity == nil {
 		ops.closeIdentity = defaults.closeIdentity
+	}
+	if ops.waitIdentityExit == nil {
+		ops.waitIdentityExit = defaults.waitIdentityExit
 	}
 	return ops
 }

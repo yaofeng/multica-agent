@@ -22,4 +22,6 @@ func signalProcessGroupMember(processGroupMemberIdentity, syscall.Signal) error 
 
 func closeProcessGroupMemberIdentity(processGroupMemberIdentity) {}
 
-func waitProcessGroupIdentityExit(processGroupMemberIdentity) {}
+func waitProcessGroupIdentityExit(processGroupMemberIdentity) (bool, error) {
+	return false, errProcessGroupIdentityUnavailable
+}
