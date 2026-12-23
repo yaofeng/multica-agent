@@ -2,8 +2,19 @@
 
 package web
 
+import (
+	"os"
+	"os/signal"
+	"syscall"
+)
+
 // restoreTerminalForeground falls back to a bounded ioctl on platforms where
 // the Linux generic sigset layout/raw rt_sigprocmask path does not apply.
+// The gate is in a background process group, so catch SIGTTOU while handing
+// the terminal back to the caller's process group.
 func restoreTerminalForeground(fd int, pgrp int32) error {
+	ttou := make(chan os.Signal, 1)
+	signal.Notify(ttou, syscall.SIGTTOU)
+	defer signal.Stop(ttou)
 	return setTerminalForegroundPgrp(fd, pgrp)
 }
