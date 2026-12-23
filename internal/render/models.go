@@ -84,7 +84,7 @@ func sprintf(format string, args ...any) string {
 // fetchModels mirrors the legacy /v1/models discovery: a failed or malformed
 // response only warns and returns no models so the rest of the configuration is
 // still rendered from the environment.
-func (r *Renderer) fetchModels() []Model {
+func (r *Renderer) fetchModels() ([]Model, bool) {
 	url := r.cfg.BaseURL + "/v1/models"
 	var request *http.Request
 	var err error
@@ -95,7 +95,7 @@ func (r *Renderer) fetchModels() []Model {
 	}
 	if err != nil {
 		r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(err.Error()))
-		return nil
+		return nil, false
 	}
 	request.Header.Set("Accept", "application/json")
 	if r.cfg.APIKey != "" {
@@ -104,7 +104,7 @@ func (r *Renderer) fetchModels() []Model {
 	response, err := r.cfg.HTTPClient.Do(request)
 	if err != nil {
 		r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(err.Error()))
-		return nil
+		return nil, false
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
@@ -119,26 +119,26 @@ func (r *Renderer) fetchModels() []Model {
 		}
 		status = strings.Replace(status, " ", ": ", 1)
 		r.warnf("could not fetch the model list from %s: HTTP Error %s", redactURL(url), status)
-		return nil
+		return nil, false
 	}
 	body, err := readModelResponseBody(response.Body, r.cfg.MaxModelsResponseBytes)
 	if err != nil {
 		r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(err.Error()))
-		return nil
+		return nil, false
 	}
 	var payload any
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
 	if err := decoder.Decode(&payload); err != nil {
 		r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(err.Error()))
-		return nil
+		return nil, false
 	}
 	if _, err := decoder.Token(); err != io.EOF {
 		if err == nil {
 			err = errors.New("extra data after JSON document")
 		}
 		r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(err.Error()))
-		return nil
+		return nil, false
 	}
 
 	var items []any
@@ -161,7 +161,7 @@ func (r *Renderer) fetchModels() []Model {
 	}
 	if items == nil {
 		r.warnf("model list from %s is not a recognized list", redactURL(url))
-		return nil
+		return nil, false
 	}
 
 	var models []Model
@@ -196,8 +196,9 @@ func (r *Renderer) fetchModels() []Model {
 	}
 	if len(models) == 0 {
 		r.warnf("model list from %s was empty or in an unknown shape", redactURL(url))
+		return models, false
 	}
-	return models
+	return models, true
 }
 
 func firstString(obj map[string]any, paths ...string) string {

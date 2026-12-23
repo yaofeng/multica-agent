@@ -307,14 +307,14 @@
             return;
           }
           settled = true;
+          var timeoutError = new Error("request timed out");
+          timeoutError.requestTimedOut = true;
+          reject(timeoutError);
           if (controller) {
             try {
               controller.abort();
             } catch (e) {}
           }
-          var timeoutError = new Error("request timed out");
-          timeoutError.requestTimedOut = true;
-          reject(timeoutError);
         }, limit);
         function finishResolve(result) {
           if (settled) {
@@ -384,14 +384,14 @@
             return;
           }
           settled = true;
+          var timeoutError = new Error("request timed out");
+          timeoutError.requestTimedOut = true;
+          reject(timeoutError);
           if (controller) {
             try {
               controller.abort();
             } catch (e) {}
           }
-          var timeoutError = new Error("request timed out");
-          timeoutError.requestTimedOut = true;
-          reject(timeoutError);
         }, limit);
         function finishResolve(result) {
           if (settled) {
@@ -1713,9 +1713,99 @@
     var csrf = csrfMeta ? csrfMeta.getAttribute("content") : "";
     var pending = false;
     var redirecting = false;
+    var pollTimer = null;
+    var pollGeneration = 0;
 
     function startupBox() {
       return document.getElementById("overview-magpie-startup");
+    }
+
+    function startupStatus(data) {
+      if (data && data.startup_render && data.startup_render.status) {
+        return data.startup_render.status;
+      }
+      if (data && data.view && data.view.startup_render && data.view.startup_render.status) {
+        return data.view.startup_render.status;
+      }
+      return "";
+    }
+
+    function applyCardData(data) {
+      if (!data) {
+        return;
+      }
+      if (typeof data.card_html === "string" && data.card_html) {
+        card.innerHTML = data.card_html;
+      }
+      if (data.view && data.view.status && data.view.status.state) {
+        card.setAttribute("data-magpie-state", data.view.status.state);
+      }
+    }
+
+    function stopStartupPolling() {
+      pollGeneration += 1;
+      if (pollTimer) {
+        window.clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function startStartupPolling() {
+      stopStartupPolling();
+      var generation = pollGeneration;
+      var attempts = 0;
+      function currentStatus() {
+        var status = startupBox() ? startupBox().getAttribute("data-overview-magpie-startup") : "";
+        return status || "";
+      }
+      function schedule() {
+        if (generation !== pollGeneration || attempts >= 30) {
+          return;
+        }
+        pollTimer = window.setTimeout(tick, 2000);
+      }
+      function tick() {
+        pollTimer = null;
+        if (generation !== pollGeneration) {
+          return;
+        }
+        attempts += 1;
+        if (typeof fetch !== "function") {
+          return;
+        }
+        var options = {
+          method: "GET",
+          credentials: "same-origin",
+          headers: { "Accept": "application/json" }
+        };
+        fetch("/api/magpie/startup-render", options).then(function (response) {
+          if (generation !== pollGeneration) {
+            return null;
+          }
+          if (!response || !response.ok) {
+            schedule();
+            return null;
+          }
+          return response.json().then(function (data) {
+            if (generation !== pollGeneration) {
+              return;
+            }
+            applyCardData(data || {});
+            var status = startupStatus(data) || currentStatus();
+            if (status && status !== "running") {
+              return;
+            }
+            schedule();
+          }, function () {
+            schedule();
+          });
+        }).catch(function () {
+          if (generation === pollGeneration) {
+            schedule();
+          }
+        });
+      }
+      schedule();
     }
 
     function showLocalFailure(message, retryable) {
@@ -1746,6 +1836,8 @@
         return;
       }
       pending = true;
+      stopStartupPolling();
+      var timedOut = false;
       var box = startupBox();
       if (box) {
         box.setAttribute("data-overview-magpie-startup", "running");
@@ -1762,12 +1854,16 @@
       }
       var controller = window.AbortController ? new window.AbortController() : null;
       var timer = window.setTimeout(function () {
+        if (timedOut) {
+          return;
+        }
+        timedOut = true;
+        showLocalFailure("启动自动配置重试超时，请重试。", true);
         if (controller) {
           try {
             controller.abort();
           } catch (e) {}
         }
-        showLocalFailure("启动自动配置重试超时，请重试。", true);
         pending = false;
       }, 20000);
       var options = {
@@ -1784,6 +1880,9 @@
         options.signal = controller.signal;
       }
       fetch("/api/magpie/startup-render/retry", options).then(function (response) {
+        if (timedOut) {
+          return null;
+        }
         if (response.status === 401) {
           if (!redirecting) {
             redirecting = true;
@@ -1805,7 +1904,7 @@
         });
       }).then(function (result) {
         window.clearTimeout(timer);
-        if (!result) {
+        if (timedOut || !result) {
           return;
         }
         if (result.failed) {
@@ -1813,15 +1912,19 @@
           return;
         }
         if (typeof result.data.card_html === "string" && result.data.card_html) {
-          card.innerHTML = result.data.card_html;
-          if (result.data.view && result.data.view.status && result.data.view.status.state) {
-            card.setAttribute("data-magpie-state", result.data.view.status.state);
+          applyCardData(result.data);
+          var status = startupStatus(result.data);
+          if (status === "running") {
+            startStartupPolling();
           }
           return;
         }
         showLocalFailure("启动自动配置重试失败，请重试。", true);
       }).catch(function () {
         window.clearTimeout(timer);
+        if (timedOut) {
+          return;
+        }
         showLocalFailure("无法连接管理服务，请重试。", true);
       }).then(function () {
         pending = false;
@@ -1838,6 +1941,13 @@
         target = target.parentNode;
       }
     });
+    window.addEventListener("pagehide", function () {
+      stopStartupPolling();
+    });
+    var initialBox = startupBox();
+    if (initialBox && initialBox.getAttribute("data-overview-magpie-startup") === "running") {
+      startStartupPolling();
+    }
   }
 
   function initMagpie() {
@@ -1871,6 +1981,8 @@
     var savePending = false;
     var actionPending = false;
     var startupPending = false;
+    var startupPollTimer = null;
+    var startupPollGeneration = 0;
     var redirecting = false;
 
     function showBox(element, message) {
@@ -1898,14 +2010,14 @@
             return;
           }
           settled = true;
+          var timeoutError = new Error("request timed out");
+          timeoutError.requestTimedOut = true;
+          reject(timeoutError);
           if (controller) {
             try {
               controller.abort();
             } catch (e) {}
           }
-          var timeoutError = new Error("request timed out");
-          timeoutError.requestTimedOut = true;
-          reject(timeoutError);
         }, limit);
         function finishResolve(result) {
           if (settled) {
@@ -2060,6 +2172,10 @@
       if (typeof data.status_html === "string" && statusBody) {
         statusBody.innerHTML = data.status_html;
       }
+      if (statusBody && (Object.prototype.hasOwnProperty.call(data, "startup_render") || (data.view && Object.prototype.hasOwnProperty.call(data.view, "startup_render")))) {
+        var startupRender = data.startup_render || (data.view && data.view.startup_render) || null;
+        statusBody.setAttribute("data-startup-render-status", startupRender && startupRender.status ? startupRender.status : "");
+      }
       if (kind === "query" && typeof data.query_html === "string" && queryResult) {
         queryResult.innerHTML = data.query_html;
       }
@@ -2075,6 +2191,83 @@
           normalizedTarget.textContent = data.view.target;
         }
       }
+    }
+
+    function startupStatus(data) {
+      if (data && data.startup_render && data.startup_render.status) {
+        return data.startup_render.status;
+      }
+      if (data && data.view && data.view.startup_render && data.view.startup_render.status) {
+        return data.view.startup_render.status;
+      }
+      if (statusBody) {
+        return statusBody.getAttribute("data-startup-render-status") || "";
+      }
+      return "";
+    }
+
+    function stopStartupPolling() {
+      startupPollGeneration += 1;
+      if (startupPollTimer) {
+        window.clearTimeout(startupPollTimer);
+        startupPollTimer = null;
+      }
+    }
+
+    function startStartupPolling() {
+      stopStartupPolling();
+      var generation = startupPollGeneration;
+      var attempts = 0;
+      function schedule() {
+        if (generation !== startupPollGeneration || attempts >= 30) {
+          return;
+        }
+        startupPollTimer = window.setTimeout(tick, 2000);
+      }
+      function tick() {
+        startupPollTimer = null;
+        if (generation !== startupPollGeneration) {
+          return;
+        }
+        attempts += 1;
+        if (typeof fetch !== "function") {
+          return;
+        }
+        var options = {
+          method: "GET",
+          credentials: "same-origin",
+          headers: { "Accept": "application/json" }
+        };
+        fetch("/api/magpie/startup-render", options).then(function (response) {
+          if (generation !== startupPollGeneration) {
+            return null;
+          }
+          if (!response || !response.ok) {
+            schedule();
+            return null;
+          }
+          return response.json().then(function (data) {
+            if (generation !== startupPollGeneration) {
+              return;
+            }
+            if (data && typeof data.status_html === "string") {
+              applyResult(data);
+            }
+            var status = startupStatus(data);
+            if (status && status !== "running") {
+              return;
+            }
+            schedule();
+          }, function () {
+            schedule();
+          });
+        }).catch(function () {
+          if (generation === startupPollGeneration) {
+            schedule();
+          }
+        });
+      }
+      schedule();
     }
 
     function setResultProgress(container, text) {
@@ -2172,6 +2365,7 @@
         return;
       }
       startupPending = true;
+      stopStartupPolling();
       if (button) {
         button.disabled = true;
         button.textContent = "重试中…";
@@ -2186,6 +2380,9 @@
           return;
         }
         applyResult(res.data);
+        if (startupStatus(res.data) === "running") {
+          startStartupPolling();
+        }
       }).catch(function (err) {
         localResultError(statusBody, err && err.requestTimedOut ? "启动自动配置重试超时，请重试。" : "无法连接管理服务，请重试。", "startup");
       }).then(function () {
@@ -2364,6 +2561,12 @@
         target = target.parentNode;
       }
     });
+    window.addEventListener("pagehide", function () {
+      stopStartupPolling();
+    });
+    if (statusBody && statusBody.getAttribute("data-startup-render-status") === "running") {
+      startStartupPolling();
+    }
   }
 
   initLogin();

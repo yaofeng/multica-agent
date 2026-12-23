@@ -881,7 +881,7 @@ gateway_log = "/tmp/e2e/magpie-gateway.log"
 NO_SYNC = "已接管 Magpie。目前还没有已确认的同步范围，工具配置不会被改动。"
 ADDRESS_CHANGE = "保存后，原来的密钥不再使用，查询结果和模型列表会被清除。"
 CLEAR = "删除页面保存的 Magpie 地址和密钥，并停止管理 Magpie。已经写入工具配置的内容不会被改动，之后启动时不再自动配置工具。"
-RESTORE = "改回使用容器环境变量里的 Magpie 地址和密钥。下次启动时按环境变量自动配置工具，Claude 的密钥除外。"
+RESTORE = "改回使用容器环境变量里的 Magpie 地址和密钥。恢复后会立即按环境变量自动配置工具，Claude 的密钥除外。"
 READONLY_NOTE = "只读密钥只能查看信息和用量，不能用于同步"
 
 
@@ -963,7 +963,7 @@ assert unapproved.get("target_valid") is False, unapproved
 assert unapproved.get("error") == "目标不受信任：默认只允许公网 HTTPS 地址；如确需此目标，请部署者在核准名单中逐字列出。", unapproved
 loopback = preview(client, "https://127.0.0.1")
 assert loopback.get("target_valid") is False, loopback
-assert loopback.get("error") == "回环目标（127.0.0.1/::1/localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者使用可经代理访问的非回环地址。", loopback
+assert loopback.get("error") == "回环目标（127.0.0.1/::1/0.0.0.0/localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者使用可经代理访问的非回环地址。", loopback
 assert gateway_lines() == []
 
 bad = target + "/me"
@@ -1510,7 +1510,7 @@ then
 fi
 
 
-# ---- C-2: inherited startup auto-render, Claude skip, failure/retry, takeover restart ----
+# ---- C-2: inherited startup auto-render, Claude skip, partial/retry, takeover restart ----
 docker exec -u ubuntu "$NAME" sh -c '
 set -e
 mkdir -p /tmp/e2e/home/.claude /tmp/e2e/home/.codex /tmp/e2e/home/.dsh
@@ -1543,6 +1543,10 @@ import api_lib
 target = os.environ["MAGPIE_TARGET"]
 key = os.environ["FAKE_MAGPIE_KEY"]
 CLAUDE_SKIP = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在工具同步中单独确认。"
+CLAUDE_PREFIX = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在"
+CLAUDE_SUFFIX = "中单独确认。"
+PARTIAL_SUMMARY = "DSH、Codex 已配置；模型列表没有取到，可用模型清单没有更新。"
+PARTIAL_NEXT = "工具已可使用。请检查 Magpie 网关的地址、密钥与模型列表接口后重试，重试不会重复写入。"
 settings_before = open("/tmp/e2e/home/.claude/settings.json", "rb").read()
 user_before = open("/tmp/e2e/home/.claude.json", "rb").read()
 
@@ -1562,21 +1566,26 @@ def wait_startup(client, want):
     raise AssertionError(f"startup render never reached {want}: {last.get('startup_render')}")
 
 
-page = wait_startup(client, "failed")
+page = wait_startup(client, "partial")
 assert page["status"]["state"] == "inherited" and page["status"]["label"] == "使用环境配置", page["status"]
 assert page.get("claude_startup_skipped") is True and page.get("claude_startup_text") == CLAUDE_SKIP, page
 sr = page["startup_render"]
-assert sr["status"] == "failed" and sr.get("failure"), sr
+assert sr["status"] == "partial" and sr.get("failure"), sr
+assert sr["failure"]["class"] == "模型列表没有取到", sr
+assert sr["failure"]["reason"].startswith(PARTIAL_SUMMARY + "\n详情："), sr
+assert sr["failure"]["next_step"] == PARTIAL_NEXT, sr
 assert "SYNTHETIC_GATEWAY_RAW" not in json.dumps(page), page
+INLINE_CLAUDE = CLAUDE_PREFIX + '<a href="/sync">工具同步</a>' + CLAUDE_SUFFIX
 code, html = client.request("GET", "/magpie")
 assert code == 200
-for needle in [CLAUDE_SKIP, '<a href="/sync">工具同步</a>', 'data-magpie-retry="startup"', "重试", "启动自动配置失败"]:
+for needle in [INLINE_CLAUDE, "部分完成", PARTIAL_SUMMARY, PARTIAL_NEXT, "详情：", 'data-magpie-retry="startup"', "重试"]:
     assert needle in html, (needle, html[:2000])
+assert CLAUDE_SKIP not in html, "Magpie page embedded the full skip sentence outside its inline link"
 assert "SYNTHETIC_GATEWAY_RAW" not in html and key not in html
 
 code, overview = client.request("GET", "/")
 assert code == 200
-for needle in ['data-magpie-card', 'data-magpie-state="inherited"', "使用环境配置", 'data-overview-magpie-retry="startup"', "重试"]:
+for needle in ['data-magpie-card', 'data-magpie-state="inherited"', "使用环境配置", "部分完成", PARTIAL_SUMMARY, 'data-overview-magpie-retry="startup"', "重试"]:
     assert needle in overview, (needle, overview[:2000])
 assert "SYNTHETIC_GATEWAY_RAW" not in overview and key not in overview
 assert open("/tmp/e2e/home/.claude/settings.json", "rb").read() == settings_before
@@ -1594,8 +1603,9 @@ assert key not in text and "SYNTHETIC_GATEWAY_RAW" not in text
 page = client.api("GET", "/api/magpie")[1]
 assert page["startup_render"]["status"] == "success" and not page["startup_render"].get("failure"), page
 html = client.request("GET", "/magpie")[1]
-for needle in [CLAUDE_SKIP, "已按环境变量自动配置工具", '<a href="/sync">工具同步</a>']:
+for needle in [INLINE_CLAUDE, "已按环境变量自动配置工具"]:
     assert needle in html, needle
+assert CLAUDE_SKIP not in html
 assert 'data-magpie-retry="startup"' not in html
 overview = client.request("GET", "/")[1]
 assert "已按环境变量自动配置工具" in overview and 'data-overview-magpie-retry' not in overview

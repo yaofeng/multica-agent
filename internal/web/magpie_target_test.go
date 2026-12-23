@@ -179,9 +179,9 @@ func TestMagpieTargetPolicyUsesSharedMulticaRules(t *testing.T) {
 		t.Fatalf("inherited deployer target should not need allowlist: %v", err)
 	}
 
-	loopbackCfg := Config{AllowedTargets: []string{"https://127.0.0.1:8443", "https://[::ffff:127.0.0.1]:8443", "https://localhost:8443"}}
-	loopbackWant := "回环目标（127.0.0.1/::1/localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者使用可经代理访问的非回环地址。"
-	for _, raw := range []string{"https://127.0.0.1:8443", "https://[::ffff:127.0.0.1]:8443", "https://localhost:8443"} {
+	loopbackCfg := Config{AllowedTargets: []string{"https://127.0.0.1:8443", "https://[::ffff:127.0.0.1]:8443", "https://localhost:8443", "https://0.0.0.0:8443", "https://[::]:8443"}}
+	loopbackWant := "回环目标（127.0.0.1/::1/0.0.0.0/localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者使用可经代理访问的非回环地址。"
+	for _, raw := range []string{"https://127.0.0.1:8443", "https://[::ffff:127.0.0.1]:8443", "https://localhost:8443", "https://0.0.0.0:8443", "https://[::]:8443"} {
 		_, err := validateMagpieSaveTarget(loopbackCfg, raw)
 		if err == nil || err.Error() != loopbackWant {
 			t.Errorf("loopback save %q error = %v, want %q", raw, err, loopbackWant)
@@ -196,6 +196,82 @@ func TestMagpieTargetPolicyUsesSharedMulticaRules(t *testing.T) {
 		if err := validateCredentialTargetForMode(loopbackCfg, ConnectionModeInherited, target); err == nil || err.Error() != loopbackWant {
 			t.Errorf("inherited loopback %q error = %v, want %q", raw, err, loopbackWant)
 		}
+	}
+}
+
+func TestTargetAddressCategoriesSharedByModes(t *testing.T) {
+	cases := []struct {
+		name      string
+		host      string
+		nonPublic bool
+		loopback  bool
+	}{
+		{"private IPv4", "10.1.2.3", true, false},
+		{"private IPv6", "fc00::1", true, false},
+		{"private IPv4-mapped IPv6", "::ffff:10.1.2.3", true, false},
+		{"loopback IPv4", "127.0.0.1", true, true},
+		{"loopback IPv6", "::1", true, true},
+		{"loopback IPv4-mapped IPv6", "::ffff:127.0.0.1", true, true},
+		{"unspecified IPv4", "0.0.0.0", true, true},
+		{"unspecified IPv6", "::", true, true},
+		{"unspecified IPv4-mapped IPv6", "::ffff:0.0.0.0", true, true},
+		{"link-local IPv4", "169.254.1.1", true, false},
+		{"link-local IPv6", "fe80::1", true, false},
+		{"link-local IPv4-mapped IPv6", "::ffff:169.254.1.1", true, false},
+		{"multicast IPv4", "224.0.0.1", true, false},
+		{"multicast IPv6", "ff02::1", true, false},
+		{"multicast IPv4-mapped IPv6", "::ffff:224.0.0.1", true, false},
+		{"broadcast", "255.255.255.255", true, false},
+		{"broadcast IPv4-mapped IPv6", "::ffff:255.255.255.255", true, false},
+		{"public IPv4", "93.184.216.34", false, false},
+		{"public IPv6", "2606:2800:220:1:248:1893:25c8:1946", false, false},
+		{"public IPv4-mapped IPv6", "::ffff:93.184.216.34", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ip := net.ParseIP(tc.host)
+			if ip == nil {
+				t.Fatalf("ParseIP(%q) failed", tc.host)
+			}
+			if got := isNonPublicIP(ip); got != tc.nonPublic {
+				t.Errorf("isNonPublicIP(%s) = %v, want %v", tc.host, got, tc.nonPublic)
+			}
+			if got := isLoopbackIP(ip); got != tc.loopback {
+				t.Errorf("isLoopbackIP(%s) = %v, want %v", tc.host, got, tc.loopback)
+			}
+			if got := isLoopbackTargetHost(tc.host); got != tc.loopback {
+				t.Errorf("isLoopbackTargetHost(%s) = %v, want %v", tc.host, got, tc.loopback)
+			}
+			if got := isPrivateOrLocalHost(tc.host, nil); got != tc.nonPublic {
+				t.Errorf("isPrivateOrLocalHost(%s) = %v, want %v", tc.host, got, tc.nonPublic)
+			}
+			resolver := func(string) ([]string, error) { return []string{tc.host}, nil }
+			if got := isPrivateOrLocalHost("resolved.example", resolver); got != tc.nonPublic {
+				t.Errorf("isPrivateOrLocalHost(resolved.example -> %s) = %v, want %v", tc.host, got, tc.nonPublic)
+			}
+			raw := "https://" + net.JoinHostPort(tc.host, "8443")
+			target, _, err := ParseMagpieTarget(raw)
+			if err != nil {
+				t.Fatalf("ParseMagpieTarget(%q): %v", raw, err)
+			}
+			cfg := Config{
+				ResolveHostIP: func(string) ([]string, error) { return []string{tc.host}, nil },
+			}
+			for _, mode := range []string{ConnectionModeTakeover, ConnectionModeInherited} {
+				wantReject := tc.loopback || (mode == ConnectionModeTakeover && tc.nonPublic)
+				policyErr := validateCredentialTargetForMode(cfg, mode, target)
+				if (policyErr != nil) != wantReject {
+					t.Errorf("validate %s %s error=%v wantReject=%v", mode, raw, policyErr, wantReject)
+				}
+				_, class, resolveErr := resolveMulticaTargetForMode(cfg, mode, target)
+				if (resolveErr != nil) != wantReject {
+					t.Errorf("resolve %s %s error=%v wantReject=%v", mode, raw, resolveErr, wantReject)
+				}
+				if wantReject && class != FailureTargetNotApproved {
+					t.Errorf("resolve %s %s class=%q, want %q", mode, raw, class, FailureTargetNotApproved)
+				}
+			}
+		})
 	}
 }
 

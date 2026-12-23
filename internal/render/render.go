@@ -2,13 +2,25 @@ package render
 
 import (
 	"fmt"
+	"strings"
 )
+
+// StepResult reports the outcome of one tool render step. Success is false when
+// the step panicked, returned an error, or emitted a warning; Error carries the
+// step's error or warning text for diagnostics.
+type StepResult struct {
+	Name    string
+	Success bool
+	Error   string
+}
 
 // RunResult summarizes one render pass. Warnings is non-empty when any tool
 // could not be rendered or model discovery failed; legacy Run still exits 0.
 type RunResult struct {
 	Ran           bool
 	ClaudeSkipped bool
+	ModelsFetched bool
+	Steps         []StepResult
 	Warnings      []string
 }
 
@@ -44,7 +56,9 @@ func RunDetailed(cfg Config) (result RunResult) {
 	}
 	result.Ran = true
 
-	renderer.fetched = renderer.fetchModels()
+	models, fetched := renderer.fetchModels()
+	renderer.fetched = models
+	result.ModelsFetched = fetched
 
 	type step struct {
 		name   string
@@ -61,10 +75,21 @@ func RunDetailed(cfg Config) (result RunResult) {
 	}
 	failures := 0
 	for _, current := range steps {
+		warningsBefore := len(renderer.warnings)
 		changed, err := runRendererSafely(current.render)
+		stepWarnings := append([]string(nil), renderer.warnings[warningsBefore:]...)
+		step := StepResult{Name: current.name}
 		if err != nil {
 			renderer.warnf("%s rendering failed: %v", current.name, err)
 			failures++
+			step.Error = err.Error()
+		} else if len(stepWarnings) > 0 {
+			step.Error = strings.Join(stepWarnings, "；")
+		} else {
+			step.Success = true
+		}
+		result.Steps = append(result.Steps, step)
+		if err != nil {
 			continue
 		}
 		if changed {

@@ -126,10 +126,16 @@ func magpieRootCAs(cfg Config) (*x509.CertPool, *FailureInfo) {
 	var pool *x509.CertPool
 	if cfg.MagpieRootCAs != nil {
 		pool = cfg.MagpieRootCAs.Clone()
-	} else if system, err := x509.SystemCertPool(); err == nil && system != nil {
-		pool = system
 	} else {
-		pool = x509.NewCertPool()
+		systemRoots := cfg.MagpieSystemRootCAs
+		if systemRoots == nil {
+			systemRoots = x509.SystemCertPool
+		}
+		if system, err := systemRoots(); err == nil && system != nil {
+			pool = system.Clone()
+		} else {
+			pool = x509.NewCertPool()
+		}
 	}
 	if !pool.AppendCertsFromPEM(raw) {
 		f := magpieFailure(FailureNetwork, "配置的私有 CA 文件不含有效 PEM 证书。", "请部署者检查 MULTICA_WEB_MAGPIE_CA_FILE 指向的证书内容。")
@@ -808,7 +814,7 @@ func parseMagpiePercent(object map[string]any, names ...string) (string, bool) {
 
 func parseMagpieLimit(raw any) (MagpieLimit, bool) {
 	limit := MagpieLimit{
-		Period: "未知", Model: "未知", Exhausted: "未知", ResetAt: "未知",
+		Period: "未知", Exhausted: "未知", ResetAt: "未知",
 		Tokens: "未知", TokenLimit: "未知", Cost: "未知", CostLimit: "未知",
 		AccountUse: "未知", UsedPct: "未知",
 	}
@@ -827,16 +833,21 @@ func parseMagpieLimit(raw any) (MagpieLimit, bool) {
 	if (totalPresent && isTotal) || period == "total" || period == "all" || period == "lifetime" {
 		limit.Total = true
 	}
+	periodKnown := false
 	if periodPresent {
-		switch strings.ToLower(period) {
+		switch strings.ToLower(strings.TrimSpace(period)) {
 		case "today", "day", "daily":
 			limit.Period = "今天"
+			periodKnown = true
 		case "7d", "week", "weekly":
 			limit.Period = "近 7 天"
+			periodKnown = true
 		case "30d", "month", "monthly":
 			limit.Period = "近 30 天"
+			periodKnown = true
 		case "total", "all", "lifetime":
 			limit.Period = "总额"
+			periodKnown = true
 		default:
 			limit.Period = period
 		}
@@ -844,7 +855,10 @@ func parseMagpieLimit(raw any) (MagpieLimit, bool) {
 	if model, present, valid := magpieStringField(object, "model", "model_id", "modelId"); !valid {
 		return MagpieLimit{}, false
 	} else if present {
-		limit.Model = model
+		model = strings.TrimSpace(model)
+		if model != "" && model != "未知" {
+			limit.Model = model
+		}
 	}
 	exhaustedPresent := false
 	if exhausted, present, valid := magpieBoolField(object, "exhausted"); !valid {
@@ -859,9 +873,12 @@ func parseMagpieLimit(raw any) (MagpieLimit, bool) {
 		}
 	}
 	if limit.Total {
-		// A total/lifetime limit has no applicable model and an omitted
+		// A total/lifetime limit without a recognized period is labeled 总额;
+		// a real model name is still shown when present, and an omitted
 		// exhausted flag means not exhausted.
-		limit.Model = ""
+		if !periodKnown {
+			limit.Period = "总额"
+		}
 		if !exhaustedPresent {
 			limit.Exhausted = "未耗尽"
 		}

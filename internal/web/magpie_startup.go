@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 
 	"github.com/yaofeng/multica-agent/internal/render"
@@ -13,12 +14,22 @@ const (
 	magpieStartupStatusPending = "pending"
 	magpieStartupStatusRunning = "running"
 	magpieStartupStatusSuccess = "success"
+	magpieStartupStatusPartial = "partial"
 	magpieStartupStatusFailed  = "failed"
 
 	magpieStartupPendingDetail = "等待启动时的自动配置。"
-	magpieStartupRunningDetail = "正在按环境变量自动配置工具…"
+	magpieStartupRunningDetail = "配置中：正在按环境变量自动配置工具…"
 	magpieStartupSuccessDetail = "已按环境变量自动配置工具，Claude 的密钥未写入。"
 	magpieStartupFailureDetail = "启动自动配置失败。"
+
+	magpieStartupClassInvalidAddress = "地址无效"
+	magpieStartupClassModelList      = "模型列表没有取到"
+	magpieStartupClassToolWrite      = "某个工具写入失败"
+	magpieStartupClassInternal       = "内部错误"
+
+	magpieStartupPartialNextStep  = "工具已可使用。请检查 Magpie 网关的地址、密钥与模型列表接口后重试，重试不会重复写入。"
+	magpieStartupFailedNextStep   = "请检查工具配置目录与 Magpie 网关，确认环境变量后重试。"
+	magpieStartupRetryBusyMessage = "另一个操作正在进行，请稍后重试。"
 )
 
 func copyMagpieStartupView(view *MagpieStartupRenderView) *MagpieStartupRenderView {
@@ -39,17 +50,29 @@ func (c *RuntimeController) setMagpieStartupRender(view *MagpieStartupRenderView
 	c.magpieStartup = copyMagpieStartupView(view)
 }
 
+func (c *RuntimeController) storedMagpieStartupRender() *MagpieStartupRenderView {
+	c.magpieMu.Lock()
+	defer c.magpieMu.Unlock()
+	return copyMagpieStartupView(c.magpieStartup)
+}
+
 func (c *RuntimeController) magpieStartupRenderForPage(mode, raw string) *MagpieStartupRenderView {
 	if mode != ConnectionModeInherited || strings.TrimSpace(raw) == "" {
 		return nil
 	}
-	c.magpieMu.Lock()
-	stored := copyMagpieStartupView(c.magpieStartup)
-	c.magpieMu.Unlock()
-	if stored != nil {
+	if stored := c.storedMagpieStartupRender(); stored != nil {
 		return stored
 	}
 	return &MagpieStartupRenderView{Status: magpieStartupStatusPending, Detail: magpieStartupPendingDetail}
+}
+
+func (c *RuntimeController) attachStartupFailure(view *MagpiePageView) {
+	if view == nil || view.StartupRender != nil {
+		return
+	}
+	if stored := c.storedMagpieStartupRender(); stored != nil && stored.Status == magpieStartupStatusFailed {
+		view.StartupRender = stored
+	}
 }
 
 type magpieStartupPlan struct {
@@ -75,13 +98,22 @@ func (c *RuntimeController) magpieStartupPlan() magpieStartupPlan {
 		if errors.Is(c.lockErr, ErrRuntimeLockBusy) {
 			return blocked("运行锁占用", "另一个入口持有运行锁，跳过启动自动渲染。", "请等待另一个入口结束或停止后重试。")
 		}
-		return blocked("需人工恢复", "运行锁不可用，跳过启动自动渲染。", "请检查运行目录与权限后重启服务。")
-	}
-	if err := c.recoveryErr(); err != nil {
-		return blocked("需人工恢复", "运行状态需要人工恢复，跳过启动自动渲染。", "请按 Magpie 页面提示修复后重启服务。")
+		return blocked("需人工恢复", fmt.Sprintf("运行锁不可用（%v），跳过启动自动渲染。", c.lockErr), "请检查运行目录与权限后重启服务。")
 	}
 	if c.stateErr != nil {
 		return blocked("状态存储只读", "状态存储只读，跳过启动自动渲染。", "请从备份恢复状态后重启服务。")
+	}
+	if err := c.recoveryErr(); err != nil {
+		class := "需人工恢复"
+		reason := "运行状态需要人工恢复，跳过启动自动渲染。"
+		switch runtimeBlockedMessage(err, nil) {
+		case "状态存储只读":
+			class = "状态存储只读"
+			reason = "状态存储只读，跳过启动自动渲染。"
+		case "运行标记与状态不一致":
+			reason = "运行标记与状态不一致，跳过启动自动渲染。"
+		}
+		return blocked(class, reason, "请按 Magpie 页面提示修复后重启服务。")
 	}
 	paths := RuntimeContractForHome(cfg.Home)
 	marker, markerExists, err := LoadTakeoverMarker(paths.Marker)
@@ -175,30 +207,149 @@ func (c *RuntimeController) logMagpieStartupSkip(reason string) {
 	fmt.Fprintf(c.cfg.Stderr, "[web] %s\n", reason)
 }
 
-func magpieRenderFailure(warnings []string) FailureInfo {
-	reason := magpieStartupFailureDetail
-	if len(warnings) > 0 {
-		detail := sanitizeStepText(strings.Join(warnings, "；"))
-		if detail != "" {
-			reason = "启动自动配置失败：" + detail
+func magpieToolDisplayName(name string) string {
+	switch name {
+	case "dsh":
+		return "DSH"
+	case "Codex":
+		return "Codex"
+	case "Claude Code":
+		return "Claude Code"
+	default:
+		return name
+	}
+}
+
+func magpieStartupReasonWithDetails(summary string, warnings []string) string {
+	detail := sanitizeStepText(strings.Join(warnings, "；"))
+	if detail == "" {
+		return summary
+	}
+	return summary + "\n详情：" + detail
+}
+
+// magpieRenderOutcome maps a renderer RunResult to the Web startup view. All
+// tools configured and the model list fetched is success; at least one tool
+// configured with a model-list or another tool failure is partial; anything
+// that configured no tools is failed.
+func magpieRenderOutcome(result render.RunResult) (status string, failure FailureInfo, detail string) {
+	if !result.Ran {
+		summary := "MAGPIE 地址无效，未修改工具配置。"
+		return magpieStartupStatusFailed, magpieFailure(
+			magpieStartupClassInvalidAddress,
+			magpieStartupReasonWithDetails(summary, result.Warnings),
+			"请检查 MAGPIE_BASE_URL 是否为有效的 http 或 https 服务根地址后重试。",
+		), magpieStartupFailureDetail
+	}
+	var configured, failed []string
+	for _, step := range result.Steps {
+		name := magpieToolDisplayName(step.Name)
+		if step.Success {
+			configured = append(configured, name)
+		} else {
+			failed = append(failed, name)
 		}
 	}
-	return magpieFailure("渲染失败", reason, "请检查工具配置目录与 Magpie 网关，确认环境变量后重试。")
+	incomplete := make([]string, 0, 2)
+	if len(failed) > 0 {
+		incomplete = append(incomplete, strings.Join(failed, "、")+" 没有配置完成")
+	}
+	if !result.ModelsFetched {
+		incomplete = append(incomplete, "模型列表没有取到，可用模型清单没有更新")
+	}
+	if len(configured) > 0 && len(incomplete) > 0 {
+		summary := strings.Join(configured, "、") + " 已配置；" + strings.Join(incomplete, "；") + "。"
+		class := magpieStartupClassModelList
+		if len(failed) > 0 {
+			class = magpieStartupClassToolWrite
+		}
+		return magpieStartupStatusPartial, magpieFailure(
+			class,
+			magpieStartupReasonWithDetails(summary, result.Warnings),
+			magpieStartupPartialNextStep,
+		), summary
+	}
+	if len(incomplete) > 0 {
+		summary := strings.Join(incomplete, "；") + "。"
+		class := magpieStartupClassToolWrite
+		next := magpieStartupFailedNextStep
+		if len(failed) == 0 {
+			class = magpieStartupClassModelList
+			next = "请检查 Magpie 网关的地址、密钥与模型列表接口后重试。"
+		}
+		return magpieStartupStatusFailed, magpieFailure(
+			class,
+			magpieStartupReasonWithDetails(summary, result.Warnings),
+			next,
+		), magpieStartupFailureDetail
+	}
+	if len(result.Warnings) > 0 {
+		summary := "启动自动配置未完成。"
+		return magpieStartupStatusFailed, magpieFailure(
+			magpieStartupClassInternal,
+			magpieStartupReasonWithDetails(summary, result.Warnings),
+			magpieStartupFailedNextStep,
+		), magpieStartupFailureDetail
+	}
+	return magpieStartupStatusSuccess, FailureInfo{}, magpieStartupSuccessDetail
 }
 
 func (c *RuntimeController) storeMagpieStartupFailure(failure FailureInfo) (MagpieStartupRenderView, *FailureInfo, string) {
+	return c.storeMagpieStartupOutcome(magpieStartupStatusFailed, magpieStartupFailureDetail, &failure)
+}
+
+func (c *RuntimeController) storeMagpieStartupOutcome(status, detail string, failure *FailureInfo) (MagpieStartupRenderView, *FailureInfo, string) {
 	view := MagpieStartupRenderView{
-		Status:  magpieStartupStatusFailed,
-		Detail:  magpieStartupFailureDetail,
-		Failure: &failure,
-		At:      formatMagpieShortTime(c.cfg.Now()),
+		Status: status,
+		Detail: detail,
+		At:     formatMagpieShortTime(c.cfg.Now()),
+	}
+	if failure != nil {
+		copied := *failure
+		view.Failure = &copied
 	}
 	c.setMagpieStartupRender(&view)
-	if c.cfg.Stderr != nil {
-		fmt.Fprintf(c.cfg.Stderr, "[web] Magpie startup auto-render failed: %s: %s\n", failure.Class, failure.Reason)
+	if status != magpieStartupStatusSuccess && failure != nil && c.cfg.Stderr != nil {
+		fmt.Fprintf(c.cfg.Stderr, "[web] Magpie startup auto-render %s: %s: %s\n", status, failure.Class, failure.Reason)
 	}
 	stored := copyMagpieStartupView(&view)
-	return *stored, stored.Failure, ""
+	var returnedFailure *FailureInfo
+	if stored.Failure != nil {
+		copied := *stored.Failure
+		returnedFailure = &copied
+	}
+	return *stored, returnedFailure, ""
+}
+
+// invokeMagpieStartupRender is the single outer panic guard around the
+// renderer call. A panic is converted into an internal-error failure; the
+// stack is written only to stderr and never returned to the HTTP caller.
+func (c *RuntimeController) invokeMagpieStartupRender(cfg render.Config) (result render.RunResult, panicked bool) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			panicked = true
+			if c.cfg.Stderr != nil {
+				fmt.Fprintf(c.cfg.Stderr, "[web] Magpie startup auto-render panic: %v\n%s\n", recovered, debug.Stack())
+			}
+		}
+	}()
+	if c.magpieRenderHook != nil {
+		return c.magpieRenderHook(cfg), false
+	}
+	return render.RunDetailed(cfg), false
+}
+
+func (c *RuntimeController) writeOperationInProgress() bool {
+	if c.opMu == nil {
+		return false
+	}
+	select {
+	case c.opMu <- struct{}{}:
+		<-c.opMu
+		return false
+	default:
+		return true
+	}
 }
 
 func (c *RuntimeController) runMagpieStartupRenderLocked(manualRetry bool) (MagpieStartupRenderView, *FailureInfo, string) {
@@ -214,6 +365,7 @@ func (c *RuntimeController) runMagpieStartupRenderLocked(manualRetry bool) (Magp
 			return MagpieStartupRenderView{}, plan.Blocker, plan.Blocker.Class + "：" + plan.Blocker.Reason
 		}
 		c.logMagpieStartupSkip(plan.Blocker.Reason)
+		_, _, _ = c.storeMagpieStartupFailure(*plan.Blocker)
 		return MagpieStartupRenderView{}, nil, ""
 	}
 	if plan.SkipReason != "" {
@@ -232,27 +384,57 @@ func (c *RuntimeController) runMagpieStartupRenderLocked(manualRetry bool) (Magp
 	}
 	c.setMagpieStartupRender(&running)
 
-	result := render.RunDetailed(magpieStartupRenderConfig(c))
-	if result.Failed() {
-		return c.storeMagpieStartupFailure(magpieRenderFailure(result.Warnings))
+	result, panicked := c.invokeMagpieStartupRender(magpieStartupRenderConfig(c))
+	if panicked {
+		failure := magpieFailure(
+			magpieStartupClassInternal,
+			"启动自动配置时发生内部错误。",
+			"请查看服务日志后重试。",
+		)
+		return c.storeMagpieStartupFailure(failure)
 	}
-	success := MagpieStartupRenderView{
-		Status: magpieStartupStatusSuccess,
-		Detail: magpieStartupSuccessDetail,
-		At:     formatMagpieShortTime(cfg.Now()),
+	status, failure, detail := magpieRenderOutcome(result)
+	if status == magpieStartupStatusSuccess {
+		success := MagpieStartupRenderView{
+			Status: magpieStartupStatusSuccess,
+			Detail: detail,
+			At:     formatMagpieShortTime(cfg.Now()),
+		}
+		c.setMagpieStartupRender(&success)
+		stored := copyMagpieStartupView(&success)
+		return *stored, nil, ""
 	}
-	c.setMagpieStartupRender(&success)
-	stored := copyMagpieStartupView(&success)
-	return *stored, nil, ""
+	return c.storeMagpieStartupOutcome(status, detail, &failure)
 }
 
 // startupMagpieRender runs once after the admin listener is ready. It never
 // blocks the listener, login or daemon startup and performs no writes unless
-// the current mode is inherited with a valid environment Magpie address.
+// the current mode is inherited with an environment Magpie address.
 func (c *RuntimeController) startupMagpieRender() {
 	c.magpieRenderMu.Lock()
 	defer c.magpieRenderMu.Unlock()
 	_, _, _ = c.runMagpieStartupRenderLocked(false)
+}
+
+// startRestoreMagpieStartupRender schedules the same startup auto-configuration
+// after a restore transaction has committed and its locks are released. It
+// marks the running state before returning so the restore response and polling
+// pages observe it, then performs the render asynchronously.
+func (c *RuntimeController) startRestoreMagpieStartupRender() {
+	if c.shutting.Load() {
+		return
+	}
+	cfg := c.cfg.withDefaults()
+	if strings.TrimSpace(cfg.Env("MAGPIE_BASE_URL")) == "" {
+		return
+	}
+	running := MagpieStartupRenderView{
+		Status: magpieStartupStatusRunning,
+		Detail: magpieStartupRunningDetail,
+		At:     formatMagpieShortTime(cfg.Now()),
+	}
+	c.setMagpieStartupRender(&running)
+	go c.startupMagpieRender()
 }
 
 // retryMagpieStartupRender retries startup auto-rendering only while the
@@ -260,7 +442,13 @@ func (c *RuntimeController) startupMagpieRender() {
 // string is a conflict message for HTTP 409; failure results otherwise live
 // in the returned view and FailureInfo.
 func (c *RuntimeController) retryMagpieStartupRender() (MagpieStartupRenderView, *FailureInfo, string) {
+	if c.writeOperationInProgress() {
+		return MagpieStartupRenderView{}, nil, magpieStartupRetryBusyMessage
+	}
 	c.magpieRenderMu.Lock()
 	defer c.magpieRenderMu.Unlock()
+	if c.writeOperationInProgress() {
+		return MagpieStartupRenderView{}, nil, magpieStartupRetryBusyMessage
+	}
 	return c.runMagpieStartupRenderLocked(true)
 }

@@ -208,10 +208,37 @@
   };
 
   function FakeAbortController() {
-    this.signal = { aborted: false, reason: null };
+    var listeners = [];
+    this._abortListeners = listeners;
+    this.signal = {
+      aborted: false,
+      reason: null,
+      addEventListener: function (type, fn) {
+        if (type === "abort") {
+          listeners.push(fn);
+        }
+      },
+      removeEventListener: function (type, fn) {
+        if (type === "abort") {
+          for (var i = listeners.length - 1; i >= 0; i--) {
+            if (listeners[i] === fn) {
+              listeners.splice(i, 1);
+            }
+          }
+        }
+      }
+    };
   }
   FakeAbortController.prototype.abort = function () {
+    if (this.signal.aborted) {
+      return;
+    }
     this.signal.aborted = true;
+    this.signal.reason = new Error("aborted");
+    var list = this._abortListeners.slice();
+    for (var i = 0; i < list.length; i++) {
+      list[i].call(this.signal, { type: "abort", target: this.signal });
+    }
   };
 
   function responseFor(status, data) {
@@ -445,6 +472,13 @@
             entry.resolve = function (status, data) { resolve(responseFor(status, data)); };
             entry.reject = function (err) { reject(err || new Error("synthetic network failure")); };
           });
+          if (entry.signal && entry.signal.addEventListener) {
+            entry.signal.addEventListener("abort", function () {
+              if (entry.reject) {
+                entry.reject(new Error("aborted"));
+              }
+            });
+          }
         }
         return deferred;
       }
@@ -1718,7 +1752,7 @@
           status: 200,
           data: {
             confirm_token: "restore-token-" + restoreCount,
-            message: "改回使用容器环境变量里的 Magpie 地址和密钥。下次启动时按环境变量自动配置工具，Claude 的密钥除外。"
+            message: "改回使用容器环境变量里的 Magpie 地址和密钥。恢复后会立即按环境变量自动配置工具，Claude 的密钥除外。"
           }
         };
       }
@@ -1748,7 +1782,7 @@
     env.el("magpie-restore").click();
     await env.flush();
     assert(env.magpieDialog.open, "restore confirm dialog not open");
-    assert(env.el("magpie-confirm-body").textContent === "改回使用容器环境变量里的 Magpie 地址和密钥。下次启动时按环境变量自动配置工具，Claude 的密钥除外。", "restore copy wrong: " + env.el("magpie-confirm-body").textContent);
+    assert(env.el("magpie-confirm-body").textContent === "改回使用容器环境变量里的 Magpie 地址和密钥。恢复后会立即按环境变量自动配置工具，Claude 的密钥除外。", "restore copy wrong: " + env.el("magpie-confirm-body").textContent);
     assert(env.focusedId === "magpie-confirm-cancel", "restore dialog default focus not cancel");
     env.magpieDialog.pressEscape();
     await env.flush();
@@ -1810,6 +1844,282 @@
     assertContains(card.innerHTML, "已按环境变量自动配置工具", "overview card fragment not applied");
     assertNotContains(card.innerHTML, "data-overview-magpie-retry", "overview success card kept retry button");
     assert(card.getAttribute("data-magpie-state") === "inherited", "overview card state attribute not updated");
+  });
+
+  scenario("overview startup retry timeout message is not overwritten by connection failure", async function () {
+    var env = createEnv({});
+    env.el("magpie-card", "ARTICLE");
+    env.el("overview-magpie-startup", "DIV");
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render/retry" && req.method === "POST") {
+        return { hang: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var card = env.el("magpie-card");
+    var box = env.el("overview-magpie-startup");
+    var button = env.document.createElement("button");
+    button.setAttribute("data-overview-magpie-retry", "startup");
+    box.appendChild(button);
+    card.dispatchEvent({ type: "click", target: button });
+    await env.flush();
+    await env.advance(20000);
+    assertContains(box.textContent, "启动自动配置重试超时，请重试。", "overview retry timeout message missing");
+    assertNotContains(box.textContent, "无法连接管理服务", "overview retry timeout was overwritten by connection failure");
+    var retry = box.children[0].children[1];
+    assert(retry && retry.getAttribute("data-overview-magpie-retry") === "startup", "overview timeout retry button missing");
+  });
+
+  scenario("magpie startup retry timeout message is not overwritten by connection failure", async function () {
+    var env = createEnv({ magpie: true });
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render/retry" && req.method === "POST") {
+        return { hang: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var body = env.el("magpie-status-body");
+    var button = env.document.createElement("button");
+    button.setAttribute("data-magpie-retry", "startup");
+    env.el("magpie-page").dispatchEvent({ type: "click", target: button });
+    await env.flush();
+    await env.advance(20000);
+    assertContains(body.textContent, "启动自动配置重试超时，请重试。", "magpie retry timeout message missing");
+    assertNotContains(body.textContent, "无法连接管理服务", "magpie retry timeout was overwritten by connection failure");
+    var retry = body.children[0].children[1];
+    assert(retry && retry.getAttribute("data-magpie-retry") === "startup", "magpie timeout retry button missing");
+  });
+
+  var partialSummary = "DSH、Codex 已配置；模型列表没有取到，可用模型清单没有更新。";
+  var partialNextStep = "工具已可使用。请检查 Magpie 网关的地址、密钥与模型列表接口后重试，重试不会重复写入。";
+  function partialStartupPayload() {
+    return {
+      status: "partial",
+      detail: partialSummary,
+      failure: {
+        class: "模型列表没有取到",
+        reason: partialSummary + "\n详情：gateway unavailable",
+        next_step: partialNextStep
+      }
+    };
+  }
+  function partialMagpieHTML() {
+    return "<div class=\"error\" data-magpie-startup=\"partial\"><p><b>部分完成</b>：" + partialSummary +
+      "</p><p>下一步：" + partialNextStep + "</p><button data-magpie-retry=\"startup\">重试</button></div>";
+  }
+  function partialCardHTML() {
+    return "<small>Magpie</small><strong>使用环境配置</strong><div id=\"overview-magpie-startup\" data-overview-magpie-startup=\"partial\">" +
+      "<div class=\"error\"><p><b>部分完成</b>：" + partialSummary + "</p><p>下一步：" + partialNextStep +
+      "</p><button data-overview-magpie-retry=\"startup\">重试</button></div></div>";
+  }
+
+  scenario("magpie partial startup display and retry recovers", async function () {
+    var env = createEnv({ magpie: true });
+    var calls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render/retry" && req.method === "POST") {
+        calls++;
+        if (calls === 1) {
+          return {
+            status: 200,
+            data: {
+              ok: false,
+              startup_render: partialStartupPayload(),
+              view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: partialStartupPayload() },
+              status_html: partialMagpieHTML()
+            }
+          };
+        }
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: { status: "success", detail: "已按环境变量自动配置工具，Claude 的密钥未写入。" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "success" } },
+            status_html: "<p>SUCCESS_STARTUP</p>"
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var body = env.el("magpie-status-body");
+    var button = env.document.createElement("button");
+    button.setAttribute("data-magpie-retry", "startup");
+    env.el("magpie-page").dispatchEvent({ type: "click", target: button });
+    await env.flush();
+    assertContains(body.innerHTML, "部分完成", "magpie partial title missing");
+    assertContains(body.innerHTML, partialSummary, "magpie partial summary missing");
+    assertContains(body.innerHTML, partialNextStep, "magpie partial next step missing");
+    assertContains(body.innerHTML, "data-magpie-retry=\"startup\"", "magpie partial retry missing");
+    var retry = env.document.createElement("button");
+    retry.setAttribute("data-magpie-retry", "startup");
+    env.el("magpie-page").dispatchEvent({ type: "click", target: retry });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/startup-render/retry").length === 2, "magpie partial retry did not re-request");
+    assertContains(body.innerHTML, "SUCCESS_STARTUP", "magpie partial retry did not update status");
+    assertNotContains(body.innerHTML, "部分完成", "magpie old partial remained after retry success");
+  });
+
+  scenario("overview partial startup card display and retry recovers", async function () {
+    var env = createEnv({});
+    var card = env.el("magpie-card", "ARTICLE");
+    env.el("overview-magpie-startup", "DIV");
+    var calls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render/retry" && req.method === "POST") {
+        calls++;
+        if (calls === 1) {
+          return {
+            status: 200,
+            data: {
+              ok: false,
+              startup_render: partialStartupPayload(),
+              view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: partialStartupPayload() },
+              card_html: partialCardHTML()
+            }
+          };
+        }
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: { status: "success", detail: "已按环境变量自动配置工具，Claude 的密钥未写入。" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "success" } },
+            card_html: "<small>Magpie</small><strong>使用环境配置</strong><div id=\"overview-magpie-startup\">SUCCESS_STARTUP</div>"
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var box = env.el("overview-magpie-startup");
+    var button = env.document.createElement("button");
+    button.setAttribute("data-overview-magpie-retry", "startup");
+    box.appendChild(button);
+    card.dispatchEvent({ type: "click", target: button });
+    await env.flush();
+    assertContains(card.innerHTML, "部分完成", "overview partial title missing");
+    assertContains(card.innerHTML, partialSummary, "overview partial summary missing");
+    assertContains(card.innerHTML, partialNextStep, "overview partial next step missing");
+    assertContains(card.innerHTML, "data-overview-magpie-retry=\"startup\"", "overview partial retry missing");
+    var retry = env.document.createElement("button");
+    retry.setAttribute("data-overview-magpie-retry", "startup");
+    card.dispatchEvent({ type: "click", target: retry });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/startup-render/retry").length === 2, "overview partial retry did not re-request");
+    assertContains(card.innerHTML, "SUCCESS_STARTUP", "overview partial retry did not update card");
+    assertNotContains(card.innerHTML, "部分完成", "overview old partial remained after retry success");
+  });
+
+  scenario("overview running startup polls every 2s, ignores failures, and stops on completion", async function () {
+    var env = createEnv({});
+    env.el("magpie-card", "ARTICLE");
+    var box = env.el("overview-magpie-startup", "DIV");
+    box.setAttribute("data-overview-magpie-startup", "running");
+    box.textContent = "配置中：正在按环境变量自动配置工具…";
+    var polls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        polls++;
+        if (polls === 1) {
+          return { reject: new Error("synthetic refresh failure") };
+        }
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: partialStartupPayload(),
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: partialStartupPayload() },
+            status_html: "",
+            card_html: partialCardHTML()
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var card = env.el("magpie-card");
+    assert(env.requestsTo("/api/magpie/startup-render").length === 0, "overview poll fired before 2s");
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "overview first poll missing");
+    assertContains(box.textContent, "配置中", "overview running text changed by refresh failure");
+    assertNotContains(box.textContent, "无法连接管理服务", "overview refresh failure popped an error");
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 2, "overview second poll missing");
+    assertContains(card.innerHTML, "部分完成", "overview poll did not apply partial card");
+    assertContains(card.innerHTML, partialSummary, "overview poll partial copy missing");
+    assert(card.getAttribute("data-magpie-state") === "inherited", "overview poll did not update state");
+    await env.advance(10000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 2, "overview polling did not stop after non-running status");
+  });
+
+  scenario("magpie running startup polls every 2s, ignores failures, and caps at 60s", async function () {
+    var env = createEnv({ magpie: true });
+    var body = env.el("magpie-status-body");
+    body.setAttribute("data-startup-render-status", "running");
+    body.textContent = "配置中：正在按环境变量自动配置工具…";
+    var polls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        polls++;
+        if (polls === 1) {
+          return { status: 500, data: { error: "refresh failed" } };
+        }
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: partialStartupPayload(),
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: partialStartupPayload() },
+            status_html: partialMagpieHTML(),
+            card_html: ""
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    assert(env.requestsTo("/api/magpie/startup-render").length === 0, "magpie poll fired before 2s");
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "magpie first poll missing");
+    assertContains(body.textContent, "配置中", "magpie running text changed by refresh failure");
+    assertNotContains(body.textContent, "无法连接管理服务", "magpie refresh failure popped an error");
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 2, "magpie second poll missing");
+    assertContains(body.innerHTML, "部分完成", "magpie poll did not apply partial status");
+    assert(body.getAttribute("data-startup-render-status") === "partial", "magpie poll did not update startup status attribute");
+    await env.advance(10000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 2, "magpie polling did not stop after non-running status");
+  });
+
+  scenario("magpie running startup polling stops at 60 seconds", async function () {
+    var env = createEnv({ magpie: true });
+    var body = env.el("magpie-status-body");
+    body.setAttribute("data-startup-render-status", "running");
+    body.textContent = "配置中：正在按环境变量自动配置工具…";
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: { status: "running", detail: "配置中：正在按环境变量自动配置工具…" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "running" } },
+            status_html: "<p data-magpie-startup=\"running\">配置中：正在按环境变量自动配置工具…</p>",
+            card_html: ""
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await env.advance(60000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 30, "magpie polling did not run 30 times in 60 seconds: " + env.requestsTo("/api/magpie/startup-render").length);
+    await env.advance(10000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 30, "magpie polling continued after 60 seconds");
   });
 
   async function main() {

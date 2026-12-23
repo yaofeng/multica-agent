@@ -376,12 +376,11 @@ func TestMagpieCAFileKeepsExistingRootsAndAppendsPrivateCA(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{
-		// Tests inject the "system" root pool because Go caches the host
-		// system pool process-wide; production leaves this nil and starts
-		// from x509.SystemCertPool.
-		MagpieRootCAs:  systemGateway.pool,
-		MagpieCAFile:   caPath,
-		AllowedTargets: []string{systemGateway.target, fileGateway.target},
+		// Inject the system-root source so the production system-root branch
+		// runs while Go's process-wide host pool stays untouched.
+		MagpieSystemRootCAs: func() (*x509.CertPool, error) { return systemGateway.pool, nil },
+		MagpieCAFile:        caPath,
+		AllowedTargets:      []string{systemGateway.target, fileGateway.target},
 		ResolveHostIP: func(string) ([]string, error) {
 			return []string{"203.0.113.10"}, nil
 		},

@@ -128,13 +128,13 @@ func isLoopbackTargetHost(host string) bool {
 		return true
 	}
 	if ip := net.ParseIP(lower); ip != nil {
-		return ip.IsLoopback()
+		return isLoopbackIP(ip)
 	}
 	return false
 }
 
 func isLoopbackIP(ip net.IP) bool {
-	return ip != nil && ip.IsLoopback()
+	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
 }
 
 func isNonPublicIP(ip net.IP) bool {
@@ -179,7 +179,7 @@ func defaultResolveHost(host string) ([]string, error) {
 func validateCredentialTargetForMode(cfg Config, mode string, target CredentialTarget) error {
 	cfg = cfg.withDefaults()
 	if isLoopbackTargetHost(target.Host) {
-		return errors.New("回环目标（127.0.0.1/::1/localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者使用可经代理访问的非回环地址。")
+		return errors.New("回环目标（127.0.0.1/::1/0.0.0.0/localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者使用可经代理访问的非回环地址。")
 	}
 	if mode == ConnectionModeInherited {
 		return nil
@@ -647,7 +647,7 @@ func ValidateInheritedServerURL(raw string) (CredentialTarget, error) {
 		return CredentialTarget{}, errors.New("MULTICA_SERVER_URL 必须是有效的 HTTPS 根地址。")
 	}
 	if isLoopbackTargetHost(target.Host) {
-		return CredentialTarget{}, errors.New("MULTICA_SERVER_URL 不能使用回环地址。")
+		return CredentialTarget{}, errors.New("MULTICA_SERVER_URL 不能使用回环或未指定地址。")
 	}
 	return target, nil
 }
@@ -715,7 +715,7 @@ func checkTargetBeforeLogin(cfg Config, mode string, target CredentialTarget) *F
 		info.NextStep = "请核对服务根地址、DNS 与网络后重试。"
 	} else if class == FailureTargetNotApproved {
 		if mode == ConnectionModeInherited {
-			info.Reason = "继承配置的目标是回环地址，无法由登录出口代理约束，已在启动 CLI 前拒绝。"
+			info.Reason = "继承配置的目标是回环或未指定地址，无法由登录出口代理约束，已在启动 CLI 前拒绝。"
 		} else {
 			info.Reason = "目标解析到非公网地址且不在核准名单中，已在启动 CLI 前拒绝。"
 		}

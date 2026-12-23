@@ -200,6 +200,42 @@ func TestRuntimeGateHoldsLockAndDoesNotRenderWhenBusy(t *testing.T) {
 	holder.Release()
 }
 
+func TestRuntimeGateNonBusyLockErrorDescribesActualError(t *testing.T) {
+	home := t.TempDir()
+	paths := RuntimeContractForHome(home)
+	if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(paths.Lock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := RunRuntimeGate(RuntimeGateOptions{
+		Home: home, Service: ServiceMultica, Profile: "main", Argv: []string{"true"}, Stdout: &stdout, Stderr: &stderr,
+	})
+	if code != 1 {
+		t.Fatalf("non-busy lock error code = %d stderr=%s", code, stderr.String())
+	}
+	msg := stderr.String()
+	if !strings.Contains(msg, "运行锁不可用") || !strings.Contains(msg, "not a regular file") {
+		t.Fatalf("non-busy lock error did not describe actual error: %s", msg)
+	}
+	if strings.Contains(msg, "另一个入口持有运行锁") {
+		t.Fatalf("non-busy lock error claimed another entry holds the lock: %s", msg)
+	}
+	stderr.Reset()
+	code = RunRuntimeGate(RuntimeGateOptions{
+		Home: home, Service: ServiceMagpie, Profile: "main", RenderOnly: true, Stdout: &stdout, Stderr: &stderr,
+	})
+	if code != 0 {
+		t.Fatalf("non-busy render-only code = %d stderr=%s", code, stderr.String())
+	}
+	msg = stderr.String()
+	if !strings.Contains(msg, "运行锁不可用") || !strings.Contains(msg, "not a regular file") || !strings.Contains(msg, "跳过 Magpie 渲染") || strings.Contains(msg, "另一个入口持有运行锁") {
+		t.Fatalf("render-only non-busy lock error = %s", msg)
+	}
+}
+
 func TestRuntimeGateRenderOnlyEntrypointArgsFreeAndBusy(t *testing.T) {
 	home := t.TempDir()
 	renderLog := filepath.Join(home, "render.log")
@@ -2228,7 +2264,7 @@ func TestInheritedDeployerTargetApprovedWithoutAllowlistButLoopbackHTTPSRequired
 			t.Errorf("ValidateInheritedServerURL rejected deployer target %s: %v", raw, err)
 		}
 	}
-	for _, raw := range []string{"http://10.0.0.5", "https://127.0.0.1", "https://[::1]", "https://localhost"} {
+	for _, raw := range []string{"http://10.0.0.5", "https://127.0.0.1", "https://[::1]", "https://localhost", "https://0.0.0.0", "https://[::]"} {
 		if _, err := ValidateInheritedServerURL(raw); err == nil {
 			t.Errorf("ValidateInheritedServerURL accepted %s", raw)
 		}
@@ -8043,6 +8079,9 @@ func TestDaemonManualStopStateAndOverviewCard(t *testing.T) {
 	if stopView.Daemon.Running || stopView.Daemon.Failure != nil || stopView.Status.DaemonRunning {
 		t.Fatalf("manual stop daemon/failure = %+v", stopView)
 	}
+	if stopView.Daemon.Detail != "daemon 已由管理员手动停止。" {
+		t.Fatalf("manual stop daemon detail = %q", stopView.Daemon.Detail)
+	}
 	if !srv.runtime.daemon.IntentionalStop() {
 		t.Fatal("manual stop did not record intentional stop marker")
 	}
@@ -8062,12 +8101,19 @@ func TestDaemonManualStopStateAndOverviewCard(t *testing.T) {
 	if overview.Multica == nil || overview.Multica.State != MulticaStateStopped || overview.Multica.Label != "已停止" || overview.Multica.DaemonRunning || overview.Multica.Notice != nil {
 		t.Fatalf("stopped overview api = %+v", overview.Multica)
 	}
+	if overview.Multica.DaemonDetail != "daemon 已由管理员手动停止。" {
+		t.Fatalf("stopped overview daemon detail = %q", overview.Multica.DaemonDetail)
+	}
+	multicaHTML := performRequest(srv, http.MethodGet, "/multica", nil, nil, session).Body.String()
+	if !strings.Contains(multicaHTML, "daemon 已由管理员手动停止。") {
+		t.Fatalf("stopped Multica page missing manual-stop detail")
+	}
 	html := performRequest(srv, http.MethodGet, "/", nil, nil, session)
 	if html.Code != http.StatusOK {
 		t.Fatalf("overview status = %d", html.Code)
 	}
 	bodyHTML := html.Body.String()
-	for _, want := range []string{`<strong>已停止</strong>`, `<a class="button-link" href="/multica">启动 daemon</a>`} {
+	for _, want := range []string{`<strong>已停止</strong>`, `<a class="button-link" href="/multica">启动 daemon</a>`, "daemon 已由管理员手动停止。"} {
 		if !strings.Contains(bodyHTML, want) {
 			t.Errorf("stopped overview HTML missing %q", want)
 		}

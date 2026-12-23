@@ -37,13 +37,151 @@ legacy_version_usage() {
 import re
 import sys
 
+# A legacy invocation is a Multica executable (plain, a path, or a variable)
+# followed by the bare `version` subcommand. Paths and quoted standalone
+# variables are accepted; command substitutions are parsed separately so an
+# explanation string containing $(...) cannot turn prose into a match, and the
+# text inside the substitution is still inspected as shell code.
+path_multica = re.compile(r'^(?:[A-Za-z0-9_.$~{}/-]*/)?multica$')
+standalone_var = re.compile(r'^\$(?:\w+|\{[^}]+\})$')
 legacy = re.compile(
-    r'(?<![\w./-])(?:multica|"\$(?:\w+|\{[^}]+\})"|\$(?:\w+|\{[^}]+\}))\s+version(?![\w-])'
+    r'(?<![\w./-])'
+    r'(?:'
+    r'"?[A-Za-z0-9_.$~{}/-]*/multica"?'
+    r'|"?multica"?'
+    r'|"?\$(?:\w+|\{[^}]+\})"?'
+    r')'
+    r'\s+version(?![\w-])'
 )
-standalone_var = re.compile(r'"\$(?:\w+|\{[^}]+\})"')
-double_quoted = re.compile(r'"(?:[^"\\]|\\.)*"')
-single_quoted = re.compile(r"'[^']*'")
-trailing_comment = re.compile(r'(^|\s)#.*$')
+
+def scrub_and_collect(text):
+    fragments = []
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '#' and (i == 0 or text[i - 1].isspace()):
+            break
+        if ch == "'":
+            j = text.find("'", i + 1)
+            if j == -1:
+                i = n
+            else:
+                i = j + 1
+            out.append("''")
+            continue
+        if ch == '"':
+            content = []
+            j = i + 1
+            closed = False
+            while j < n:
+                c = text[j]
+                if c == '\\' and j + 1 < n:
+                    content.append(c)
+                    content.append(text[j + 1])
+                    j += 2
+                    continue
+                if c == '"':
+                    closed = True
+                    j += 1
+                    break
+                if c == '$' and j + 1 < n and text[j + 1] == '(':
+                    inner, end = read_substitution(text, j)
+                    fragments.extend(scrub_and_collect(inner))
+                    content.append('__SUBST__')
+                    j = end
+                    continue
+                if c == '`':
+                    end = find_backtick_end(text, j)
+                    fragments.extend(scrub_and_collect(text[j + 1:end]))
+                    content.append('__SUBST__')
+                    j = end + 1
+                    continue
+                content.append(c)
+                j += 1
+            if not closed:
+                i = n
+            else:
+                i = j
+            value = ''.join(content)
+            if standalone_var.fullmatch(value) or path_multica.fullmatch(value):
+                out.append('"' + value + '"')
+            else:
+                out.append('""')
+            continue
+        if ch == '$' and i + 1 < n and text[i + 1] == '(':
+            inner, end = read_substitution(text, i)
+            fragments.extend(scrub_and_collect(inner))
+            out.append('__SUBST__')
+            i = end
+            continue
+        if ch == '`':
+            end = find_backtick_end(text, i)
+            fragments.extend(scrub_and_collect(text[i + 1:end]))
+            out.append('__SUBST__')
+            i = end + 1
+            continue
+        out.append(ch)
+        i += 1
+    fragments.append(''.join(out))
+    return fragments
+
+def read_substitution(text, start):
+    # start points at '$', text[start:start+2] == '$('
+    depth = 1
+    j = start + 2
+    n = len(text)
+    quote = None
+    while j < n:
+        c = text[j]
+        if quote == "'":
+            if c == "'":
+                quote = None
+        elif quote == '"':
+            if c == '\\' and j + 1 < n:
+                j += 2
+                continue
+            if c == '"':
+                quote = None
+            elif c == '$' and j + 1 < n and text[j + 1] == '(':
+                depth += 1
+                j += 2
+                continue
+            elif c == ')':
+                depth -= 1
+                if depth == 0:
+                    return text[start + 2:j], j + 1
+        else:
+            if c == '\\' and j + 1 < n:
+                j += 2
+                continue
+            if c in ("'", '"'):
+                quote = c
+            elif c == '$' and j + 1 < n and text[j + 1] == '(':
+                depth += 1
+                j += 2
+                continue
+            elif c == '(':
+                depth += 1
+            elif c == ')':
+                depth -= 1
+                if depth == 0:
+                    return text[start + 2:j], j + 1
+        j += 1
+    return text[start + 2:], n
+
+def find_backtick_end(text, start):
+    j = start + 1
+    n = len(text)
+    while j < n:
+        if text[j] == '\\' and j + 1 < n:
+            j += 2
+            continue
+        if text[j] == '`':
+            return j
+        j += 1
+    return n
 
 matches = []
 for path in sys.argv[1:]:
@@ -52,23 +190,10 @@ for path in sys.argv[1:]:
             if raw.lstrip().startswith("#"):
                 continue
             line = raw.rstrip("\r\n")
-
-            def scrub_quoted(match):
-                text = match.group(0)
-                if standalone_var.fullmatch(text) or "$(" in text:
-                    return text
-                return '""'
-
-            if "$(" in line:
-                # Command substitutions may contain nested quotes; leave the
-                # line intact apart from single-quoted literals and comments.
-                scrubbed = single_quoted.sub("''", line)
-            else:
-                scrubbed = double_quoted.sub(scrub_quoted, line)
-                scrubbed = single_quoted.sub("''", scrubbed)
-            scrubbed = trailing_comment.sub(r"\1", scrubbed)
-            if legacy.search(scrubbed):
-                matches.append(f"{path}:{lineno}: {line.strip()}")
+            for fragment in scrub_and_collect(line):
+                if legacy.search(fragment):
+                    matches.append(f"{path}:{lineno}: {line.strip()}")
+                    break
 
 if matches:
     print("\n".join(matches))

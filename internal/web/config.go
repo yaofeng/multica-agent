@@ -62,9 +62,12 @@ type Config struct {
 	AllowedTargets   []string
 	MagpieCAFile     string
 	MagpieRootCAs    *x509.CertPool
-	MulticaCLI       string
-	PATSecretFile    string
-	TempRoot         string
+	// MagpieSystemRootCAs overrides x509.SystemCertPool for tests; nil in
+	// production.
+	MagpieSystemRootCAs func() (*x509.CertPool, error)
+	MulticaCLI          string
+	PATSecretFile       string
+	TempRoot            string
 
 	Env           func(string) string
 	Environ       func() []string

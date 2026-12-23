@@ -6,6 +6,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/multica-prepare-test.XXXXXX")"
+WORK="$(cd -P "$WORK" && pwd)"
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
@@ -69,7 +70,8 @@ REAL_MV="$(command -v mv)"
 REAL_RM="$(command -v rm)"
 REAL_CP="$(command -v cp)"
 REAL_FIND="$(command -v find)"
-export REAL_MV REAL_RM REAL_CP REAL_FIND
+REAL_UNAME="$(command -v uname)"
+export REAL_MV REAL_RM REAL_CP REAL_FIND REAL_UNAME
 
 cat > "$FAKEBIN/docker" <<'DOCKER'
 #!/usr/bin/env bash
@@ -652,6 +654,27 @@ exec "$REAL_FIND" "$@"
 FIND
 chmod +x "$FAKEBIN/find"
 
+cat > "$FAKEBIN/uname" <<'UNAME'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+    -s)
+        if [ -n "${FAKE_UNAME_S:-}" ]; then
+            printf '%s\n' "$FAKE_UNAME_S"
+            exit 0
+        fi
+        ;;
+    -m)
+        if [ -n "${FAKE_UNAME_M:-}" ]; then
+            printf '%s\n' "$FAKE_UNAME_M"
+            exit 0
+        fi
+        ;;
+esac
+exec "$REAL_UNAME" "$@"
+UNAME
+chmod +x "$FAKEBIN/uname"
+
 make_repo() {
     local root="$1"
     mkdir -p "$root/scripts" "$root/cmd/demo" "$root/internal/demo" \
@@ -1208,6 +1231,7 @@ old_stamp_sha="$(SHA256 "$repo/offline/bin/multica.version")"
 mkdir -p "$repo/.tmp"
 log="$WORK/multica-stamp-match-unrunnable.log"
 run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 MULTICA_EXEC_CHECK=require \
     FAKE_CURL_LOG="$WORK/multica-stamp-match-unrunnable.curl.log" FAKE_CURL_FAIL_ALL=1 || {
     cat "$log" >&2
     echo "FAIL multica-stamp-match-unrunnable: prepare failed with matching stamp" >&2
@@ -1368,10 +1392,11 @@ rm -f "$repo/offline/bin/multica" "$repo/offline/bin/multica.version"
 mkdir -p "$repo/.tmp"
 log="$WORK/multica-download-unexecutable.log"
 run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 MULTICA_EXEC_CHECK=skip \
     FAKE_CURL_LOG="$WORK/multica-download-unexecutable.curl.log" \
     FAKE_MULTICA_TARBALL="$WORK/multica-unexecutable.tar.gz" || {
     cat "$log" >&2
-    echo "FAIL multica-download-unexecutable: prepare failed for cannot-execute download" >&2
+    echo "FAIL multica-download-unexecutable: prepare failed for cannot-execute download with skip override" >&2
     exit 1
 }
 grep -Fq 'Could not execute the downloaded Multica CLI' "$log" || { cat "$log" >&2; echo "FAIL multica-download-unexecutable: cannot-execute warning missing" >&2; exit 1; }
@@ -1380,7 +1405,92 @@ grep -Fq 'Could not execute the downloaded Multica CLI' "$log" || { cat "$log" >
 grep -Fq "Multica CLI ${MULTICA_VERSION}" "$log" || { cat "$log" >&2; echo "FAIL multica-download-unexecutable: installed version message missing" >&2; exit 1; }
 assert_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION" "multica-download-unexecutable" || exit 1
 assert_no_asset_leftovers "$repo" || exit 1
-echo "PASS multica-download-unexecutable: cannot-execute warning and requested-version stamp"
+echo "PASS multica-download-unexecutable: cannot-execute warning and requested-version stamp under MULTICA_EXEC_CHECK=skip"
+
+# 6b-10d. Under auto (default) on Linux x86_64, an unexecutable download is an
+#         error, --force does not bypass it, and the existing binary and stamp
+#         stay unchanged.
+repo="$WORK/multica-download-unexecutable-auto-linux"
+make_repo "$repo"
+write_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION"
+old_binary_sha="$(SHA256 "$repo/offline/bin/multica")"
+old_stamp_sha="$(SHA256 "$repo/offline/bin/multica.version")"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-download-unexecutable-auto-linux.log"
+if run_prepare_force "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
+    FAKE_DOCKER_MODE=success \
+    FAKE_NODE_DOWNLOAD_BODY=node \
+    FAKE_GO_DOWNLOAD_BODY=fake-go-tarball \
+    FAKE_GH_DOWNLOAD_BODY=gh-deb \
+    FAKE_CURL_LOG="$WORK/multica-download-unexecutable-auto-linux.curl.log" \
+    FAKE_MULTICA_TARBALL="$WORK/multica-unexecutable.tar.gz"; then
+    cat "$log" >&2
+    echo "FAIL multica-download-unexecutable-auto-linux: prepare accepted unexecutable download on Linux x86_64" >&2
+    exit 1
+fi
+for needle in 'could not be executed on this host' 'noexec mount' 'dynamic loader or glibc too old' 'restricted sandbox' 'MULTICA_EXEC_CHECK=skip' 'keeping existing'; do
+    grep -Fq "$needle" "$log" || { cat "$log" >&2; echo "FAIL multica-download-unexecutable-auto-linux: error missing '${needle}'" >&2; exit 1; }
+done
+grep -Fq "$default_multica_url" "$WORK/multica-download-unexecutable-auto-linux.curl.log" || { cat "$log" >&2; echo "FAIL multica-download-unexecutable-auto-linux: --force did not attempt download" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica")" = "$old_binary_sha" ] || { cat "$log" >&2; echo "FAIL multica-download-unexecutable-auto-linux: existing binary was modified" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica.version")" = "$old_stamp_sha" ] || { cat "$log" >&2; echo "FAIL multica-download-unexecutable-auto-linux: existing stamp was modified" >&2; exit 1; }
+[ "$("$repo/offline/bin/multica" --version)" = "multica ${MULTICA_VERSION}" ] || { cat "$log" >&2; echo "FAIL multica-download-unexecutable-auto-linux: existing binary no longer runs" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-download-unexecutable-auto-linux: Linux x86_64 auto rejects unexecutable download and preserves old files"
+
+# 6b-10d2. Default auto on a non-Linux host does not require executing the
+#          downloaded binary and only warns while installing it.
+repo="$WORK/multica-download-unexecutable-auto-nonlinux"
+make_repo "$repo"
+rm -f "$repo/offline/bin/multica" "$repo/offline/bin/multica.version"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-download-unexecutable-auto-nonlinux.log"
+run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_UNAME_S=Darwin FAKE_UNAME_M=arm64 \
+    FAKE_CURL_LOG="$WORK/multica-download-unexecutable-auto-nonlinux.curl.log" \
+    FAKE_MULTICA_TARBALL="$WORK/multica-unexecutable.tar.gz" || {
+    cat "$log" >&2
+    echo "FAIL multica-download-unexecutable-auto-nonlinux: default auto rejected unexecutable download on non-Linux host" >&2
+    exit 1
+}
+grep -Fq 'Could not execute the downloaded Multica CLI' "$log" || { cat "$log" >&2; echo "FAIL multica-download-unexecutable-auto-nonlinux: cannot-execute warning missing" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica")" = "$(SHA256 "$WORK/multica-unexecutable-src/multica")" ] || { cat "$log" >&2; echo "FAIL multica-download-unexecutable-auto-nonlinux: downloaded binary was not installed" >&2; exit 1; }
+assert_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION" "multica-download-unexecutable-auto-nonlinux" || exit 1
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-download-unexecutable-auto-nonlinux: default auto accepts with warning on non-Linux host"
+
+# 6b-10e. Host-independent counterexample: require rejects an unexecutable
+#         download even when uname reports a non-Linux host, and old files stay.
+repo="$WORK/multica-download-unexecutable-require"
+make_repo "$repo"
+printf '#!/bin/sh\necho "multica %s"\n' "$MULTICA_VERSION" > "$repo/offline/bin/multica"
+chmod +x "$repo/offline/bin/multica"
+write_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION"
+old_binary_sha="$(SHA256 "$repo/offline/bin/multica")"
+old_stamp_sha="$(SHA256 "$repo/offline/bin/multica.version")"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-download-unexecutable-require.log"
+if run_prepare_force "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_UNAME_S=Darwin FAKE_UNAME_M=arm64 MULTICA_EXEC_CHECK=require \
+    FAKE_DOCKER_MODE=success \
+    FAKE_NODE_DOWNLOAD_BODY=node \
+    FAKE_GO_DOWNLOAD_BODY=fake-go-tarball \
+    FAKE_GH_DOWNLOAD_BODY=gh-deb \
+    FAKE_CURL_LOG="$WORK/multica-download-unexecutable-require.curl.log" \
+    FAKE_MULTICA_TARBALL="$WORK/multica-unexecutable.tar.gz"; then
+    cat "$log" >&2
+    echo "FAIL multica-download-unexecutable-require: require accepted unexecutable download" >&2
+    exit 1
+fi
+for needle in 'noexec mount' 'dynamic loader or glibc too old' 'restricted sandbox' 'MULTICA_EXEC_CHECK'; do
+    grep -Fq "$needle" "$log" || { cat "$log" >&2; echo "FAIL multica-download-unexecutable-require: error missing '${needle}'" >&2; exit 1; }
+done
+[ "$(SHA256 "$repo/offline/bin/multica")" = "$old_binary_sha" ] || { cat "$log" >&2; echo "FAIL multica-download-unexecutable-require: existing binary was modified" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica.version")" = "$old_stamp_sha" ] || { cat "$log" >&2; echo "FAIL multica-download-unexecutable-require: existing stamp was modified" >&2; exit 1; }
+[ "$("$repo/offline/bin/multica" --version)" = "multica ${MULTICA_VERSION}" ] || { cat "$log" >&2; echo "FAIL multica-download-unexecutable-require: existing binary no longer runs" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-download-unexecutable-require: require rejects unexecutable download on any host and preserves old files"
 
 # 6c. Node archive download retries transient failures, then verifies and replaces.
 #     The trusted digest is locked locally, so no SHA256SUMS request is made.

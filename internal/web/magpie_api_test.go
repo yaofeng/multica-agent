@@ -633,6 +633,7 @@ func TestMagpieRestoreFromDisabledReturnsToEnvironmentConfig(t *testing.T) {
 			}
 			return ""
 		}
+		seedStartupCodexCatalog(t, env.cfg.Home)
 	})
 	session, csrf := newBAPISession(t, srv)
 	// Clear directly from inherited disables env management.
@@ -659,6 +660,51 @@ func TestMagpieRestoreFromDisabledReturnsToEnvironmentConfig(t *testing.T) {
 	_, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/key/query", map[string]any{})
 	if payload["ok"] != true {
 		t.Fatalf("query after restore failed: %v", payload)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		view = srv.runtime.magpiePageView()
+		if view.StartupRender != nil && view.StartupRender.Status != "running" && view.StartupRender.Status != "pending" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("restore startup auto-config did not finish: %+v", view.StartupRender)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if view.StartupRender.Status != "partial" || view.StartupRender.Failure == nil || view.StartupRender.Failure.Class != "模型列表没有取到" {
+		t.Fatalf("restore startup auto-config = %+v", view.StartupRender)
+	}
+}
+
+func TestMagpieInheritedRejectedEnvAddressNextStepNamesEnvVar(t *testing.T) {
+	for _, raw := range []string{"https://127.0.0.1:8443", "https://localhost:8443", "https://0.0.0.0:8443", "https://[::]:8443"} {
+		raw := raw
+		t.Run(raw, func(t *testing.T) {
+			srv, _ := startMagpieBEnv(t, nil, func(env *testEnv) {
+				env.cfg.Env = func(name string) string {
+					switch name {
+					case "MAGPIE_BASE_URL":
+						return raw
+					case "MAGPIE_API_KEY":
+						return "sk-synthetic-inherited-env-key"
+					}
+					return ""
+				}
+			})
+			view := srv.runtime.magpiePageView()
+			if view.Status.State != MagpieStateInherited {
+				t.Fatalf("inherited env state = %+v", view.Status)
+			}
+			if !strings.Contains(view.Status.NextStep, "MAGPIE_BASE_URL") || strings.Contains(view.Status.NextStep, "核准名单") {
+				t.Fatalf("inherited env rejection next step = %q", view.Status.NextStep)
+			}
+			session, _ := newBAPISession(t, srv)
+			html := pageHTML(t, srv, session)
+			if !strings.Contains(html, "MAGPIE_BASE_URL") || strings.Contains(html, "核准名单") {
+				t.Fatalf("inherited env page next step missing env var or mentioned allowlist:\n%s", html)
+			}
+		})
 	}
 }
 

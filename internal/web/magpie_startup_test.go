@@ -9,9 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/yaofeng/multica-agent/internal/render"
 )
 
 func seedStartupCodexCatalog(t *testing.T, home string) {
@@ -116,12 +119,19 @@ func TestMagpieStartupInheritedRendersToolsSkipsClaudeAndShowsNotes(t *testing.T
 	session, _ := newBAPISession(t, srv)
 	page := pageHTML(t, srv, session)
 	for _, want := range []string{
-		"使用环境配置", MagpieClaudeStartupSkipText, `<a href="/sync">工具同步</a>`,
+		"使用环境配置", `<a href="/sync">工具同步</a>`,
 		"已按环境变量自动配置工具",
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("Magpie page missing %q", want)
 		}
+	}
+	inlineNote := MagpieClaudeStartupSkipPrefix + `<a href="/sync">工具同步</a>` + MagpieClaudeStartupSkipSuffix
+	if !strings.Contains(page, inlineNote) {
+		t.Fatalf("Magpie page did not render only 工具同步 as an inline link: %s", page)
+	}
+	if strings.Contains(page, MagpieClaudeStartupSkipText) {
+		t.Fatal("Magpie page raw HTML embedded the full skip sentence separately from its inline link")
 	}
 	overviewPayload := apiJSONCallGet(t, srv, session, "/api/overview")
 	raw, _ := json.Marshal(overviewPayload["magpie"])
@@ -162,9 +172,16 @@ func TestMagpieStartupInvalidEnvAddressUsesRendererWarning(t *testing.T) {
 	if view.StartupRender == nil || view.StartupRender.Status != "failed" || view.StartupRender.Failure == nil {
 		t.Fatalf("invalid address startup render view = %+v", view.StartupRender)
 	}
+	if view.StartupRender.Failure.Class != "地址无效" {
+		t.Fatalf("invalid address failure class = %q", view.StartupRender.Failure.Class)
+	}
 	reason := view.StartupRender.Failure.Reason
-	if !strings.Contains(reason, "invalid MAGPIE_BASE_URL") || !strings.Contains(reason, "URL scheme must be http or https") {
-		t.Fatalf("invalid address failure did not come from renderer warning: %q", reason)
+	if !strings.HasPrefix(reason, "MAGPIE 地址无效，未修改工具配置。\n详情：") ||
+		!strings.Contains(reason, "invalid MAGPIE_BASE_URL") || !strings.Contains(reason, "URL scheme must be http or https") {
+		t.Fatalf("invalid address failure was not classified with raw details on second line: %q", reason)
+	}
+	if view.StartupRender.Failure.NextStep == "" {
+		t.Fatal("invalid address failure missing next step")
 	}
 	if strings.Contains(reason, "112233445") {
 		t.Fatalf("invalid address failure leaked key tail: %q", reason)
@@ -176,8 +193,10 @@ func TestMagpieStartupInvalidEnvAddressUsesRendererWarning(t *testing.T) {
 	}
 	session, _ := newBAPISession(t, srv)
 	page := pageHTML(t, srv, session)
-	if !strings.Contains(page, "启动自动配置失败") || !strings.Contains(page, "invalid MAGPIE_BASE_URL") {
-		t.Fatal("Magpie page did not show renderer warning as startup failure")
+	for _, want := range []string{"地址无效", "详情：", "invalid MAGPIE_BASE_URL", "重试"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("Magpie page invalid address failure missing %q", want)
+		}
 	}
 	if strings.Contains(page, "112233445") {
 		t.Fatal("Magpie page leaked key tail")
@@ -448,6 +467,111 @@ func TestMagpieStartupModeAndRecoveryDecisions(t *testing.T) {
 			t.Fatal("Magpie page missing manual recovery state")
 		}
 	})
+
+	t.Run("marker state mismatch blocks startup without render", func(t *testing.T) {
+		srv, env := startMagpieBEnv(t, g, func(env *testEnv) {
+			env.cfg.Env = startupEnvFor(g.target, key, "group/deepseek-v4.1-flash")
+		})
+		paths := RuntimeContractForHome(env.cfg.Home)
+		if _, err := WriteTakeoverMarkerForService(paths.Marker, TakeoverMarker{}, false, "main", ServiceMagpie, RuntimeModeTakeover); err != nil {
+			t.Fatal(err)
+		}
+		before := len(g.requestSnapshot())
+		srv.runtime.startupMagpieRender()
+		if len(g.requestSnapshot()) != before {
+			t.Fatal("marker/state mismatch startup contacted gateway")
+		}
+		assertNoToolWrites(t, env.cfg.Home)
+		view := srv.runtime.magpiePageView()
+		if view.StartupRender == nil || view.StartupRender.Status != "failed" || view.StartupRender.Failure == nil {
+			t.Fatalf("marker/state mismatch startup view = %+v", view.StartupRender)
+		}
+		if view.StartupRender.Failure.Class != "需人工恢复" || !strings.Contains(view.StartupRender.Failure.Reason, "运行标记与状态不一致") || view.StartupRender.Failure.NextStep == "" {
+			t.Fatalf("marker/state mismatch failure = %+v", view.StartupRender.Failure)
+		}
+		session, _ := newBAPISession(t, srv)
+		page := pageHTML(t, srv, session)
+		for _, want := range []string{"运行标记与状态不一致", "需人工恢复", "重试"} {
+			if !strings.Contains(page, want) {
+				t.Errorf("magpie page mismatch recovery missing %q", want)
+			}
+		}
+		raw, _ := json.Marshal(apiJSONCallGet(t, srv, session, "/api/overview")["magpie"])
+		var card OverviewMagpie
+		_ = json.Unmarshal(raw, &card)
+		if card.StartupRender == nil || card.StartupRender.Status != "failed" || card.StartupRender.Failure == nil || card.StartupRender.Failure.Class != "需人工恢复" {
+			t.Fatalf("marker/state mismatch overview card = %+v", card)
+		}
+	})
+
+	t.Run("runtime lock busy blocks startup without render", func(t *testing.T) {
+		var holder *RuntimeLock
+		srv, env := startMagpieBEnv(t, g, func(env *testEnv) {
+			env.cfg.Env = startupEnvFor(g.target, key, "group/deepseek-v4.1-flash")
+			lock, err := AcquireRuntimeLock(env.cfg.Home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			holder = lock
+		})
+		t.Cleanup(func() {
+			if holder != nil {
+				holder.Release()
+			}
+		})
+		before := len(g.requestSnapshot())
+		srv.runtime.startupMagpieRender()
+		if len(g.requestSnapshot()) != before {
+			t.Fatal("lock busy startup contacted gateway")
+		}
+		assertNoToolWrites(t, env.cfg.Home)
+		view := srv.runtime.magpiePageView()
+		if !view.Status.LockHeld {
+			t.Fatalf("lock busy page status = %+v", view.Status)
+		}
+		if view.StartupRender == nil || view.StartupRender.Status != "failed" || view.StartupRender.Failure == nil {
+			t.Fatalf("lock busy startup view = %+v", view.StartupRender)
+		}
+		if view.StartupRender.Failure.Class != "运行锁占用" || !strings.Contains(view.StartupRender.Failure.Reason, "另一个入口持有运行锁") || view.StartupRender.Failure.NextStep == "" {
+			t.Fatalf("lock busy failure = %+v", view.StartupRender.Failure)
+		}
+		session, _ := newBAPISession(t, srv)
+		page := pageHTML(t, srv, session)
+		for _, want := range []string{"运行锁占用", "另一个入口持有运行锁", "下一步：", "重试"} {
+			if !strings.Contains(page, want) {
+				t.Errorf("magpie page lock busy missing %q", want)
+			}
+		}
+	})
+
+	t.Run("state store read-only blocks startup without render", func(t *testing.T) {
+		srv, env := startMagpieBEnv(t, g, func(env *testEnv) {
+			env.cfg.Env = startupEnvFor(g.target, key, "group/deepseek-v4.1-flash")
+			if err := os.WriteFile(env.cfg.StateFile, []byte("{not-json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		})
+		before := len(g.requestSnapshot())
+		srv.runtime.startupMagpieRender()
+		if len(g.requestSnapshot()) != before {
+			t.Fatal("state read-only startup contacted gateway")
+		}
+		assertNoToolWrites(t, env.cfg.Home)
+		view := srv.runtime.magpiePageView()
+		if view.StartupRender == nil || view.StartupRender.Status != "failed" || view.StartupRender.Failure == nil {
+			t.Fatalf("state read-only startup view = %+v", view.StartupRender)
+		}
+		if view.StartupRender.Failure.Class != "状态存储只读" || !strings.Contains(view.StartupRender.Failure.Reason, "状态存储只读") || view.StartupRender.Failure.NextStep == "" {
+			t.Fatalf("state read-only failure = %+v", view.StartupRender.Failure)
+		}
+		session, _ := newBAPISession(t, srv)
+		page := pageHTML(t, srv, session)
+		for _, want := range []string{"状态存储只读", "下一步：", "重试"} {
+			if !strings.Contains(page, want) {
+				t.Errorf("magpie page state read-only missing %q", want)
+			}
+		}
+	})
 }
 
 func TestMagpieStartupRenderSerializesWithModeChangeUnderWriteLock(t *testing.T) {
@@ -594,13 +718,23 @@ func TestMagpieStartupFailureIsNonBlockingAndOverviewRetryRecovers(t *testing.T)
 	srv.runtime.startupMagpieRender()
 
 	view := srv.runtime.magpiePageView()
-	if view.StartupRender == nil || view.StartupRender.Status != "failed" || view.StartupRender.Failure == nil {
-		t.Fatalf("failed startup render view = %+v", view.StartupRender)
+	if view.StartupRender == nil || view.StartupRender.Status != "partial" || view.StartupRender.Failure == nil {
+		t.Fatalf("partial startup render view = %+v", view.StartupRender)
+	}
+	if view.StartupRender.Failure.Class != "模型列表没有取到" {
+		t.Fatalf("partial failure class = %q", view.StartupRender.Failure.Class)
+	}
+	wantSummary := "DSH、Codex 已配置；模型列表没有取到，可用模型清单没有更新。"
+	if !strings.HasPrefix(view.StartupRender.Failure.Reason, wantSummary+"\n详情：") {
+		t.Fatalf("partial reason = %q, want %q with details", view.StartupRender.Failure.Reason, wantSummary)
+	}
+	if view.StartupRender.Failure.NextStep != "工具已可使用。请检查 Magpie 网关的地址、密钥与模型列表接口后重试，重试不会重复写入。" {
+		t.Fatalf("partial next step = %q", view.StartupRender.Failure.NextStep)
 	}
 	if strings.Contains(view.StartupRender.Failure.Reason, "raw body") || strings.Contains(view.StartupRender.Failure.Reason, "246813579") {
-		t.Fatalf("failure leaked gateway body or key: %+v", view.StartupRender.Failure)
+		t.Fatalf("partial failure leaked gateway body or key: %+v", view.StartupRender.Failure)
 	}
-	// Login and the admin APIs remain available while rendering failed.
+	// Login and the admin APIs remain available while rendering is partial.
 	session, csrf := newBAPISession(t, srv)
 	overviewPayload := apiJSONCallGet(t, srv, session, "/api/overview")
 	raw, _ := json.Marshal(overviewPayload["magpie"])
@@ -608,19 +742,19 @@ func TestMagpieStartupFailureIsNonBlockingAndOverviewRetryRecovers(t *testing.T)
 	if err := json.Unmarshal(raw, &card); err != nil {
 		t.Fatal(err)
 	}
-	if card.State != MagpieStateInherited || card.StartupRender == nil || card.StartupRender.Status != "failed" || card.StartupRender.Failure == nil {
-		t.Fatalf("overview failed card = %+v", card)
+	if card.State != MagpieStateInherited || card.StartupRender == nil || card.StartupRender.Status != "partial" || card.StartupRender.Failure == nil {
+		t.Fatalf("overview partial card = %+v", card)
 	}
 	overviewHTML := performRequest(srv, http.MethodGet, "/", nil, nil, session).Body.String()
-	for _, want := range []string{"data-overview-magpie-retry=\"startup\"", "重试", "启动自动配置失败"} {
+	for _, want := range []string{"data-overview-magpie-retry=\"startup\"", "重试", "部分完成", wantSummary, "详情："} {
 		if !strings.Contains(overviewHTML, want) {
-			t.Errorf("overview failure missing %q", want)
+			t.Errorf("overview partial missing %q", want)
 		}
 	}
 	page := pageHTML(t, srv, session)
-	for _, want := range []string{`data-magpie-retry="startup"`, "重试", "启动自动配置失败"} {
+	for _, want := range []string{`data-magpie-retry="startup"`, "重试", "部分完成", wantSummary, "详情："} {
 		if !strings.Contains(page, want) {
-			t.Errorf("Magpie failure missing %q", want)
+			t.Errorf("Magpie partial missing %q", want)
 		}
 	}
 	requestsBefore := len(rg.requestSnapshot())
@@ -660,6 +794,315 @@ func TestMagpieStartupFailureIsNonBlockingAndOverviewRetryRecovers(t *testing.T)
 	}
 	if code, _ := apiJSONCall(t, srv, nil, "", http.MethodPost, "/api/magpie/startup-render/retry", map[string]any{}); code != http.StatusUnauthorized {
 		t.Fatalf("retry unauthenticated code = %d", code)
+	}
+}
+
+func TestMagpieStartupToolFailureIsPartial(t *testing.T) {
+	rg := newMagpieHTTPTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		magpieWriteJSON(w, http.StatusOK, magpieTestModelsBody)
+	})
+	key := "sk-synthetic-startup-partial-tool-key"
+	srv, env := startMagpieBEnv(t, nil, func(env *testEnv) {
+		env.cfg.AllowedTargets = nil
+		env.cfg.Env = startupEnvFor(rg.target, key, "group/deepseek-v4.1-flash")
+		seedStartupCodexCatalog(t, env.cfg.Home)
+		if err := os.MkdirAll(filepath.Join(env.cfg.Home, ".codex", "config.toml"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	srv.runtime.startupMagpieRender()
+
+	view := srv.runtime.magpiePageView()
+	if view.StartupRender == nil || view.StartupRender.Status != "partial" || view.StartupRender.Failure == nil {
+		t.Fatalf("tool failure startup view = %+v", view.StartupRender)
+	}
+	if view.StartupRender.Failure.Class != "某个工具写入失败" {
+		t.Fatalf("tool failure class = %q", view.StartupRender.Failure.Class)
+	}
+	wantSummary := "DSH 已配置；Codex 没有配置完成。"
+	if !strings.HasPrefix(view.StartupRender.Failure.Reason, wantSummary+"\n详情：") {
+		t.Fatalf("tool failure reason = %q", view.StartupRender.Failure.Reason)
+	}
+	if view.StartupRender.Failure.NextStep != "工具已可使用。请检查 Magpie 网关的地址、密钥与模型列表接口后重试，重试不会重复写入。" {
+		t.Fatalf("tool failure next step = %q", view.StartupRender.Failure.NextStep)
+	}
+	if _, err := os.Stat(filepath.Join(env.cfg.Home, ".dsh", "cordis.patch.yml")); err != nil {
+		t.Fatalf("partial startup did not configure DSH: %v", err)
+	}
+	if info, err := os.Stat(filepath.Join(env.cfg.Home, ".codex", "config.toml")); err != nil || !info.IsDir() {
+		t.Fatalf("Codex config path unexpectedly changed: info=%v err=%v", info, err)
+	}
+	session, _ := newBAPISession(t, srv)
+	overviewHTML := performRequest(srv, http.MethodGet, "/", nil, nil, session).Body.String()
+	page := pageHTML(t, srv, session)
+	for _, html := range []struct {
+		name string
+		body string
+	}{{"overview", overviewHTML}, {"magpie", page}} {
+		for _, want := range []string{"部分完成", wantSummary, "详情：", "工具已可使用。请检查 Magpie 网关的地址、密钥与模型列表接口后重试，重试不会重复写入。", "重试"} {
+			if !strings.Contains(html.body, want) {
+				t.Errorf("%s partial missing %q", html.name, want)
+			}
+		}
+		if strings.Contains(html.body, key) {
+			t.Errorf("%s partial leaked key", html.name)
+		}
+	}
+}
+
+func TestMagpieStartupPanicGuardReleasesLocksAndRetryRecovers(t *testing.T) {
+	rg := newMagpieHTTPTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		magpieWriteJSON(w, http.StatusOK, magpieTestModelsBody)
+	})
+	key := "sk-synthetic-startup-panic-key"
+	srv, env := startMagpieBEnv(t, nil, func(env *testEnv) {
+		env.cfg.AllowedTargets = nil
+		env.cfg.Env = startupEnvFor(rg.target, key, "group/deepseek-v4.1-flash")
+		seedStartupCodexCatalog(t, env.cfg.Home)
+	})
+	srv.runtime.magpieRenderHook = func(render.Config) render.RunResult {
+		panic("synthetic-startup-panic-stack-marker")
+	}
+
+	srv.runtime.startupMagpieRender()
+
+	if got := len(rg.requestSnapshot()); got != 0 {
+		t.Fatalf("panic path contacted gateway %d times", got)
+	}
+	view := srv.runtime.magpiePageView()
+	if view.StartupRender == nil || view.StartupRender.Status != "failed" || view.StartupRender.Failure == nil {
+		t.Fatalf("panic startup view = %+v", view.StartupRender)
+	}
+	if view.StartupRender.Failure.Class != "内部错误" || view.StartupRender.Failure.Reason != "启动自动配置时发生内部错误。" || view.StartupRender.Failure.NextStep != "请查看服务日志后重试。" {
+		t.Fatalf("panic failure = %+v", view.StartupRender.Failure)
+	}
+	stderr := env.stderr.String()
+	if !strings.Contains(stderr, "[web] Magpie startup auto-render panic: synthetic-startup-panic-stack-marker") || !strings.Contains(stderr, "goroutine ") {
+		t.Fatalf("panic stack missing from stderr: %s", stderr)
+	}
+	session, csrf := newBAPISession(t, srv)
+	page := pageHTML(t, srv, session)
+	overviewHTML := performRequest(srv, http.MethodGet, "/", nil, nil, session).Body.String()
+	for _, html := range []string{page, overviewHTML} {
+		for _, forbidden := range []string{"synthetic-startup-panic-stack-marker", "goroutine ", "runtime/debug.Stack"} {
+			if strings.Contains(html, forbidden) {
+				t.Fatalf("panic stack leaked into HTML (%q): %s", forbidden, html)
+			}
+		}
+	}
+	if strings.Contains(page, "type while") || strings.Contains(page, "goroutine ") {
+		t.Fatal("panic stack leaked into page")
+	}
+	// A successful retry proves the management service stayed alive and the
+	// render lock (and write lock) were released after the panic.
+	srv.runtime.magpieRenderHook = nil
+	code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/startup-render/retry", map[string]any{})
+	if code != http.StatusOK || payload["ok"] != true {
+		t.Fatalf("retry after panic code=%d payload=%v", code, payload)
+	}
+	rawPayload, _ := json.Marshal(payload)
+	if strings.Contains(string(rawPayload), "synthetic-startup-panic-stack-marker") || strings.Contains(string(rawPayload), "goroutine ") {
+		t.Fatal("panic stack leaked into retry payload")
+	}
+	view = srv.runtime.magpiePageView()
+	if view.StartupRender == nil || view.StartupRender.Status != "success" || view.StartupRender.Failure != nil {
+		t.Fatalf("post-panic retry view = %+v", view.StartupRender)
+	}
+	if _, err := os.Stat(filepath.Join(env.cfg.Home, ".codex", "config.toml")); err != nil {
+		t.Fatalf("retry after panic did not configure Codex: %v", err)
+	}
+}
+
+func TestMagpieRestoreStartsStartupAutoConfigWithoutBlockingResponse(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	rg := newMagpieHTTPTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		magpieWriteJSON(w, http.StatusOK, magpieTestModelsBody)
+	})
+	g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
+	key := "sk-synthetic-restore-autostart-key"
+	srv, env := startMagpieBEnv(t, g, func(env *testEnv) {
+		env.cfg.AllowedTargets = nil
+		env.cfg.Env = startupEnvFor(rg.target, key, "group/deepseek-v4.1-flash")
+		seedStartupCodexCatalog(t, env.cfg.Home)
+	})
+	session, csrf := newBAPISession(t, srv)
+	previewCode, previewPayload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/preview", map[string]any{
+		"target": g.target,
+	})
+	if previewCode != http.StatusOK || previewPayload["address_changed"] != true {
+		t.Fatalf("save preview code=%d payload=%v", previewCode, previewPayload)
+	}
+	saveToken, _ := previewPayload["confirm_token"].(string)
+	if saveToken == "" {
+		t.Fatal("save preview did not issue confirm token")
+	}
+	code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/save", map[string]any{
+		"target": g.target, "api_key": key, "confirm_token": saveToken,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("save takeover code=%d payload=%v", code, payload)
+	}
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/restore/confirm", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("restore confirm code=%d payload=%v", code, payload)
+	}
+	token, _ := payload["confirm_token"].(string)
+	if token == "" {
+		t.Fatal("restore confirm did not issue token")
+	}
+	type restoreResult struct {
+		code    int
+		payload map[string]any
+	}
+	restoreCh := make(chan restoreResult, 1)
+	go func() {
+		c, p := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/restore", map[string]any{"confirm_token": token})
+		restoreCh <- restoreResult{code: c, payload: p}
+	}()
+	var restored restoreResult
+	select {
+	case restored = <-restoreCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("restore response blocked on startup auto-configuration")
+	}
+	if restored.code != http.StatusOK {
+		t.Fatalf("restore code=%d payload=%v", restored.code, restored.payload)
+	}
+	view := decodeMagpieView(t, restored.payload)
+	if view.Status.State != MagpieStateInherited || view.StartupRender == nil || view.StartupRender.Status != "running" {
+		t.Fatalf("restore response view = status=%+v startup=%+v", view.Status, view.StartupRender)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("restore did not start startup auto-configuration")
+	}
+	statusPayload := apiJSONCallGet(t, srv, session, "/api/magpie/startup-render")
+	if statusPayload["ok"] != true {
+		t.Fatalf("startup status payload = %v", statusPayload)
+	}
+	statusHTML, _ := statusPayload["status_html"].(string)
+	cardHTML, _ := statusPayload["card_html"].(string)
+	if !strings.Contains(statusHTML, "配置中") || !strings.Contains(cardHTML, "配置中") {
+		t.Fatalf("running status polling response missing 配置中: status=%q card=%q", statusHTML, cardHTML)
+	}
+	if strings.Contains(statusHTML, `data-magpie-retry="startup"`) || strings.Contains(cardHTML, `data-overview-magpie-retry="startup"`) {
+		t.Fatalf("running status polling response should not offer retry: status=%q card=%q", statusHTML, cardHTML)
+	}
+	if rec := performRequest(srv, http.MethodGet, "/api/magpie/startup-render", nil, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated startup status code = %d", rec.Code)
+	}
+	unblock()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		current := srv.runtime.storedMagpieStartupRender()
+		if current != nil && current.Status != "running" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("restore startup auto-config did not finish: %+v", current)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	finalPayload := apiJSONCallGet(t, srv, session, "/api/magpie/startup-render")
+	finalView := decodeMagpieView(t, finalPayload)
+	if finalView.StartupRender == nil || finalView.StartupRender.Status != "success" || finalView.StartupRender.Failure != nil {
+		t.Fatalf("restore startup final view = %+v", finalView.StartupRender)
+	}
+	codexConfig, err := os.ReadFile(filepath.Join(env.cfg.Home, ".codex", "config.toml"))
+	if err != nil {
+		t.Fatalf("restore startup did not configure Codex: %v", err)
+	}
+	if !strings.Contains(string(codexConfig), rg.target) {
+		t.Fatalf("restore startup Codex config did not use environment target:\n%s", codexConfig)
+	}
+}
+
+func TestMagpieStartupRetryBusyAndStalePendingConflict(t *testing.T) {
+	g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
+	key := "sk-synthetic-startup-retry-conflict-key"
+	srv, env := startMagpieBEnv(t, g, func(env *testEnv) {
+		env.cfg.AllowedTargets = nil
+		env.cfg.Env = startupEnvFor(g.target, key, "group/deepseek-v4.1-flash")
+	})
+	assertNoToolWrites := func(t *testing.T) {
+		t.Helper()
+		for _, rel := range []string{".codex/config.toml", ".dsh/cordis.patch.yml", ".claude/settings.json", ".claude.json"} {
+			if _, err := os.Stat(filepath.Join(env.cfg.Home, rel)); !os.IsNotExist(err) {
+				t.Errorf("conflict retry wrote %s (err=%v)", rel, err)
+			}
+		}
+	}
+	session, csrf := newBAPISession(t, srv)
+
+	srv.runtime.opMu <- struct{}{}
+	before := len(g.requestSnapshot())
+	code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/startup-render/retry", map[string]any{})
+	<-srv.runtime.opMu
+	if code != http.StatusConflict {
+		t.Fatalf("busy retry code=%d payload=%v", code, payload)
+	}
+	if msg, _ := payload["error"].(string); msg != "另一个操作正在进行，请稍后重试。" || strings.Contains(msg, "需人工恢复") {
+		t.Fatalf("busy retry error = %q", msg)
+	}
+	if len(g.requestSnapshot()) != before {
+		t.Fatal("busy retry contacted gateway")
+	}
+	assertNoToolWrites(t)
+
+	paths := RuntimeContractForHome(env.cfg.Home)
+	snapshot, err := srv.runtime.store.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := RuntimeModePending{
+		Version:           RuntimeModePendingVersion,
+		Service:           ServiceMagpie,
+		BaselineRevision:  snapshot.Revision,
+		TargetRevision:    snapshot.Revision + 1,
+		Mode:              ConnectionModeDisabled,
+		Snapshot:          ServiceConnectionState{Mode: ConnectionModeDisabled},
+		DeleteCredentials: true,
+	}
+	if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+		t.Fatal(err)
+	}
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/startup-render/retry", map[string]any{})
+	if code != http.StatusConflict {
+		t.Fatalf("stale pending retry code=%d payload=%v", code, payload)
+	}
+	msg, _ := payload["error"].(string)
+	if strings.Contains(msg, "另一个操作正在进行") || !strings.Contains(msg, "需人工恢复") || !strings.Contains(msg, "Magpie 模式切换尚未完成") {
+		t.Fatalf("stale pending retry error = %q", msg)
+	}
+	if len(g.requestSnapshot()) != before {
+		t.Fatal("stale pending retry contacted gateway")
+	}
+	assertNoToolWrites(t)
+	if err := os.Remove(paths.Pending); err != nil {
+		t.Fatal(err)
 	}
 }
 

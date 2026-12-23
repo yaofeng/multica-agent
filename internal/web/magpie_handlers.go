@@ -300,23 +300,32 @@ func (s *Server) handleMagpieRestore(w http.ResponseWriter, r *http.Request) {
 		s.writeWriteStartFailure(w, err)
 		return
 	}
-	defer release()
 	s.runtime.magpieRenderMu.Lock()
-	defer s.runtime.magpieRenderMu.Unlock()
 	snapshot, err := s.runtime.store.Snapshot()
 	if err != nil {
+		s.runtime.magpieRenderMu.Unlock()
+		release()
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法恢复 Magpie 继承配置。")
 		return
 	}
 	binding := magpieConfirmBinding(session.id, "magpie_restore", "", snapshot)
 	if result := s.confirm.Consume(req.ConfirmToken, binding); result != ConfirmOK {
+		s.runtime.magpieRenderMu.Unlock()
+		release()
 		writeMagpieConfirmFailure(w, result)
 		return
 	}
 	if err := s.runtime.restoreMagpieLocked(); err != nil {
+		s.runtime.magpieRenderMu.Unlock()
+		release()
 		s.writeRuntimeMutationError(w, err)
 		return
 	}
+	s.runtime.magpieRenderMu.Unlock()
+	release()
+	// The restore transaction has committed and both locks are released; run
+	// the same startup auto-config asynchronously without blocking this reply.
+	s.runtime.startRestoreMagpieStartupRender()
 	writeJSON(w, http.StatusOK, s.runtime.magpiePageView())
 }
 
@@ -420,6 +429,21 @@ func (s *Server) handleMagpieStartupRetry(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             okResult,
 		"failure":        failure,
+		"startup_render": view.StartupRender,
+		"view":           view,
+		"status_html":    s.renderMagpieFragment("magpie-status-body", view),
+		"card_html":      s.renderOverviewMagpieCard(overview.Magpie),
+	})
+}
+
+func (s *Server) handleMagpieStartupRenderStatus(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireSessionAPI(w, r); !ok {
+		return
+	}
+	view := s.runtime.magpiePageView()
+	overview := s.collectOverview(false)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
 		"startup_render": view.StartupRender,
 		"view":           view,
 		"status_html":    s.renderMagpieFragment("magpie-status-body", view),

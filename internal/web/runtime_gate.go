@@ -827,12 +827,21 @@ func RunRuntimeGate(options RuntimeGateOptions) int {
 	}
 	lock, err := AcquireRuntimeLock(options.Home)
 	if err != nil {
+		busy := errors.Is(err, ErrRuntimeLockBusy)
+		lockProblem := "另一个入口持有运行锁"
+		if !busy {
+			lockProblem = fmt.Sprintf("运行锁不可用（%v）", err)
+		}
 		if options.RenderOnly {
-			fmt.Fprintln(options.Stderr, "multica-runtime: 另一个入口持有运行锁，跳过 Magpie 渲染；自定义命令继续执行。")
+			fmt.Fprintf(options.Stderr, "multica-runtime: %s，跳过 Magpie 渲染；自定义命令继续执行。\n", lockProblem)
 			return 0
 		}
 		if options.RenderCommand != "" {
-			fmt.Fprintln(options.Stderr, "multica-runtime: 另一个入口持有运行锁，跳过 Magpie 渲染。")
+			fmt.Fprintf(options.Stderr, "multica-runtime: %s，跳过 Magpie 渲染。\n", lockProblem)
+		}
+		if !busy {
+			fmt.Fprintf(options.Stderr, "multica-runtime: %s，已阻止登录和 daemon 启动；请检查运行目录与权限后重试。\n", lockProblem)
+			return blockedCode
 		}
 		decision := RuntimeStartupDecision{Service: options.Service, RequestedProfile: profile}
 		message, _ := gateBlockedMessage(options, err, decision)

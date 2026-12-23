@@ -709,6 +709,7 @@ func (d *DaemonRunner) StatusView() DaemonStatusView {
 	running := cmd != nil
 	started := d.startedAt
 	lastExit := d.lastExit
+	intentionalStop := d.intentionalStop
 	lastStarted := d.lastStarted
 	contextMode := d.contextMode
 	contextTarget := d.contextTarget
@@ -741,7 +742,9 @@ func (d *DaemonRunner) StatusView() DaemonStatusView {
 	} else {
 		view.State = "stopped"
 		view.Label = "未运行"
-		if lastExit != "" {
+		if intentionalStop && lastFailure == nil {
+			view.Detail = "daemon 已由管理员手动停止。"
+		} else if lastExit != "" {
 			view.Detail = lastExit
 		} else {
 			view.Detail = "尚未由当前管理服务启动"

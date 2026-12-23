@@ -38,6 +38,12 @@ func TestRunDetailedSkipsClaudeWhenAutoStartup(t *testing.T) {
 	if result.Failed() {
 		t.Fatalf("unexpected render failure: %v stderr=%s", result.Warnings, stderr.String())
 	}
+	if !result.ModelsFetched {
+		t.Fatal("RunDetailed did not report a successful model list fetch")
+	}
+	if len(result.Steps) != 2 || result.Steps[0].Name != "dsh" || !result.Steps[0].Success || result.Steps[1].Name != "Codex" || !result.Steps[1].Success {
+		t.Fatalf("RunDetailed step results = %+v", result.Steps)
+	}
 	if after := readFile(t, settingsPath); after != beforeSettings {
 		t.Fatalf("Claude settings changed during auto startup:\n%s", after)
 	}
@@ -76,6 +82,12 @@ func TestRunDetailedReportsWarningsAndLegacyExitStaysZero(t *testing.T) {
 	result := RunDetailed(cfg)
 	if !result.Failed() {
 		t.Fatal("RunDetailed did not report model fetch warning as failure")
+	}
+	if result.ModelsFetched {
+		t.Fatal("RunDetailed reported model fetch success after warning")
+	}
+	if len(result.Steps) != 2 || !result.Steps[0].Success || !result.Steps[1].Success {
+		t.Fatalf("model fetch warning marked tool steps failed: %+v", result.Steps)
 	}
 	joined := strings.Join(result.Warnings, "\n")
 	if !strings.Contains(joined, "could not fetch the model list") {

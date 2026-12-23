@@ -243,6 +243,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/magpie/connection/restore", s.handleMagpieRestore)
 	mux.HandleFunc("POST /api/magpie/key/query", s.handleMagpieKeyQuery)
 	mux.HandleFunc("POST /api/magpie/models/refresh", s.handleMagpieModelsRefresh)
+	mux.HandleFunc("GET /api/magpie/startup-render", s.handleMagpieStartupRenderStatus)
 	mux.HandleFunc("POST /api/magpie/startup-render/retry", s.handleMagpieStartupRetry)
 	mux.HandleFunc("POST /api/magpie/confirm/cancel", s.handleConfirmCancel)
 	mux.HandleFunc("GET /sync", s.handlePlaceholder("工具同步", "sync"))

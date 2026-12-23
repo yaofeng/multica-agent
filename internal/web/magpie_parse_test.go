@@ -241,6 +241,68 @@ func TestMagpieTotalLimitHidesResetTime(t *testing.T) {
 	}
 }
 
+func TestMagpieLimitModelShownOnlyWhenRealAndTotalPeriodFallback(t *testing.T) {
+	raw := decodeMagpieTestJSON(t, `{"name":"x","readOnly":false,"limits":[
+	  {"period":"total","model":"m-total","exhausted":false},
+	  {"period":"total","exhausted":false},
+	  {"period":"total","model":"","exhausted":false},
+	  {"period":"total","model":"未知","exhausted":false},
+	  {"isTotal":true,"model":"m-flag"},
+	  {"isTotal":true,"period":"quarterly"},
+	  {"period":"today","model":"m1"},
+	  {"period":"today"}
+	]}`)
+	now := time.Date(2026, 12, 23, 8, 30, 0, 0, time.UTC)
+	view, failure := parseMagpieQueryResponse(raw, now)
+	if failure != nil {
+		t.Fatalf("parse failure = %+v", failure)
+	}
+	if len(view.Limits) != 8 {
+		t.Fatalf("limits = %+v", view.Limits)
+	}
+	limits := view.Limits
+	if !limits[0].Total || limits[0].Period != "总额" || limits[0].Model != "m-total" {
+		t.Fatalf("total with model = %+v", limits[0])
+	}
+	if !limits[1].Total || limits[1].Period != "总额" || limits[1].Model != "" || limits[1].Exhausted != "未耗尽" {
+		t.Fatalf("total without model = %+v", limits[1])
+	}
+	if limits[2].Model != "" || limits[3].Model != "" {
+		t.Fatalf("empty/unknown model should be omitted: %+v %+v", limits[2], limits[3])
+	}
+	if !limits[4].Total || limits[4].Period != "总额" || limits[4].Model != "m-flag" || limits[4].Exhausted != "未耗尽" {
+		t.Fatalf("total flag without period = %+v", limits[4])
+	}
+	if !limits[5].Total || limits[5].Period != "总额" || limits[5].Model != "" {
+		t.Fatalf("total flag with unrecognized period = %+v", limits[5])
+	}
+	if limits[6].Total || limits[6].Period != "今天" || limits[6].Model != "m1" {
+		t.Fatalf("today with model = %+v", limits[6])
+	}
+	if limits[7].Total || limits[7].Period != "今天" || limits[7].Model != "" {
+		t.Fatalf("today without model = %+v", limits[7])
+	}
+	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
+	for _, want := range []string{
+		"<b>总额</b> · m-total · 未耗尽",
+		"<b>总额</b> · m-flag · 未耗尽",
+		"<b>今天</b> · m1 · 未知",
+		"<b>总额</b> · 未耗尽",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("limit HTML missing %q:\n%s", want, html)
+		}
+	}
+	if strings.Contains(html, "总额 · 未知") || strings.Contains(html, "· 未知 ·") {
+		t.Errorf("limit HTML rendered unknown model name:\n%s", html)
+	}
+	// A total row without a model must not grow a model segment: its title is
+	// followed directly by the exhausted value.
+	if !strings.Contains(html, "<b>总额</b> · 未耗尽</p>") {
+		t.Errorf("total without model still rendered a model segment:\n%s", html)
+	}
+}
+
 func TestParseMagpieModelsResponseAndDisplay(t *testing.T) {
 	raw := decodeMagpieTestJSON(t, `{"data":[
 	  {"id":"example/model","display_name":"示例模型","context_window":32768,"max_output_tokens":4096,"input_modalities":["text"]},

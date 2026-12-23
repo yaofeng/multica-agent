@@ -26,7 +26,7 @@
 <div class="row"><h2>Magpie</h2></div>
 
 <article class="status-card" id="magpie-status-card" data-status-state="{{.View.Status.State}}">
-<div id="magpie-status-body">{{template "magpie-status-body" .View}}</div>
+<div id="magpie-status-body" data-startup-render-status="{{if .View.StartupRender}}{{.View.StartupRender.Status}}{{end}}">{{template "magpie-status-body" .View}}</div>
 </article>
 
 <div class="grid magpie-cards">
@@ -93,16 +93,23 @@
 <p class="status-line">{{.Status.Label}}</p>
 {{if .Status.Reason}}<p class="muted">{{.Status.Reason}}</p>{{end}}
 {{if .NoSyncScopeText}}<p class="muted">{{.NoSyncScopeText}}</p>{{end}}
-{{if .ClaudeStartupSkipped}}<div class="warn">{{.ClaudeStartupText}} <a href="/sync">工具同步</a></div>{{end}}
+{{if .ClaudeStartupSkipped}}<div class="warn">{{if .ClaudeStartupPrefix}}{{.ClaudeStartupPrefix}}<a href="/sync">工具同步</a>{{.ClaudeStartupSuffix}}{{else}}{{.ClaudeStartupText}} <a href="/sync">工具同步</a>{{end}}</div>{{end}}
 {{if .StartupRender}}
 {{if eq .StartupRender.Status "failed"}}
 <div class="error" data-magpie-startup="failed" role="alert">
-<p><b>{{if .StartupRender.Failure}}{{.StartupRender.Failure.Class}}{{else}}渲染失败{{end}}</b>：{{if .StartupRender.Failure}}{{.StartupRender.Failure.Reason}}{{else}}启动自动配置失败。{{end}}</p>
+<p class="failure-reason"><b>{{if .StartupRender.Failure}}{{.StartupRender.Failure.Class}}{{else}}渲染失败{{end}}</b>：{{if .StartupRender.Failure}}{{.StartupRender.Failure.Reason}}{{else}}启动自动配置失败。{{end}}</p>
+{{if .StartupRender.Failure}}{{if .StartupRender.Failure.NextStep}}<p>下一步：{{.StartupRender.Failure.NextStep}}</p>{{end}}{{end}}
+<button type="button" data-magpie-retry="startup">重试</button>
+</div>
+{{else if eq .StartupRender.Status "partial"}}
+<div class="error" data-magpie-startup="partial" role="alert">
+<p class="failure-reason"><b>部分完成</b>：{{if .StartupRender.Failure}}{{.StartupRender.Failure.Reason}}{{else}}部分工具已配置，但还有内容没有完成。{{end}}</p>
 {{if .StartupRender.Failure}}{{if .StartupRender.Failure.NextStep}}<p>下一步：{{.StartupRender.Failure.NextStep}}</p>{{end}}{{end}}
 <button type="button" data-magpie-retry="startup">重试</button>
 </div>
 {{else}}
 <p class="muted" data-magpie-startup="{{.StartupRender.Status}}">{{.StartupRender.Detail}}{{if .StartupRender.At}} · {{text .StartupRender.At}}{{end}}</p>
+{{if and (ne .StartupRender.Status "success") (ne .StartupRender.Status "running")}}<button type="button" data-magpie-retry="startup">重试</button>{{end}}
 {{end}}
 {{end}}
 {{if .Status.NextStep}}<p class="muted">下一步：{{.Status.NextStep}}</p>{{end}}
@@ -146,7 +153,7 @@
 {{if .Query.Limits}}
 {{range .Query.Limits}}
 <div class="magpie-limit item">
-<p><b>{{.Period}}</b>{{if and (not .Total) .Model}} · {{.Model}}{{end}} · {{.Exhausted}}</p>
+<p><b>{{.Period}}</b>{{if .Model}} · {{.Model}}{{end}} · {{.Exhausted}}</p>
 <p class="muted">tokens {{.Tokens}} / {{.TokenLimit}}　费用 {{.Cost}} / {{.CostLimit}}　账户已用 {{.AccountUse}}　停止线 {{.UsedPct}}{{if not .Total}}　重置时间 {{text .ResetAt}}{{end}}</p>
 </div>
 {{end}}

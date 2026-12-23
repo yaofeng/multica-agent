@@ -28,6 +28,7 @@ article{background:#fff;border:1px solid #D8DFE8}
 .notice{background:#E7EFFF;color:#173F86}
 .warn{background:#FFF1D7;color:#804000}
 .error{background:#FEECEC;color:#992727}
+.failure-reason{white-space:pre-line}
 .ok{color:#096545}
 .risk{color:#804000}
 .tag{font-size:13px;padding:2px 8px;border-radius:4px;background:#E2F5EB;color:#096545}
@@ -57,7 +58,7 @@ footer{justify-content:flex-end;border-top:1px solid #D8DFE8;padding-top:12px;ma
 }
 .status-badge{font-size:13px;font-weight:700;padding:3px 10px;border-radius:999px;background:#E7EFFF;color:#173F86}
 .status-badge.status-running{background:#E2F5EB;color:#096545}
-.status-badge.status-disabled{background:#E4E9F0;color:#52637A}
+.status-badge.status-disabled,.status-badge.status-stopped{background:#E4E9F0;color:#52637A}
 .status-badge.status-manual_recovery{background:#FEECEC;color:#992727}
 .status-badge.status-need_login,.status-badge.status-need_restart{background:#FFF1D7;color:#804000}
 .status-line{font-size:20px;font-weight:700;margin:6px 0}

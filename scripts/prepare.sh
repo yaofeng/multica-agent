@@ -726,9 +726,32 @@ fi
 # binary's SHA-256. A binary that executes but reports no usable version never
 # falls back to the stamp. A mismatch, unreadable executed binary, or missing
 # stamp re-downloads it. Installing writes the version and binary digest.
+#
+# A freshly downloaded binary that exits 126/127 is checked according to
+# MULTICA_EXEC_CHECK: auto (default) treats inability to execute as an error on
+# Linux x86_64 and warns elsewhere; require always errors; skip always warns.
+# A strict failure leaves the existing binary and version stamp untouched and
+# is never bypassed by --force.
 # ---------------------------------------------------------------------------
 MULTICA_BIN="$OFFLINE/bin/multica"
 MULTICA_VERSION_STAMP="$OFFLINE/bin/multica.version"
+MULTICA_EXEC_CHECK="${MULTICA_EXEC_CHECK:-auto}"
+case "$MULTICA_EXEC_CHECK" in
+    auto|require|skip) ;;
+    *)
+        die "Invalid MULTICA_EXEC_CHECK=${MULTICA_EXEC_CHECK}; expected auto, require, or skip"
+        ;;
+esac
+multica_exec_check_required() {
+    case "$MULTICA_EXEC_CHECK" in
+        require) return 0 ;;
+        skip) return 1 ;;
+        *)
+            [ "$(uname -s 2>/dev/null || true)" = "Linux" ] &&
+                [ "$(uname -m 2>/dev/null || true)" = "x86_64" ]
+            ;;
+    esac
+}
 assert_file_target "$MULTICA_BIN"
 assert_file_target "$MULTICA_VERSION_STAMP"
 cached_multica_version=""
@@ -788,8 +811,9 @@ if [ "$FORCE" = 1 ] || [ ! -f "$MULTICA_BIN" ] || [ "$cached_multica_version" !=
     # Re-check the downloaded binary before replacing the staged cache. If it
     # executes and reports a version, that must be the requested version; a
     # different version or no usable version aborts and leaves the previous
-    # binary and version stamp untouched. Only exit 126/127 (this host cannot
-    # execute it) warns and proceeds with the requested version stamp.
+    # binary and version stamp untouched. Exit 126/127 (this host cannot
+    # execute it) errors under auto on Linux x86_64 and under require, and
+    # warns only under skip or auto on other hosts; --force never bypasses it.
     downloaded_probe_status=0
     downloaded_multica_version="$(multica_bin_version "$MULTICA_STAGE/multica.install")" || downloaded_probe_status=$?
     if [ "$downloaded_probe_status" -eq 0 ] && [ -n "$downloaded_multica_version" ]; then
@@ -797,6 +821,9 @@ if [ "$FORCE" = 1 ] || [ ! -f "$MULTICA_BIN" ] || [ "$cached_multica_version" !=
             die "Downloaded Multica CLI reports version ${downloaded_multica_version}, expected ${MULTICA_VERSION}; keeping existing ${MULTICA_BIN} unchanged"
         fi
     elif [ "$downloaded_probe_status" -eq 126 ] || [ "$downloaded_probe_status" -eq 127 ]; then
+        if multica_exec_check_required; then
+            die "Downloaded Multica CLI could not be executed on this host (probe exit ${downloaded_probe_status}); possible causes: noexec mount, missing dynamic loader or glibc too old, or restricted sandbox. Set MULTICA_EXEC_CHECK=skip to accept the download without executing it (auto is the default and requires execution on Linux x86_64; require always requires execution); keeping existing ${MULTICA_BIN} and version stamp unchanged"
+        fi
         warn "Could not execute the downloaded Multica CLI to verify its version on this host; keeping requested ${MULTICA_VERSION}"
     else
         die "Downloaded Multica CLI did not report a usable version on this host (expected ${MULTICA_VERSION}); keeping existing ${MULTICA_BIN} unchanged"

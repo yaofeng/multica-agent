@@ -141,6 +141,7 @@ func overviewMagpieFor(view MagpiePageView) *OverviewMagpie {
 		card.Source = "运行标记或状态需人工核对"
 		card.Action = "查看处理入口"
 		card.RecoveryAction = view.Status.RecoveryAction
+		card.StartupRender = copyMagpieStartupView(view.StartupRender)
 	default:
 		card.Source = "未知"
 		card.Action = "查看 Magpie"

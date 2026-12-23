@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/yaofeng/multica-agent/internal/render"
 )
 
 var errServiceShuttingDown = errors.New("管理服务正在停止，暂不接受新的运行写操作。")
@@ -154,6 +156,9 @@ type RuntimeController struct {
 	// profileRecoveryWriteHook is a test seam invoked after the login's
 	// pre-write recovery record check and before it writes profile.recovery.
 	profileRecoveryWriteHook func()
+	// magpieRenderHook is a test seam replacing render.RunDetailed so the Web
+	// startup path can exercise its outer panic guard; production leaves it nil.
+	magpieRenderHook func(render.Config) render.RunResult
 }
 
 func newRuntimeController(cfg Config, store *Store, lock *RuntimeLock, lockErr error) *RuntimeController {
