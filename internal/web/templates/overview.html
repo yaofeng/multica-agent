@@ -66,7 +66,7 @@
 <div class="tiles">
 <article class="tile"><span class="tlabel">daemon</span><span class="tval"><i class="led{{with .Overview.DaemonDotClass}} {{.}}{{end}}"></i><strong>{{if .Overview.Multica}}{{if .Overview.Multica.DaemonRunning}}运行中{{else if eq .Overview.Multica.State "stopped"}}已停止{{else if or (eq .Overview.Multica.State "daemon_error") .Overview.Multica.DaemonFailure}}daemon 异常{{else}}未启动{{end}}{{else}}未启动{{end}}</strong></span><span class="tsup">设备 {{.Overview.Device}} · profile {{.Overview.Profile}}{{if and .Overview.Multica .Overview.Multica.DaemonDetail}} · {{.Overview.Multica.DaemonDetail}}{{end}}</span>{{if and .Overview.Multica (eq .Overview.Multica.State "stopped")}}<a class="button-link" href="/multica">启动 daemon</a>{{end}}</article>
 <article class="tile"><span class="tlabel">最近登录</span><span class="tval"><i class="led{{with .Overview.LoginDotClass}} {{.}}{{end}}"></i><strong>{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.Status}}{{else}}暂无记录{{end}}{{else}}暂无记录{{end}}</strong></span><span class="tsup">{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{if .Overview.Multica.LastLogin.At}}{{$login := adminTime .Overview.Multica.LastLogin.At .Now}}<time title="{{$login.Title}}" datetime="{{$login.Datetime}}">{{$login.Display}}</time> · {{end}}{{.Overview.Multica.LastLogin.Detail}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}</span></article>
-<article class="tile"><span class="tlabel">最近同步</span><span class="tval"><i class="led"></i><strong>尚未同步</strong></span><span class="tsup">暂无记录 · 未选择工具</span></article>
+{{with .Overview.Sync}}<article class="tile" data-sync-tile data-sync-status="{{.LastStatus}}"{{if .PendingSync}} data-sync-pending="true"{{end}}><span class="tlabel">最近同步</span><span class="tval"><i class="led {{.Tone}}"></i><strong>{{.Label}}</strong></span><span class="tsup">{{.Detail}}</span>{{if .ShowResultLink}}<a class="button-link" href="/sync?result=1">查看结果</a>{{end}}</article>{{else}}<article class="tile" data-sync-tile><span class="tlabel">最近同步</span><span class="tval"><i class="led"></i><strong>尚未同步</strong></span><span class="tsup">暂无记录 · 未选择工具</span></article>{{end}}
 </div>
 <div class="grid g2 ov">
 <article class="card" id="overview-multica-card">
@@ -132,7 +132,7 @@
 {{end}}
 
 {{define "overview-magpie-card-body"}}
-<header class="chead"><span class="cico k"><svg class="ico"><use href="#i-key"/></svg></span><h2>Magpie</h2><span class="badge {{if eq .State "takeover"}}ok{{else if or (eq .State "manual_recovery") (eq .State "disabled")}}warn{{end}}">{{.Label}}</span><span class="spacer"></span><a class="lnk" href="{{.Href}}">{{.Action}} →</a></header>
+<header class="chead"><span class="cico k"><svg class="ico"><use href="#i-key"/></svg></span><h2>Magpie</h2><span class="badge {{if eq .State "takeover"}}ok{{else if or (eq .State "manual_recovery") (eq .State "disabled")}}warn{{end}}">{{.Label}}</span><span class="spacer"></span>{{if .GoSync}}<a class="lnk" id="overview-go-sync" href="/sync">去同步</a>{{end}}<a class="lnk" href="{{.Href}}">{{.Action}} →</a></header>
 <dl class="kv">
 <div><dt>来源</dt><dd>{{.Source}}{{if .KeyLabel}} · {{.KeyLabel}}{{end}}</dd></div>
 <div><dt>服务根地址</dt><dd>{{if .Target}}<code>{{.Target}}</code>{{else}}未设置{{end}}</dd></div>

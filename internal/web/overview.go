@@ -60,6 +60,19 @@ type Overview struct {
 	CLIs             []CLIInfo        `json:"clis"`
 	Multica          *OverviewMultica `json:"multica,omitempty"`
 	Magpie           *OverviewMagpie  `json:"magpie,omitempty"`
+	Sync             *OverviewSync    `json:"sync,omitempty"`
+}
+
+type OverviewSync struct {
+	Label          string   `json:"label"`
+	Tone           string   `json:"tone,omitempty"`
+	Detail         string   `json:"detail,omitempty"`
+	LastAt         string   `json:"last_at,omitempty"`
+	LastStatus     string   `json:"last_status,omitempty"`
+	WrittenCount   int      `json:"written_count,omitempty"`
+	Targets        []string `json:"targets,omitempty"`
+	PendingSync    bool     `json:"pending_sync,omitempty"`
+	ShowResultLink bool     `json:"show_result_link,omitempty"`
 }
 
 type OverviewNotice struct {
@@ -131,6 +144,7 @@ type OverviewMagpie struct {
 	KeyLabel        string                   `json:"key_label,omitempty"`
 	Action          string                   `json:"action"`
 	Href            string                   `json:"href"`
+	GoSync          bool                     `json:"go_sync,omitempty"`
 	RecoveryAction  string                   `json:"recovery_action,omitempty"`
 	NoSyncScopeText string                   `json:"no_sync_scope_text,omitempty"`
 	LockHeld        bool                     `json:"lock_held,omitempty"`
@@ -163,6 +177,7 @@ func overviewMagpieFor(view MagpiePageView) *OverviewMagpie {
 		Target:        view.Target,
 		KeyConfigured: view.KeyConfigured,
 		Href:          "/magpie",
+		GoSync:        view.GoSync,
 		LockHeld:      view.Status.LockHeld,
 	}
 	keyLabel := ""
@@ -185,7 +200,7 @@ func overviewMagpieFor(view MagpiePageView) *OverviewMagpie {
 		card.Source = "Web 管理 · 重建后保留"
 		card.Action = "查看 Magpie"
 		card.KeyLabel = keyLabel
-		card.NoSyncScopeText = MagpieTakeoverNoScopeText
+		card.NoSyncScopeText = view.NoSyncScopeText
 	case MagpieStateDisabled:
 		card.Source = "Web 管理"
 		card.Action = "恢复继承配置"
@@ -204,6 +219,37 @@ func overviewMagpieFor(view MagpiePageView) *OverviewMagpie {
 
 func applyMagpieOverview(overview *Overview, view MagpiePageView) {
 	overview.Magpie = overviewMagpieFor(view)
+}
+
+func applySyncOverview(overview *Overview, view SyncPageView, now time.Time) {
+	card := &OverviewSync{
+		Label:          view.HeaderLabel(),
+		Tone:           view.HeaderTone(),
+		PendingSync:    view.PendingSync,
+		ShowResultLink: view.ShowResultLink(),
+	}
+	if view.LastSync != nil {
+		card.LastAt = view.LastSync.At
+		card.LastStatus = view.LastSync.Status
+		if view.LastSync.Pending {
+			card.LastStatus = SyncResultPending
+		}
+		card.WrittenCount = view.LastSync.WrittenCount
+		card.Targets = append([]string(nil), view.LastSync.Targets...)
+		if len(card.Targets) == 0 {
+			for _, item := range view.LastSync.Items {
+				card.Targets = append(card.Targets, item.Tool)
+			}
+		}
+		timeText := view.LastSync.At
+		if formatted := formatAdminTime(view.LastSync.At, now); formatted.Display != "" {
+			timeText = formatted.Display
+		}
+		card.Detail = timeText + " · " + view.LastSyncToolList()
+	} else {
+		card.Detail = "暂无记录 · 未选择工具"
+	}
+	overview.Sync = card
 }
 
 // currentLastLoginFailure only surfaces a login failure recorded for the
@@ -281,6 +327,7 @@ func (s *Server) collectOverview(full bool) Overview {
 	if s.runtime != nil {
 		applyRuntimeOverview(&overview, s.runtime.buildPageViewWithOptions(false, false))
 		applyMagpieOverview(&overview, s.runtime.magpiePageView())
+		applySyncOverview(&overview, s.runtime.syncPageView(""), s.cfg.Now())
 	}
 	if overview.Multica != nil && overview.Multica.ServiceURL == "" {
 		if target, err := ValidateInheritedServerURL(s.cfg.withDefaults().ServerURL); err == nil {
@@ -411,8 +458,8 @@ func (s *Server) shellForMagpie(view MagpiePageView) ShellView {
 	return shell
 }
 
-func (s *Server) shellForPlaceholder(active string) ShellView {
-	shell := s.shellBase(active)
+func (s *Server) shellForSync() ShellView {
+	shell := s.shellBase("sync")
 	if s.runtime != nil {
 		multica := s.runtime.buildPageViewWithOptions(false, false)
 		shell.MulticaDot = shellMulticaDotFromView(&multica)

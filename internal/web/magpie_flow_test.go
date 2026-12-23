@@ -550,6 +550,9 @@ func TestMagpieFrontendStaticChecks(t *testing.T) {
 	if count := strings.Count(script, "initMagpie();"); count != 1 {
 		t.Fatalf("app.js initMagpie call count = %d", count)
 	}
+	if count := strings.Count(script, "initSync();"); count != 1 {
+		t.Fatalf("app.js initSync call count = %d", count)
+	}
 	for _, forbidden := range []string{"localStorage", "sessionStorage", "document.cookie"} {
 		if strings.Contains(script, forbidden) {
 			t.Errorf("app.js must not persist via %s", forbidden)

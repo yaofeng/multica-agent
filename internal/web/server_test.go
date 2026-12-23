@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -762,16 +763,35 @@ func TestNewKeepsAdminAvailableWhenStateIsReadOnly(t *testing.T) {
 func TestResponseDoesNotCachePlaceholderPages(t *testing.T) {
 	srv, _ := newTestServer(t)
 	session, _ := loginSession(t, srv)
-	// /multica and /magpie are now real pages; only tool sync remains a
-	// placeholder in this segment.
+	// /multica, /magpie and /sync are all real pages; no placeholder template
+	// remains in the embedded set.
 	for _, path := range []string{"/magpie", "/sync"} {
 		rec := performRequest(srv, http.MethodGet, path, nil, nil, session)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s status = %d", path, rec.Code)
 		}
 		assertSecurityHeaders(t, rec, path)
-		if path == "/sync" && !strings.Contains(rec.Body.String(), "尚未开放") {
-			t.Fatalf("%s placeholder content missing", path)
+		if strings.Contains(rec.Body.String(), "尚未开放") {
+			t.Fatalf("%s rendered placeholder copy", path)
+		}
+		if path == "/sync" && !strings.Contains(rec.Body.String(), "工具同步") {
+			t.Fatalf("%s real sync page content missing", path)
+		}
+	}
+	if _, err := webAssets.ReadFile("templates/placeholder.html"); err == nil {
+		t.Fatal("templates/placeholder.html is still embedded")
+	}
+	matches, err := fs.Glob(webAssets, "templates/*.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range matches {
+		raw, readErr := webAssets.ReadFile(name)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if strings.Contains(string(raw), "尚未开放") {
+			t.Fatalf("%s still contains placeholder copy", name)
 		}
 	}
 	magpie := performRequest(srv, http.MethodGet, "/magpie", nil, nil, session)
@@ -811,7 +831,7 @@ func TestMulticaAppScriptUsesSingleTopLevelIIFE(t *testing.T) {
 	if !strings.HasPrefix(trimmed, "(function () {") || !strings.HasSuffix(trimmed, "})();") {
 		t.Fatal("app.js is not wrapped in one top-level IIFE")
 	}
-	for _, call := range []string{"initLogin();", "initOverview();", "initOverviewMagpie();", "initMultica();", "initMagpie();"} {
+	for _, call := range []string{"initLogin();", "initOverview();", "initOverviewMagpie();", "initMultica();", "initSync();", "initMagpie();"} {
 		if count := strings.Count(script, call); count != 1 {
 			t.Fatalf("app.js calls %s %d times, want exactly 1", call, count)
 		}

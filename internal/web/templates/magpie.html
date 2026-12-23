@@ -47,7 +47,7 @@
 <section class="page">
 <header class="phead">
 <div><h1>Magpie</h1><p class="sub" id="magpie-title-line">{{template "magpie-title-row" .View}}</p></div>
-<div class="pact"><button type="button" id="magpie-query-button" class="btn" aria-label="密钥查询">查询密钥</button></div>
+<div class="pact">{{if .View.GoSync}}<a class="btn" id="magpie-go-sync" href="/sync">去同步</a>{{end}}<button type="button" id="magpie-query-button" class="btn" aria-label="密钥查询">查询密钥</button></div>
 </header>
 <div id="magpie-status-title-src" hidden>{{template "magpie-title-status" .View.Status}}</div>
 

@@ -34,21 +34,21 @@ const (
 var webAssets embed.FS
 
 type Server struct {
-	cfg             Config
-	digest          PasswordDigest
-	cert            tls.Certificate
-	verifyPassword  func(string) bool
-	sessions        *sessionManager
-	store           *Store
-	stateErr        error
-	runtime         *RuntimeController
-	confirm         *ConfirmManager
-	loginTmpl       *template.Template
-	overviewTmpl    *template.Template
-	placeholderTmpl *template.Template
-	multicaTmpl     *template.Template
-	magpieTmpl      *template.Template
-	handler         http.Handler
+	cfg            Config
+	digest         PasswordDigest
+	cert           tls.Certificate
+	verifyPassword func(string) bool
+	sessions       *sessionManager
+	store          *Store
+	stateErr       error
+	runtime        *RuntimeController
+	confirm        *ConfirmManager
+	loginTmpl      *template.Template
+	overviewTmpl   *template.Template
+	multicaTmpl    *template.Template
+	magpieTmpl     *template.Template
+	syncTmpl       *template.Template
+	handler        http.Handler
 }
 
 type overviewPageData struct {
@@ -63,11 +63,12 @@ type loginPageData struct {
 	Error string
 }
 
-type placeholderPageData struct {
-	Title  string
-	Active string
-	Shell  ShellView
-	CSRF   string
+type syncPageData struct {
+	View       SyncPageView
+	Shell      ShellView
+	CSRF       string
+	Now        time.Time
+	OpenResult bool
 }
 
 func parsePageTemplate(name string) (*template.Template, error) {
@@ -82,7 +83,15 @@ func parsePageTemplate(name string) (*template.Template, error) {
 		"text": func(value string) template.HTML {
 			return template.HTML(template.HTMLEscapeString(value))
 		},
-		"adminTime": formatAdminTime,
+		"adminTime":              formatAdminTime,
+		"syncResultDescription":  SyncResultRowDescription,
+		"syncRestoreFailureText": syncResultRestoreFailureText,
+		"syncResultBadgeClass":   SyncResultBadgeClass,
+		"syncResultBadgeLabel":   SyncResultBadgeLabel,
+		"syncResultKeyHint":      SyncResultKeyHint,
+		"syncRefusalLabel":       syncRefusalLabel,
+		"syncToolName":           SyncToolDisplayNameTemplate,
+		"syncResultNextStep":     syncResultNextStep,
 	}
 	return template.New(name + ".html").Funcs(funcs).Parse(string(data))
 }
@@ -124,10 +133,6 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	placeholderTmpl, err := parsePageTemplate("placeholder")
-	if err != nil {
-		return nil, err
-	}
 	multicaTmpl, err := parsePageTemplate("multica")
 	if err != nil {
 		return nil, err
@@ -136,22 +141,26 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	syncTmpl, err := parsePageTemplate("sync")
+	if err != nil {
+		return nil, err
+	}
 	store, runtime, stateErr := newRuntimeCore(cfg, true)
 	s := &Server{
-		cfg:             cfg,
-		digest:          digest,
-		cert:            cert,
-		verifyPassword:  digest.Verify,
-		sessions:        newSessionManager(cfg.SessionIdle, cfg.SessionMax, cfg.PreSessionTTL, cfg.LoginWindow, cfg.LoginMaxAttempts, cfg.Now),
-		store:           store,
-		stateErr:        stateErr,
-		runtime:         runtime,
-		loginTmpl:       loginTmpl,
-		overviewTmpl:    overviewTmpl,
-		placeholderTmpl: placeholderTmpl,
-		multicaTmpl:     multicaTmpl,
-		magpieTmpl:      magpieTmpl,
-		confirm:         NewConfirmManager(cfg.Now),
+		cfg:            cfg,
+		digest:         digest,
+		cert:           cert,
+		verifyPassword: digest.Verify,
+		sessions:       newSessionManager(cfg.SessionIdle, cfg.SessionMax, cfg.PreSessionTTL, cfg.LoginWindow, cfg.LoginMaxAttempts, cfg.Now),
+		store:          store,
+		stateErr:       stateErr,
+		runtime:        runtime,
+		loginTmpl:      loginTmpl,
+		overviewTmpl:   overviewTmpl,
+		multicaTmpl:    multicaTmpl,
+		magpieTmpl:     magpieTmpl,
+		syncTmpl:       syncTmpl,
+		confirm:        NewConfirmManager(cfg.Now),
 	}
 	s.handler = s.buildHandler()
 	return s, nil
@@ -255,7 +264,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/magpie/startup-render", s.handleMagpieStartupRenderStatus)
 	mux.HandleFunc("POST /api/magpie/startup-render/retry", s.handleMagpieStartupRetry)
 	mux.HandleFunc("POST /api/magpie/confirm/cancel", s.handleConfirmCancel)
-	mux.HandleFunc("GET /sync", s.handlePlaceholder("工具同步", "sync"))
+	mux.HandleFunc("GET /sync", s.handleSyncPage)
 	staticFS, err := fs.Sub(webAssets, "static")
 	if err == nil {
 		mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
@@ -633,23 +642,23 @@ func (s *Server) handleOverviewCLIAPI(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(probeCLI(s.cfg.withDefaults(), name))
 }
 
-func (s *Server) handlePlaceholder(title, active string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		session, ok := s.sessionFromRequest(r)
-		if !ok {
-			if _, err := r.Cookie(sessionCookieName); err == nil {
-				s.clearCookie(w, sessionCookieName)
-			}
-			http.Redirect(w, r, "/", http.StatusSeeOther)
-			return
+func (s *Server) handleSyncPage(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.sessionFromRequest(r)
+	if !ok {
+		if _, err := r.Cookie(sessionCookieName); err == nil {
+			s.clearCookie(w, sessionCookieName)
 		}
-		s.renderTemplate(w, http.StatusOK, s.placeholderTmpl, placeholderPageData{
-			Title:  title,
-			Active: active,
-			Shell:  s.shellForPlaceholder(active),
-			CSRF:   session.csrfToken,
-		})
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
 	}
+	view := s.runtime.syncPageView(session.id)
+	s.renderTemplate(w, http.StatusOK, s.syncTmpl, syncPageData{
+		View:       view,
+		Shell:      s.shellForSync(),
+		CSRF:       session.csrfToken,
+		Now:        s.cfg.Now(),
+		OpenResult: r.URL.Query().Get("result") == "1",
+	})
 }
 
 // ServeContext runs the HTTPS listener until ctx is cancelled. Missing or

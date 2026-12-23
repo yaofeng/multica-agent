@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/yaofeng/multica-agent/internal/render"
 )
@@ -17,6 +21,13 @@ const (
 	syncConfirmAction = "sync_apply"
 	syncChangedText   = "来源或文件有变化，已重新预览，请核对。"
 	syncPendingLabel  = "结果待核实"
+
+	syncEntryKindForm           = "form"
+	syncEntryKindNoKey          = "no_key"
+	syncEntryKindReadOnly       = "readonly"
+	syncEntryKindDisabled       = "disabled"
+	syncEntryKindPageReadOnly   = "page_readonly"
+	syncEntryKindAddressInvalid = "address_invalid"
 
 	SyncResultPending       = "pending"
 	SyncResultWritten       = "written"
@@ -36,6 +47,7 @@ const (
 type SyncEntryView struct {
 	Ready         bool         `json:"ready"`
 	Blocked       bool         `json:"blocked"`
+	Kind          string       `json:"kind,omitempty"`
 	Failure       *FailureInfo `json:"failure,omitempty"`
 	KeyConfigured bool         `json:"key_configured"`
 	KeyReadOnly   bool         `json:"key_read_only"`
@@ -43,6 +55,11 @@ type SyncEntryView struct {
 	ModelsReady   bool         `json:"models_ready"`
 	AddressValid  bool         `json:"address_valid"`
 	GoSync        bool         `json:"go_sync"`
+}
+
+type SyncModelOption struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
 }
 
 type SyncSourceView struct {
@@ -85,15 +102,18 @@ type SyncResultView struct {
 }
 
 type SyncPageView struct {
-	Entry           SyncEntryView   `json:"entry"`
-	Source          SyncSourceView  `json:"source"`
-	ConfirmedScope  *SyncScopeView  `json:"confirmed_scope,omitempty"`
-	LastSync        *SyncResultView `json:"last_sync,omitempty"`
-	Operation       *Operation      `json:"operation,omitempty"`
-	Pending         bool            `json:"pending"`
-	PendingSync     bool            `json:"pending_sync"`
-	PendingSyncText string          `json:"pending_sync_text,omitempty"`
-	ScopeConfirmed  bool            `json:"scope_confirmed"`
+	Entry                SyncEntryView     `json:"entry"`
+	Source               SyncSourceView    `json:"source"`
+	ConfirmedScope       *SyncScopeView    `json:"confirmed_scope,omitempty"`
+	LastSync             *SyncResultView   `json:"last_sync,omitempty"`
+	Operation            *Operation        `json:"operation,omitempty"`
+	Pending              bool              `json:"pending"`
+	PendingSync          bool              `json:"pending_sync"`
+	PendingSyncText      string            `json:"pending_sync_text,omitempty"`
+	ScopeConfirmed       bool              `json:"scope_confirmed"`
+	Models               []SyncModelOption `json:"models,omitempty"`
+	DSHProfiles          []string          `json:"dsh_profiles,omitempty"`
+	DSHProfilesAvailable bool              `json:"dsh_profiles_available"`
 }
 
 type SyncSelectionView struct {
@@ -143,6 +163,10 @@ type syncTokenPayload struct {
 	Connection      SyncConnectionBinding `json:"connection"`
 	ModelSnapshot   string                `json:"model_snapshot,omitempty"`
 	FileFingerprint string                `json:"file_fingerprint"`
+}
+
+func SyncToolDisplayNameTemplate(tool string) string {
+	return syncToolDisplayName(tool)
 }
 
 func syncToolDisplayName(tool string) string {
@@ -233,7 +257,7 @@ func syncRollupStatus(items []SyncItemResult) string {
 	restoreFailed := false
 	for _, item := range items {
 		switch item.Result {
-		case SyncResultWritten, SyncResultRecovered, SyncResultUnchanged:
+		case SyncResultWritten, SyncResultUnchanged:
 			successes++
 			if item.Result == SyncResultWritten {
 				written++
@@ -501,8 +525,14 @@ func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieRe
 		reason := "当前 Magpie 地址不能用于工具同步。"
 		next := "请在 Magpie 页面修改服务根地址后重试。"
 		if mode == ConnectionModeInherited {
-			reason = "MAGPIE_BASE_URL 不能用于页面查询和工具同步。"
-			next = "请部署者修改 MAGPIE_BASE_URL，或在 Magpie 页面保存连接后重试。"
+			raw := strings.TrimSpace(cfg.Env("MAGPIE_BASE_URL"))
+			if _, _, ok := magpieInheritedTarget(cfg); ok && raw != "" {
+				reason = "MAGPIE_BASE_URL 是回环或未指定地址，页面不能代为查询密钥和刷新模型，工具配置不受影响。"
+				next = "需要页面查询时，请部署者修改 MAGPIE_BASE_URL，改用可经代理访问的地址。"
+			} else {
+				reason = "MAGPIE_BASE_URL 不是有效的 HTTPS 服务根地址。"
+				next = "请部署者修正环境变量，或在页面保存连接接管配置。"
+			}
 		}
 		info := magpieFailure(class, reason, next)
 		failure = &info
@@ -522,12 +552,527 @@ func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieRe
 	entry.Failure = failure
 	entry.Blocked = failure != nil
 	entry.Ready = failure == nil
-	entry.GoSync = blocked == nil && resolveFailure == nil && addressValid && keyConfigured && !keyReadOnly && !syncScopeConfirmed(snapshot)
+	entry.GoSync = blocked == nil && keyConfigured && !keyReadOnly && !syncScopeConfirmed(snapshot)
+	entry.Kind = syncEntryKindFor(cfg, mode, source, entry, blocked)
 	return entry, source
+}
+
+func syncEntryKindFor(cfg Config, mode string, source SyncSourceView, entry SyncEntryView, blocked *FailureInfo) string {
+	if blocked != nil {
+		return syncEntryKindPageReadOnly
+	}
+	if mode == ConnectionModeDisabled {
+		return syncEntryKindDisabled
+	}
+	if mode == ConnectionModeInherited {
+		raw := strings.TrimSpace(cfg.Env("MAGPIE_BASE_URL"))
+		if raw != "" && !source.AddressValid {
+			return syncEntryKindAddressInvalid
+		}
+	}
+	if !source.KeyConfigured {
+		return syncEntryKindNoKey
+	}
+	if source.KeyReadOnly {
+		return syncEntryKindReadOnly
+	}
+	if !source.AddressValid {
+		if mode == ConnectionModeInherited || mode == ConnectionModeTakeover {
+			return syncEntryKindAddressInvalid
+		}
+		return syncEntryKindPageReadOnly
+	}
+	if mode != ConnectionModeInherited && mode != ConnectionModeTakeover {
+		return syncEntryKindPageReadOnly
+	}
+	return syncEntryKindForm
+}
+
+func syncToolNames(targets []string) []string {
+	names := make([]string, 0, len(targets))
+	for _, tool := range targets {
+		names = append(names, syncToolDisplayName(tool))
+	}
+	return names
+}
+
+func (v SyncPageView) HeaderLabel() string {
+	if v.PendingSync {
+		return "待同步"
+	}
+	return v.LastSyncLabel()
+}
+
+func (v SyncPageView) HeaderTone() string {
+	if v.PendingSync {
+		return "warn"
+	}
+	return v.LastSyncTone()
+}
+
+// LastSyncLabel is the outcome of the last sync write, independent of the
+// 待同步 marker shown above it when the connection changed afterwards.
+func (v SyncPageView) LastSyncLabel() string {
+	if v.LastSync == nil {
+		return "尚未同步"
+	}
+	if v.LastSync.Pending {
+		return syncPendingLabel
+	}
+	switch v.LastSync.Status {
+	case SyncStatusWritten:
+		count := v.LastSync.WrittenCount
+		if count == 0 {
+			for _, item := range v.LastSync.Items {
+				if item.Result == SyncResultWritten {
+					count++
+				}
+			}
+		}
+		return fmt.Sprintf("%d 款已写入", count)
+	case SyncStatusPartial:
+		return "部分完成"
+	case SyncStatusUnwritten:
+		return "未写入"
+	case SyncStatusUnchanged:
+		return "已是最新"
+	default:
+		if v.LastSync.Label != "" {
+			return v.LastSync.Label
+		}
+		return v.LastSync.Status
+	}
+}
+
+func (v SyncPageView) LastSyncTone() string {
+	if v.LastSync == nil {
+		return ""
+	}
+	if v.LastSync.Pending {
+		return "warn"
+	}
+	switch v.LastSync.Status {
+	case SyncStatusWritten:
+		return "ok"
+	case SyncStatusPartial, SyncStatusUnwritten:
+		return "warn"
+	default:
+		return ""
+	}
+}
+
+func (v SyncPageView) LastSyncToolList() string {
+	if v.LastSync == nil {
+		return ""
+	}
+	targets := v.LastSync.Targets
+	if len(targets) == 0 {
+		for _, item := range v.LastSync.Items {
+			targets = append(targets, item.Tool)
+		}
+	}
+	if len(targets) == 0 {
+		return "未选择工具"
+	}
+	return strings.Join(syncToolNames(targets), "、")
+}
+
+func (v SyncPageView) ShowResultLink() bool {
+	if v.LastSync == nil {
+		return false
+	}
+	if v.LastSync.Pending {
+		return true
+	}
+	return v.LastSync.Status == SyncStatusPartial || v.LastSync.Status == SyncStatusUnwritten
+}
+
+func (v SyncPageView) ModelOptions() []SyncModelOption {
+	return append([]SyncModelOption(nil), v.Models...)
+}
+
+func (v SyncPageView) ScopeTargetChecked(tool string) bool {
+	if v.ConfirmedScope == nil {
+		return false
+	}
+	for _, item := range v.ConfirmedScope.Targets {
+		if item == tool {
+			return true
+		}
+	}
+	return false
+}
+
+func (v SyncPageView) ScopeContentChecked(content string) bool {
+	if v.ConfirmedScope == nil {
+		return false
+	}
+	for _, item := range v.ConfirmedScope.Contents {
+		if item == content {
+			return true
+		}
+	}
+	return false
+}
+
+func (v SyncPageView) ScopeChangeDefaultChecked() bool {
+	return v.ConfirmedScope != nil && v.ConfirmedScope.ChangeDefault
+}
+
+func (v SyncPageView) ScopeDefaultModelSelected(id string) bool {
+	return v.ConfirmedScope != nil && v.ConfirmedScope.ChangeDefault && v.ConfirmedScope.DefaultModel == id
+}
+
+func (v SyncPageView) PreselectedDefaultModel() string {
+	if v.ConfirmedScope == nil || !v.ConfirmedScope.ChangeDefault {
+		return ""
+	}
+	for _, model := range v.Models {
+		if model.ID == v.ConfirmedScope.DefaultModel {
+			return model.ID
+		}
+	}
+	return ""
+}
+
+func (v SyncPageView) ShowDefaultRow() bool {
+	if v.ConfirmedScope == nil {
+		return true
+	}
+	return !(v.ScopeContentChecked("mcp") && !v.ScopeContentChecked("models"))
+}
+
+func (v SyncPageView) ScopePreviewDisabled() bool {
+	return v.ScopePreviewReason() != "预览不会写入文件。"
+}
+
+func (v SyncPageView) ScopePreviewReason() string {
+	if len(v.ConfirmedScopeTargets()) == 0 {
+		return "请至少选择一款工具。"
+	}
+	if len(v.ConfirmedScopeContents()) == 0 {
+		return "请至少选择一类同步内容。"
+	}
+	if !v.Entry.QueryReady {
+		return "请先查询密钥，确认密钥可调用。"
+	}
+	if v.ScopeContentChecked("models") && !v.Source.ModelsReady {
+		return "请先刷新模型目录，或只同步 MCP。"
+	}
+	if v.ScopeChangeDefaultChecked() && v.PreselectedDefaultModel() == "" {
+		return "请选择要切换到的默认模型。"
+	}
+	return "预览不会写入文件。"
+}
+
+func (v SyncPageView) ConfirmedScopeTargets() []string {
+	if v.ConfirmedScope == nil {
+		return nil
+	}
+	return v.ConfirmedScope.Targets
+}
+
+func (v SyncPageView) ConfirmedScopeContents() []string {
+	if v.ConfirmedScope == nil {
+		return nil
+	}
+	return v.ConfirmedScope.Contents
+}
+
+func syncRefusalLabel(class string) string {
+	return render.RefusalClass(class).Label()
+}
+
+func syncKeyStatusText(status string) string {
+	if status == "available" {
+		return "新进程可取得 Key"
+	}
+	return "生效未验证"
+}
+
+func syncKeyStatusHint(status string) string {
+	switch status {
+	case "missing":
+		return "容器环境变量里没有 MAGPIE_API_KEY，新启动的 DSH、Codex 进程取不到密钥。请在启动容器时设置它，值与当前使用的密钥一致。"
+	case "mismatch":
+		return "容器环境变量里的 MAGPIE_API_KEY 与当前使用的密钥不一致，新启动的 DSH、Codex 进程会用到环境变量里的那个。请更新环境变量后重建容器。"
+	default:
+		return ""
+	}
+}
+
+func syncResultNextStep(item SyncItemResult) string {
+	switch item.Result {
+	case SyncResultBlocked:
+		return "请按提示修正后重新预览。"
+	case SyncResultUnwritten, SyncResultRecovered:
+		return "请检查目录权限、磁盘空间或文件占用情况后重试。"
+	case SyncResultRestoreFailed:
+		return "请根据恢复失败的文件路径手动恢复原文件。"
+	default:
+		return ""
+	}
+}
+
+func syncSentence(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if strings.HasSuffix(text, "。") || strings.HasSuffix(text, "！") || strings.HasSuffix(text, "？") {
+		return text
+	}
+	return text + "。"
+}
+
+func SyncResultRowDescription(item SyncItemResult) string {
+	name := syncToolDisplayName(item.Tool)
+	switch item.Result {
+	case SyncResultPending:
+		return "连接中断，没有收到写入结果。请先核对工具文件，不要立即重试。"
+	case SyncResultWritten:
+		desc := "回读通过 · " + syncKeyStatusText(item.KeyStatus) + "。运行中的任务没有中断，重启 " + name + " 后生效。"
+		if item.Tool == "claude" {
+			desc += "容器内的 MCP 文件在容器重建后会丢失。"
+		}
+		return desc
+	case SyncResultUnchanged:
+		return "内容已是最新，文件没有改动。"
+	case SyncResultSkipped:
+		if item.Tool == "claude" {
+			return "本次未授权明文写入，文件没有改动。"
+		}
+		return "暂不能写入，文件没有改动。"
+	case SyncResultRecovered:
+		reason := syncSentence(item.Reason)
+		desc := "写入后校验失败，原文件已恢复。"
+		if reason != "" {
+			desc += "原因：" + reason
+		}
+		if next := syncResultNextStep(item); next != "" {
+			desc += "下一步：" + next
+		}
+		return desc
+	case SyncResultUnwritten:
+		reason := syncSentence(item.Reason)
+		if reason == "" {
+			reason = "写入失败。"
+		}
+		desc := reason + "文件没有改动。"
+		if next := syncResultNextStep(item); next != "" {
+			desc += "下一步：" + next
+		}
+		return desc
+	case SyncResultRestoreFailed:
+		desc := "恢复失败，原文件没能恢复。"
+		if reason := syncSentence(item.Reason); reason != "" {
+			desc += "原因：" + reason
+		}
+		if next := syncResultNextStep(item); next != "" {
+			desc += "下一步：" + next
+		}
+		return desc
+	case SyncResultBlocked:
+		reason := syncSentence(item.Reason)
+		desc := "暂不能写入，文件没有改动。"
+		if reason != "" {
+			desc += "原因：" + reason
+		}
+		if next := syncResultNextStep(item); next != "" {
+			desc += "下一步：" + next
+		}
+		return desc
+	default:
+		return syncSentence(item.Reason)
+	}
+}
+
+func SyncResultToolLabel(tool string) string {
+	return syncToolDisplayName(tool)
+}
+
+func SyncResultBadgeClass(result string) string {
+	switch result {
+	case SyncResultWritten:
+		return "ok"
+	case SyncResultRecovered, SyncResultUnwritten, SyncResultPending:
+		return "warn"
+	case SyncResultRestoreFailed, SyncResultBlocked:
+		return "err"
+	default:
+		return ""
+	}
+}
+
+func SyncResultBadgeLabel(result string) string {
+	return syncResultLabel(result)
+}
+
+func SyncResultKeyHint(item SyncItemResult) string {
+	if item.Tool != "dsh" && item.Tool != "codex" {
+		return ""
+	}
+	if item.KeyStatus == "missing" || item.KeyStatus == "mismatch" {
+		return syncKeyStatusHint(item.KeyStatus)
+	}
+	return ""
+}
+
+func (v SyncPageView) ResultItems() []SyncItemResult {
+	if v.LastSync == nil {
+		return nil
+	}
+	return v.LastSync.Items
+}
+
+func (v SyncPageView) ResultPending() bool {
+	return v.LastSync != nil && v.LastSync.Pending
+}
+
+func (v SyncPageView) ResultRestoreFailedPaths() []string {
+	if v.LastSync == nil {
+		return nil
+	}
+	return v.LastSync.RestoreFailedFiles
+}
+
+func (v SyncPageView) ResultRetryTool() string {
+	if v.LastSync == nil {
+		return ""
+	}
+	for _, item := range v.LastSync.Items {
+		if item.Result == SyncResultRecovered || item.Result == SyncResultRestoreFailed {
+			return item.Tool
+		}
+	}
+	return ""
+}
+
+func (v SyncPageView) ResultRetryToolLabel() string {
+	return syncToolDisplayName(v.ResultRetryTool())
+}
+
+func (v SyncPageView) ResultRestoreFailedItems() []SyncItemResult {
+	if v.LastSync == nil {
+		return nil
+	}
+	var items []SyncItemResult
+	for _, item := range v.LastSync.Items {
+		if item.Result == SyncResultRestoreFailed {
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
+func (v SyncPageView) ResultSummaryText() string {
+	if v.LastSync == nil {
+		return "尚无同步结果。"
+	}
+	if v.LastSync.Pending {
+		timeText := v.LastSync.At
+		if formatted := formatAdminTime(v.LastSync.At, time.Time{}); formatted.Display != "" {
+			timeText = formatted.Display
+		}
+		return "上次同步 " + timeText + " · 结果待核实"
+	}
+	parts := make([]string, 0, len(v.LastSync.Items))
+	for _, item := range v.LastSync.Items {
+		parts = append(parts, syncToolDisplayName(item.Tool)+" "+syncResultLabel(item.Result))
+	}
+	return strings.Join(parts, "；")
+}
+
+func syncResultRestoreFailureText(item SyncItemResult) string {
+	name := syncToolDisplayName(item.Tool)
+	paths := append([]string(nil), item.RestoreFailedFiles...)
+	if len(paths) == 0 {
+		return name + " 的原文件没能恢复。修复之前不要重试同步。"
+	}
+	return name + " 的原文件没能恢复：" + strings.Join(paths, "、") + "。修复之前不要重试同步。"
+}
+
+func (c *RuntimeController) syncDSHProfiles() ([]string, bool) {
+	cfg := c.cfg.withDefaults()
+	envValue := func(name string) string { return strings.TrimSpace(cfg.Env(name)) }
+	home := envValue("HOME")
+	if home == "" {
+		home = cfg.Home
+	}
+	dshHome := envValue("DSH_HOME")
+	if dshHome == "" {
+		dshHome = filepath.Join(home, ".dsh")
+	}
+	if info, err := os.Lstat(dshHome); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil, false
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, false
+	}
+	profilesRoot := filepath.Join(dshHome, "profiles")
+	directories := make(map[string]string)
+	profilesSafe := true
+	if info, err := os.Lstat(profilesRoot); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil, false
+		}
+		entries, readErr := os.ReadDir(profilesRoot)
+		if readErr != nil {
+			return nil, false
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+				continue
+			}
+			directory := filepath.Join(profilesRoot, name)
+			if name == "multica" || syncDSHProfileEligible(directory) {
+				directories[name] = directory
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, false
+	}
+	if profilesSafe {
+		if _, exists := directories["multica"]; !exists {
+			directories["multica"] = filepath.Join(profilesRoot, "multica")
+		}
+	}
+	names := make([]string, 0, len(directories))
+	for name := range directories {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if len(names) == 0 {
+		return nil, false
+	}
+	return names, true
+}
+
+func syncDSHProfileEligible(directory string) bool {
+	raw, err := os.ReadFile(filepath.Join(directory, "package.json"))
+	if err != nil {
+		return false
+	}
+	var data map[string]any
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return false
+	}
+	dsh, _ := data["dsh"].(map[string]any)
+	profile, _ := dsh["profile"].(map[string]any)
+	bundles, _ := profile["bundles"].([]any)
+	for _, bundle := range bundles {
+		if text, ok := bundle.(string); ok && text == "@deepseek-ai/dsh-base" {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 	view := SyncPageView{}
+	view.DSHProfiles, view.DSHProfilesAvailable = c.syncDSHProfiles()
 	blocked := c.magpieOperationBlocked()
 	var snapshot State
 	var snapErr error
@@ -552,6 +1097,15 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, modelsFailure, blocked)
 	view.Entry = entry
 	view.Source = source
+	if models != nil && modelsFailure == nil {
+		for _, model := range models.Models {
+			option := SyncModelOption{ID: model.ID}
+			if model.Label != "" && model.Label != "未知" {
+				option.Name = model.Label
+			}
+			view.Models = append(view.Models, option)
+		}
+	}
 	view.ConfirmedScope = syncScopeFromState(snapshot.Sync)
 	view.ScopeConfirmed = syncScopeConfirmed(snapshot)
 	view.LastSync = syncLastSyncView(snapshot.LastSync)

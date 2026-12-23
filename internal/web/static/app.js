@@ -3421,9 +3421,2248 @@
     });
   }
 
+  function initSync() {
+    var page = document.getElementById("sync-page");
+    if (!page) {
+      return;
+    }
+    var entryKind = page.getAttribute("data-entry-kind");
+    if (entryKind && entryKind !== "form") {
+      return;
+    }
+    var shell = typeof document.querySelector === "function" ? document.querySelector(".shell") : null;
+    var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+    var csrf = csrfMeta ? csrfMeta.getAttribute("content") : "";
+    var targetToolOrder = ["dsh", "codex", "claude"];
+    var contentOrder = ["models", "mcp"];
+    var contentLabels = { models: "模型和网关配置", mcp: "MCP" };
+    var scopePanel = document.getElementById("sync-step-scope");
+    var previewPanel = document.getElementById("sync-step-preview");
+    var resultPanel = document.getElementById("sync-step-result");
+    var scopeBar = document.getElementById("sync-scope-bar");
+    var scopeReason = document.getElementById("sync-scope-reason");
+    var previewButton = document.getElementById("sync-preview-button");
+    var previewSummary = document.getElementById("sync-preview-summary");
+    var previewError = document.getElementById("sync-preview-error");
+    var previewNotice = document.getElementById("sync-preview-notice");
+    var previewCards = document.getElementById("sync-preview-cards");
+    var previewBarText = document.getElementById("sync-preview-bar-text");
+    var backScopeButton = document.getElementById("sync-back-scope");
+    var checkScopeButton = document.getElementById("sync-check-scope");
+    var resultError = document.getElementById("sync-result-error");
+    var resultRestoreFailed = document.getElementById("sync-result-restore-failed");
+    var resultTableWrap = document.getElementById("sync-result-table-wrap");
+    var resultTable = document.getElementById("sync-result-table");
+    var resultBody = document.getElementById("sync-result-body");
+    var resultEmpty = document.getElementById("sync-result-empty");
+    var resultBar = document.getElementById("sync-result-bar");
+    var resultBarText = document.getElementById("sync-result-bar-text");
+    var resultOverview = document.getElementById("sync-result-overview");
+    var resultRetry = document.getElementById("sync-result-retry");
+    var resultRefresh = document.getElementById("sync-result-refresh");
+    var resultScopeButton = document.getElementById("sync-result-scope");
+    var sourceBadge = document.getElementById("sync-source-badge");
+    var sourceTarget = document.getElementById("sync-source-target");
+    var sourceKey = document.getElementById("sync-source-key");
+    var sourceModels = document.getElementById("sync-source-models");
+    var sourceError = document.getElementById("sync-source-error");
+    var queryLink = document.getElementById("sync-query-link");
+    var modelsLink = document.getElementById("sync-models-link");
+    var defaultRow = document.getElementById("sync-default-row");
+    var changeDefaultBox = document.getElementById("sync-change-default");
+    var defaultModelSelect = document.getElementById("sync-default-model");
+    var scopeNote = document.getElementById("sync-scope-note");
+    var confirmDialog = document.getElementById("sync-confirm-dialog");
+    var confirmForm = document.getElementById("sync-confirm-form");
+    var confirmTitle = document.getElementById("sync-confirm-title");
+    var confirmStatic = document.getElementById("sync-confirm-static");
+    var confirmRange = document.getElementById("sync-confirm-range");
+    var confirmFiles = document.getElementById("sync-confirm-files");
+    var confirmBlocked = document.getElementById("sync-confirm-blocked");
+    var claudeConsent = document.getElementById("sync-claude-consent");
+    var claudeCheckbox = document.getElementById("sync-claude-checkbox");
+    var confirmImpact = document.getElementById("sync-confirm-impact");
+    var confirmError = document.getElementById("sync-confirm-error");
+    var confirmWriting = document.getElementById("sync-confirm-writing");
+    var writeSteps = document.getElementById("sync-write-steps");
+    var writeNotice = document.getElementById("sync-write-notice");
+    var confirmBack = document.getElementById("sync-confirm-back");
+    var confirmSubmit = document.getElementById("sync-confirm-submit");
+    var targetBoxes = [];
+    for (var targetIndex = 0; targetIndex < targetToolOrder.length; targetIndex++) {
+      var box = document.getElementById("sync-target-" + targetToolOrder[targetIndex]);
+      if (box) {
+        targetBoxes.push(box);
+      }
+    }
+    var contentBoxes = [];
+    for (var contentIndex = 0; contentIndex < contentOrder.length; contentIndex++) {
+      var cbox = document.getElementById("sync-content-" + contentOrder[contentIndex]);
+      if (cbox) {
+        contentBoxes.push(cbox);
+      }
+    }
+    var state = {
+      queryReady: page.getAttribute("data-query-ready") === "true",
+      modelsReady: page.getAttribute("data-models-ready") === "true",
+      keyConfigured: page.getAttribute("data-key-configured") === "true",
+      keyReadOnly: page.getAttribute("data-key-read-only") === "true",
+      target: page.getAttribute("data-target") || "",
+      mode: page.getAttribute("data-mode") || "",
+      scopeConfirmed: page.getAttribute("data-scope-confirmed") === "true",
+      pendingSync: page.getAttribute("data-pending-sync") === "true",
+      source: {},
+      models: [],
+      preview: null,
+      previewSelection: null,
+      previewMessage: "",
+      token: "",
+      operationId: "",
+      lastResult: null,
+      lastRetryTool: "",
+      previewPending: false,
+      checkPending: false,
+      applyPending: false,
+      applying: false,
+      sourcePending: false,
+      resultRefreshPending: false,
+      confirmOpen: false,
+      redirecting: false,
+      pollGeneration: 0,
+      pollTimer: null
+    };
+
+    function toolName(tool) {
+      if (tool === "dsh") {
+        return "DSH";
+      }
+      if (tool === "codex") {
+        return "Codex";
+      }
+      if (tool === "claude") {
+        return "Claude Code";
+      }
+      return tool ? String(tool) : "";
+    }
+
+    function newEl(tag, className, text) {
+      var el = document.createElement(tag);
+      if (className) {
+        el.className = className;
+      }
+      if (typeof text === "string") {
+        el.textContent = text;
+      }
+      return el;
+    }
+
+    function appendText(parent, text) {
+      if (!parent) {
+        return;
+      }
+      var value = text == null ? "" : String(text);
+      if (typeof document.createTextNode === "function") {
+        parent.appendChild(document.createTextNode(value));
+        return;
+      }
+      var span = document.createElement("span");
+      span.textContent = value;
+      parent.appendChild(span);
+    }
+
+    function setHidden(el, hidden) {
+      if (el) {
+        el.hidden = !!hidden;
+      }
+    }
+
+    function setMessage(el, text, visible) {
+      if (!el) {
+        return;
+      }
+      el.textContent = visible ? (text || "") : "";
+      el.hidden = !visible;
+    }
+
+    function showSourceError(message) {
+      setMessage(sourceError, message, !!message);
+    }
+
+    function showPreviewError(message) {
+      setMessage(previewError, message, !!message);
+    }
+
+    function showResultError(message) {
+      setMessage(resultError, message, !!message);
+    }
+
+    function formatSyncTime(raw) {
+      if (!raw) {
+        return "";
+      }
+      try {
+        if (typeof Date !== "function") {
+          return String(raw);
+        }
+        var date = new Date(raw);
+        if (!date || typeof date.getTime !== "function" || isNaN(date.getTime())) {
+          return String(raw);
+        }
+        function pad(value) {
+          return value < 10 ? "0" + value : "" + value;
+        }
+        return pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
+      } catch (e) {
+        return String(raw);
+      }
+    }
+
+    function shortSyncPath(path) {
+      if (!path) {
+        return "";
+      }
+      var text = String(path);
+      var markers = ["/.claude.json", "/.claude/", "/.codex/", "/.dsh/"];
+      for (var i = 0; i < markers.length; i++) {
+        var index = text.indexOf(markers[i]);
+        if (index >= 0) {
+          return "~" + text.slice(index);
+        }
+      }
+      return text;
+    }
+
+    function refusalLabel(classId) {
+      if (classId === "parse") {
+        return "无法解析";
+      }
+      if (classId === "unsafe_edit") {
+        return "无法安全修改";
+      }
+      if (classId === "path") {
+        return "路径不在允许的目录内";
+      }
+      if (classId === "unwritable") {
+        return "目录不可写";
+      }
+      if (classId === "credential_conflict") {
+        return "凭据冲突";
+      }
+      return "无法安全修改";
+    }
+
+    function keyStatusText(status) {
+      return status === "available" ? "新进程可取得 Key" : "生效未验证";
+    }
+
+    function keyStatusHint(status) {
+      if (status === "missing") {
+        return "容器环境变量里没有 MAGPIE_API_KEY，新启动的 DSH、Codex 进程取不到密钥。请在启动容器时设置它，值与当前使用的密钥一致。";
+      }
+      if (status === "mismatch") {
+        return "容器环境变量里的 MAGPIE_API_KEY 与当前使用的密钥不一致，新启动的 DSH、Codex 进程会用到环境变量里的那个。请更新环境变量后重建容器。";
+      }
+      return "";
+    }
+
+    function failureText(failure) {
+      if (!failure) {
+        return "";
+      }
+      var text = failure.reason || failure.class || "";
+      if (failure.next_step) {
+        text += (text ? " " : "") + "下一步：" + failure.next_step;
+      }
+      return text;
+    }
+
+    function syncRequest(method, path, body, timeoutMs, noRedirectOn401) {
+      var limit = typeof timeoutMs === "number" ? timeoutMs : 15000;
+      return new Promise(function (resolve, reject) {
+        var settled = false;
+        var AbortCtor = (window && window.AbortController) || (typeof AbortController !== "undefined" ? AbortController : null);
+        var controller = AbortCtor ? new AbortCtor() : null;
+        var timer = window.setTimeout(function () {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          var timeoutError = new Error("request timed out");
+          timeoutError.requestTimedOut = true;
+          reject(timeoutError);
+          if (controller) {
+            try {
+              controller.abort();
+            } catch (e) {}
+          }
+        }, limit);
+        function finishResolve(result) {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          window.clearTimeout(timer);
+          resolve(result);
+        }
+        function finishReject(err) {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          window.clearTimeout(timer);
+          reject(err || new Error("request failed"));
+        }
+        var headers = { "Accept": "application/json" };
+        var options = {
+          method: method || "GET",
+          credentials: "same-origin",
+          headers: headers
+        };
+        if (method === "POST") {
+          headers["Content-Type"] = "application/json";
+          headers["X-CSRF-Token"] = csrf;
+          options.body = JSON.stringify(body || {});
+        }
+        if (controller) {
+          options.signal = controller.signal;
+        }
+        var request;
+        try {
+          request = fetch(path, options);
+        } catch (e) {
+          finishReject(e);
+          return;
+        }
+        Promise.resolve(request).then(function (response) {
+          if (response.status === 401) {
+            if (!noRedirectOn401 && !state.redirecting) {
+              state.redirecting = true;
+              window.location.assign("/");
+            }
+            finishResolve({ status: 401, ok: false, redirect: !noRedirectOn401, data: null });
+            return null;
+          }
+          var parser;
+          try {
+            parser = response.json();
+          } catch (e) {
+            parser = Promise.reject(e);
+          }
+          return Promise.resolve(parser).then(function (data) {
+            finishResolve({ status: response.status, ok: !!response.ok, data: data || {} });
+          }, function () {
+            if (response.ok) {
+              finishReject(new Error("response body unreadable"));
+              return;
+            }
+            finishResolve({ status: response.status, ok: false, data: {} });
+          });
+        }).catch(function (err) {
+          finishReject(err);
+        });
+      });
+    }
+
+    function cancelSyncToken(token) {
+      if (!token) {
+        return Promise.resolve();
+      }
+      return syncRequest("POST", "/api/sync/confirm/cancel", { confirm_token: token }, 10000, true).then(function () {}, function () {});
+    }
+
+    function updatePageAttrs() {
+      if (!page || typeof page.setAttribute !== "function") {
+        return;
+      }
+      page.setAttribute("data-query-ready", state.queryReady ? "true" : "false");
+      page.setAttribute("data-models-ready", state.modelsReady ? "true" : "false");
+      page.setAttribute("data-key-configured", state.keyConfigured ? "true" : "false");
+      page.setAttribute("data-key-read-only", state.keyReadOnly ? "true" : "false");
+      page.setAttribute("data-target", state.target || "");
+      page.setAttribute("data-mode", state.mode || "");
+      page.setAttribute("data-scope-confirmed", state.scopeConfirmed ? "true" : "false");
+      page.setAttribute("data-pending-sync", state.pendingSync ? "true" : "false");
+    }
+
+    function updateScopeNote() {
+      setHidden(scopeNote, !state.scopeConfirmed);
+    }
+
+    function updateSourceCard() {
+      var source = state.source || {};
+      if (sourceBadge) {
+        sourceBadge.textContent = source.key_source || "未配置";
+      }
+      if (sourceTarget) {
+        sourceTarget.textContent = source.target || "未设置";
+      }
+      if (sourceKey) {
+        if (source.query_ready) {
+          sourceKey.textContent = "可调用 · " + (formatSyncTime(source.query_at) || "") + " 查询";
+        } else {
+          sourceKey.textContent = "尚未查询";
+        }
+      }
+      if (sourceModels) {
+        if (source.models_ready) {
+          sourceModels.textContent = (typeof source.models_count === "number" ? source.models_count : 0) + " 个模型 · " + (formatSyncTime(source.models_at) || "") + " 更新";
+        } else {
+          sourceModels.textContent = "尚未刷新";
+        }
+      }
+    }
+
+    function applyModelsOptions(models, forceRebuild) {
+      if (!defaultModelSelect || !models) {
+        return;
+      }
+      var list = [];
+      for (var i = 0; i < models.length; i++) {
+        var model = models[i];
+        if (!model || !model.id) {
+          continue;
+        }
+        list.push({ id: String(model.id), name: model.name ? String(model.name) : "" });
+      }
+      state.models = list;
+      if (!forceRebuild && typeof defaultModelSelect.appendChild !== "function") {
+        return;
+      }
+      var current = defaultModelSelect.value ? String(defaultModelSelect.value) : "";
+      defaultModelSelect.textContent = "";
+      var placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "请选择模型";
+      defaultModelSelect.appendChild(placeholder);
+      var matched = false;
+      for (var j = 0; j < list.length; j++) {
+        var option = document.createElement("option");
+        option.value = list[j].id;
+        option.textContent = list[j].id + (list[j].name ? " · " + list[j].name : "");
+        defaultModelSelect.appendChild(option);
+        if (current && current === list[j].id) {
+          matched = true;
+        }
+      }
+      if (current && matched) {
+        defaultModelSelect.value = current;
+      } else if (current && !matched) {
+        defaultModelSelect.value = "";
+      }
+    }
+
+    function headerTone(lastSync) {
+      if (!lastSync) {
+        return "";
+      }
+      if (lastSync.pending || lastSync.status === "pending") {
+        return "warn";
+      }
+      if (lastSync.status === "written") {
+        return "ok";
+      }
+      if (lastSync.status === "partial" || lastSync.status === "unwritten") {
+        return "warn";
+      }
+      return "";
+    }
+
+    function countWritten(items) {
+      var count = 0;
+      for (var i = 0; i < (items || []).length; i++) {
+        if (items[i] && items[i].result === "written") {
+          count++;
+        }
+      }
+      return count;
+    }
+
+    function headerLabel(lastSync) {
+      if (!lastSync) {
+        return "尚未同步";
+      }
+      if (lastSync.pending || lastSync.status === "pending") {
+        return "结果待核实";
+      }
+      if (lastSync.status === "written") {
+        var written = typeof lastSync.written_count === "number" && lastSync.written_count > 0 ? lastSync.written_count : countWritten(lastSync.items);
+        return written + " 款已写入";
+      }
+      if (lastSync.status === "partial") {
+        return "部分完成";
+      }
+      if (lastSync.status === "unwritten") {
+        return "未写入";
+      }
+      if (lastSync.status === "unchanged") {
+        return "已是最新";
+      }
+      return lastSync.label || lastSync.status || "";
+    }
+
+    function updateHeader(pendingSync, lastSync) {
+      var line = document.getElementById("sync-title-line");
+      if (!line) {
+        return;
+      }
+      line.textContent = "";
+      if (pendingSync) {
+        var pendingLine = newEl("span", "sync-pending-line");
+        pendingLine.setAttribute("data-sync-pending", "");
+        pendingLine.appendChild(newEl("i", "led warn"));
+        pendingLine.appendChild(newEl("strong", "", "待同步"));
+        line.appendChild(pendingLine);
+        appendText(line, " ");
+      }
+      var lastLine = newEl("span", "sync-last-line");
+      if (!lastSync) {
+        lastLine.appendChild(newEl("i", "led"));
+        appendText(lastLine, "尚未同步");
+      } else {
+        var tone = headerTone(lastSync);
+        lastLine.appendChild(newEl("i", "led" + (tone ? " " + tone : "")));
+        appendText(lastLine, "上次同步 ");
+        var timeEl = newEl("time", "", formatSyncTime(lastSync.at));
+        if (lastSync.at) {
+          timeEl.setAttribute("datetime", lastSync.at);
+        }
+        lastLine.appendChild(timeEl);
+        appendText(lastLine, " · " + headerLabel(lastSync));
+      }
+      line.appendChild(lastLine);
+    }
+
+    function applySyncView(view) {
+      if (!view) {
+        return;
+      }
+      var source = view.source || {};
+      state.source = source;
+      state.queryReady = !!source.query_ready;
+      state.modelsReady = !!source.models_ready;
+      state.keyConfigured = !!source.key_configured;
+      state.keyReadOnly = !!source.key_read_only;
+      state.target = source.target || "";
+      state.mode = source.mode || state.mode;
+      state.scopeConfirmed = !!view.scope_confirmed || !!view.confirmed_scope;
+      state.pendingSync = !!view.pending_sync;
+      if (view.models && typeof view.models.length === "number") {
+        applyModelsOptions(view.models, true);
+      }
+      updatePageAttrs();
+      updateSourceCard();
+      updateScopeNote();
+      updateHeader(state.pendingSync, view.last_sync || null);
+      updateScopeState();
+    }
+
+    function loadSyncView() {
+      return syncRequest("GET", "/api/sync", null, 10000, false).then(function (res) {
+        if (!res || res.redirect) {
+          return null;
+        }
+        if (!res.ok || !res.data) {
+          return null;
+        }
+        applySyncView(res.data);
+        return res.data;
+      }, function () {
+        return null;
+      });
+    }
+
+    function applyMagpieFallback(kind, data) {
+      var view = (data && data.view) || {};
+      if (kind === "query") {
+        if (view.query) {
+          state.queryReady = true;
+          state.source = state.source || {};
+          state.source.query_ready = true;
+          state.source.query_at = view.query.at || "";
+          if (typeof view.key_source === "string" && view.key_source) {
+            state.source.key_source = view.key_source;
+          }
+          if (typeof view.key_configured === "boolean") {
+            state.keyConfigured = view.key_configured;
+            state.source.key_configured = view.key_configured;
+          }
+          state.keyReadOnly = !!view.query.read_only;
+          state.source.key_read_only = !!view.query.read_only;
+        }
+      }
+      if (kind === "models") {
+        if (view.models) {
+          state.modelsReady = true;
+          state.source = state.source || {};
+          state.source.models_ready = true;
+          state.source.models_at = view.models.at || "";
+          var entries = view.models.models || [];
+          var options = [];
+          for (var i = 0; i < entries.length; i++) {
+            if (!entries[i] || !entries[i].id) {
+              continue;
+            }
+            var name = entries[i].label && entries[i].label !== "未知" ? entries[i].label : "";
+            options.push({ id: entries[i].id, name: name });
+          }
+          state.source.models_count = options.length;
+          applyModelsOptions(options, true);
+        }
+      }
+      updatePageAttrs();
+      updateSourceCard();
+      updateScopeState();
+    }
+
+    function handleSourceAction(kind) {
+      if (state.sourcePending) {
+        return;
+      }
+      var actionButton = kind === "query" ? queryLink : modelsLink;
+      if (actionButton && actionButton.disabled) {
+        return;
+      }
+      state.sourcePending = true;
+      if (queryLink) {
+        queryLink.disabled = true;
+      }
+      if (modelsLink) {
+        modelsLink.disabled = true;
+      }
+      if (actionButton) {
+        actionButton.textContent = kind === "query" ? "查询中…" : "刷新中…";
+      }
+      showSourceError("");
+      var path = kind === "query" ? "/api/magpie/key/query" : "/api/magpie/models/refresh";
+      syncRequest("POST", path, {}, 20000, false).then(function (res) {
+        if (!res || res.redirect) {
+          return null;
+        }
+        var data = res.data || {};
+        if (res.status !== 200 || data.ok === false || data.failure) {
+          var message = "";
+          if (data.failure) {
+            message = failureText(data.failure);
+          } else {
+            message = data.error || (kind === "query" ? "查询失败，请重试。" : "刷新失败，请重试。");
+          }
+          showSourceError(message);
+          return null;
+        }
+        return loadSyncView().then(function (view) {
+          if (!view) {
+            applyMagpieFallback(kind, data);
+          }
+        });
+      }).catch(function (err) {
+        var timeoutMessage = kind === "query" ? "查询超时，请重试。" : "刷新超时，请重试。";
+        showSourceError(err && err.requestTimedOut ? timeoutMessage : "无法连接管理服务，请重试。");
+      }).then(function () {
+        state.sourcePending = false;
+        if (queryLink) {
+          queryLink.disabled = false;
+          queryLink.textContent = "查询密钥";
+        }
+        if (modelsLink) {
+          modelsLink.disabled = false;
+          modelsLink.textContent = "刷新模型";
+        }
+      });
+    }
+
+    function selectedTargets() {
+      var list = [];
+      for (var i = 0; i < targetBoxes.length; i++) {
+        if (targetBoxes[i].checked && !targetBoxes[i].disabled) {
+          list.push(targetBoxes[i].value);
+        }
+      }
+      return list;
+    }
+
+    function selectedContents() {
+      var list = [];
+      for (var i = 0; i < contentBoxes.length; i++) {
+        if (contentBoxes[i].checked) {
+          list.push(contentBoxes[i].value);
+        }
+      }
+      return list;
+    }
+
+    function collectSelection() {
+      var contents = selectedContents();
+      var model = "";
+      var hasModels = contents.indexOf("models") !== -1;
+      if (hasModels && changeDefaultBox && changeDefaultBox.checked && defaultModelSelect) {
+        model = String(defaultModelSelect.value || "").trim();
+      }
+      return { targets: selectedTargets(), contents: contents, default_model: model };
+    }
+
+    function selectionFromPreview(selection) {
+      var sel = selection || {};
+      return {
+        targets: sel.targets ? sel.targets.slice() : [],
+        contents: sel.contents ? sel.contents.slice() : [],
+        default_model: sel.default_model || ""
+      };
+    }
+
+    function scopePreviewReason() {
+      var targets = selectedTargets();
+      var contents = selectedContents();
+      if (targets.length === 0) {
+        return "请至少选择一款工具。";
+      }
+      if (contents.length === 0) {
+        return "请至少选择一类同步内容。";
+      }
+      if (!state.queryReady) {
+        return "请先查询密钥，确认密钥可调用。";
+      }
+      if (contents.indexOf("models") !== -1 && !state.modelsReady) {
+        return "请先刷新模型目录，或只同步 MCP。";
+      }
+      if (contents.indexOf("models") !== -1 && changeDefaultBox && changeDefaultBox.checked) {
+        if (!defaultModelSelect || !String(defaultModelSelect.value || "").trim()) {
+          return "请选择要切换到的默认模型。";
+        }
+      }
+      return "预览不会写入文件。";
+    }
+
+    function updateScopeState() {
+      var contents = selectedContents();
+      var modelsChecked = contents.indexOf("models") !== -1;
+      var mcpChecked = contents.indexOf("mcp") !== -1;
+      var mcpOnly = mcpChecked && !modelsChecked;
+      setHidden(defaultRow, mcpOnly);
+      if (defaultModelSelect) {
+        var canChooseDefault = modelsChecked && !mcpOnly && changeDefaultBox && changeDefaultBox.checked;
+        defaultModelSelect.disabled = !canChooseDefault;
+      }
+      var reason = scopePreviewReason();
+      if (scopeReason) {
+        scopeReason.textContent = reason;
+      }
+      if (previewButton) {
+        previewButton.disabled = reason !== "预览不会写入文件。" || state.previewPending;
+      }
+    }
+
+    function selectionSummary(selection, source) {
+      var sel = selection || {};
+      var tools = [];
+      for (var i = 0; i < (sel.targets || []).length; i++) {
+        tools.push(toolName(sel.targets[i]));
+      }
+      var contents = [];
+      for (var j = 0; j < (sel.contents || []).length; j++) {
+        contents.push(contentLabels[sel.contents[j]] || sel.contents[j]);
+      }
+      var root = (source && source.target) || state.target || "";
+      var defaultText = sel.default_model ? "默认模型改为 " + sel.default_model : "保留默认模型";
+      return (root ? root + " · " : "") + tools.join("、") + " · " + contents.join("、") + " · " + defaultText;
+    }
+
+    function scopeTag(tool, path) {
+      if (tool === "claude" && String(path || "").indexOf(".claude.json") !== -1) {
+        return { label: "仅容器内", className: "tag warn" };
+      }
+      return { label: "宿主机共享", className: "tag" };
+    }
+
+    function renderPreviewNotice(preview) {
+      if (!previewNotice) {
+        return;
+      }
+      var targets = preview.targets || [];
+      var blockedParts = [];
+      var blockedNames = [];
+      var otherNames = [];
+      for (var i = 0; i < targets.length; i++) {
+        var target = targets[i];
+        if (target.blocked) {
+          var path = target.blocked_path || "";
+          if (!path && target.refusals && target.refusals.length) {
+            path = target.refusals[0].path || "";
+          }
+          var label = refusalLabel(target.blocked_class);
+          var name = toolName(target.tool);
+          blockedNames.push(name);
+          blockedParts.push(name + " 暂不能写入：" + (path ? shortSyncPath(path) + " " : "") + label + "。");
+        } else {
+          otherNames.push(toolName(target.tool));
+        }
+      }
+      if (!blockedParts.length) {
+        previewNotice.textContent = "";
+        previewNotice.hidden = true;
+        return;
+      }
+      var text = blockedParts.join("");
+      if (otherNames.length) {
+        text += "可以取消选择 " + blockedNames.join("、") + "，或修复后重新预览；" + otherNames.join("、") + " 不受影响。";
+      } else {
+        text += "可以取消选择 " + blockedNames.join("、") + "，或修复后重新预览。";
+      }
+      previewNotice.textContent = text;
+      previewNotice.hidden = false;
+    }
+
+    function previewCardBadge(target) {
+      if (target.blocked) {
+        return { label: "暂不能写入", className: "badge err" };
+      }
+      var changed = target.changed_files || 0;
+      if (target.tool === "claude" && changed > 0) {
+        return { label: "待授权", className: "badge warn" };
+      }
+      if (changed > 0) {
+        return { label: changed + " 个文件有变化", className: "badge ok" };
+      }
+      return { label: "已是最新", className: "badge" };
+    }
+
+    function appendDiffRows(container, file) {
+      var diff = newEl("div", "diff");
+      var rows = file.rows || [];
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        var kindText = "更新";
+        var kindClass = "mod";
+        if (row.kind === "add") {
+          kindText = "新增";
+          kindClass = "add";
+        } else if (row.kind === "keep") {
+          kindText = "保留";
+          kindClass = "keep";
+        } else if (row.kind === "conflict") {
+          kindText = "冲突";
+          kindClass = "conflict";
+        }
+        var drow = newEl("div", "drow " + kindClass);
+        appendText(drow, kindText + "　" + (row.label || ""));
+        var value = "";
+        if (row.secret) {
+          value = row.env_ref ? "引用环境变量 " + row.env_ref : "凭据将更新（明文）";
+        } else if (row.old || row.new) {
+          value = (row.old || "（空）") + " → " + (row.new || "（空）");
+        }
+        if (value) {
+          drow.appendChild(newEl("span", "val", value));
+        }
+        diff.appendChild(drow);
+      }
+      if (file.retained > 0) {
+        var more = newEl("details", "more");
+        more.appendChild(newEl("summary", "", "保留 " + file.retained + " 项"));
+        diff.appendChild(more);
+      }
+      container.appendChild(diff);
+    }
+
+    function renderPreviewCards(preview) {
+      if (!previewCards) {
+        return;
+      }
+      previewCards.textContent = "";
+      var targets = preview.targets || [];
+      for (var ti = 0; ti < targets.length; ti++) {
+        var target = targets[ti];
+        var card = newEl("article", "card sync-preview-card");
+        card.setAttribute("data-sync-preview-tool", target.tool || "");
+        var head = newEl("header", "chead");
+        head.appendChild(newEl("h3", "", toolName(target.tool)));
+        head.appendChild(newEl("span", "spacer"));
+        var badge = previewCardBadge(target);
+        head.appendChild(newEl("span", badge.className, badge.label));
+        card.appendChild(head);
+        var files = target.files || [];
+        for (var fi = 0; fi < files.length; fi++) {
+          var file = files[fi];
+          var path = file.path || "";
+          var scope = scopeTag(target.tool, path);
+          var details = newEl("details", "file");
+          details.setAttribute("data-sync-file", path);
+          var summary = newEl("summary");
+          var pathCode = newEl("code", "", shortSyncPath(path));
+          summary.appendChild(pathCode);
+          summary.appendChild(newEl("span", scope.className, scope.label));
+          if (file.blocked || file.refusal) {
+            details.setAttribute("data-sync-blocked", "true");
+            var refusalClass = (file.refusal && file.refusal.class) || target.blocked_class || "";
+            var refusalTag = newEl("span", "tag conflict", refusalLabel(refusalClass));
+            refusalTag.setAttribute("data-sync-refusal", refusalClass);
+            summary.appendChild(refusalTag);
+            details.appendChild(summary);
+          } else {
+            var changed = !!file.changed;
+            if (changed) {
+              if (file.added > 0) {
+                summary.appendChild(newEl("span", "tag", "新增 " + file.added));
+              }
+              if (file.updated > 0) {
+                summary.appendChild(newEl("span", "tag", "更新 " + file.updated));
+              }
+              if (!(file.added > 0) && !(file.updated > 0)) {
+                summary.appendChild(newEl("span", "tag", "有变化"));
+              }
+            } else {
+              summary.appendChild(newEl("span", "tag", "已是最新"));
+            }
+            details.appendChild(summary);
+            if (changed) {
+              appendDiffRows(details, file);
+            }
+          }
+          card.appendChild(details);
+        }
+        if (!target.blocked && (target.tool === "dsh" || target.tool === "codex")) {
+          var keyStatus = target.key_status || "";
+          if (keyStatus === "missing" || keyStatus === "mismatch") {
+            var hint = newEl("p", "note warn sync-key-hint", "生效未验证。" + keyStatusHint(keyStatus));
+            hint.setAttribute("data-sync-key-status", keyStatus);
+            card.appendChild(hint);
+          } else if (keyStatus === "available") {
+            var okHint = newEl("p", "note sync-key-hint", "新进程可取得 Key。");
+            okHint.setAttribute("data-sync-key-status", "available");
+            card.appendChild(okHint);
+          }
+        }
+        if (target.tool === "claude" && !target.blocked && (target.changed_files || 0) > 0) {
+          card.appendChild(newEl("p", "muted sync-claude-note", "两处将写入明文 Key。容器内的 MCP 文件在容器重建后会丢失。"));
+        }
+        if (!target.blocked && (target.changed_files || 0) === 0) {
+          card.appendChild(newEl("p", "muted", "内容已是最新，文件没有改动。"));
+        }
+        previewCards.appendChild(card);
+      }
+    }
+
+    function updatePreviewBar(preview, message) {
+      if (!previewBarText) {
+        return;
+      }
+      if (preview && preview.has_changes) {
+        var text = (preview.selection && preview.selection.targets ? preview.selection.targets.length : 0) + " 款工具 · " + (preview.changes || 0) + " 个文件有变化。预览不会写入文件。";
+        previewBarText.textContent = message || text;
+        if (checkScopeButton) {
+          checkScopeButton.hidden = !state.token;
+          checkScopeButton.disabled = !state.token;
+        }
+      } else {
+        previewBarText.textContent = message || "所选工具都已是最新，没有需要写入的变化。";
+        if (checkScopeButton) {
+          checkScopeButton.hidden = true;
+          checkScopeButton.disabled = true;
+        }
+      }
+    }
+
+    function renderPreview(preview, message) {
+      showPreviewError("");
+      if (previewSummary) {
+        previewSummary.textContent = selectionSummary(preview.selection, preview.source);
+      }
+      renderPreviewNotice(preview);
+      renderPreviewCards(preview);
+      updatePreviewBar(preview, message || "");
+      setActiveStep("preview");
+    }
+
+    function setActiveStep(step) {
+      var panelStep = step;
+      if (panelStep === "confirm") {
+        panelStep = "preview";
+      }
+      if (typeof page.setAttribute === "function") {
+        page.setAttribute("data-step", step);
+      }
+      if (scopePanel) {
+        scopePanel.hidden = panelStep !== "scope";
+      }
+      if (previewPanel) {
+        previewPanel.hidden = panelStep !== "preview";
+      }
+      if (resultPanel) {
+        resultPanel.hidden = panelStep !== "result";
+      }
+      var steps = ["scope", "preview", "confirm", "result"];
+      var currentIndex = steps.indexOf(step);
+      for (var i = 0; i < steps.length; i++) {
+        var item = document.getElementById("sync-step-tab-" + steps[i]);
+        if (!item) {
+          continue;
+        }
+        if (i === currentIndex) {
+          item.className = "on";
+        } else if (i < currentIndex) {
+          item.className = "done";
+        } else {
+          item.className = "";
+        }
+      }
+    }
+
+    function runPreviewRequest(selection, options) {
+      options = options || {};
+      var isCheck = !!options.confirmToken || !!options.openIfSignature;
+      if (state.previewPending || state.checkPending || state.applyPending) {
+        return Promise.resolve(null);
+      }
+      if (isCheck) {
+        state.checkPending = true;
+        if (checkScopeButton) {
+          checkScopeButton.disabled = true;
+        }
+      } else {
+        state.previewPending = true;
+        if (previewButton) {
+          previewButton.disabled = true;
+        }
+      }
+      var body = {
+        targets: selection.targets || [],
+        contents: selection.contents || [],
+        default_model: selection.default_model || ""
+      };
+      if (options.confirmToken) {
+        body.confirm_token = options.confirmToken;
+      }
+      var followUp = null;
+      return syncRequest("POST", "/api/sync/preview", body, 20000, false).then(function (res) {
+        if (!res || res.redirect) {
+          return;
+        }
+        var data = res.data || {};
+        if (isCheck) {
+          if (res.ok && data.preview) {
+            state.preview = data.preview;
+            state.previewSelection = data.preview.selection || selection;
+            state.token = data.confirm_token || "";
+            if (options.openIfSignature) {
+              if (JSON.stringify(data.preview) === options.openIfSignature && state.token) {
+                renderPreview(data.preview, "");
+                openConfirmDialog();
+              } else {
+                renderPreview(data.preview, data.message || "来源或文件有变化，已重新预览，请核对。");
+              }
+              return;
+            }
+            if (data.unchanged === true && state.token) {
+              renderPreview(data.preview, "");
+              openConfirmDialog();
+            } else {
+              renderPreview(data.preview, data.message || "来源或文件有变化，已重新预览，请核对。");
+            }
+            return;
+          }
+          if (res.status === 403 || res.status === 409) {
+            if (data.failure) {
+              state.token = "";
+              showPreviewError(failureText(data.failure));
+              updatePreviewBar(state.preview, "");
+              return;
+            }
+            state.token = "";
+            var reason = data.error || (res.status === 409 ? "确认已过期，请重新预览。" : "确认已失效，请重新预览。");
+            var message = res.status === 409 ? "来源或文件有变化，已重新预览，请核对。" : reason;
+            followUp = function () {
+              return runPreviewRequest(selection, { message: message });
+            };
+            return;
+          }
+          if (res.status === 400) {
+            showPreviewError(data.error || "选择无效，请检查后重试。");
+            return;
+          }
+          showPreviewError(data.error || "预览失败，请重试。");
+          return;
+        }
+        if (res.ok && data.preview) {
+          state.preview = data.preview;
+          state.previewSelection = data.preview.selection || selection;
+          state.token = data.confirm_token || "";
+          var text = options.message || data.message || "";
+          renderPreview(data.preview, text);
+          return;
+        }
+        if (res.status === 403 || res.status === 409) {
+          if (data.failure) {
+            showSourceError(failureText(data.failure));
+          } else {
+            showSourceError(data.error || "当前页面不能同步工具配置。");
+          }
+          return;
+        }
+        if (res.status === 400) {
+          showSourceError(data.error || "选择无效，请检查后重试。");
+          return;
+        }
+        showSourceError(data.error || "预览失败，请重试。");
+      }).catch(function (err) {
+        var message = err && err.requestTimedOut ? "请求超时，请重试。" : "无法连接管理服务，请重试。";
+        if (isCheck) {
+          showPreviewError(message);
+        } else {
+          showSourceError(message);
+        }
+      }).then(function () {
+        state.previewPending = false;
+        state.checkPending = false;
+        updateScopeState();
+        if (checkScopeButton && state.preview && state.preview.has_changes && state.token && !checkScopeButton.hidden) {
+          checkScopeButton.disabled = false;
+        }
+        if (followUp) {
+          return followUp();
+        }
+        return null;
+      });
+    }
+
+    function handlePreviewClick() {
+      if (state.previewPending) {
+        return;
+      }
+      var selection = collectSelection();
+      showSourceError("");
+      runPreviewRequest(selection, {});
+    }
+
+    function handleCheckScope() {
+      if (state.previewPending || state.checkPending || state.applyPending || !state.preview) {
+        return;
+      }
+      var selection = state.preview.selection ? selectionFromPreview(state.preview.selection) : collectSelection();
+      showPreviewError("");
+      if (state.token) {
+        runPreviewRequest(selection, { confirmToken: state.token });
+        return;
+      }
+      var signature = JSON.stringify(state.preview);
+      runPreviewRequest(selection, { openIfSignature: signature });
+    }
+
+    function clearPreviewState() {
+      state.preview = null;
+      state.previewSelection = null;
+      state.previewMessage = "";
+      showPreviewError("");
+      if (previewCards) {
+        previewCards.textContent = "";
+      }
+      if (previewNotice) {
+        previewNotice.textContent = "";
+        previewNotice.hidden = true;
+      }
+      if (previewSummary) {
+        previewSummary.textContent = "";
+      }
+    }
+
+    function showScopeStep() {
+      setActiveStep("scope");
+      updateScopeNote();
+      updateScopeState();
+    }
+
+    function leavePreviewToScope() {
+      if (state.checkPending || state.previewPending || state.applyPending) {
+        return;
+      }
+      if (state.token) {
+        var token = state.token;
+        state.token = "";
+        cancelSyncToken(token);
+      }
+      if (claudeCheckbox) {
+        claudeCheckbox.checked = false;
+      }
+      clearPreviewState();
+      updateScopeNote();
+      showScopeStep();
+    }
+
+    function previewTargets() {
+      return (state.preview && state.preview.targets) || [];
+    }
+
+    function computeConfirmSummary() {
+      var targets = previewTargets();
+      var active = [];
+      var blockedTargets = [];
+      for (var i = 0; i < targets.length; i++) {
+        var target = targets[i];
+        if (target.blocked) {
+          blockedTargets.push(target);
+          continue;
+        }
+        if ((target.changed_files || 0) > 0) {
+          active.push(target);
+        }
+      }
+      var claudeTarget = null;
+      for (var j = 0; j < active.length; j++) {
+        if (active[j].tool === "claude") {
+          claudeTarget = active[j];
+          break;
+        }
+      }
+      var consent = !!(claudeTarget && claudeCheckbox && claudeCheckbox.checked);
+      var writeTargets = [];
+      var files = 0;
+      for (var k = 0; k < active.length; k++) {
+        if (active[k].tool === "claude" && !consent) {
+          continue;
+        }
+        writeTargets.push(active[k]);
+        files += active[k].changed_files || 0;
+      }
+      return {
+        targets: targets,
+        active: active,
+        blockedTargets: blockedTargets,
+        claudeTarget: claudeTarget,
+        consent: consent,
+        writeTargets: writeTargets,
+        files: files
+      };
+    }
+
+    function targetNames(list) {
+      var names = [];
+      for (var i = 0; i < (list || []).length; i++) {
+        names.push(toolName(list[i].tool));
+      }
+      return names.join("、");
+    }
+
+    function updateConfirmImpact() {
+      var info = computeConfirmSummary();
+      if (claudeConsent) {
+        claudeConsent.hidden = !info.claudeTarget;
+      }
+      if (!info.claudeTarget && claudeCheckbox) {
+        claudeCheckbox.checked = false;
+      }
+      if (confirmImpact) {
+        if (info.claudeTarget && !info.consent) {
+          if (info.active.length === 1 && info.targets.length === 1) {
+            confirmImpact.textContent = "只选择了 Claude Code，勾选授权后才能写入。";
+          } else if (info.writeTargets.length > 0) {
+            confirmImpact.textContent = "不写 Claude Code：写入 " + targetNames(info.writeTargets) + " 的 " + info.files + " 个文件。";
+          } else {
+            confirmImpact.textContent = "不写 Claude Code：没有需要写入的文件。";
+          }
+        } else if (info.writeTargets.length > 0) {
+          confirmImpact.textContent = "写入 " + info.writeTargets.length + " 款工具的 " + info.files + " 个文件。";
+        } else {
+          confirmImpact.textContent = "没有需要写入的文件。";
+        }
+      }
+      if (confirmSubmit) {
+        confirmSubmit.disabled = state.applying || info.writeTargets.length === 0;
+        var count = info.writeTargets.length > 0 ? info.writeTargets.length : Math.max(info.active.length, 1);
+        confirmSubmit.textContent = "确认写入 " + count + " 款工具 →";
+      }
+    }
+
+    function populateConfirm() {
+      var preview = state.preview || { targets: [], selection: {} };
+      if (confirmRange) {
+        confirmRange.textContent = selectionSummary(preview.selection, preview.source);
+      }
+      var info = computeConfirmSummary();
+      if (confirmFiles) {
+        var totalFiles = 0;
+        for (var i = 0; i < info.active.length; i++) {
+          totalFiles += info.active[i].changed_files || 0;
+        }
+        if (info.active.length > 0) {
+          confirmFiles.textContent = "写入 " + targetNames(info.active) + " 的 " + totalFiles + " 个文件。不中断运行中的任务，重启工具后生效。";
+        } else {
+          confirmFiles.textContent = "没有需要写入的文件。";
+        }
+      }
+      if (confirmBlocked) {
+        if (info.blockedTargets.length > 0) {
+          confirmBlocked.textContent = targetNames(info.blockedTargets) + " 暂不能写入，本次不写。";
+          confirmBlocked.hidden = false;
+        } else {
+          confirmBlocked.textContent = "";
+          confirmBlocked.hidden = true;
+        }
+      }
+      updateConfirmImpact();
+    }
+
+    function resetConfirmPresentation() {
+      if (confirmTitle) {
+        confirmTitle.textContent = "确认写入工具配置？";
+      }
+      if (confirmStatic) {
+        confirmStatic.hidden = false;
+      }
+      if (confirmWriting) {
+        confirmWriting.hidden = true;
+      }
+      if (confirmError) {
+        confirmError.textContent = "";
+        confirmError.hidden = true;
+      }
+      if (writeNotice) {
+        writeNotice.textContent = "";
+        writeNotice.hidden = true;
+      }
+      if (writeSteps) {
+        writeSteps.textContent = "";
+      }
+      if (confirmBack) {
+        confirmBack.disabled = false;
+      }
+      if (confirmSubmit) {
+        confirmSubmit.disabled = false;
+      }
+      if (claudeCheckbox) {
+        claudeCheckbox.checked = false;
+      }
+    }
+
+    function dialogVisible() {
+      return state.confirmOpen || isDialogOpen(confirmDialog);
+    }
+
+    function hideConfirmDialog() {
+      if (!dialogVisible()) {
+        state.confirmOpen = false;
+        setShellInert(shell, false);
+        return;
+      }
+      state.confirmOpen = false;
+      if (confirmDialog) {
+        try {
+          if (isDialogOpen(confirmDialog) && typeof confirmDialog.close === "function") {
+            confirmDialog.close();
+          } else if (typeof confirmDialog.removeAttribute === "function") {
+            confirmDialog.removeAttribute("open");
+          }
+        } catch (e) {}
+      }
+      setShellInert(shell, false);
+      resetConfirmPresentation();
+    }
+
+    function openConfirmDialog() {
+      if (!confirmDialog) {
+        showPreviewError("无法打开确认对话框，请刷新页面后重试。");
+        return;
+      }
+      if (state.confirmOpen) {
+        return;
+      }
+      state.confirmOpen = true;
+      resetConfirmPresentation();
+      populateConfirm();
+      setShellInert(shell, true);
+      try {
+        if (typeof confirmDialog.showModal === "function") {
+          if (!isDialogOpen(confirmDialog)) {
+            confirmDialog.showModal();
+          }
+        } else if (typeof confirmDialog.setAttribute === "function") {
+          confirmDialog.setAttribute("open", "");
+        }
+      } catch (e) {
+        state.confirmOpen = false;
+        setShellInert(shell, false);
+        showPreviewError("无法打开确认对话框，请刷新页面后重试。");
+        return;
+      }
+      setActiveStep("confirm");
+      if (confirmBack && confirmBack.focus) {
+        confirmBack.focus();
+      }
+    }
+
+    function backFromConfirm() {
+      if (state.applying) {
+        return;
+      }
+      hideConfirmDialog();
+      if (claudeCheckbox) {
+        claudeCheckbox.checked = false;
+      }
+      if (state.token) {
+        var token = state.token;
+        state.token = "";
+        cancelSyncToken(token);
+      }
+      updatePreviewBar(state.preview, "");
+      setActiveStep("preview");
+    }
+
+    function writeStatusLabel(status) {
+      switch (status) {
+        case "writing":
+          return "写入中…";
+        case "verifying":
+          return "校验回读…";
+        case "written":
+          return "已写入";
+        case "unchanged":
+          return "已是最新";
+        case "skipped":
+          return "已跳过";
+        case "blocked":
+          return "暂不能写入";
+        case "unwritten":
+          return "未写入";
+        case "recovered":
+          return "已恢复原文件";
+        case "restore_failed":
+          return "恢复失败";
+        case "pending":
+          return "等待";
+        default:
+          return status || "等待";
+      }
+    }
+
+    function renderWriteSteps(list, initial) {
+      if (!writeSteps) {
+        return;
+      }
+      writeSteps.textContent = "";
+      var steps = list || [];
+      for (var i = 0; i < steps.length; i++) {
+        var step = steps[i] || {};
+        var row = newEl("div", "sync-write-row");
+        row.setAttribute("data-sync-write-tool", step.tool || "");
+        row.appendChild(newEl("b", "", step.name || toolName(step.tool)));
+        var status = step.status || (initial ? (i === 0 ? "writing" : "pending") : "pending");
+        row.appendChild(newEl("span", "", writeStatusLabel(status)));
+        writeSteps.appendChild(row);
+      }
+    }
+
+    function renderInitialWriteSteps() {
+      var targets = previewTargets();
+      var list = [];
+      if (targets.length === 0 && state.preview && state.preview.selection && state.preview.selection.targets) {
+        for (var i = 0; i < state.preview.selection.targets.length; i++) {
+          list.push({ tool: state.preview.selection.targets[i] });
+        }
+      } else {
+        for (var j = 0; j < targets.length; j++) {
+          list.push({ tool: targets[j].tool });
+        }
+      }
+      renderWriteSteps(list, true);
+    }
+
+    function restoreConfirmAfterError(message) {
+      state.applying = false;
+      state.applyPending = false;
+      if (confirmTitle) {
+        confirmTitle.textContent = "确认写入工具配置？";
+      }
+      if (confirmStatic) {
+        confirmStatic.hidden = false;
+      }
+      if (confirmWriting) {
+        confirmWriting.hidden = true;
+      }
+      if (confirmBack) {
+        confirmBack.disabled = false;
+      }
+      if (confirmError) {
+        confirmError.textContent = message || "";
+        confirmError.hidden = !message;
+      }
+      updateConfirmImpact();
+    }
+
+    function submitApply() {
+      if (state.applying || state.applyPending || !state.token) {
+        return;
+      }
+      var info = computeConfirmSummary();
+      if (info.writeTargets.length === 0) {
+        updateConfirmImpact();
+        return;
+      }
+      var consent = !!(info.claudeTarget && claudeCheckbox && claudeCheckbox.checked);
+      var token = state.token;
+      if (claudeCheckbox) {
+        claudeCheckbox.checked = false;
+      }
+      state.applyPending = true;
+      state.applying = true;
+      if (confirmError) {
+        confirmError.textContent = "";
+        confirmError.hidden = true;
+      }
+      if (writeNotice) {
+        writeNotice.textContent = "";
+        writeNotice.hidden = true;
+      }
+      if (confirmTitle) {
+        confirmTitle.textContent = "正在写入…";
+      }
+      if (confirmStatic) {
+        confirmStatic.hidden = true;
+      }
+      if (confirmWriting) {
+        confirmWriting.hidden = false;
+      }
+      if (confirmBack) {
+        confirmBack.disabled = true;
+      }
+      if (confirmSubmit) {
+        confirmSubmit.disabled = true;
+      }
+      renderInitialWriteSteps();
+      syncRequest("POST", "/api/sync/apply", { confirm_token: token, claude_consent: consent }, 20000, false).then(function (res) {
+        if (!res || res.redirect) {
+          return;
+        }
+        var data = res.data || {};
+        if (res.ok && data.operation_id) {
+          state.token = "";
+          state.applyPending = false;
+          state.operationId = String(data.operation_id);
+          if (data.operation && data.operation.steps) {
+            renderWriteSteps(data.operation.steps, false);
+          }
+          if (data.operation && (data.operation.status === "done" || data.operation.status === "failed")) {
+            finishOperation(data.operation);
+            return;
+          }
+          startSyncPolling(state.operationId);
+          return;
+        }
+        if (res.status === 403) {
+          state.token = "";
+          state.applying = false;
+          state.applyPending = false;
+          var selection = state.preview && state.preview.selection ? selectionFromPreview(state.preview.selection) : collectSelection();
+          var reason = data.error || "确认已失效，请重新预览。";
+          hideConfirmDialog();
+          runPreviewRequest(selection, { message: reason });
+          return;
+        }
+        if (res.status === 409) {
+          if (data.failure) {
+            state.token = "";
+            state.applying = false;
+            state.applyPending = false;
+            var blockedSelection = state.preview && state.preview.selection ? selectionFromPreview(state.preview.selection) : collectSelection();
+            var blockedMessage = failureText(data.failure);
+            hideConfirmDialog();
+            runPreviewRequest(blockedSelection, { message: blockedMessage });
+            return;
+          }
+          var conflict = data.error || "";
+          if (conflict.indexOf("另一个操作正在进行") !== -1) {
+            restoreConfirmAfterError(conflict || "另一个操作正在进行，请稍后重试。");
+            return;
+          }
+          state.token = "";
+          state.applying = false;
+          state.applyPending = false;
+          var staleSelection = state.preview && state.preview.selection ? selectionFromPreview(state.preview.selection) : collectSelection();
+          var staleMessage = conflict.indexOf("来源或文件有变化") !== -1 ? "来源或文件有变化，已重新预览，请核对。" : (conflict || "来源或文件有变化，已重新预览，请核对。");
+          hideConfirmDialog();
+          runPreviewRequest(staleSelection, { message: staleMessage });
+          return;
+        }
+        restoreConfirmAfterError(data.error || "写入失败，请重试。");
+      }).catch(function (err) {
+        restoreConfirmAfterError(err && err.requestTimedOut ? "写入请求超时，请刷新结果核实。" : "无法连接管理服务，请重试。");
+      });
+    }
+
+    function stopSyncPolling() {
+      state.pollGeneration += 1;
+      if (state.pollTimer) {
+        window.clearTimeout(state.pollTimer);
+        state.pollTimer = null;
+      }
+    }
+
+    function pendingSelectionTargets() {
+      if (state.preview && state.preview.selection && state.preview.selection.targets) {
+        return state.preview.selection.targets.slice();
+      }
+      if (state.previewSelection && state.previewSelection.targets) {
+        return state.previewSelection.targets.slice();
+      }
+      return selectedTargets();
+    }
+
+    function pendingItems() {
+      var targets = pendingSelectionTargets();
+      var items = [];
+      for (var i = 0; i < targets.length; i++) {
+        items.push({ tool: targets[i], result: "pending" });
+      }
+      return items;
+    }
+
+    function showSyncAuthExpired() {
+      if (writeNotice) {
+        writeNotice.textContent = "登录已失效，已停止自动刷新；请重新登录后查看结果。";
+        writeNotice.hidden = false;
+      }
+      state.applying = false;
+      state.applyPending = false;
+      if (confirmBack) {
+        confirmBack.disabled = false;
+      }
+      if (confirmSubmit) {
+        confirmSubmit.disabled = true;
+      }
+    }
+
+    function startSyncPolling(operationId) {
+      stopSyncPolling();
+      state.operationId = operationId;
+      var generation = state.pollGeneration;
+      var failures = 0;
+      function schedule(ms) {
+        if (generation !== state.pollGeneration) {
+          return;
+        }
+        state.pollTimer = window.setTimeout(tick, ms || 500);
+      }
+      function pollFailed() {
+        failures += 1;
+        if (failures >= 3) {
+          stopSyncPolling();
+          showPendingResult();
+          return;
+        }
+        schedule(500);
+      }
+      function tick() {
+        state.pollTimer = null;
+        if (generation !== state.pollGeneration) {
+          return;
+        }
+        syncRequest("GET", "/api/sync/operations/" + encodeURIComponent(operationId), null, 15000, true).then(function (res) {
+          if (generation !== state.pollGeneration) {
+            return;
+          }
+          if (!res) {
+            pollFailed();
+            return;
+          }
+          if (res.status === 401) {
+            stopSyncPolling();
+            showSyncAuthExpired();
+            return;
+          }
+          if (res.ok && res.data && typeof res.data === "object" && res.data.id === operationId) {
+            failures = 0;
+            var op = res.data;
+            if (op.steps && typeof op.steps.length === "number") {
+              renderWriteSteps(op.steps, false);
+            }
+            if (op.status === "running" || op.status === "pending" || !op.status) {
+              schedule(500);
+              return;
+            }
+            if (op.status === "done" || op.status === "failed") {
+              finishOperation(op);
+              return;
+            }
+            pollFailed();
+            return;
+          }
+          pollFailed();
+        }).catch(function () {
+          if (generation !== state.pollGeneration) {
+            return;
+          }
+          pollFailed();
+        });
+      }
+      tick();
+    }
+
+    function sentence(text) {
+      var value = String(text == null ? "" : text).trim();
+      if (!value) {
+        return "";
+      }
+      if (/[。！？]$/.test(value)) {
+        return value;
+      }
+      return value + "。";
+    }
+
+    function resultLabel(result) {
+      switch (result) {
+        case "pending":
+          return "结果待核实";
+        case "written":
+          return "已写入";
+        case "unchanged":
+          return "已是最新";
+        case "skipped":
+          return "已跳过";
+        case "blocked":
+          return "暂不能写入";
+        case "unwritten":
+          return "未写入";
+        case "recovered":
+          return "已恢复原文件";
+        case "restore_failed":
+          return "恢复失败";
+        default:
+          return result || "";
+      }
+    }
+
+    function resultBadgeClass(result) {
+      if (result === "written") {
+        return "ok";
+      }
+      if (result === "recovered" || result === "unwritten" || result === "pending") {
+        return "warn";
+      }
+      if (result === "restore_failed" || result === "blocked") {
+        return "err";
+      }
+      return "";
+    }
+
+    function resultNextStep(item) {
+      if (item.result === "blocked") {
+        return "请按提示修正后重新预览。";
+      }
+      if (item.result === "unwritten" || item.result === "recovered") {
+        return "请检查目录权限、磁盘空间或文件占用情况后重试。";
+      }
+      if (item.result === "restore_failed") {
+        return "请根据恢复失败的文件路径手动恢复原文件。";
+      }
+      return "";
+    }
+
+    function resultDescription(item) {
+      var name = toolName(item.tool);
+      var result = item.result;
+      if (result === "pending") {
+        return "连接中断，没有收到写入结果。请先核对工具文件，不要立即重试。";
+      }
+      if (result === "written") {
+        var desc = "回读通过 · " + keyStatusText(item.key_status) + "。运行中的任务没有中断，重启 " + name + " 后生效。";
+        if (item.tool === "claude") {
+          desc += "容器内的 MCP 文件在容器重建后会丢失。";
+        }
+        return desc;
+      }
+      if (result === "unchanged") {
+        return "内容已是最新，文件没有改动。";
+      }
+      if (result === "skipped") {
+        if (item.tool === "claude") {
+          return "本次未授权明文写入，文件没有改动。";
+        }
+        return "暂不能写入，文件没有改动。";
+      }
+      if (result === "recovered") {
+        var recovered = "写入后校验失败，原文件已恢复。";
+        var recoveredReason = sentence(item.reason);
+        if (recoveredReason) {
+          recovered += "原因：" + recoveredReason;
+        }
+        var recoveredNext = resultNextStep(item);
+        if (recoveredNext) {
+          recovered += "下一步：" + recoveredNext;
+        }
+        return recovered;
+      }
+      if (result === "unwritten") {
+        var unwrittenReason = sentence(item.reason) || "写入失败。";
+        var unwritten = unwrittenReason + "文件没有改动。";
+        var unwrittenNext = resultNextStep(item);
+        if (unwrittenNext) {
+          unwritten += "下一步：" + unwrittenNext;
+        }
+        return unwritten;
+      }
+      if (result === "restore_failed") {
+        var failed = "恢复失败，原文件没能恢复。";
+        var failedReason = sentence(item.reason);
+        if (failedReason) {
+          failed += "原因：" + failedReason;
+        }
+        var failedNext = resultNextStep(item);
+        if (failedNext) {
+          failed += "下一步：" + failedNext;
+        }
+        return failed;
+      }
+      if (result === "blocked") {
+        var blocked = "暂不能写入，文件没有改动。";
+        var blockedReason = sentence(item.reason);
+        if (blockedReason) {
+          blocked += "原因：" + blockedReason;
+        }
+        var blockedNext = resultNextStep(item);
+        if (blockedNext) {
+          blocked += "下一步：" + blockedNext;
+        }
+        return blocked;
+      }
+      return sentence(item.reason);
+    }
+
+    function resultKeyHint(item) {
+      if (item.tool !== "dsh" && item.tool !== "codex") {
+        return "";
+      }
+      if (item.key_status === "missing" || item.key_status === "mismatch") {
+        return keyStatusHint(item.key_status);
+      }
+      return "";
+    }
+
+    function rollupStatus(items) {
+      var list = items || [];
+      if (!list.length) {
+        return "unchanged";
+      }
+      var successes = 0;
+      var written = 0;
+      var failures = 0;
+      var restoreFailed = false;
+      for (var i = 0; i < list.length; i++) {
+        var result = list[i] && list[i].result;
+        if (result === "written" || result === "recovered" || result === "unchanged") {
+          successes++;
+          if (result === "written") {
+            written++;
+          }
+        } else if (result === "restore_failed") {
+          restoreFailed = true;
+          failures++;
+        } else {
+          failures++;
+        }
+      }
+      if (restoreFailed) {
+        return "partial";
+      }
+      if (failures === 0 && written > 0) {
+        return "written";
+      }
+      if (failures === 0) {
+        return "unchanged";
+      }
+      if (successes > 0) {
+        return "partial";
+      }
+      return "unwritten";
+    }
+
+    function headerFromItems(items, at, pending) {
+      var list = items || [];
+      if (pending) {
+        return { at: at || "", status: "pending", pending: true, written_count: 0, items: list };
+      }
+      var status = rollupStatus(list);
+      return {
+        at: at || "",
+        status: status,
+        pending: false,
+        written_count: countWritten(list),
+        items: list
+      };
+    }
+
+    function renderRestoreFailure(items) {
+      if (!resultRestoreFailed) {
+        return;
+      }
+      resultRestoreFailed.textContent = "";
+      var failures = [];
+      for (var i = 0; i < (items || []).length; i++) {
+        if (items[i] && items[i].result === "restore_failed") {
+          failures.push(items[i]);
+        }
+      }
+      if (!failures.length) {
+        resultRestoreFailed.hidden = true;
+        return;
+      }
+      for (var j = 0; j < failures.length; j++) {
+        var item = failures[j];
+        var name = toolName(item.tool);
+        var paths = item.restore_failed_files || [];
+        var text = name + " 的原文件没能恢复";
+        if (paths.length) {
+          text += "：" + paths.join("、");
+        }
+        text += "。修复之前不要重试同步。";
+        var line = newEl("p");
+        appendText(line, text);
+        resultRestoreFailed.appendChild(line);
+      }
+      resultRestoreFailed.hidden = false;
+    }
+
+    function renderResult(items, options) {
+      options = options || {};
+      var list = items || [];
+      var pending = !!options.pending;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] && list[i].result === "pending") {
+          pending = true;
+        }
+      }
+      if (resultBody) {
+        resultBody.textContent = "";
+        for (var j = 0; j < list.length; j++) {
+          var item = list[j] || {};
+          var tr = newEl("tr");
+          tr.setAttribute("data-sync-result-tool", item.tool || "");
+          var tdTool = newEl("td");
+          tdTool.appendChild(newEl("b", "", toolName(item.tool)));
+          var tdResult = newEl("td");
+          tdResult.appendChild(newEl("span", "badge " + resultBadgeClass(item.result), resultLabel(item.result)));
+          var tdDesc = newEl("td");
+          appendText(tdDesc, resultDescription(item));
+          var hint = resultKeyHint(item);
+          if (hint) {
+            tdDesc.appendChild(newEl("p", "note warn sync-key-hint", hint));
+          }
+          tr.appendChild(tdTool);
+          tr.appendChild(tdResult);
+          tr.appendChild(tdDesc);
+          resultBody.appendChild(tr);
+        }
+      }
+      if (resultEmpty) {
+        resultEmpty.hidden = list.length > 0;
+      }
+      renderRestoreFailure(list);
+      if (resultBarText) {
+        if (pending) {
+          var at = options.at ? formatSyncTime(options.at) : "";
+          resultBarText.textContent = at ? "上次同步 " + at + " · 结果待核实" : "结果待核实";
+        } else if (list.length) {
+          var parts = [];
+          for (var k = 0; k < list.length; k++) {
+            parts.push(toolName(list[k].tool) + " " + resultLabel(list[k].result));
+          }
+          resultBarText.textContent = parts.join("；");
+        } else {
+          resultBarText.textContent = "尚无同步结果。";
+        }
+      }
+      var retryTool = "";
+      for (var m = 0; m < list.length; m++) {
+        if (list[m] && (list[m].result === "recovered" || list[m].result === "restore_failed")) {
+          retryTool = list[m].tool || "";
+          break;
+        }
+      }
+      state.lastRetryTool = retryTool;
+      if (resultRetry) {
+        resultRetry.hidden = !retryTool;
+        resultRetry.disabled = !retryTool;
+        resultRetry.textContent = retryTool ? "只选 " + toolName(retryTool) + " 重新预览" : "重新预览";
+      }
+      if (resultRefresh) {
+        resultRefresh.hidden = !pending;
+        resultRefresh.disabled = false;
+        resultRefresh.textContent = "刷新结果";
+      }
+      if (resultBar && typeof resultBar.setAttribute === "function") {
+        resultBar.setAttribute("data-result-retry-tool", retryTool);
+        resultBar.setAttribute("data-result-pending", pending ? "true" : "false");
+      }
+      state.lastResult = { items: list, pending: pending, at: options.at || "" };
+      updateHeader(state.pendingSync, headerFromItems(list, options.at || "", pending));
+    }
+
+    function finishOperation(op) {
+      stopSyncPolling();
+      state.applying = false;
+      state.applyPending = false;
+      hideConfirmDialog();
+      var items = [];
+      var failed = !op || op.status === "failed" || !op.result;
+      if (op && op.result && op.result.targets && typeof op.result.targets.length === "number") {
+        items = op.result.targets;
+      }
+      var pending = failed || (op && op.status === "failed") || (items.length === 0 && op && op.status !== "done");
+      if (pending && items.length === 0) {
+        items = pendingItems();
+      }
+      var at = (op && (op.updated_at || op.created_at)) || "";
+      state.scopeConfirmed = true;
+      state.pendingSync = false;
+      updateScopeNote();
+      updatePageAttrs();
+      showResultError("");
+      renderResult(items, { at: at, pending: pending });
+      setActiveStep("result");
+    }
+
+    function showPendingResult() {
+      if (state.preview && state.preview.selection) {
+        state.scopeConfirmed = true;
+        updateScopeNote();
+      }
+      var items = pendingItems();
+      hideConfirmDialog();
+      state.applying = false;
+      state.applyPending = false;
+      state.pendingSync = false;
+      updatePageAttrs();
+      showResultError("");
+      renderResult(items, { at: "", pending: true });
+      setActiveStep("result");
+    }
+
+    function renderEmptyResult() {
+      if (resultBody) {
+        resultBody.textContent = "";
+      }
+      if (resultEmpty) {
+        resultEmpty.hidden = false;
+      }
+      if (resultRestoreFailed) {
+        resultRestoreFailed.textContent = "";
+        resultRestoreFailed.hidden = true;
+      }
+      if (resultBarText) {
+        resultBarText.textContent = "尚无同步结果。";
+      }
+      if (resultRetry) {
+        resultRetry.hidden = true;
+        resultRetry.disabled = true;
+      }
+      if (resultRefresh) {
+        resultRefresh.hidden = true;
+      }
+      state.lastResult = { items: [], pending: false, at: "" };
+    }
+
+    function refreshResult() {
+      if (state.resultRefreshPending) {
+        return;
+      }
+      state.resultRefreshPending = true;
+      if (resultRefresh) {
+        resultRefresh.disabled = true;
+        resultRefresh.textContent = "刷新中…";
+      }
+      showResultError("");
+      loadSyncView().then(function (view) {
+        if (!view) {
+          showResultError("刷新结果失败，请重试。");
+          return;
+        }
+        var last = view.last_sync || null;
+        if (!last) {
+          renderEmptyResult();
+          updateHeader(state.pendingSync, null);
+          return;
+        }
+        var items = last.items || [];
+        var pending = !!last.pending || last.status === "pending";
+        if (!items.length && pending && last.targets) {
+          items = [];
+          for (var i = 0; i < last.targets.length; i++) {
+            items.push({ tool: last.targets[i], result: "pending" });
+          }
+        }
+        showResultError("");
+        renderResult(items, { at: last.at || "", pending: pending });
+        setActiveStep("result");
+      }).then(function () {
+        state.resultRefreshPending = false;
+        if (resultRefresh) {
+          resultRefresh.disabled = false;
+          resultRefresh.textContent = "刷新结果";
+        }
+      });
+    }
+
+    function resultToScope() {
+      state.token = "";
+      if (claudeCheckbox) {
+        claudeCheckbox.checked = false;
+      }
+      clearPreviewState();
+      showResultError("");
+      setActiveStep("scope");
+      updateScopeNote();
+      updateScopeState();
+    }
+
+    function retryFailedTool() {
+      var tool = state.lastRetryTool;
+      if (!tool && resultBar && typeof resultBar.getAttribute === "function") {
+        tool = resultBar.getAttribute("data-result-retry-tool") || "";
+      }
+      if (!tool) {
+        return;
+      }
+      for (var i = 0; i < targetBoxes.length; i++) {
+        targetBoxes[i].checked = targetBoxes[i].value === tool && !targetBoxes[i].disabled;
+      }
+      var selection = collectSelection();
+      clearPreviewState();
+      showResultError("");
+      showScopeStep();
+      runPreviewRequest(selection, {});
+    }
+
+    if (defaultModelSelect && typeof defaultModelSelect.addEventListener === "function") {
+      defaultModelSelect.addEventListener("change", updateScopeState);
+    }
+    if (changeDefaultBox) {
+      changeDefaultBox.addEventListener("change", updateScopeState);
+    }
+    for (var bi = 0; bi < targetBoxes.length; bi++) {
+      targetBoxes[bi].addEventListener("change", updateScopeState);
+    }
+    for (var ci = 0; ci < contentBoxes.length; ci++) {
+      contentBoxes[ci].addEventListener("change", updateScopeState);
+    }
+    if (previewButton) {
+      previewButton.addEventListener("click", handlePreviewClick);
+    }
+    if (backScopeButton) {
+      backScopeButton.addEventListener("click", leavePreviewToScope);
+    }
+    if (checkScopeButton) {
+      checkScopeButton.addEventListener("click", handleCheckScope);
+    }
+    if (queryLink) {
+      queryLink.addEventListener("click", function () {
+        handleSourceAction("query");
+      });
+    }
+    if (modelsLink) {
+      modelsLink.addEventListener("click", function () {
+        handleSourceAction("models");
+      });
+    }
+    if (claudeCheckbox) {
+      claudeCheckbox.addEventListener("change", function () {
+        if (confirmError) {
+          confirmError.textContent = "";
+          confirmError.hidden = true;
+        }
+        updateConfirmImpact();
+      });
+    }
+    if (confirmBack) {
+      confirmBack.addEventListener("click", backFromConfirm);
+    }
+    if (confirmSubmit) {
+      confirmSubmit.addEventListener("click", submitApply);
+    }
+    if (confirmForm) {
+      confirmForm.addEventListener("submit", function (event) {
+        if (event && event.preventDefault) {
+          event.preventDefault();
+        }
+        if (!state.applying) {
+          submitApply();
+        }
+      });
+    }
+    if (confirmDialog) {
+      confirmDialog.addEventListener("cancel", function (event) {
+        if (event && event.preventDefault) {
+          event.preventDefault();
+        }
+        if (state.applying) {
+          return;
+        }
+        backFromConfirm();
+      });
+      confirmDialog.addEventListener("close", function () {
+        if (!state.confirmOpen || state.applying) {
+          return;
+        }
+        backFromConfirm();
+      });
+    }
+    if (resultRefresh) {
+      resultRefresh.addEventListener("click", refreshResult);
+    }
+    if (resultScopeButton) {
+      resultScopeButton.addEventListener("click", resultToScope);
+    }
+    if (resultRetry) {
+      resultRetry.addEventListener("click", retryFailedTool);
+    }
+    window.addEventListener("keydown", function (event) {
+      if (!event || !dialogVisible()) {
+        return;
+      }
+      if (event.key === "Escape") {
+        if (event.preventDefault) {
+          event.preventDefault();
+        }
+        if (state.applying) {
+          return;
+        }
+        backFromConfirm();
+        return;
+      }
+      if (event.key === "Tab") {
+        trapDrawerFocus(event, confirmDialog, false, [
+          "sync-claude-checkbox",
+          "sync-confirm-back",
+          "sync-confirm-submit"
+        ]);
+      }
+    });
+    window.addEventListener("pagehide", function () {
+      stopSyncPolling();
+      if (claudeCheckbox) {
+        claudeCheckbox.checked = false;
+      }
+      state.applying = false;
+      state.applyPending = false;
+      if (state.token) {
+        var token = state.token;
+        state.token = "";
+        cancelSyncToken(token);
+      }
+      if (dialogVisible()) {
+        hideConfirmDialog();
+      }
+    });
+    updatePageAttrs();
+    updateScopeNote();
+    updateScopeState();
+    if (resultPanel && !resultPanel.hidden) {
+      setActiveStep("result");
+    } else if (previewPanel && !previewPanel.hidden) {
+      setActiveStep("preview");
+    } else {
+      setActiveStep("scope");
+    }
+  }
+
   initLogin();
   initOverview();
   initOverviewMagpie();
   initMultica();
+  initSync();
   initMagpie();
 })();

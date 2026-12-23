@@ -315,3 +315,43 @@ progress.pbar.err::-moz-progress-bar{background:var(--er)}
   .btn,.button-link{min-height:40px}
   .btn.sm{min-height:34px}
 }
+/* 阶段 D 工具同步设计附录 */
+.tag.warn{background:var(--wn-bg);color:var(--wn-t)}
+.tag.conflict,.drow.conflict{background:var(--er-bg);color:var(--er-t)}
+.sync-preview > :last-child:nth-child(odd){grid-column:1 / -1}
+.choice.wrap{flex-wrap:wrap;row-gap:2px}
+.choice .sub{flex:1 1 100%;margin-left:26px;display:flex;flex-wrap:wrap;gap:2px 10px;font-size:12px;color:var(--tx3)}
+.choice .sub code{font-size:12px}
+.choice-select{min-height:30px;border:1px solid var(--ln2);border-radius:7px;padding:0 8px;background:var(--srf);font-weight:400}
+.drow .val{display:block;padding-left:3.6em}
+.diff .more{margin:0}
+.diff .more summary{font-size:12px;font-family:inherit}
+.diff .more[open] summary{margin-bottom:2px}
+.sync-result-table th:nth-child(1){width:11em}
+.sync-result-table th:nth-child(2){width:8.5em}
+.sync-result-table td:nth-child(2){white-space:nowrap}
+#sync-claude-consent b{display:block}
+#sync-claude-consent p{margin:4px 0 0}
+#sync-claude-consent label{margin-top:8px}
+.page .actionbar{position:sticky;bottom:0}
+button.lnk{border:0;background:transparent;padding:0;min-height:0;box-shadow:none;cursor:pointer}
+.link-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.badge.err{background:var(--er-bg);color:var(--er-t)}
+.sync-pending-line,.sync-last-line{display:inline-flex;align-items:center;gap:8px}
+.sync-pending-line{flex:1 1 100%}
+.sync-step{display:flex;flex-direction:column;gap:16px}
+.sync-step > h2{font-size:16px;font-weight:600}
+.sync-preview .card{gap:10px}
+.sync-preview details.file{margin:0}
+.sync-preview .file summary{gap:7px}
+.sync-preview .file .refusal{color:var(--er-t);font-size:12px}
+.sync-key-hint{margin:6px 0 0}
+.sync-result-table td .sync-key-hint{margin:6px 0 0}
+#sync-result-body td{vertical-align:top}
+#sync-result-body td p{margin:4px 0 0}
+.sync-write-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--ln)}
+.sync-write-row:last-child{border-bottom:0}
+.sync-write-row span{color:var(--tx3);font-size:13px}
+#sync-confirm-dialog .warn:where(:not(.dot):not(.led)){margin:8px 0}
+#sync-confirm-dialog .dfoot{margin-top:12px}
+#sync-confirm-writing{margin-top:8px}

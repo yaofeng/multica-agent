@@ -29,8 +29,13 @@ func TestPlanAConsoleTemplatesAndStaticAssets(t *testing.T) {
 			t.Errorf("overview.html missing Plan A marker %q", want)
 		}
 	}
-	if strings.Contains(overview, "去同步") || strings.Contains(overview, "查看全部记录") {
-		t.Error("overview.html still renders D-stage or removed controls")
+	for _, want := range []string{`id="overview-go-sync"`, `{{if .GoSync}}`, `/sync`} {
+		if !strings.Contains(overview, want) {
+			t.Errorf("overview.html missing sync entry marker %q", want)
+		}
+	}
+	if strings.Contains(overview, "查看全部记录") {
+		t.Error("overview.html still renders removed controls")
 	}
 
 	multica := read("multica.html")
@@ -70,8 +75,10 @@ func TestPlanAConsoleTemplatesAndStaticAssets(t *testing.T) {
 			t.Errorf("magpie.html still renders removed control %q", forbidden)
 		}
 	}
-	if strings.Contains(magpie, "去同步") {
-		t.Error("magpie.html header or edit form still renders D-stage sync control")
+	for _, want := range []string{`id="magpie-go-sync"`, `{{if .View.GoSync}}`, `/sync`} {
+		if !strings.Contains(magpie, want) {
+			t.Errorf("magpie.html missing conditional sync entry marker %q", want)
+		}
 	}
 
 	login := read("login.html")
@@ -84,10 +91,30 @@ func TestPlanAConsoleTemplatesAndStaticAssets(t *testing.T) {
 		t.Error("login.html still renders pre-Plan-A login layout")
 	}
 
-	placeholder := read("placeholder.html")
-	for _, want := range []string{`class="shell"`, `class="nav"`, `尚未开放`, `href="/"`} {
-		if !strings.Contains(placeholder, want) {
-			t.Errorf("placeholder.html missing Plan A marker %q", want)
+	syncPage := read("sync.html")
+	for _, want := range []string{`class="shell"`, `class="nav"`, `id="sync-page"`, `工具同步`, `href="/"`} {
+		if !strings.Contains(syncPage, want) {
+			t.Errorf("sync.html missing marker %q", want)
+		}
+	}
+	entries, err := os.ReadDir("templates")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".html" {
+			continue
+		}
+		if entry.Name() == "placeholder.html" {
+			t.Error("templates/placeholder.html still exists")
+			continue
+		}
+		raw, readErr := os.ReadFile(filepath.Join("templates", entry.Name()))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if strings.Contains(string(raw), "尚未开放") {
+			t.Errorf("templates/%s still contains placeholder copy", entry.Name())
 		}
 	}
 
@@ -280,7 +307,7 @@ func TestPlanAShellDotsComeFromExistingRenderedState(t *testing.T) {
 }
 
 func TestPlanAButtonsUseSharedButtonStyles(t *testing.T) {
-	files := []string{"login.html", "overview.html", "multica.html", "magpie.html", "placeholder.html"}
+	files := []string{"login.html", "overview.html", "multica.html", "magpie.html", "sync.html"}
 	tagRE := regexp.MustCompile(`(?s)<button\b[^>]*>`)
 	attrRE := regexp.MustCompile(`([A-Za-z0-9_-]+)="([^"]*)"`)
 	seen := 0

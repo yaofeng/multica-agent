@@ -67,6 +67,7 @@ type MagpiePageView struct {
 	AllowedTargetsSet    bool                `json:"allowed_targets_set"`
 	StateError           string              `json:"state_error,omitempty"`
 	NoSyncScopeText      string              `json:"no_sync_scope_text,omitempty"`
+	GoSync               bool                `json:"go_sync,omitempty"`
 	ClaudeStartupSkipped bool                `json:"claude_startup_skipped"`
 	ClaudeStartupText    string              `json:"claude_startup_text,omitempty"`
 	ClaudeStartupPrefix  string              `json:"-"`
@@ -830,6 +831,9 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 		view.Mode = mode
 		if mode == ConnectionModeTakeover {
 			view.NoSyncScopeText = MagpieTakeoverNoScopeText
+			if snapErr == nil && syncScopeConfirmed(snapshot) {
+				view.NoSyncScopeText = ""
+			}
 		}
 		c.attachStartupFailure(&view)
 		return view
@@ -846,6 +850,9 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 		view.Status.Reason = view.Status.BlockedReason
 		view.Status.RecoveryAction = "请修复状态快照，或在恢复备份后重启服务。"
 		view.Status.NextStep = view.Status.RecoveryAction
+		if snapshot.Connections.Magpie.Saved == nil && syncScopeConfirmed(snapshot) && view.NoSyncScopeText != "" {
+			view.NoSyncScopeText = ""
+		}
 		c.attachStartupFailure(&view)
 		return view
 	}
@@ -929,5 +936,31 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 		view.ReadOnlyTag = MagpieReadOnlyTag
 		view.ReadOnlyNote = MagpieReadOnlyNote
 	}
+	if snapErr == nil && syncScopeConfirmed(snapshot) {
+		view.NoSyncScopeText = ""
+	}
+	view.GoSync = c.magpieGoSync(snapshot, view, snapErr)
 	return view
+}
+
+func (c *RuntimeController) magpieGoSync(snapshot State, view MagpiePageView, snapErr error) bool {
+	if snapErr != nil || c.magpieOperationBlocked() != nil {
+		return false
+	}
+	if view.Status.Blocked || view.Status.LockHeld || view.Status.ManualRecovery {
+		return false
+	}
+	if view.Status.State != MagpieStateTakeover && view.Status.State != MagpieStateInherited {
+		return false
+	}
+	if !view.KeyConfigured {
+		return false
+	}
+	if view.Query != nil && view.Query.ReadOnly {
+		return false
+	}
+	if syncScopeConfirmed(snapshot) {
+		return false
+	}
+	return true
 }
