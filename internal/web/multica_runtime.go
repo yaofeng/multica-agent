@@ -1209,7 +1209,7 @@ func (c *RuntimeController) buildPageView(probeVersion bool) MulticaPageView {
 		view.Status.ManualRecovery = true
 		action := "请修复运行标记/状态存储，或恢复备份后重启服务。"
 		if errors.Is(err, ErrRuntimeProfileRecovery) {
-			action = fmt.Sprintf("请人工核对 ~/.multica/profiles/%s/config.json 的内容与权限，确认无误后删除 ~/.multica/web-runtime/profile.recovery 并重启服务。", profile)
+			action = fmt.Sprintf("%s。请同时核对 ~/.multica/profiles/%s/config.json 的内容与权限；恢复记录路径：~/.multica/web-runtime/profile.recovery。", profileRecoveryConditionalHint, profile)
 		}
 		view.Status.RecoveryAction = action
 	}

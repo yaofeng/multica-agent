@@ -530,6 +530,8 @@ func (c *RuntimeController) recordProfileRecovery(profile, reasonCode string, ex
 	return nil
 }
 
+const profileRecoveryConditionalHint = "核对 profile；若恢复记录仍在，核对后删除，再重启"
+
 func (c *RuntimeController) profileRecoveryCleanupFailure(origin, class string, cause error) *FailureInfo {
 	if class == "" {
 		class = FailureUnknown
@@ -542,7 +544,7 @@ func (c *RuntimeController) profileRecoveryCleanupFailure(origin, class string, 
 	return &FailureInfo{
 		Class:          class,
 		Reason:         origin + "，" + detail,
-		NextStep:       "请人工核对 profile 配置，确认无误后删除 ~/.multica/web-runtime/profile.recovery 并重启服务。",
+		NextStep:       profileRecoveryConditionalHint + "。恢复记录路径：~/.multica/web-runtime/profile.recovery。",
 		manualRecovery: true,
 	}
 }
@@ -567,7 +569,7 @@ func (c *RuntimeController) rollbackFailedFailure(profile, origin, class string,
 	} else {
 		info.Reason = origin + "，且无法恢复原 profile，已进入人工恢复，请核对 profile。"
 	}
-	info.NextStep = "请人工核对 profile 配置，确认无误后删除 ~/.multica/web-runtime/profile.recovery 并重启服务。"
+	info.NextStep = profileRecoveryConditionalHint + "。恢复记录路径：~/.multica/web-runtime/profile.recovery。"
 	info.rollbackFailed = true
 	if err := c.recordProfileRecovery(profile, reasonCode, recoveryRaw); err != nil {
 		info.Reason += profileRecoveryUpdateFailureNote(err)

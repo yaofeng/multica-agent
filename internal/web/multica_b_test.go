@@ -6591,6 +6591,65 @@ func TestLoginRecoveryCleanupPreservesReplacedValidRecordOnCommitAndRollback(t *
 	}
 }
 
+func TestLoginRecoveryCleanupMissingRecordUsesConditionalHint(t *testing.T) {
+	const hint = "核对 profile；若恢复记录仍在，核对后删除，再重启"
+	for _, tc := range []struct {
+		name       string
+		failCommit bool
+	}{
+		{name: "commit_success"},
+		{name: "rollback_success", failCommit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, env := startBEnv(t, nil)
+			_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+			defer stop()
+			srv.Close()
+			restarted, err := New(env.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(restarted.Close)
+			pat := "pat-recovery-missing-" + tc.name
+			saveTestConnection(t, restarted, target.String(), pat)
+			originalProfile(t, env, target)
+			paths := RuntimeContractForHome(env.cfg.Home)
+			restarted.runtime.profilePublishHook = func(phase, _ string) {
+				if phase != "merge_after_publish" {
+					return
+				}
+				if removeErr := os.Remove(paths.Recovery); removeErr != nil {
+					t.Errorf("remove pre-publish recovery record: %v", removeErr)
+				}
+			}
+			if tc.failCommit {
+				restarted.runtime.store.beforeWriteState = func(*State) error {
+					return errors.New("synthetic state commit failure")
+				}
+			}
+			failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, pat, "", "main", nil)
+			restarted.runtime.store.beforeWriteState = nil
+			restarted.runtime.profilePublishHook = nil
+			if failure == nil || !failure.manualRecovery || failure.rollbackFailed {
+				t.Fatalf("login failure = %+v, want manual recovery cleanup failure", failure)
+			}
+			if !strings.Contains(failure.NextStep, hint) {
+				t.Fatalf("missing recovery cleanup next step = %q, want conditional hint %q", failure.NextStep, hint)
+			}
+			if _, statErr := os.Lstat(paths.Recovery); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("cleanup recreated missing recovery record: %v", statErr)
+			}
+			if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+				t.Fatalf("recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
+			}
+			view := restarted.runtime.pageView()
+			if view.Status.State != MulticaStateRecovery || !view.Status.ManualRecovery || !strings.Contains(view.Status.RecoveryAction, hint) {
+				t.Fatalf("page recovery status = %+v, want conditional hint %q", view.Status, hint)
+			}
+		})
+	}
+}
+
 func TestLoginRecoveryCreateOnlyPreservesExistingObjectsAndEntersManualRecovery(t *testing.T) {
 	validRecord := []byte(`{"version":1,"service":"multica","profile":"main","reason_code":"profile_publish","recorded_at":"2026-12-23T08:30:00Z"}` + "\n")
 	corruptRecord := []byte("synthetic-corrupt-recovery-bytes\n")
