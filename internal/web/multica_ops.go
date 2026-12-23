@@ -216,20 +216,15 @@ func (m *OperationManager) newOperationLocked(kind, sessionID string) (*Operatio
 }
 
 // writeBlockedError reports why this controller cannot start a write: a held
-// or failed runtime lock, manual recovery, shutdown, or an existing pending
-// journal. It never writes or mutates state.
+// or failed runtime lock, manual recovery, or shutdown. It never writes or
+// mutates state. Persisted pending/recovery records are checked after the
+// write mutex is held so online occurrences can switch to manual recovery.
 func (c *RuntimeController) writeBlockedError() error {
 	if err := c.canOperate(); err != nil {
 		return err
 	}
 	if c.shutting.Load() {
 		return errServiceShuttingDown
-	}
-	paths := RuntimeContractForHome(c.cfg.Home)
-	if _, exists, err := LoadRuntimeModePending(paths.Pending); err != nil {
-		return err
-	} else if exists {
-		return ErrRuntimeTransitionPending
 	}
 	return nil
 }
@@ -254,6 +249,10 @@ func (c *RuntimeController) beginWrite() (func(), error) {
 		return nil, err
 	}
 	if err := c.blockOnOnlineProfileRecoveryLocked(); err != nil {
+		<-c.opMu
+		return nil, err
+	}
+	if err := c.blockOnOnlinePendingLocked(); err != nil {
 		<-c.opMu
 		return nil, err
 	}

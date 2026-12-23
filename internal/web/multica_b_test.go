@@ -4701,10 +4701,14 @@ func TestBeginWriteRechecksWritabilityAfterAcquiringOpMu(t *testing.T) {
 		if _, err := srv.runtime.beginWrite(); !errors.Is(err, ErrRuntimeTransitionPending) {
 			t.Fatalf("beginWrite crossing pending err=%v, want ErrRuntimeTransitionPending", err)
 		}
+		if !errors.Is(srv.runtime.recoveryErr(), ErrRuntimeTransitionPending) {
+			t.Fatalf("online pending recovery err=%v, want ErrRuntimeTransitionPending", srv.runtime.recoveryErr())
+		}
 		srv.runtime.beforeWriteLock = nil
 		if err := os.Remove(paths.Pending); err != nil {
 			t.Fatal(err)
 		}
+		srv.runtime.setRecovery(nil)
 		release, err := srv.runtime.beginWrite()
 		if err != nil {
 			t.Fatalf("write lock was not released after pending recheck: %v", err)
@@ -4714,28 +4718,6 @@ func TestBeginWriteRechecksWritabilityAfterAcquiringOpMu(t *testing.T) {
 }
 
 func TestPendingJournalBlocksAllWriteEntryPointsWithoutWrites(t *testing.T) {
-	srv, env := startBEnv(t, nil)
-	saveTestConnection(t, srv, "https://example.test", "pat-blocked")
-	paths := RuntimeContractForHome(env.cfg.Home)
-	profilePath, _ := profileConfigPath(env.cfg.Home, "main")
-	_ = os.MkdirAll(filepath.Dir(profilePath), 0o700)
-	profileBefore := []byte(`{"token":"pat-blocked","server_url":"https://example.test"}`)
-	if err := os.WriteFile(profilePath, profileBefore, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	snapshot, _ := srv.runtime.store.Snapshot()
-	pending := RuntimeModePending{
-		Version: RuntimeModePendingVersion, Service: ServiceMultica,
-		BaselineRevision: snapshot.Revision, TargetRevision: snapshot.Revision + 1,
-		Mode: ConnectionModeDisabled, Snapshot: ServiceConnectionState{Mode: ConnectionModeDisabled},
-		DeleteCredentials: true,
-	}
-	if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
-		t.Fatal(err)
-	}
-	stateBefore, _ := os.ReadFile(env.cfg.StateFile)
-	pendingBefore, _ := os.ReadFile(paths.Pending)
-	session, csrf := newBAPISession(t, srv)
 	calls := []struct {
 		path string
 		body any
@@ -4751,19 +4733,143 @@ func TestPendingJournalBlocksAllWriteEntryPointsWithoutWrites(t *testing.T) {
 		{"/api/multica/daemon/stop", map[string]any{"confirm_token": "x"}},
 		{"/api/multica/daemon/restart", map[string]any{"confirm_token": "x"}},
 	}
-	for _, call := range calls {
-		code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, call.path, call.body)
-		if code != http.StatusConflict {
-			t.Errorf("%s status=%d body=%v, want 409", call.path, code, payload)
-			continue
-		}
-		if msg, _ := payload["error"].(string); !strings.Contains(msg, "模式切换尚未完成") {
-			t.Errorf("%s error=%q, want pending transition reason", call.path, msg)
-		}
+	for _, tc := range []string{"valid", "corrupt"} {
+		tc := tc
+		t.Run(tc, func(t *testing.T) {
+			for _, call := range calls {
+				call := call
+				t.Run(call.path, func(t *testing.T) {
+					srv, env := startBEnv(t, nil)
+					saveTestConnection(t, srv, "https://example.test", "pat-blocked")
+					paths := RuntimeContractForHome(env.cfg.Home)
+					profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+					if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					profileBefore := []byte(`{"token":"pat-blocked","server_url":"https://example.test"}`)
+					if err := os.WriteFile(profilePath, profileBefore, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					session, csrf := newBAPISession(t, srv)
+					snapshot, _ := srv.runtime.store.Snapshot()
+					if tc == "valid" {
+						pending := RuntimeModePending{
+							Version: RuntimeModePendingVersion, Service: ServiceMultica,
+							BaselineRevision: snapshot.Revision, TargetRevision: snapshot.Revision + 1,
+							Mode: ConnectionModeDisabled, Snapshot: ServiceConnectionState{Mode: ConnectionModeDisabled},
+							DeleteCredentials: true,
+						}
+						if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						invalid := []byte(`{"version":2,"service":"multica","service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"}}`)
+						if err := os.WriteFile(paths.Pending, invalid, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					stateBefore := mustReadFileBytes(t, env.cfg.StateFile)
+					markerBefore := mustReadFileBytes(t, paths.Marker)
+					pendingBefore := mustReadFileBytes(t, paths.Pending)
+					credsBefore := countMulticaPATCredentials(snapshot)
+					code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, call.path, call.body)
+					if code != http.StatusConflict {
+						t.Fatalf("%s status=%d body=%v, want 409", call.path, code, payload)
+					}
+					if msg, _ := payload["error"].(string); !strings.Contains(msg, "模式切换尚未完成") {
+						t.Fatalf("%s error=%q, want pending transition reason", call.path, msg)
+					}
+					if !errors.Is(srv.runtime.recoveryErr(), ErrRuntimeTransitionPending) {
+						t.Fatalf("recovery err = %v, want ErrRuntimeTransitionPending", srv.runtime.recoveryErr())
+					}
+					after, _ := srv.runtime.store.Snapshot()
+					if after.Revision != snapshot.Revision {
+						t.Fatalf("revision changed: %d -> %d", snapshot.Revision, after.Revision)
+					}
+					if count := countMulticaPATCredentials(after); count != credsBefore {
+						t.Fatalf("credentials changed: %d -> %d", credsBefore, count)
+					}
+					assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+					assertFileBytesEqual(t, paths.Marker, markerBefore)
+					assertFileBytesEqual(t, paths.Pending, pendingBefore)
+					assertFileBytesEqual(t, profilePath, profileBefore)
+					view := srv.runtime.pageView()
+					if view.Status.State != MulticaStateRecovery || !view.Status.ManualRecovery ||
+						view.Status.Reason != "模式切换尚未完成" ||
+						view.Status.NextStep != "请修复运行标记/状态存储，或恢复备份后重启服务。" {
+						t.Fatalf("page recovery status = %+v", view.Status)
+					}
+				})
+			}
+		})
 	}
-	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
-	assertFileBytesEqual(t, paths.Pending, pendingBefore)
-	assertFileBytesEqual(t, profilePath, profileBefore)
+	t.Run("concurrent request during normal commit stays healthy", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		target, _ := ParseCredentialTarget("https://example.test")
+		saveTestConnection(t, srv, target.String(), "pat-initial")
+		session, csrf := newBAPISession(t, srv)
+		snapshotBefore, _ := srv.runtime.store.Snapshot()
+		paths := RuntimeContractForHome(env.cfg.Home)
+		entered := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		var once sync.Once
+		var pendingTargetRevision int64
+		srv.runtime.store.beforeWriteState = func(*State) error {
+			pending, exists, loadErr := LoadRuntimeModePending(paths.Pending)
+			if loadErr != nil || !exists {
+				return nil
+			}
+			pendingTargetRevision = pending.TargetRevision
+			once.Do(func() { close(entered) })
+			<-releaseWrite
+			return nil
+		}
+		saveDone := make(chan error, 1)
+		go func() {
+			saveDone <- srv.runtime.saveConnection(SaveConnectionInput{Target: target.String(), PAT: "pat-concurrent"})
+		}()
+		<-entered
+		if _, exists, loadErr := LoadRuntimeModePending(paths.Pending); loadErr != nil || !exists {
+			t.Fatalf("commit did not hold a pending journal while blocked: exists=%v err=%v", exists, loadErr)
+		}
+		code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/connection/save", map[string]any{
+			"target": target.String(), "pat": "pat-concurrent-request",
+		})
+		if srv.runtime.recoveryErr() != nil {
+			close(releaseWrite)
+			<-saveDone
+			srv.runtime.store.beforeWriteState = nil
+			t.Fatalf("concurrent request while another write held the mutex set recovery: %v", srv.runtime.recoveryErr())
+		}
+		if code != http.StatusConflict {
+			close(releaseWrite)
+			<-saveDone
+			srv.runtime.store.beforeWriteState = nil
+			t.Fatalf("concurrent request status=%d body=%v, want 409 conflict", code, payload)
+		}
+		if msg, _ := payload["error"].(string); msg != ErrOperationConflict.Error() {
+			close(releaseWrite)
+			<-saveDone
+			srv.runtime.store.beforeWriteState = nil
+			t.Fatalf("concurrent request error=%q, want %q", msg, ErrOperationConflict.Error())
+		}
+		close(releaseWrite)
+		if err := <-saveDone; err != nil {
+			srv.runtime.store.beforeWriteState = nil
+			t.Fatalf("blocked normal commit failed: %v", err)
+		}
+		srv.runtime.store.beforeWriteState = nil
+		if srv.runtime.recoveryErr() != nil {
+			t.Fatalf("normal commit ended in recovery: %v", srv.runtime.recoveryErr())
+		}
+		if _, exists, loadErr := LoadRuntimeModePending(paths.Pending); loadErr != nil || exists {
+			t.Fatalf("normal commit left pending: exists=%v err=%v", exists, loadErr)
+		}
+		after, _ := srv.runtime.store.Snapshot()
+		if pendingTargetRevision <= snapshotBefore.Revision || after.Revision != pendingTargetRevision {
+			t.Fatalf("normal commit revision = %d, want pending target %d (before %d)", after.Revision, pendingTargetRevision, snapshotBefore.Revision)
+		}
+	})
 }
 
 func TestSaveConnectionWithPendingOrReadOnlyIsZeroWrite(t *testing.T) {

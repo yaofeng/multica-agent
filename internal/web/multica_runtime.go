@@ -502,12 +502,8 @@ func (c *RuntimeController) verifyPendingWriteStateLocked(snapshot State, target
 	if err := c.blockOnOnlineProfileRecoveryLocked(); err != nil {
 		return err
 	}
-	if _, exists, err := LoadRuntimeModePending(paths.Pending); err != nil {
-		c.setRecovery(err)
+	if err := c.blockOnOnlinePendingLocked(); err != nil {
 		return err
-	} else if exists {
-		c.setRecovery(ErrRuntimeTransitionPending)
-		return ErrRuntimeTransitionPending
 	}
 	marker, markerExists, err := LoadTakeoverMarker(paths.Marker)
 	if err != nil {
@@ -949,6 +945,24 @@ func (c *RuntimeController) blockOnOnlineProfileRecoveryLocked() error {
 	if exists {
 		c.setRecovery(ErrRuntimeProfileRecovery)
 		return ErrRuntimeProfileRecovery
+	}
+	return nil
+}
+
+// blockOnOnlinePendingLocked rejects writes when a mode.pending journal
+// appeared after startup. A valid or corrupt journal switches this process to
+// manual recovery without attempting an online forward-fill; the operator must
+// inspect and remove it or restart. The caller must hold the write mutex.
+func (c *RuntimeController) blockOnOnlinePendingLocked() error {
+	_, exists, err := LoadRuntimeModePending(RuntimeContractForHome(c.cfg.Home).Pending)
+	if err != nil {
+		wrapped := fmt.Errorf("%w: %v", ErrRuntimeTransitionPending, err)
+		c.setRecovery(wrapped)
+		return wrapped
+	}
+	if exists {
+		c.setRecovery(ErrRuntimeTransitionPending)
+		return ErrRuntimeTransitionPending
 	}
 	return nil
 }
