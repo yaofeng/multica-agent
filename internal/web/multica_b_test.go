@@ -336,6 +336,13 @@ func TestRuntimeGatePTYHelper(t *testing.T) {
 		argv = []string{"/bin/sh", "-c", os.Getenv("GATE_PTY_CMD")}
 	case "file":
 		argv = []string{os.Getenv("GATE_PTY_CMD")}
+	case "probe":
+		exe, err := os.Executable()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "NO_EXE")
+			os.Exit(2)
+		}
+		argv = []string{exe, "-test.run=^TestRuntimeGatePTYChildForegroundProbe$"}
 	}
 	code := RunRuntimeGate(RuntimeGateOptions{
 		Home: os.Getenv("GATE_PTY_HOME"), Service: ServiceMultica, Profile: "main",
@@ -396,54 +403,10 @@ func TestTerminalIOCTLRetriesAreBounded(t *testing.T) {
 }
 
 func TestRuntimeGateKeepsTTYForegroundForChildInputAndInteractiveExit(t *testing.T) {
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 unavailable for pty test; real TTY coverage runs in the image")
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	py := `
-import os, pty, select, sys, time
-home, mode, data, cmd = sys.argv[1], sys.argv[2], sys.argv[3].encode(), sys.argv[5]
-env = os.environ.copy()
-env["GATE_PTY_HELPER"] = "1"
-env["GATE_PTY_HOME"] = home
-env["GATE_PTY_MODE"] = mode
-env["GATE_PTY_CMD"] = cmd
-pid, fd = pty.fork()
-if pid == 0:
-    os.execve(sys.argv[4], [sys.argv[4], "-test.run=^TestRuntimeGatePTYHelper$"], env)
-out = b""
-deadline = time.time() + 5
-sent = False
-status = None
-while time.time() < deadline:
-    r, _, _ = select.select([fd], [], [], 0.05)
-    if r:
-        try:
-            chunk = os.read(fd, 4096)
-        except OSError:
-            chunk = b""
-        if chunk:
-            out += chunk
-    if not sent and time.time() > deadline - 4.6:
-        os.write(fd, data)
-        sent = True
-    got = os.waitpid(pid, os.WNOHANG)
-    if got[0] == pid:
-        status = got[1]
-        break
-if status is None:
-    os.kill(pid, 9)
-    os.waitpid(pid, 0)
-    print("timeout:", out.decode(errors="replace"))
-    sys.exit(1)
-if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
-    print("status:", status, out.decode(errors="replace"))
-    sys.exit(1)
-print(out.decode(errors="replace"))
-`
 	cases := []struct {
 		name  string
 		mode  string
@@ -457,19 +420,118 @@ print(out.decode(errors="replace"))
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
-			cmd := exec.Command("python3", "-c", py, home, tc.mode, tc.input, exe, tc.cmd)
-			out, err := cmd.CombinedOutput()
-			if err != nil || !strings.Contains(string(out), tc.want) {
-				t.Fatalf("pty gate run failed: err=%v output=%q", err, string(out))
+			env := append(os.Environ(),
+				"GATE_PTY_HELPER=1",
+				"GATE_PTY_HOME="+home,
+				"GATE_PTY_MODE="+tc.mode,
+				"GATE_PTY_CMD="+tc.cmd,
+			)
+			master, cmd := startPTYTestProcess(t, exe, []string{"-test.run=^TestRuntimeGatePTYHelper$"}, env)
+			out, err, timedOut := runPTYTestProcess(t, master, cmd, []byte(tc.input), 5*time.Second)
+			if timedOut || err != nil || !strings.Contains(out, tc.want) {
+				t.Fatalf("pty gate run failed: timeout=%v err=%v output=%q", timedOut, err, out)
 			}
 		})
 	}
 }
 
-func TestRuntimeGateRestoresTerminalWhenChildStartFails(t *testing.T) {
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 unavailable for pty test; real TTY coverage runs in the image")
+func TestRuntimeGatePTYChildForegroundProbe(t *testing.T) {
+	if os.Getenv("GATE_PTY_CHILD_PROBE") != "1" {
+		return
 	}
+	self := syscall.Getpgrp()
+	fg, ok := terminalForegroundPgrp(0)
+	leader, _ := strconv.Atoi(os.Getenv("GATE_PTY_LEADER_PGRP"))
+	match := ok && int(fg) == self
+	distinct := leader != 0 && self != leader
+	fmt.Printf("PTY_CHILD_FG_MATCH=%d\n", secondBool(match))
+	fmt.Printf("PTY_CHILD_DISTINCT=%d\n", secondBool(distinct))
+	if !match || !distinct {
+		t.Fatalf("child foreground control failed: self=%d fg=%d ok=%v leader=%d", self, fg, ok, leader)
+	}
+}
+
+func secondBool(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func runPTYFixtureGate(exe string, env []string) (string, int) {
+	cmd := exec.Command(exe, "-test.run=^TestRuntimeGatePTYHelper$")
+	cmd.Env = env
+	cmd.Stdin = os.Stdin
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return string(out), 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return string(out), exitErr.ExitCode()
+	}
+	return string(out), -1
+}
+
+func TestRuntimeGatePTYFailedStartFixture(t *testing.T) {
+	if os.Getenv("GATE_PTY_FAILED_FIXTURE") != "1" {
+		return
+	}
+	home := os.Getenv("GATE_PTY_HOME")
+	exe := os.Getenv("GATE_PTY_EXE")
+	bad := os.Getenv("GATE_PTY_BAD")
+	leader := syscall.Getpgrp()
+	leaderEnv := fmt.Sprintf("GATE_PTY_LEADER_PGRP=%d", leader)
+
+	// Control: a successful gate child receives the terminal foreground; after
+	// it exits the fixture's original foreground process group is restored.
+	controlEnv := append(os.Environ(),
+		"GATE_PTY_HELPER=1",
+		"GATE_PTY_HOME="+home,
+		"GATE_PTY_MODE=probe",
+		"GATE_PTY_CHILD_PROBE=1",
+		leaderEnv,
+	)
+	controlOut, controlRC := runPTYFixtureGate(exe, controlEnv)
+	controlFG, controlFGOK := terminalForegroundPgrp(0)
+	fmt.Printf("CONTROL_RC=%d\n", controlRC)
+	fmt.Printf("CONTROL_FG_MATCH=%d\n", secondBool(controlFGOK && controlFG == int32(leader)))
+	fmt.Printf("CONTROL_OUT=%s\n", strings.TrimSpace(controlOut))
+
+	failEnv := append(os.Environ(),
+		"GATE_PTY_HELPER=1",
+		"GATE_PTY_HOME="+home,
+		"GATE_PTY_MODE=file",
+		"GATE_PTY_CMD="+bad,
+	)
+	gateOut, gateRC := runPTYFixtureGate(exe, failEnv)
+	gateFG, gateFGOK := terminalForegroundPgrp(0)
+	lockEnv := append(os.Environ(),
+		"GATE_PTY_HELPER=1",
+		"GATE_PTY_HOME="+home,
+		"GATE_PTY_LOCK_ONLY=1",
+	)
+	lockCmd := exec.Command(exe, "-test.run=^TestRuntimeGatePTYHelper$")
+	lockCmd.Env = lockEnv
+	lockOut, lockErr := lockCmd.CombinedOutput()
+	lockRC := 0
+	if lockErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(lockErr, &exitErr) {
+			lockRC = exitErr.ExitCode()
+		} else {
+			lockRC = -1
+		}
+	}
+	fmt.Printf("GATE_RC=%d\n", gateRC)
+	fmt.Printf("FG_MATCH=%d\n", secondBool(gateFGOK && gateFG == int32(leader)))
+	fmt.Printf("LOCK_RC=%d\n", lockRC)
+	fmt.Printf("LOCK_OUT=%s\n", strings.TrimSpace(string(lockOut)))
+	fmt.Printf("GATE_OUT=%s\n", strings.TrimSpace(gateOut))
+	os.Exit(0)
+}
+
+func TestRuntimeGateRestoresTerminalWhenChildStartFails(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -479,71 +541,31 @@ func TestRuntimeGateRestoresTerminalWhenChildStartFails(t *testing.T) {
 	if err := os.WriteFile(badCommand, []byte("#!/nonexistent/multica-gate-test-interpreter\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	py := `
-import os, pty, select, subprocess, sys, time
-home, exe, bad = sys.argv[1], sys.argv[2], sys.argv[3]
-pid, fd = pty.fork()
-if pid == 0:
-    env = os.environ.copy()
-    env["GATE_PTY_HELPER"] = "1"
-    env["GATE_PTY_HOME"] = home
-    env["GATE_PTY_MODE"] = "file"
-    env["GATE_PTY_CMD"] = bad
-    gate = subprocess.run([exe, "-test.run=^TestRuntimeGatePTYHelper$"], env=env, stdin=sys.stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    fg = os.tcgetpgrp(0)
-    pgrp = os.getpgrp()
-    lock_env = os.environ.copy()
-    lock_env["GATE_PTY_HELPER"] = "1"
-    lock_env["GATE_PTY_HOME"] = home
-    lock_env["GATE_PTY_LOCK_ONLY"] = "1"
-    lockp = subprocess.run([exe, "-test.run=^TestRuntimeGatePTYHelper$"], env=lock_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print("GATE_RC=%d" % gate.returncode)
-    print("FG_MATCH=%d" % (1 if fg == pgrp else 0))
-    print("LOCK_RC=%d" % lockp.returncode)
-    print("LOCK_OUT=%s" % lockp.stdout.decode(errors="replace").strip())
-    print("GATE_OUT=%s" % gate.stdout.decode(errors="replace").strip())
-    sys.stdout.flush()
-    os._exit(0)
-out = b""
-deadline = time.time() + 8
-status = None
-while time.time() < deadline:
-    r, _, _ = select.select([fd], [], [], 0.05)
-    if r:
-        try:
-            chunk = os.read(fd, 4096)
-        except OSError:
-            chunk = b""
-        if chunk:
-            out += chunk
-    got = os.waitpid(pid, os.WNOHANG)
-    if got[0] == pid:
-        status = got[1]
-        break
-if status is None:
-    os.kill(pid, 9)
-    os.waitpid(pid, 0)
-    print("timeout:", out.decode(errors="replace"))
-    sys.exit(1)
-text = out.decode(errors="replace")
-if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
-    print("status:", status, text)
-    sys.exit(1)
-print(text)
-`
-	out, err := exec.Command("python3", "-c", py, home, exe, badCommand).CombinedOutput()
-	if err != nil {
-		t.Fatalf("pty failed-start run failed: err=%v output=%q", err, string(out))
+	env := append(os.Environ(),
+		"GATE_PTY_FAILED_FIXTURE=1",
+		"GATE_PTY_HOME="+home,
+		"GATE_PTY_EXE="+exe,
+		"GATE_PTY_BAD="+badCommand,
+	)
+	master, cmd := startPTYTestProcess(t, exe, []string{"-test.run=^TestRuntimeGatePTYFailedStartFixture$"}, env)
+	out, err, timedOut := runPTYTestProcess(t, master, cmd, nil, 8*time.Second)
+	text := string(out)
+	if timedOut || err != nil {
+		t.Fatalf("pty failed-start run failed: timeout=%v err=%v output=%q", timedOut, err, text)
 	}
 	for _, want := range []string{
+		"PTY_CHILD_FG_MATCH=1",
+		"PTY_CHILD_DISTINCT=1",
+		"CONTROL_RC=0",
+		"CONTROL_FG_MATCH=1",
 		"GATE_RC=1",
 		"FG_MATCH=1",
 		"LOCK_RC=0",
 		"LOCK_OUT=LOCK_OK",
 		"无法启动旧入口命令",
 	} {
-		if !strings.Contains(string(out), want) {
-			t.Fatalf("pty failed-start output missing %q: %q", want, string(out))
+		if !strings.Contains(text, want) {
+			t.Fatalf("pty failed-start output missing %q: %q", want, text)
 		}
 	}
 }
@@ -5207,7 +5229,17 @@ func TestPendingJournalBlocksAllWriteEntryPointsWithoutWrites(t *testing.T) {
 		go func() {
 			saveDone <- srv.runtime.saveConnection(SaveConnectionInput{Target: target.String(), PAT: "pat-concurrent"})
 		}()
-		<-entered
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			close(releaseWrite)
+			select {
+			case <-saveDone:
+			case <-time.After(2 * time.Second):
+			}
+			srv.runtime.store.beforeWriteState = nil
+			t.Fatal("online pending fixture timed out waiting for entered hook")
+		}
 		if _, exists, loadErr := LoadRuntimeModePending(paths.Pending); loadErr != nil || !exists {
 			t.Fatalf("commit did not hold a pending journal while blocked: exists=%v err=%v", exists, loadErr)
 		}
