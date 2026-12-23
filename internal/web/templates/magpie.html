@@ -190,7 +190,7 @@
 {{if .NoSyncScopeText}}<p class="muted">{{.NoSyncScopeText}}</p>{{end}}
 {{if .ShowStatusNextStep}}<p class="muted">{{if .ShowStartupFailedBox}}{{.Status.NextStep}}{{else}}下一步：{{.Status.NextStep}}{{end}}</p>{{end}}
 {{if .ShowMergedStatusLine}}<p class="muted">{{.MergedStatusLine}}</p>{{end}}
-{{if .ClaudeStartupSkipped}}<div class="warn">{{if .ClaudeStartupPrefix}}{{.ClaudeStartupPrefix}}<a href="/sync">工具同步</a>{{.ClaudeStartupSuffix}}{{else}}{{.ClaudeStartupText}} <a href="/sync">工具同步</a>{{end}}</div>{{end}}
+{{if .ShowClaudeStartupHint}}<div class="warn">{{if .ClaudeStartupPrefix}}{{.ClaudeStartupPrefix}}<a href="/sync">工具同步</a>{{.ClaudeStartupSuffix}}{{else}}{{.ClaudeStartupText}} <a href="/sync">工具同步</a>{{end}}</div>{{end}}
 {{if .ReadOnlyTag}}<p><span class="tag">{{.ReadOnlyTag}}</span></p>{{end}}
 {{end}}{{end}}
 

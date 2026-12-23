@@ -466,6 +466,13 @@ func TestMagpieStartupModeAndRecoveryDecisions(t *testing.T) {
 		if page := pageHTML(t, srv, session); !strings.Contains(page, "需人工恢复") {
 			t.Fatal("Magpie page missing manual recovery state")
 		}
+		overview := performRequest(srv, http.MethodGet, "/", nil, nil, session).Body.String()
+		if strings.Contains(overview, `data-overview-magpie-startup-panel`) || strings.Contains(overview, `data-overview-magpie-retry="startup"`) {
+			t.Fatalf("overview corrupt marker recovery rendered startup panel or retry: %s", overview)
+		}
+		if card.RecoveryAction == "" || !strings.Contains(overview, card.RecoveryAction) {
+			t.Fatalf("overview corrupt marker recovery missing recovery action %q", card.RecoveryAction)
+		}
 	})
 
 	t.Run("marker state mismatch blocks startup without render", func(t *testing.T) {
@@ -496,7 +503,7 @@ func TestMagpieStartupModeAndRecoveryDecisions(t *testing.T) {
 				t.Errorf("magpie page mismatch recovery missing %q", want)
 			}
 		}
-		for _, unwanted := range []string{`data-magpie-startup="failed"`, `data-magpie-retry="startup"`, "下一步：", "重试"} {
+		for _, unwanted := range []string{`data-magpie-startup="failed"`, `data-magpie-retry="startup"`, "下一步：", "重试", "启动时的自动配置没有写入 Claude 的密钥"} {
 			if strings.Contains(page, unwanted) {
 				t.Errorf("magpie page mismatch recovery repeated startup details %q", unwanted)
 			}
@@ -506,6 +513,13 @@ func TestMagpieStartupModeAndRecoveryDecisions(t *testing.T) {
 		_ = json.Unmarshal(raw, &card)
 		if card.StartupRender == nil || card.StartupRender.Status != "failed" || card.StartupRender.Failure == nil || card.StartupRender.Failure.Class != "需人工恢复" {
 			t.Fatalf("marker/state mismatch overview card = %+v", card)
+		}
+		overview := performRequest(srv, http.MethodGet, "/", nil, nil, session).Body.String()
+		if strings.Contains(overview, `data-overview-magpie-startup-panel`) || strings.Contains(overview, `data-overview-magpie-retry="startup"`) {
+			t.Fatalf("overview mismatch recovery rendered startup panel or retry: %s", overview)
+		}
+		if card.RecoveryAction == "" || !strings.Contains(overview, card.RecoveryAction) {
+			t.Fatalf("overview mismatch recovery missing recovery action %q", card.RecoveryAction)
 		}
 	})
 
@@ -553,7 +567,7 @@ func TestMagpieStartupModeAndRecoveryDecisions(t *testing.T) {
 				t.Errorf("magpie page lock busy missing %q", want)
 			}
 		}
-		for _, unwanted := range []string{"运行锁占用", "下一步：", "重试", `data-magpie-startup="failed"`, `data-magpie-retry="startup"`} {
+		for _, unwanted := range []string{"运行锁占用", "下一步：", "重试", `data-magpie-startup="failed"`, `data-magpie-retry="startup"`, "启动时的自动配置没有写入 Claude 的密钥"} {
 			if strings.Contains(page, unwanted) {
 				t.Errorf("magpie page lock busy repeated startup details %q", unwanted)
 			}
@@ -561,6 +575,9 @@ func TestMagpieStartupModeAndRecoveryDecisions(t *testing.T) {
 		overview := performRequest(srv, http.MethodGet, "/", nil, nil, session).Body.String()
 		if strings.Contains(overview, `data-overview-magpie-retry="startup"`) {
 			t.Error("overview lock busy startup result still rendered retry button")
+		}
+		if !strings.Contains(overview, `data-overview-magpie-startup-panel="failed"`) {
+			t.Error("overview lock busy startup result no longer shows the lock explanation panel")
 		}
 	})
 

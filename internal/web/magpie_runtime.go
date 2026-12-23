@@ -198,6 +198,17 @@ func (v MagpiePageView) ShowStartupRender() bool {
 	}
 }
 
+// ShowClaudeStartupHint hides the Claude startup note while a manual-recovery
+// or lock-held banner is present: both states make the page read-only, so the
+// note's invitation to confirm the plaintext write in tool sync cannot be
+// carried out.
+func (v MagpiePageView) ShowClaudeStartupHint() bool {
+	if !v.ClaudeStartupSkipped {
+		return false
+	}
+	return v.StatusBannerTitle() == ""
+}
+
 func (v MagpiePageView) ShowStartupFailedBox() bool {
 	return v.ShowStartupRender() && v.StartupRender != nil && v.StartupRender.Status == magpieStartupStatusFailed
 }
@@ -244,7 +255,7 @@ func (v MagpiePageView) HasStatusContent() bool {
 		strings.TrimSpace(v.NoSyncScopeText) != "" ||
 		v.ShowStatusNextStep() ||
 		v.ShowMergedStatusLine() ||
-		v.ClaudeStartupSkipped ||
+		v.ShowClaudeStartupHint() ||
 		strings.TrimSpace(v.ReadOnlyTag) != ""
 }
 

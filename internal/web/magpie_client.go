@@ -408,7 +408,54 @@ func magpieFormatCost(text string, present bool) string {
 	if err != nil {
 		return "未知"
 	}
-	return "US$" + strconv.FormatFloat(value, 'f', -1, 64)
+	return "US$" + magpieGroupThousands(strconv.FormatFloat(value, 'f', -1, 64))
+}
+
+// magpieGroupThousands inserts a comma every three digits of the integer part
+// of a display number. Values up to 999, unknown values, percentages,
+// exponent notation and other non-numeric strings are returned unchanged; a
+// fractional part is kept exactly as given without adding or removing zeros.
+func magpieGroupThousands(text string) string {
+	if text == "" || text == MagpieUnknownText {
+		return text
+	}
+	if strings.ContainsAny(text, "eEpP") {
+		return text
+	}
+	sign := ""
+	digits := text
+	if strings.HasPrefix(digits, "-") || strings.HasPrefix(digits, "+") {
+		sign = digits[:1]
+		digits = digits[1:]
+	}
+	intPart := digits
+	rest := ""
+	if dot := strings.IndexByte(digits, '.'); dot >= 0 {
+		intPart = digits[:dot]
+		rest = digits[dot:]
+	}
+	if len(intPart) <= 3 {
+		return text
+	}
+	for _, r := range intPart {
+		if r < '0' || r > '9' {
+			return text
+		}
+	}
+	var builder strings.Builder
+	builder.WriteString(sign)
+	lead := len(intPart) % 3
+	if lead > 0 {
+		builder.WriteString(intPart[:lead])
+	}
+	for index := lead; index < len(intPart); index += 3 {
+		if builder.Len() > len(sign) {
+			builder.WriteByte(',')
+		}
+		builder.WriteString(intPart[index : index+3])
+	}
+	builder.WriteString(rest)
+	return builder.String()
 }
 
 func magpieDisplayCount(text string) string {
@@ -711,14 +758,14 @@ func parseMagpieUsagePeriod(raw any) (MagpieUsagePeriod, bool) {
 		return MagpieUsagePeriod{}, false
 	}
 	if callsPresent {
-		period.Calls = calls
+		period.Calls = magpieGroupThousands(calls)
 	}
 	errorsText, errorsPresent, valid := magpieNumberField(object, "errors")
 	if !valid {
 		return MagpieUsagePeriod{}, false
 	}
 	if errorsPresent {
-		period.Errors = errorsText
+		period.Errors = magpieGroupThousands(errorsText)
 	}
 	parts := []*string{&period.Input, &period.Output, &period.CacheRead, &period.CacheWrite}
 	partNames := []string{"input", "output", "cache_read", "cache_write"}
@@ -733,7 +780,7 @@ func parseMagpieUsagePeriod(raw any) (MagpieUsagePeriod, bool) {
 			allPresent = false
 			continue
 		}
-		*parts[index] = text
+		*parts[index] = magpieGroupThousands(text)
 		value, ok := new(big.Rat).SetString(text)
 		if !ok {
 			return MagpieUsagePeriod{}, false
@@ -741,7 +788,7 @@ func parseMagpieUsagePeriod(raw any) (MagpieUsagePeriod, bool) {
 		sum.Add(&sum, value)
 	}
 	if allPresent {
-		period.Total = sumString(sum)
+		period.Total = magpieGroupThousands(sumString(sum))
 	}
 	cost, costPresent, valid := magpieNumberField(object, "cost")
 	if !valid {
@@ -911,7 +958,7 @@ func parseMagpieQueryResponse(raw map[string]any, now time.Time) (*MagpieQueryVi
 			if !tokensPresent {
 				tokens = "未知"
 			}
-			view.Top = append(view.Top, MagpieTopModel{ID: id, Tokens: tokens})
+			view.Top = append(view.Top, MagpieTopModel{ID: id, Tokens: magpieGroupThousands(tokens)})
 		}
 	}
 	if limitsRaw, present := raw["limits"]; present && limitsRaw != nil {
@@ -1052,14 +1099,14 @@ func parseMagpieLimit(raw any) (MagpieLimit, bool) {
 		return MagpieLimit{}, false
 	}
 	if tokensPresent {
-		limit.Tokens = tokens
+		limit.Tokens = magpieGroupThousands(tokens)
 	}
 	tokenLimit, tokenLimitPresent, valid := magpieNumberField(object, "tokenLimit", "tokensLimit", "limitTokens")
 	if !valid {
 		return MagpieLimit{}, false
 	}
 	if tokenLimitPresent {
-		limit.TokenLimit = tokenLimit
+		limit.TokenLimit = magpieGroupThousands(tokenLimit)
 	}
 	cost, costPresent, valid := magpieNumberField(object, "cost", "costUsed")
 	if !valid {

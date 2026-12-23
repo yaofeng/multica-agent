@@ -137,6 +137,24 @@ type OverviewMagpie struct {
 	StartupRender   *MagpieStartupRenderView `json:"startup_render,omitempty"`
 }
 
+// ShowStartupRender mirrors MagpiePageView.ShowStartupRender for the overview
+// card: manual recovery already explains the condition in its recovery line,
+// so failed, partial and pending startup panels are not repeated there. Under
+// the runtime lock the panel stays (it is the card's only explanation of the
+// lock), but the template suppresses its retry button.
+func (o OverviewMagpie) ShowStartupRender() bool {
+	if o.StartupRender == nil {
+		return false
+	}
+	if o.State == MagpieStateRecovery {
+		switch o.StartupRender.Status {
+		case magpieStartupStatusFailed, magpieStartupStatusPartial, magpieStartupStatusPending:
+			return false
+		}
+	}
+	return true
+}
+
 func overviewMagpieFor(view MagpiePageView) *OverviewMagpie {
 	card := &OverviewMagpie{
 		State:         view.Status.State,

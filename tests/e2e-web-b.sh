@@ -1089,7 +1089,7 @@ assert total["model"] == "" and total["exhausted"] == "未耗尽", total
 assert total["reset_at"] == "未知", total
 for needle in [
     "已耗尽", "重置时间 2026-12-24 00:32:00 UTC+8",
-    "tokens 500 / 1000", "US$0.2 / US$1", "账户已用 50%", "停止线 95%",
+    "tokens 500 / 1,000", "US$0.2 / US$1", "账户已用 50%", "停止线 95%",
     "<b>总额</b> · 未耗尽",
 ]:
     assert needle in result["query_html"], (needle, result["query_html"])

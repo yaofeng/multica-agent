@@ -112,7 +112,7 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	}
 	first := view.Limits[0]
 	if first.Period != "今天" || first.Model != "m1" || first.Exhausted != "已耗尽" ||
-		first.ResetAt != "2026-12-24 00:00:00 UTC+8" || first.Tokens != "100" || first.TokenLimit != "1000" ||
+		first.ResetAt != "2026-12-24 00:00:00 UTC+8" || first.Tokens != "100" || first.TokenLimit != "1,000" ||
 		first.Cost != "US$0.25" || first.CostLimit != "US$5" || first.AccountUse != "12.5%" || first.UsedPct != "90%" {
 		t.Fatalf("first limit = %+v", first)
 	}
@@ -144,7 +144,7 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 		"<tr data-magpie-metric=\"cache_write\"><th scope=\"row\">缓存写入</th><td class=\"num\">4</td><td class=\"num\">0</td><td class=\"num\">未知</td></tr>",
 		"<tr data-magpie-metric=\"errors\"><th scope=\"row\">错误</th><td class=\"num\">1</td><td class=\"num\">0</td><td class=\"num\">未知</td></tr>",
 		"<b>总额</b> · 未耗尽", "<b>近 7 天</b> · m2 · 未知",
-		"账户已用 12.5%", "停止线 90%", "重置时间 2026-12-24 00:00:00 UTC+8",
+		"tokens 100 / 1,000", "账户已用 12.5%", "停止线 90%", "重置时间 2026-12-24 00:00:00 UTC+8",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("query HTML missing %q:\n%s", want, html)
@@ -405,5 +405,120 @@ func TestMagpieTemplateEscapesGatewayContentAndHasExactCopy(t *testing.T) {
 	}
 	if strings.Contains(page, "还没有配置 Magpie 密钥") {
 		t.Errorf("page HTML still repeats the no-key how-to copy:\n%s", page)
+	}
+}
+
+func TestMagpieGroupThousands(t *testing.T) {
+	cases := map[string]string{
+		"":          "",
+		"未知":        "未知",
+		"0":         "0",
+		"999":       "999",
+		"1000":      "1,000",
+		"1204":      "1,204",
+		"312000":    "312,000",
+		"104857600": "104,857,600",
+		"987654321": "987,654,321",
+		"1234.5678": "1,234.5678",
+		"0.0012":    "0.0012",
+		"-1234":     "-1,234",
+		"1e3":       "1e3",
+		"1.2e3":     "1.2e3",
+		"0x1.8p2":   "0x1.8p2",
+		"12.5%":     "12.5%",
+		"1234%":     "1234%",
+	}
+	for input, want := range cases {
+		if got := magpieGroupThousands(input); got != want {
+			t.Errorf("magpieGroupThousands(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestMagpieUsageLimitAndTopNumbersAreGrouped(t *testing.T) {
+	raw := decodeMagpieTestJSON(t, `{
+	  "name": "大数网关", "version": "v9", "readOnly": false,
+	  "usage": {
+	    "today": {"calls": 1204, "errors": 1000, "input": 104857600, "output": 5000,
+	              "cache_read": 1234, "cache_write": 0, "cost": 1234.5678}
+	  },
+	  "topModels": [
+	    {"model": "m1", "tokens": 104857600},
+	    {"model": "m2", "input": 1000, "output": 2000, "cache_read": 3000, "cache_write": 4000},
+	    {"model": "m3"}
+	  ],
+	  "limits": [
+	    {"period": "today", "tokens": 104857600, "tokenLimit": 200000000,
+	     "cost": 1234.5678, "costLimit": 2000}
+	  ]
+	}`)
+	now := time.Date(2026, 12, 23, 8, 30, 0, 0, time.UTC)
+	view, failure := parseMagpieQueryResponse(raw, now)
+	if failure != nil {
+		t.Fatalf("parse failure = %+v", failure)
+	}
+	today := view.Usage[0]
+	if today.Calls != "1,204" || today.Errors != "1,000" || today.Input != "104,857,600" ||
+		today.Output != "5,000" || today.CacheRead != "1,234" || today.CacheWrite != "0" ||
+		today.Total != "104,863,834" || today.Cost != "US$1,234.5678" {
+		t.Fatalf("grouped usage = %+v", today)
+	}
+	if view.Usage[1].Calls != "未知" || view.Usage[1].Cost != "未知" {
+		t.Fatalf("unknown usage changed = %+v", view.Usage[1])
+	}
+	if len(view.Top) != 3 || view.Top[0].Tokens != "104,857,600" || view.Top[1].Tokens != "10,000" || view.Top[2].Tokens != "未知" {
+		t.Fatalf("grouped top models = %+v", view.Top)
+	}
+	if len(view.Limits) != 1 {
+		t.Fatalf("limits = %+v", view.Limits)
+	}
+	limit := view.Limits[0]
+	if limit.Tokens != "104,857,600" || limit.TokenLimit != "200,000,000" ||
+		limit.Cost != "US$1,234.5678" || limit.CostLimit != "US$2,000" {
+		t.Fatalf("grouped limit = %+v", limit)
+	}
+	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
+	for _, want := range []string{
+		"1,204 次", "104,857,600 tokens", "US$1,234.5678", "104,863,834 tokens",
+		"10,000 tokens", "tokens 104,857,600 / 200,000,000", "US$1,234.5678 / US$2,000",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("grouped query HTML missing %q:\n%s", want, html)
+		}
+	}
+}
+
+func TestMagpieBarsKeepPercentagesWithGroupedNumbers(t *testing.T) {
+	plain := &MagpieQueryView{
+		Limits: []MagpieLimit{{Period: "今天", Tokens: "104857600", TokenLimit: "200000000", Cost: "500", CostLimit: "1000"}},
+		Top:    []MagpieTopModel{{ID: "a", Tokens: "104857600"}, {ID: "b", Tokens: "52428800"}},
+	}
+	grouped := &MagpieQueryView{
+		Limits: []MagpieLimit{{Period: "今天", Tokens: "104,857,600", TokenLimit: "200,000,000", Cost: "US$500", CostLimit: "US$1,000"}},
+		Top:    []MagpieTopModel{{ID: "a", Tokens: "104,857,600"}, {ID: "b", Tokens: "52,428,800"}},
+	}
+	plainLimits, groupedLimits := plain.LimitBars(), grouped.LimitBars()
+	if len(plainLimits) != 1 || len(groupedLimits) != 1 || !plainLimits[0].HasBar || !groupedLimits[0].HasBar {
+		t.Fatalf("limit bars = %+v / %+v", plainLimits, groupedLimits)
+	}
+	if plainLimits[0].Percent != 52 || groupedLimits[0].Percent != plainLimits[0].Percent {
+		t.Errorf("grouped token limit bar percent = %d, want %d", groupedLimits[0].Percent, plainLimits[0].Percent)
+	}
+	plainCost := (&MagpieQueryView{Limits: []MagpieLimit{{Period: "今天", Cost: "US$500", CostLimit: "US$1000"}}}).LimitBars()
+	groupedCost := (&MagpieQueryView{Limits: []MagpieLimit{{Period: "今天", Cost: "US$500", CostLimit: "US$1,000"}}}).LimitBars()
+	if !plainCost[0].HasBar || !groupedCost[0].HasBar || plainCost[0].Percent != 50 || groupedCost[0].Percent != plainCost[0].Percent {
+		t.Errorf("cost limit bar percent = %+v / %+v", plainCost, groupedCost)
+	}
+	plainTops, groupedTops := plain.TopBars(), grouped.TopBars()
+	if len(plainTops) != 2 || len(groupedTops) != 2 {
+		t.Fatalf("top bars = %+v / %+v", plainTops, groupedTops)
+	}
+	for i := range plainTops {
+		if !plainTops[i].HasBar || !groupedTops[i].HasBar || plainTops[i].Percent != groupedTops[i].Percent {
+			t.Errorf("top bar %d percent = %+v / %+v", i, plainTops[i], groupedTops[i])
+		}
+	}
+	if groupedTops[0].Percent != 100 || groupedTops[1].Percent != 50 {
+		t.Errorf("top bar percents = %d/%d, want 100/50", groupedTops[0].Percent, groupedTops[1].Percent)
 	}
 }

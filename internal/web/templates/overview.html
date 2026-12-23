@@ -139,7 +139,7 @@
 </dl>
 {{if .NoSyncScopeText}}<p class="muted">{{.NoSyncScopeText}}</p>{{end}}
 {{if .RecoveryAction}}<p class="muted">{{.RecoveryAction}}</p>{{end}}
-{{if .StartupRender}}
+{{if .ShowStartupRender}}
 <div id="overview-magpie-startup" data-overview-magpie-startup="{{.StartupRender.Status}}">
 {{if eq .StartupRender.Status "failed"}}
 <div class="error" role="alert" data-overview-magpie-startup-panel="failed">

@@ -3530,6 +3530,75 @@
     assert(env.el("magpie-query-button").disabled === false, "query button stayed disabled after server failure");
   });
 
+  scenario("magpie query ok:false response applies server failure fragments", async function () {
+    var env = createEnv({ magpie: true });
+    var failureReason = "Magpie 网关返回了服务端错误。";
+    var statusHtml = '<p class="muted">STATUS_FROM_SERVER</p>';
+    var queryHtml = '<div class="magpie-title-src" hidden>STATUS_TITLE_FROM_SERVER</div>' +
+      '<div class="magpie-gateway-version-src" hidden>查询失败</div>' +
+      '<div class="error card" role="alert"><p><b>服务端错误</b>：' + failureReason + '</p>' +
+      '<p>下一步：请稍后重试。</p>' +
+      '<button type="button" class="btn sm" data-magpie-retry="query">重试</button></div>';
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/key/query" && req.method === "POST") {
+        return {
+          status: 200,
+          data: {
+            ok: false,
+            failure: { class: "服务端错误", reason: failureReason, next_step: "请稍后重试。" },
+            query: null,
+            models: null,
+            view: { status: { state: "takeover", label: "已接管", mode: "takeover" }, target: "https://magpie.example" },
+            status_html: statusHtml,
+            query_html: queryHtml,
+            models_html: ""
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var queryResult = env.el("magpie-query-result");
+    var statusBody = env.el("magpie-status-body");
+    var titleLine = env.el("magpie-title-line");
+    var statusTitle = env.el("magpie-status-title-src");
+    var version = env.el("magpie-gateway-version");
+    var panel = env.el("magpie-top-models");
+    var content = env.el("magpie-top-models-content");
+    titleLine.innerHTML = "STALE_TITLE";
+    panel.hidden = false;
+    content.innerHTML = "STALE_TOP";
+    queryResult.querySelector = function (selector) {
+      if (this.innerHTML !== queryHtml) {
+        return null;
+      }
+      if (selector === ".magpie-title-src") {
+        return { innerHTML: statusTitle.innerHTML };
+      }
+      if (selector === ".magpie-gateway-version-src") {
+        return { textContent: "查询失败" };
+      }
+      if (selector === ".magpie-top-models-src") {
+        return null;
+      }
+      return null;
+    };
+    env.el("magpie-query-button").click();
+    await env.flush();
+    assert(version.textContent === "查询失败", "server failure fragment did not set gateway version to 查询失败: " + version.textContent);
+    assert(titleLine.innerHTML === statusTitle.innerHTML, "server failure fragment did not restore the status title line");
+    assert(panel.hidden, "server failure fragment did not hide the top models panel");
+    assertContains(content.innerHTML, "近 30 天暂无模型使用记录。", "server failure fragment did not reset top models content");
+    assert(queryResult.innerHTML === queryHtml, "query result did not keep the server query_html fragment: " + queryResult.innerHTML);
+    assertContains(queryResult.innerHTML, 'class="error card"', "server failure fragment missing the server error card");
+    assertContains(queryResult.innerHTML, 'data-magpie-retry="query"', "server failure fragment missing retry button");
+    assert(statusBody.innerHTML === statusHtml, "status body did not apply the server status_html: " + statusBody.innerHTML);
+    assertNotContains(queryResult.innerHTML, "无法连接管理服务", "server failure fragment rendered the local connection error box");
+    assertNotContains(statusBody.innerHTML, "无法连接管理服务", "server failure fragment rendered the local status connection error box");
+    assert(env.el("magpie-query-button").disabled === false, "query button stayed disabled after server failure fragment");
+    assert(env.el("magpie-query-button").textContent === "查询密钥", "query button label not restored after server failure fragment: " + env.el("magpie-query-button").textContent);
+  });
+
   scenario("magpie query network failure sets gateway version to 查询失败", async function () {
     var env = createEnv({ magpie: true });
     env.respond = function (req) {

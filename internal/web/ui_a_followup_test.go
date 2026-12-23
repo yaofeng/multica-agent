@@ -701,3 +701,56 @@ func TestMagpieLockBannerBodyUsesNewCopy(t *testing.T) {
 		})
 	}
 }
+
+func TestMagpieClaudeStartupHintHiddenUnderBanners(t *testing.T) {
+	hint := "启动时的自动配置没有写入 Claude 的密钥"
+	status := MagpieStatusView{State: MagpieStateInherited, Label: "使用环境配置", Mode: ConnectionModeInherited}
+	base := MagpiePageView{
+		KeyConfigured:        true,
+		Status:               status,
+		ClaudeStartupSkipped: true,
+		ClaudeStartupText:    MagpieClaudeStartupSkipText,
+		ClaudeStartupPrefix:  MagpieClaudeStartupSkipPrefix,
+		ClaudeStartupSuffix:  MagpieClaudeStartupSkipSuffix,
+	}
+	if !base.ShowClaudeStartupHint() {
+		t.Fatal("Claude startup hint hidden without a banner")
+	}
+	if !base.HasStatusContent() {
+		t.Fatal("Claude startup hint alone did not count as status content")
+	}
+	html := executeTestPage(t, "magpie", magpiePageData{View: base, CSRF: "csrf"})
+	if !strings.Contains(html, hint) || !strings.Contains(html, `<div class="warn">`) {
+		t.Errorf("inherited page without banner dropped the Claude startup hint:\n%s", html)
+	}
+
+	cases := map[string]MagpieStatusView{
+		"manual recovery": {
+			State: MagpieStateRecovery, Label: "需人工恢复", Mode: ConnectionModeInherited,
+			ManualRecovery: true, BlockedReason: "运行标记损坏", RecoveryAction: "请修复运行标记后重启服务。",
+		},
+		"lock held": {
+			State: MagpieStateInherited, Label: "使用环境配置", Mode: ConnectionModeInherited,
+			LockHeld: true, LockMessage: "另一个入口持有运行锁；当前页面只读，不会修改 Magpie 连接。请等待另一个入口结束后重启服务。",
+		},
+	}
+	for name, bannerStatus := range cases {
+		t.Run(name, func(t *testing.T) {
+			view := base
+			view.Status = bannerStatus
+			if view.ShowClaudeStartupHint() {
+				t.Fatal("Claude startup hint shown while a read-only banner is present")
+			}
+			if !view.HasStatusContent() {
+				t.Fatal("banner state lost its status content")
+			}
+			page := executeTestPage(t, "magpie", magpiePageData{View: view, CSRF: "csrf"})
+			if strings.Contains(page, hint) {
+				t.Errorf("banner page repeated the Claude startup hint:\n%s", page)
+			}
+			if !strings.Contains(page, "<strong>"+view.StatusBannerTitle()+"</strong>") {
+				t.Errorf("banner page missing its banner title:\n%s", page)
+			}
+		})
+	}
+}

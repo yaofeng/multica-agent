@@ -360,7 +360,7 @@ class ExternalRequestParser(HTMLParser):
         for name, value in attrs:
             if name.lower() != attr_name or value is None:
                 continue
-            value = value.lower().strip()
+            value = value.translate({9: None, 10: None, 13: None}).strip().lower()
             if value.startswith("http://") or value.startswith("https://") or value.startswith("//"):
                 self.found.append(f"<{tag} {attr_name}={value!r}>")
 
@@ -1585,6 +1585,29 @@ run_helper_negative_controls() {
             fail "cleanup reports why docker ps could not confirm container cleanup" ;;
     esac
     rm -rf "$cleanup_tmp" 2>/dev/null || true
+
+    local external_bad="$TMP/self-test-external-bad.html"
+    local external_good="$TMP/self-test-external-good.html"
+    printf '<script src="ht&#10;tps://example.invalid/app.js"></script>\n' >"$external_bad"
+    printf '<script src="/static/app.js"></script>\n' >"$external_good"
+    local external_bad_out="" external_good_out="" external_bad_rc=0 external_good_rc=0
+    external_bad_out="$(assert_no_external_resource_requests "external resource negative control" "$external_bad" "$LINENO" 2>&1)" || external_bad_rc=$?
+    external_good_out="$(assert_no_external_resource_requests "external resource positive control" "$external_good" "$LINENO" 2>&1)" || external_good_rc=$?
+    local external_bad_caught="no" external_good_allowed="no"
+    case "$external_bad_out" in
+        *"FAIL: [self-test] external resource negative control"*) external_bad_caught="yes" ;;
+    esac
+    if [ "$external_good_rc" -eq 0 ]; then
+        case "$external_good_out" in
+            *"PASS: [self-test] external resource positive control"*) external_good_allowed="yes" ;;
+        esac
+    fi
+    if [ "$external_bad_caught" = "yes" ] && [ "$external_good_allowed" = "yes" ]; then
+        pass "external resource assertion rejects embedded newlines and allows local assets"
+    else
+        fail "external resource assertion rejects embedded newlines and allows local assets" "bad_caught=$external_bad_caught good_allowed=$external_good_allowed bad_out=$external_bad_out good_out=$external_good_out"
+    fi
+    rm -f "$external_bad" "$external_good" 2>/dev/null || true
 }
 
 run_tmpdir_failure_control() {
