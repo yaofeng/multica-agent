@@ -2295,6 +2295,27 @@ func TestWorkspaceQueryClassificationExitOneAndInvalidList(t *testing.T) {
 			reason: "命令未完成，未获得可识别的服务端响应。",
 		},
 		{
+			name:     "go decode number list",
+			script:   `printf '%s\n' 'list workspaces: json: cannot unmarshal number into Go value of type []main.workspaceSummary' '' '[debug] list workspaces: json: cannot unmarshal number into Go value of type []main.workspaceSummary' >&2; exit 1`,
+			want:     FailureServerError,
+			reason:   "目标服务返回了服务端错误或无效响应。",
+			nextStep: "请稍后重试。",
+		},
+		{
+			name:     "go decode object without array",
+			script:   `printf '%s\n' 'list workspaces: json: cannot unmarshal object into Go value of type []main.workspaceSummary' '' '[debug] list workspaces: json: cannot unmarshal object into Go value of type []main.workspaceSummary' >&2; exit 1`,
+			want:     FailureServerError,
+			reason:   "目标服务返回了服务端错误或无效响应。",
+			nextStep: "请稍后重试。",
+		},
+		{
+			name:     "rate limited 429",
+			script:   `printf '%s\n' 'too many requests' '' '[debug] list workspaces: GET /api/workspaces returned 429: {"error": "too many requests"}' '[debug] http: GET /api/workspaces status=429 body={"error": "too many requests"}' >&2; exit 1`,
+			want:     FailureServerError,
+			reason:   "目标服务返回了服务端错误或无效响应。",
+			nextStep: "请稍后重试。",
+		},
+		{
 			name:   "exit zero unparsable list",
 			script: `echo "synthetic-invalid-json-marker"; exit 0`,
 			want:   FailureServerError,
@@ -2382,6 +2403,11 @@ func TestWorkspaceQueryClassificationExitOneAndInvalidList(t *testing.T) {
 	failure := srv.runtime.switchWorkspaceCLI(ConnectionModeTakeover, target, "alpha")
 	if failure == nil || failure.Class != FailureUnknown || failure.Reason != "命令未完成，未获得可识别的服务端响应。" {
 		t.Fatalf("switch markerless exit 1 = %+v", failure)
+	}
+	writeFakeMultica(t, env.cfg.MulticaCLI, `printf '%s\n' 'list workspaces: json: cannot unmarshal number into Go value of type []main.workspaceSummary' '' '[debug] list workspaces: json: cannot unmarshal number into Go value of type []main.workspaceSummary' >&2; exit 1`)
+	failure = srv.runtime.switchWorkspaceCLI(ConnectionModeTakeover, target, "alpha")
+	if failure == nil || failure.Class != FailureServerError || failure.NextStep != "请稍后重试。" {
+		t.Fatalf("switch go decode failure = %+v", failure)
 	}
 	writeFakeMultica(t, env.cfg.MulticaCLI, `echo "synthetic switch credential error" >&2; exit 3`)
 	failure = srv.runtime.switchWorkspaceCLI(ConnectionModeTakeover, target, "alpha")
@@ -2649,6 +2675,9 @@ func TestClassifyCLIErrorExtractsOnlyDebugMarkersAndFallsBack(t *testing.T) {
 		{name: "401 marker", err: errors.New("exit status 3"), stderr: "[debug] http: GET /api/me status=401 body=SECRET-BODY", want: FailureCredentialRejected},
 		{name: "403 marker", err: errors.New("exit status 3"), stderr: "[debug] http: GET /api/me status=403 body=SECRET-BODY", want: FailureForbidden},
 		{name: "500 marker", err: errors.New("exit status 1"), stderr: "[debug] http: GET /api/me status=500 body=SECRET-BODY", want: FailureServerError, nextStep: "请稍后重试。"},
+		{name: "400 marker ignores exit 3", err: errors.New("exit status 3"), stderr: "[debug] http: GET /api/me status=400 body=SECRET-BODY", want: FailureServerError, nextStep: "请稍后重试。"},
+		{name: "429 marker ignores exit 3", err: errors.New("exit status 3"), stderr: "[debug] http: GET /api/workspaces status=429 body=SECRET-BODY", want: FailureServerError, nextStep: "请稍后重试。"},
+		{name: "302 marker keeps exit fallback", err: errors.New("exit status 3"), stderr: "[debug] http: GET /api/workspaces status=302 body=SECRET-BODY", want: FailureCredentialRejected},
 		{name: "2xx invalid json marker", err: errors.New("exit status 1"), stderr: "[debug] http: GET /api/me status=200 body=not-json", want: FailureServerError, nextStep: "请稍后重试。"},
 		{name: "network tls marker", err: errors.New("exit status 2"), stderr: "[debug] network: op=\"GET /api/me\" kind=network_tls cause=SECRET-BODY", want: FailureNetwork},
 		{name: "network refused marker", err: errors.New("exit status 2"), stderr: "[debug] network: op=\"GET /api/me\" kind=network_refused cause=SECRET-BODY", want: FailureNetwork},
@@ -2684,8 +2713,19 @@ func TestClassifyCLIErrorExtractsOnlyDebugMarkersAndFallsBack(t *testing.T) {
 		})
 	}
 	queryInfo := classifyCLIQueryError(errors.New("exit status 1"), []byte("[debug] http: GET /api/me status=200\n[debug] http: GET /api/workspaces status=429 body=SECRET-BODY"), nil, false)
+	if queryInfo.Class != FailureServerError || queryInfo.NextStep != "请稍后重试。" {
+		t.Fatalf("query 200 then 429 = %+v, want server error", queryInfo)
+	}
+	if raw, _ := json.Marshal(queryInfo); strings.Contains(string(raw), "SECRET-BODY") {
+		t.Fatalf("query 429 failure leaked raw CLI output: %s", raw)
+	}
+	queryInfo = classifyCLIQueryError(errors.New("exit status 1"), []byte("[debug] http: GET /api/me status=200\n[debug] http: GET /api/workspaces status=429\n[debug] network: op=\"GET /api/me\" kind=network_refused cause=SECRET-BODY"), nil, false)
+	if queryInfo.Class != FailureNetwork {
+		t.Fatalf("query 429 then network = %+v, want network", queryInfo)
+	}
+	queryInfo = classifyCLIQueryError(errors.New("exit status 1"), []byte("[debug] http: GET /api/workspaces status=302 body=SECRET-BODY"), nil, false)
 	if queryInfo.Class != FailureUnknown || queryInfo.Reason != "命令未完成，未获得可识别的服务端响应。" {
-		t.Fatalf("query 200 then 429 = %+v, want unknown incomplete response", queryInfo)
+		t.Fatalf("query 302 marker = %+v, want unknown unchanged", queryInfo)
 	}
 }
 

@@ -291,6 +291,46 @@ const (
 	cliFailureQuery
 )
 
+// goJSONDecodeFailure reports whether lowercased CLI stderr contains a Go
+// encoding/json decode error raised while parsing a command response. These
+// fixed decoder sentences are matched in memory only and never returned.
+func goJSONDecodeFailure(text string) bool {
+	if strings.Contains(text, "json: cannot unmarshal ") ||
+		strings.Contains(text, "unexpected end of json input") {
+		return true
+	}
+	if strings.Contains(text, "invalid character ") {
+		for _, phrase := range []string{
+			"looking for beginning of",
+			"after top-level value",
+			"after object key",
+			"after array element",
+			"in string literal",
+			"in numeric literal",
+			"in string escape code",
+			"in object key",
+		} {
+			if strings.Contains(text, phrase) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// networkTextFailure matches the measured CLI exit-2 TLS/connection sentences.
+func networkTextFailure(text string) (FailureInfo, bool) {
+	switch {
+	case strings.Contains(text, "could not establish a secure connection") ||
+		strings.Contains(text, "tls/certificate error"):
+		return failureForClass(FailureNetwork), true
+	case strings.Contains(text, "could not connect to the multica server") ||
+		strings.Contains(text, "could not reach the multica server"):
+		return failureForClass(FailureNetwork), true
+	}
+	return FailureInfo{}, false
+}
+
 // classifyCLIError maps a login command error and its raw in-memory output to
 // a fixed local failure classification. It extracts only the CLI debug markers
 // and a few fixed local sentences; raw output (which can contain server
@@ -302,7 +342,8 @@ func classifyCLIError(err error, stderr []byte, ctxErr error, cliUnavailable boo
 
 // classifyCLIQueryError classifies workspace and daemon query commands. For
 // these commands a markerless exit 1 is a local/unknown incomplete result
-// rather than evidence of a server error; only the fixed "No server
+// rather than evidence of a server error, except when stderr is a Go JSON
+// decode failure of the server response (服务端错误); the fixed "No server
 // configured" sentence gets a dedicated configuration hint.
 func classifyCLIQueryError(err error, stderr []byte, ctxErr error, cliUnavailable bool) FailureInfo {
 	return classifyCLIErrorFor(err, stderr, ctxErr, cliUnavailable, cliFailureQuery)
@@ -349,14 +390,28 @@ func classifyCLIErrorFor(err error, stderr []byte, ctxErr error, cliUnavailable 
 	if debugNetworkKindPattern.Match(stderr) {
 		return failureForClass(FailureNetwork)
 	}
+	text := lowerASCII(string(stderr))
+	if lastNon2xx >= 400 && lastNon2xx <= 499 {
+		// 401 and 403 returned above. Any other 4xx (for example 429) is an
+		// explicit server response error for both login and query commands.
+		// This check sits after the network marker so a later network marker
+		// still wins; 3xx markers are deliberately not handled here. The
+		// measured exit-2 TLS/connection sentences also keep their network
+		// classification.
+		if cliExitCode(err) == 2 {
+			if info, ok := networkTextFailure(text); ok {
+				return info
+			}
+		}
+		return failureForClass(FailureServerError)
+	}
 	if has2xx && !hasNon2xx {
 		// The CLI only reports an error after a 2xx response when the response
 		// body could not be parsed as JSON. An unrecognized non-2xx marker
-		// (for example 429) disables this fallback so network markers and the
+		// (for example 3xx) disables this fallback so network markers and the
 		// exit code still decide the classification.
 		return failureForClass(FailureServerError)
 	}
-	text := lowerASCII(string(stderr))
 	switch {
 	case strings.Contains(text, "not authenticated: run 'multica login' first"):
 		return failureForClass(FailureCredentialRejected)
@@ -373,19 +428,17 @@ func classifyCLIErrorFor(err error, stderr []byte, ctxErr error, cliUnavailable 
 					NextStep: "请检查服务地址与 profile 配置。",
 				}
 			}
+			if goJSONDecodeFailure(text) {
+				return failureForClass(FailureServerError)
+			}
 			info := failureForClass(FailureUnknown)
 			info.Reason = "命令未完成，未获得可识别的服务端响应。"
 			return info
 		}
 		return failureForClass(FailureServerError)
 	case 2:
-		switch {
-		case strings.Contains(text, "could not establish a secure connection") ||
-			strings.Contains(text, "tls/certificate error"):
-			return failureForClass(FailureNetwork)
-		case strings.Contains(text, "could not connect to the multica server") ||
-			strings.Contains(text, "could not reach the multica server"):
-			return failureForClass(FailureNetwork)
+		if info, ok := networkTextFailure(text); ok {
+			return info
 		}
 	}
 	if strings.Contains(text, "executable file not found") || strings.Contains(text, "no such file or directory") {
