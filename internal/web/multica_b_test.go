@@ -4237,12 +4237,12 @@ func TestShutdownOverlapsDaemonRestartWithBoundedBudget(t *testing.T) {
 	pidPath := filepath.Join(env.dir, "daemon.pid")
 	body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   echo start >> %q
+  trap 'echo term >> %q; trap "" TERM' TERM
   echo $$ > %q
-  trap 'echo term >> %q' TERM
-  while :; do sleep 0.2; done
+  while :; do :; done
 fi
 exit 0
-`, startsPath, pidPath, termsPath)
+`, startsPath, termsPath, pidPath)
 	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -4376,7 +4376,7 @@ func TestShutdownKeepsLockWhenDaemonGroupCleanupUnconfirmed(t *testing.T) {
 	script := filepath.Join(env.dir, "fake-multica")
 	body := `if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   trap 'exit 0' TERM
-  while :; do sleep 0.05; done
+  exec sleep 30
 fi
 exit 0
 `
@@ -4559,7 +4559,7 @@ func TestStopUntilPastDeadlineKillsGroupWithoutWaiting(t *testing.T) {
 	body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   echo $$ > %q
   trap '' TERM
-  while :; do sleep 0.05; done
+  while :; do :; done
 fi
 exit 0
 `, pidPath)
@@ -4604,7 +4604,7 @@ func TestDaemonRunnerRetainsFailedCleanupAndBlocksNextGeneration(t *testing.T) {
 	body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   echo start >> %q
   trap 'exit 0' TERM
-  while :; do sleep 0.05; done
+  exec sleep 30
 fi
 exit 0
 `, startsPath)
@@ -4702,7 +4702,7 @@ func TestRetainedDaemonCleanupBlocksStopAndLoginUntilConfirmed(t *testing.T) {
 	body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   echo start >> %q
   trap 'exit 0' TERM
-  while :; do sleep 0.05; done
+  exec sleep 30
 fi
 if [ "$3" = "login" ]; then
   echo login >> %q
@@ -7845,7 +7845,7 @@ func TestStaleConfirmTokenRejectsRetainedDaemonGenerationChange(t *testing.T) {
 	script := filepath.Join(env.dir, "fake-multica")
 	body := `if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   trap 'exit 0' TERM
-  while :; do sleep 0.05; done
+  exec sleep 30
 fi
 exit 0
 `
