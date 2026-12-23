@@ -698,12 +698,17 @@ client = api_lib.login_client()
 page = api_lib.get_page(client)
 assert page["status"]["mode"] == "inherited", page["status"]
 assert page["status"]["state"] == "running", page["status"]
-assert page["effective"]["active"] and page["effective"]["source_key"] == "secret_file", page["effective"]
-assert page["daemon"]["running"], page["daemon"]
+assert page["sources"]["secret_file"] is True, page["sources"]
+assert page["sources_view"]["secret_file"] == "已配置", page["sources_view"]
+with open("/tmp/e2e/cli.log", encoding="utf-8") as fh:
+    cli_log = fh.read()
+assert "sub=login proxy=yes" in cli_log and "args=--token" in cli_log, cli_log
 with open(profile_path, encoding="utf-8") as fh:
     profile = json.load(fh)
 assert profile.get("token") == pat and profile.get("server_url") == target, profile
 assert set(profile.keys()) == {"server_url", "token"}, profile
+assert page["effective"]["active"] and page["effective"]["source_key"] == "profile", page["effective"]
+assert page["daemon"]["running"], page["daemon"]
 profile_before = open(profile_path, "rb").read()
 profile_stat_before = os.stat(profile_path)
 

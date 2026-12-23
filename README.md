@@ -1054,6 +1054,8 @@ B 段场景使用 `tests/e2e-web-b.sh`（配合 `tests/fake-multica`；该假 CL
 代理 CONNECT 隧道的登录、profile 合并（并断言旧 `workspace_id` 不跨登录保留）、
 工作区/daemon 步骤、运行中 daemon 下保存新 PAT 进入`待登录`、出口代理拒绝重定向且
 profile 字节不变、改地址重输 PAT、清除不停止 daemon、恢复与旧入口被运行锁阻止；
+首阶段先分别核对第三来源（挂载的合成 PAT 文件）已配置、CLI 确有登录调用且
+profile 只含合成 `token`/`server_url`，再期望登录后的有效来源为 `profile`；
 日志核对 login/workspace/status 带 `debug=yes`、daemon start 带 `debug=no`，且不含
 响应体文本或任何合成 PAT。
 
