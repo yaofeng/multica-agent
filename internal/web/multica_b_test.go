@@ -5990,6 +5990,105 @@ func TestOnlineProfileRecoveryRecordBlocksSaveAndLoginWithoutRestart(t *testing.
 	}
 }
 
+func TestLoginOperationPreservesManualRecoveryOverRevisionConflict(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+	defer stop()
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	saveTestConnection(t, restarted, target.String(), "pat-commit-remove")
+	originalProfile(t, env, target)
+	paths := RuntimeContractForHome(env.cfg.Home)
+	restarted.runtime.profilePublishHook = func(phase, _ string) {
+		if phase != "merge_after_publish" {
+			return
+		}
+		record, exists, loadErr := LoadRuntimeProfileRecovery(paths.Recovery)
+		if loadErr != nil || !exists || record.ReasonCode != RuntimeProfileRecoveryProfilePublish {
+			t.Errorf("pre-publish recovery record = (%+v, %v, %v)", record, exists, loadErr)
+		}
+		if removeErr := os.Remove(paths.Recovery); removeErr != nil {
+			t.Errorf("remove pre-publish recovery record: %v", removeErr)
+		}
+		if mkdirErr := os.Mkdir(paths.Recovery, 0o700); mkdirErr != nil {
+			t.Errorf("replace recovery record with directory: %v", mkdirErr)
+		}
+	}
+	session, csrf := newBAPISession(t, restarted)
+	snapshotBefore, _ := restarted.runtime.store.Snapshot()
+	historyBefore := len(snapshotBefore.LoginHistory)
+	code, confirm := apiJSONCall(t, restarted, session, csrf, http.MethodPost, "/api/multica/login/confirm", map[string]any{
+		"interrupt_daemon": false, "only_step1": false,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("login confirm status=%d body=%v", code, confirm)
+	}
+	token, _ := confirm["confirm_token"].(string)
+	if token == "" {
+		t.Fatal("login confirm missing token")
+	}
+	code, started := apiJSONCall(t, restarted, session, csrf, http.MethodPost, "/api/multica/login", map[string]any{
+		"confirm_token": token, "interrupt_daemon": false, "only_step1": false,
+	})
+	if code != http.StatusAccepted {
+		t.Fatalf("login start status=%d body=%v", code, started)
+	}
+	opID, _ := started["operation_id"].(string)
+	if opID == "" {
+		t.Fatalf("login start missing operation_id: %v", started)
+	}
+	var op map[string]any
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		code, op = apiJSONCall(t, restarted, session, csrf, http.MethodGet, "/api/multica/operations/"+opID, nil)
+		if code != http.StatusOK {
+			t.Fatalf("operation get status=%d body=%v", code, op)
+		}
+		if status, _ := op["status"].(string); status != "running" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("login operation did not finish: %v", op)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	restarted.runtime.profilePublishHook = nil
+	if op["status"] != "failed" {
+		t.Fatalf("operation status = %v, want failed (not conflict)", op["status"])
+	}
+	steps, _ := op["steps"].([]any)
+	if len(steps) != 3 {
+		t.Fatalf("operation steps = %v", op["steps"])
+	}
+	step1, _ := steps[0].(map[string]any)
+	step2, _ := steps[1].(map[string]any)
+	step3, _ := steps[2].(map[string]any)
+	if step1["status"] != "failed" || step2["status"] != "skipped" || step3["status"] != "skipped" {
+		t.Fatalf("operation step statuses = %v", op["steps"])
+	}
+	failure, _ := step1["failure"].(map[string]any)
+	if failure == nil || !strings.Contains(fmt.Sprint(failure["reason"]), "profile.recovery") || !strings.Contains(fmt.Sprint(failure["next_step"]), "profile.recovery") {
+		t.Fatalf("step 1 failure = %v, want manual recovery reason and next step", failure)
+	}
+	snapshotAfter, _ := restarted.runtime.store.Snapshot()
+	if snapshotAfter.Revision != snapshotBefore.Revision+1 {
+		t.Fatalf("revision = %d, want exactly one increase from %d", snapshotAfter.Revision, snapshotBefore.Revision)
+	}
+	if len(snapshotAfter.LoginHistory) != historyBefore+1 {
+		t.Fatalf("login history length = %d, want %d (only the committed success)", len(snapshotAfter.LoginHistory), historyBefore+1)
+	}
+	if snapshotAfter.LastLogin == nil || snapshotAfter.LastLogin.Status != "成功" {
+		t.Fatalf("last login = %+v, want committed success preserved", snapshotAfter.LastLogin)
+	}
+	if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+		t.Fatalf("recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
+	}
+}
+
 func TestLoginRecoveryRecordRemovalFailureEntersManualRecoveryAndStopsStartupAuto(t *testing.T) {
 	srv, env := startBEnv(t, nil)
 	_, target, stop := fakeMulticaWrapper(t, env, "tunnel")

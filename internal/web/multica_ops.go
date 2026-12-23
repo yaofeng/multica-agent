@@ -420,11 +420,11 @@ func (m *OperationManager) runLogin(opID string, target CredentialTarget, pat st
 	// already contains a token.
 	m.setStep(opID, 1, "running", "", nil)
 	if failure := c.loginStep1(ConnectionModeTakeover, target, pat, guard); failure != nil {
-		if isConnectionChanged(failure) || errors.Is(guard(), ErrConnectionChanged) {
-			m.failConflict(opID, 3)
-			return
-		}
 		if !failure.rollbackFailed && !failure.manualRecovery {
+			if isConnectionChanged(failure) || errors.Is(guard(), ErrConnectionChanged) {
+				m.failConflict(opID, 3)
+				return
+			}
 			m.recordLoginFailure(failure)
 		}
 		m.setStep(opID, 1, "failed", failure.Reason, failure)
