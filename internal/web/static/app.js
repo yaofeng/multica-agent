@@ -228,9 +228,6 @@
     }
   }
 
-  initLogin();
-  initOverview();
-
   function initMultica() {
     var page = document.getElementById("multica-page");
     if (!page) {

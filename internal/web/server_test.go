@@ -803,6 +803,11 @@ func TestMulticaAppScriptUsesSingleTopLevelIIFE(t *testing.T) {
 	if !strings.HasPrefix(trimmed, "(function () {") || !strings.HasSuffix(trimmed, "})();") {
 		t.Fatal("app.js is not wrapped in one top-level IIFE")
 	}
+	for _, call := range []string{"initLogin();", "initOverview();", "initMultica();"} {
+		if count := strings.Count(script, call); count != 1 {
+			t.Fatalf("app.js calls %s %d times, want exactly 1", call, count)
+		}
+	}
 }
 
 // countTopLevelIIFEs counts top-level parenthesized function expressions while
