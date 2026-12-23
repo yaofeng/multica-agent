@@ -109,3 +109,26 @@ func TestCleanupProcessGroupLinuxUnprovenGroupReceivesNoSignalAfterReap(t *testi
 		t.Fatalf("unproven member %d was signalled: %v", memberPID, err)
 	}
 }
+
+func TestProcessGroupProbeLinuxHeldMainPidfdSeesDisappearedGroup(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "sleep 0.05 & wait; exit 0")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	groupPID := cmd.Process.Pid
+	ops := defaultProcessGroupOps()
+	identity, err := ops.openIdentity(groupPID)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		t.Fatalf("open main pidfd: %v", err)
+	}
+	defer ops.closeIdentity(identity)
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("wait main process: %v", err)
+	}
+	if ops.probe(groupPID) {
+		t.Fatalf("probe reported group %d present after all members exited while holding main pidfd", groupPID)
+	}
+}

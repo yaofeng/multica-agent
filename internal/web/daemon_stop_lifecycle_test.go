@@ -1,0 +1,243 @@
+package web
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func startDaemonStopOrderingRunner(t *testing.T, ops processGroupOps) *DaemonRunner {
+	t.Helper()
+	env := newTestEnv(t)
+	script := filepath.Join(env.dir, "fake-multica")
+	body := "#!/bin/sh\nif [ \"$3\" = \"daemon\" ] && [ \"$4\" = \"start\" ]; then exec sleep 30; fi\nexit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := env.cfg.withDefaults()
+	cfg.MulticaCLI = script
+	cfg.DaemonStartGrace = 50 * time.Millisecond
+	runner := NewDaemonRunner(cfg)
+	runner.groupOps = ops
+	runner.cleanupGroupOverride = func(int, time.Time) error { return nil }
+	target, _ := ParseCredentialTarget("https://example.test")
+	if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	t.Cleanup(func() { _ = runner.Stop(time.Second) })
+	return runner
+}
+
+func daemonStopHandles(t *testing.T, runner *DaemonRunner) (int, chan struct{}) {
+	t.Helper()
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	if runner.cmd == nil || runner.cmd.Process == nil || runner.exited == nil {
+		t.Fatal("daemon runner has no active child handles")
+	}
+	return runner.cmd.Process.Pid, runner.exited
+}
+
+func advanceDaemonReap(t *testing.T, runner *DaemonRunner) {
+	t.Helper()
+	pid, exited := daemonStopHandles(t, runner)
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("kill daemon main process %d: %v", pid, err)
+	}
+	select {
+	case <-exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon main process reap was not recorded")
+	}
+}
+
+func TestStopUntilNumericGroupSignalRequiresUnreapedMainIdentity(t *testing.T) {
+	t.Run("reap advances during ownership proof", func(t *testing.T) {
+		var proofCalls atomic.Int32
+		proofEntered := make(chan struct{})
+		releaseProof := make(chan struct{})
+		var mu sync.Mutex
+		var signals []syscall.Signal
+		var openCalls int
+		ops := processGroupOps{
+			openIdentity: func(pid int) (processGroupMemberIdentity, error) {
+				mu.Lock()
+				openCalls++
+				mu.Unlock()
+				return processGroupMemberIdentity{pid: pid, handle: 17}, nil
+			},
+			closeIdentity: func(processGroupMemberIdentity) {},
+			owned: func(int, string) bool {
+				proofCalls.Add(1)
+				close(proofEntered)
+				<-releaseProof
+				return true
+			},
+			signal: func(_ int, sig syscall.Signal) error {
+				mu.Lock()
+				signals = append(signals, sig)
+				mu.Unlock()
+				return nil
+			},
+		}
+		runner := startDaemonStopOrderingRunner(t, ops)
+		result := make(chan error, 1)
+		go func() { result <- runner.StopUntil(time.Now().Add(2 * time.Second)) }()
+		select {
+		case <-proofEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StopUntil did not start ownership proof")
+		}
+		advanceDaemonReap(t, runner)
+		close(releaseProof)
+		if err := <-result; err != nil {
+			t.Fatalf("StopUntil after reap during proof err=%v, want nil", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(signals) != 0 {
+			t.Fatalf("StopUntil sent numeric group signals after reap during proof: %v", signals)
+		}
+		if proofCalls.Load() != 1 {
+			t.Fatalf("ownership proof calls = %d, want 1", proofCalls.Load())
+		}
+		if openCalls != 1 {
+			t.Fatalf("main fixed identity opens = %d, want 1", openCalls)
+		}
+	})
+
+	t.Run("reap advances after proof before send", func(t *testing.T) {
+		var proofCalls atomic.Int32
+		proofPassed := make(chan struct{})
+		releaseSend := make(chan struct{})
+		var mu sync.Mutex
+		var signals []syscall.Signal
+		ops := processGroupOps{
+			openIdentity: func(pid int) (processGroupMemberIdentity, error) {
+				return processGroupMemberIdentity{pid: pid, handle: 18}, nil
+			},
+			closeIdentity: func(processGroupMemberIdentity) {},
+			owned: func(int, string) bool {
+				proofCalls.Add(1)
+				return true
+			},
+			afterProof: func() {
+				close(proofPassed)
+				<-releaseSend
+			},
+			signal: func(_ int, sig syscall.Signal) error {
+				mu.Lock()
+				signals = append(signals, sig)
+				mu.Unlock()
+				return nil
+			},
+		}
+		runner := startDaemonStopOrderingRunner(t, ops)
+		result := make(chan error, 1)
+		go func() { result <- runner.StopUntil(time.Now().Add(2 * time.Second)) }()
+		select {
+		case <-proofPassed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StopUntil did not complete ownership proof")
+		}
+		advanceDaemonReap(t, runner)
+		close(releaseSend)
+		if err := <-result; err != nil {
+			t.Fatalf("StopUntil after reap before send err=%v, want nil", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(signals) != 0 {
+			t.Fatalf("StopUntil sent numeric group signals after proof race: %v", signals)
+		}
+		if proofCalls.Load() != 1 {
+			t.Fatalf("ownership proof calls = %d, want 1", proofCalls.Load())
+		}
+	})
+
+	t.Run("fixed identity unavailable signals only main process", func(t *testing.T) {
+		env := newTestEnv(t)
+		pidPath := filepath.Join(env.dir, "daemon.pid")
+		readyPath := filepath.Join(env.dir, "ready")
+		termPath := filepath.Join(env.dir, "term.log")
+		script := filepath.Join(env.dir, "fake-multica")
+		body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
+  echo $$ > %q
+  trap 'echo term >> %q; trap "" TERM' TERM
+  touch %q
+  while :; do :; done
+fi
+exit 0
+`, pidPath, termPath, readyPath)
+		if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		ownedCalls := 0
+		var signals []syscall.Signal
+		openErr := errors.New("synthetic fixed identity unavailable")
+		ops := processGroupOps{
+			openIdentity:  func(int) (processGroupMemberIdentity, error) { return processGroupMemberIdentity{}, openErr },
+			closeIdentity: func(processGroupMemberIdentity) {},
+			owned: func(int, string) bool {
+				mu.Lock()
+				ownedCalls++
+				mu.Unlock()
+				return true
+			},
+			signal: func(_ int, sig syscall.Signal) error {
+				mu.Lock()
+				signals = append(signals, sig)
+				mu.Unlock()
+				return nil
+			},
+		}
+		cfg := env.cfg.withDefaults()
+		cfg.MulticaCLI = script
+		cfg.DaemonStartGrace = 50 * time.Millisecond
+		cfg.DaemonStopGrace = 800 * time.Millisecond
+		runner := NewDaemonRunner(cfg)
+		runner.groupOps = ops
+		runner.cleanupGroupOverride = func(int, time.Time) error { return nil }
+		target, _ := ParseCredentialTarget("https://example.test")
+		if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+			t.Fatalf("start daemon: %v", err)
+		}
+		t.Cleanup(func() { _ = runner.Stop(time.Second) })
+		waitForTestCondition(t, 2*time.Second, "daemon ready", func() bool {
+			_, err := os.Stat(readyPath)
+			return err == nil
+		})
+		if err := runner.StopUntil(time.Now().Add(800 * time.Millisecond)); err != nil {
+			t.Fatalf("StopUntil unavailable identity err=%v, want nil", err)
+		}
+		raw, err := os.ReadFile(termPath)
+		if err != nil || !strings.Contains(string(raw), "term") {
+			t.Fatalf("main process did not receive TERM: raw=%q err=%v", raw, err)
+		}
+		pidRaw, _ := os.ReadFile(pidPath)
+		pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+		if err != nil || pid <= 0 {
+			t.Fatalf("daemon pid=%q err=%v", pidRaw, err)
+		}
+		waitForTestCondition(t, 2*time.Second, "main process killed", func() bool {
+			return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+		})
+		mu.Lock()
+		defer mu.Unlock()
+		if ownedCalls != 0 {
+			t.Fatalf("ownership proof ran %d times without fixed identity, want 0", ownedCalls)
+		}
+		if len(signals) != 0 {
+			t.Fatalf("numeric group signals sent without fixed identity: %v", signals)
+		}
+	})
+}

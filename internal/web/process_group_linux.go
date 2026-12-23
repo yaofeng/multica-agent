@@ -62,7 +62,7 @@ func openProcessGroupMemberIdentity(pid int) (processGroupMemberIdentity, error)
 	if errno != 0 {
 		return processGroupMemberIdentity{}, errno
 	}
-	return processGroupMemberIdentity{pid: pid, handle: int(fd)}, nil
+	return processGroupMemberIdentity{pid: pid, handle: int(fd), native: true}, nil
 }
 
 func processGroupMemberHoldsMarker(identity processGroupMemberIdentity, markerPath string) bool {
@@ -103,6 +103,26 @@ func signalProcessGroupMember(identity processGroupMemberIdentity, sig syscall.S
 		return errno
 	}
 	return nil
+}
+
+func waitProcessGroupIdentityExit(identity processGroupMemberIdentity) {
+	if !identity.native || identity.handle < 0 {
+		return
+	}
+	fd := identity.handle
+	for {
+		var readfds syscall.FdSet
+		word := fd / 64
+		if word < 0 || word >= len(readfds.Bits) {
+			return
+		}
+		readfds.Bits[word] |= 1 << (uint(fd) % 64)
+		_, err := syscall.Select(fd+1, &readfds, nil, nil, nil)
+		if err == syscall.EINTR {
+			continue
+		}
+		return
+	}
 }
 
 func closeProcessGroupMemberIdentity(identity processGroupMemberIdentity) {

@@ -67,10 +67,11 @@ type DaemonRunner struct {
 	cleanupGroupOverride func(pid int, deadline time.Time) error
 	groupMarker          string
 	groupOps             processGroupOps
+	groupLifecycle       *processGroupLifecycle
 }
 
 func NewDaemonRunner(cfg Config) *DaemonRunner {
-	return &DaemonRunner{cfg: cfg.withDefaults(), groupOps: defaultProcessGroupOps()}
+	return &DaemonRunner{cfg: cfg.withDefaults()}
 }
 
 // groupCleanupFunc returns the cleanup function bound to the current retained
@@ -206,6 +207,9 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 					return fmt.Errorf("上一代 daemon 进程组尚未完成清理，拒绝启动新的 daemon: %w", ErrDaemonGroupUnconfirmed)
 				}
 			}
+			oldLifecycle := d.groupLifecycle
+			d.groupLifecycle = nil
+			oldLifecycle.releaseIdentity()
 			removeDaemonGroupIdentity(d.groupMarker)
 			d.cmd = nil
 			d.pid = 0
@@ -273,11 +277,17 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	}
 	done := make(chan struct{})
 	exited := make(chan struct{})
+	pid := cmd.Process.Pid
+	ops := d.groupOps.withDefaults()
+	mainIdentity, identityErr := ops.openIdentity(pid)
+	identityHeld := identityErr == nil && mainIdentity.pid == pid && mainIdentity.handle >= 0
+	lifecycle := newProcessGroupLifecycle(ops, mainIdentity, identityHeld, exited, d.groupOps.closeIdentity != nil)
 	d.groupMarker = groupMarker
 	d.cmd = cmd
-	d.pid = cmd.Process.Pid
+	d.pid = pid
 	d.done = done
 	d.exited = exited
+	d.groupLifecycle = lifecycle
 	d.startedAt = d.cfg.Now()
 	d.lastStarted = d.startedAt.UTC().Format(time.RFC3339Nano)
 	d.intentionalStop = false
@@ -290,9 +300,14 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	d.instance++
 	cleanupFn := d.groupCleanupFunc()
 	grace := d.cfg.DaemonStartGrace
-	pid := cmd.Process.Pid
-	go func(cmd *exec.Cmd, done chan struct{}, exited chan struct{}, pid int, cleanupFn func(int, time.Time) error) {
+	go func(cmd *exec.Cmd, done chan struct{}, exited chan struct{}, pid int, cleanupFn func(int, time.Time) error, lifecycle *processGroupLifecycle) {
+		// On platforms with a native fixed identity, wait for the main
+		// process to exit and mark it reaped under the lifecycle lock before
+		// Wait reaps it, so no numeric group signal can race with or follow
+		// kernel reaping. Other platforms have no numeric group-signal path.
+		lifecycle.awaitNativeExit()
 		err := cmd.Wait()
+		lifecycle.markReaped()
 		// Signal the start grace window first, then clear the entire process
 		// group before recording exit or closing done, so a restart can never
 		// overlap a lingering grandchild from the previous daemon generation.
@@ -316,6 +331,7 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 				failure.NextStep = "请检查残留 daemon 进程；清理完成前不会启动新的 daemon。"
 				d.lastFailure = &failure
 			} else {
+				lifecycle.releaseIdentity()
 				removeDaemonGroupIdentity(d.groupMarker)
 				if !d.intentionalStop {
 					if err != nil {
@@ -333,11 +349,14 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 				d.startedFor = ""
 				d.groupMarker = ""
 				d.exited = nil
+				d.groupLifecycle = nil
 			}
+		} else {
+			lifecycle.releaseIdentity()
 		}
 		d.mu.Unlock()
 		close(done)
-	}(cmd, done, exited, pid, cleanupFn)
+	}(cmd, done, exited, pid, cleanupFn, lifecycle)
 	d.mu.Unlock()
 	if grace > 0 {
 		select {
@@ -473,6 +492,9 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		cleanupFn := d.groupCleanupFunc()
 		retryErr := cleanupFn(pid, retryDeadline)
 		if retryErr == nil {
+			oldLifecycle := d.groupLifecycle
+			d.groupLifecycle = nil
+			oldLifecycle.releaseIdentity()
 			removeDaemonGroupIdentity(d.groupMarker)
 			d.cleanupErr = nil
 			d.cmd = nil
@@ -506,6 +528,7 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 	pid := cmd.Process.Pid
 	marker := d.groupMarker
 	groupOps := d.groupOps.withDefaults()
+	lifecycle := d.groupLifecycle
 	d.mu.Unlock()
 	cleanupErr := func() error {
 		d.mu.Lock()
@@ -522,6 +545,9 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		default:
 			return false
 		}
+	}
+	mainGone := func() bool {
+		return mainExited() || lifecycle.isReaped()
 	}
 	waitCleanup := func() error {
 		remaining := time.Until(deadline)
@@ -550,40 +576,41 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		}
 	}
 	unconfirmed := func() error {
-		if mainExited() {
+		if mainGone() {
 			return ErrDaemonGroupUnconfirmed
 		}
 		return ErrDaemonStopTimeout
 	}
 	identity := processGroupIdentity{pid: pid, marker: marker}
 	signalGroup := func(sig syscall.Signal) bool {
-		if mainExited() {
+		if mainGone() {
 			return false
 		}
-		return signalOwnedProcessGroup(identity, sig, groupOps)
+		return signalOwnedProcessGroup(identity, sig, groupOps, lifecycle)
 	}
 	killGroup := func() {
-		if mainExited() {
+		if mainGone() {
 			return
 		}
-		if !signalGroup(syscall.SIGKILL) && !mainExited() {
+		if !signalGroup(syscall.SIGKILL) && !mainGone() {
 			_ = cmd.Process.Signal(syscall.SIGKILL)
 		}
 	}
-	if mainExited() {
+	if mainGone() {
 		return waitCleanup()
 	}
 	if !time.Now().Before(deadline) {
 		killGroup()
-		if mainExited() {
+		if mainGone() {
 			return ErrDaemonGroupUnconfirmed
 		}
 		return ErrDaemonStopTimeout
 	}
 	// The child was started in its own process group (Setpgid). Signal the
-	// whole group only while its identity is proven to be this generation's
-	// and the main process has not been reaped yet.
-	if !signalGroup(syscall.SIGTERM) && !mainExited() {
+	// whole group only while its fixed identity is held and proven, and the
+	// main process has not been reaped yet. Without a fixed identity only the
+	// main process itself is signalled; members are left to post-reap cleanup.
+	if !signalGroup(syscall.SIGTERM) && !mainGone() {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 	}
 	// Reserve part of the shared deadline for SIGKILL and process-group
@@ -603,11 +630,11 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		return waitCleanup()
 	case <-termTimer.C:
 	}
-	if mainExited() {
+	if mainGone() {
 		return waitCleanup()
 	}
 	killGroup()
-	if mainExited() {
+	if mainGone() {
 		return waitCleanup()
 	}
 	remaining := time.Until(deadline)

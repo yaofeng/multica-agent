@@ -4452,6 +4452,10 @@ func startFakeStopRunner(t *testing.T, ops processGroupOps) (*DaemonRunner, chan
 	runner.exited = exited
 	runner.groupMarker = "synthetic-marker"
 	runner.groupOps = ops
+	defaulted := ops.withDefaults()
+	identity, identityErr := defaulted.openIdentity(cmd.Process.Pid)
+	held := identityErr == nil && identity.pid == cmd.Process.Pid && identity.handle >= 0
+	runner.groupLifecycle = newProcessGroupLifecycle(defaulted, identity, held, exited, ops.closeIdentity != nil)
 	runner.mu.Unlock()
 	return runner, done, exited
 }
@@ -4495,7 +4499,11 @@ func TestStopUntilDoesNotSignalNumericGroupAfterExited(t *testing.T) {
 		termSeen := make(chan struct{})
 		var termOnce sync.Once
 		ops := processGroupOps{
-			owned: func(int, string) bool { return true },
+			openIdentity: func(pid int) (processGroupMemberIdentity, error) {
+				return processGroupMemberIdentity{pid: pid, handle: 21}, nil
+			},
+			closeIdentity: func(processGroupMemberIdentity) {},
+			owned:         func(int, string) bool { return true },
 			signal: func(_ int, sig syscall.Signal) error {
 				mu.Lock()
 				signals = append(signals, sig)
@@ -7485,7 +7493,8 @@ func TestCleanupProcessGroupNeverSignalsUnprovenOrReusedGroup(t *testing.T) {
 	if closed != 1 {
 		t.Fatalf("unproven member identity close count = %d, want 1", closed)
 	}
-	if signalOwnedProcessGroup(processGroupIdentity{pid: 4242, marker: "identity"}, syscall.SIGTERM, ops) {
+	unprovenLifecycle := newProcessGroupLifecycle(ops.withDefaults(), processGroupMemberIdentity{pid: 4242, handle: 50}, true, nil, true)
+	if signalOwnedProcessGroup(processGroupIdentity{pid: 4242, marker: "identity"}, syscall.SIGTERM, ops, unprovenLifecycle) {
 		t.Fatal("signalOwnedProcessGroup claimed an unproven group was signalled")
 	}
 	if signals != 0 {
@@ -7510,14 +7519,16 @@ func TestCleanupProcessGroupNeverSignalsUnprovenOrReusedGroup(t *testing.T) {
 
 	ownedSignals := []syscall.Signal{}
 	ownedOps := processGroupOps{
-		probe: func(int) bool { return false },
-		owned: func(int, string) bool { return true },
+		probe:         func(int) bool { return false },
+		owned:         func(int, string) bool { return true },
+		closeIdentity: func(processGroupMemberIdentity) {},
 		signal: func(_ int, sig syscall.Signal) error {
 			ownedSignals = append(ownedSignals, sig)
 			return syscall.ESRCH
 		},
 	}
-	if !signalOwnedProcessGroup(processGroupIdentity{pid: 4242, marker: "identity"}, syscall.SIGTERM, ownedOps) {
+	ownedLifecycle := newProcessGroupLifecycle(ownedOps.withDefaults(), processGroupMemberIdentity{pid: 4242, handle: 51}, true, nil, true)
+	if !signalOwnedProcessGroup(processGroupIdentity{pid: 4242, marker: "identity"}, syscall.SIGTERM, ownedOps, ownedLifecycle) {
 		t.Fatal("proven owned group signal was not sent")
 	}
 	if len(ownedSignals) != 1 || ownedSignals[0] != syscall.SIGTERM {

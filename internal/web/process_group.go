@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -20,6 +21,141 @@ type processGroupIdentity struct {
 type processGroupMemberIdentity struct {
 	pid    int
 	handle int
+	// native marks a kernel pidfd opened by the platform implementation (as
+	// opposed to a test seam identity). Native identities notify exit before
+	// the main process is reaped, so the lifecycle can close the numeric
+	// group-signal window before calling Wait.
+	native bool
+}
+
+// processGroupLifecycle holds the fixed identity of one daemon main process
+// until its process-group cleanup ends (including a retained generation).
+// The mutex serialises the "main not reaped + fixed identity still held" check
+// with sending numeric process-group signals, and with marking the main
+// process reaped. Ownership proof itself runs outside this mutex.
+type processGroupLifecycle struct {
+	mu            sync.Mutex
+	ops           processGroupOps
+	identity      processGroupMemberIdentity
+	identityHeld  bool
+	closeExplicit bool
+	reaped        bool
+	exited        <-chan struct{}
+}
+
+func newProcessGroupLifecycle(ops processGroupOps, identity processGroupMemberIdentity, held bool, exited <-chan struct{}, closeExplicit bool) *processGroupLifecycle {
+	return &processGroupLifecycle{
+		ops:           ops.withDefaults(),
+		identity:      identity,
+		identityHeld:  held,
+		closeExplicit: closeExplicit,
+		exited:        exited,
+	}
+}
+
+func (l *processGroupLifecycle) hasIdentity() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.identityHeld && !l.reaped
+}
+
+func (l *processGroupLifecycle) markReaped() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.reaped = true
+	l.mu.Unlock()
+}
+
+// awaitNativeExit blocks until the native main-process identity reports exit
+// and then marks the main process reaped before Wait can reap it. For test
+// identities this is a no-op; Wait marks reaped on return instead.
+func (l *processGroupLifecycle) awaitNativeExit() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	identity := l.identity
+	held := l.identityHeld
+	l.mu.Unlock()
+	if !held || !identity.native {
+		return
+	}
+	waitProcessGroupIdentityExit(identity)
+	l.markReaped()
+}
+
+func (l *processGroupLifecycle) isReaped() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.reaped {
+		return true
+	}
+	if l.exited != nil {
+		select {
+		case <-l.exited:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+func (l *processGroupLifecycle) releaseIdentity() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.identityHeld {
+		return
+	}
+	identity := l.identity
+	l.identity = processGroupMemberIdentity{}
+	l.identityHeld = false
+	if identity.native || l.closeExplicit {
+		l.ops.closeIdentity(identity)
+	}
+}
+
+func (l *processGroupLifecycle) signalOwnedGroup(identity processGroupIdentity, sig syscall.Signal, ops processGroupOps) bool {
+	if l == nil || identity.pid <= 0 {
+		return false
+	}
+	ops = ops.withDefaults()
+	if !l.hasIdentity() {
+		return false
+	}
+	// Ownership proof is deliberately outside the lifecycle mutex so a
+	// concurrent Wait/reap can proceed; the recheck and send below share the
+	// mutex with the reap-side transition.
+	if !ops.owned(identity.pid, identity.marker) {
+		return false
+	}
+	if ops.afterProof != nil {
+		ops.afterProof()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.reaped || !l.identityHeld {
+		return false
+	}
+	if l.exited != nil {
+		select {
+		case <-l.exited:
+			return false
+		default:
+		}
+	}
+	err := ops.signal(identity.pid, sig)
+	return err == nil || errors.Is(err, syscall.ESRCH)
 }
 
 var errProcessGroupIdentityUnavailable = errors.New("process member identity unavailable")
@@ -60,6 +196,9 @@ type processGroupOps struct {
 	probe  func(pid int) bool
 	owned  func(pid int, marker string) bool
 	signal func(pid int, sig syscall.Signal) error
+	// afterProof is a test seam invoked after ownership proof succeeds and
+	// before the lifecycle guard is acquired for signalling.
+	afterProof func()
 
 	listMembers    func(pid int) ([]int, error)
 	openIdentity   func(pid int) (processGroupMemberIdentity, error)
@@ -116,19 +255,15 @@ func (ops processGroupOps) withDefaults() processGroupOps {
 }
 
 // signalOwnedProcessGroup signals -pid only while the main process has not
-// been reaped yet, when the group is proven to still belong to this service
-// generation. It returns false without signalling when the group is absent,
-// unproven, or the signal failed.
-func signalOwnedProcessGroup(identity processGroupIdentity, sig syscall.Signal, ops processGroupOps) bool {
-	if identity.pid <= 0 {
+// been reaped yet and this generation still holds its fixed identity, when the
+// group is proven to still belong to this service generation. It returns
+// false without signalling when the group is absent, unproven, the fixed
+// identity is unavailable or already released, or the signal failed.
+func signalOwnedProcessGroup(identity processGroupIdentity, sig syscall.Signal, ops processGroupOps, lifecycles ...*processGroupLifecycle) bool {
+	if len(lifecycles) == 0 || lifecycles[0] == nil {
 		return false
 	}
-	ops = ops.withDefaults()
-	if !ops.owned(identity.pid, identity.marker) {
-		return false
-	}
-	err := ops.signal(identity.pid, sig)
-	return err == nil || errors.Is(err, syscall.ESRCH)
+	return lifecycles[0].signalOwnedGroup(identity, sig, ops)
 }
 
 // cleanupProcessGroup verifies and cleans a daemon process group after the
