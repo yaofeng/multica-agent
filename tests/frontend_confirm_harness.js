@@ -1629,6 +1629,74 @@
     assert(env.el("magpie-key").value === "", "save did not clear key input before reload");
   });
 
+  scenario("magpie address change validates non-blank key before confirm dialog", async function () {
+    var env = createEnv({ magpie: true });
+    var previewCount = 0;
+    var addressError = "地址已变化，请重新输入密钥；旧密钥不会发送到新目标。";
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/connection/preview") {
+        previewCount++;
+        return {
+          status: 200,
+          data: {
+            target_valid: true,
+            normalized_before: "https://old.example",
+            normalized_after: "https://new.example",
+            address_changed: true,
+            requires_key: true,
+            confirm_token: "blank-key-token-" + previewCount,
+            message: "保存后，原来的密钥不再使用，查询结果和模型列表会被清除。"
+          }
+        };
+      }
+      if (req.path === "/api/magpie/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/magpie/connection/save") {
+        return { status: 200, data: { status: { state: "takeover" } } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("magpie-target").value = "https://new.example";
+    env.el("magpie-key").value = "";
+    env.el("magpie-connection-form").dispatchEvent({ type: "submit" });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/connection/preview").length === 1, "blank key preview request missing");
+    assertContains(env.el("magpie-connection-error").textContent, addressError, "blank key error missing");
+    assert(!env.magpieDialog.open, "blank key opened address-change dialog");
+    assert(env.requestsTo("/api/magpie/connection/save").length === 0, "blank key saved");
+    var cancels = env.requestsTo("/api/magpie/confirm/cancel");
+    assert(cancels.length === 1 && cancels[0].body.confirm_token === "blank-key-token-1", "blank key did not cancel address-change token");
+    assert(env.el("magpie-save").disabled === false, "save button stayed disabled after blank key");
+
+    env.el("magpie-key").value = "   \t ";
+    env.el("magpie-connection-form").dispatchEvent({ type: "submit" });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/connection/preview").length === 2, "whitespace key preview request missing");
+    assertContains(env.el("magpie-connection-error").textContent, addressError, "whitespace key error missing");
+    assert(!env.magpieDialog.open, "whitespace key opened address-change dialog");
+    assert(env.requestsTo("/api/magpie/connection/save").length === 0, "whitespace key saved");
+    cancels = env.requestsTo("/api/magpie/confirm/cancel");
+    assert(cancels.length === 2 && cancels[1].body.confirm_token === "blank-key-token-2", "whitespace key did not cancel address-change token");
+    assert(env.el("magpie-save").disabled === false, "save button stayed disabled after whitespace key");
+
+    env.el("magpie-key").value = "sk-synthetic-harness-key";
+    env.el("magpie-connection-form").dispatchEvent({ type: "submit" });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/connection/preview").length === 3, "non-blank key preview request missing");
+    assert(env.magpieDialog.open, "non-blank key did not open address-change dialog");
+    assert(env.focusedId === "magpie-confirm-cancel", "address-change default focus is not cancel");
+    assert(env.el("magpie-connection-error").hidden === true, "old error remained visible before dialog");
+    env.el("magpie-confirm-ok").click();
+    await env.flush();
+    var saves = env.requestsTo("/api/magpie/connection/save");
+    assert(saves.length === 1, "confirmed save request missing after key entered");
+    assert(saves[0].body.confirm_token === "blank-key-token-3", "confirmed save token wrong");
+    assert(saves[0].body.api_key === "sk-synthetic-harness-key", "confirmed save key wrong");
+    assert(env.reloads === 1, "confirmed save did not reload after key entered");
+  });
+
   scenario("magpie clear and restore confirm dialogs use exact copy and cancel safely", async function () {
     var env = createEnv({ magpie: true });
     var clearCount = 0;

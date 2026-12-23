@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -822,5 +823,49 @@ func TestExpiredSessionLogoutReturnsToVerificationAndReauthEntersOverview(t *tes
 	if overview.Code != http.StatusOK || !strings.Contains(overview.Body.String(), "data-cli-list") ||
 		strings.Contains(overview.Body.String(), "进入管理台") {
 		t.Fatalf("post-verification page was not the overview: status=%d", overview.Code)
+	}
+}
+
+func TestOverviewDaemonCardReflectsActualState(t *testing.T) {
+	srv, _ := newTestServer(t)
+	states := []struct {
+		name       string
+		multica    *OverviewMultica
+		wantStrong string
+		wantLink   bool
+	}{
+		{name: "resource missing", multica: nil, wantStrong: `<strong>未启动</strong>`},
+		{name: "not started", multica: &OverviewMultica{State: MulticaStateNeedLogin, DaemonRunning: false}, wantStrong: `<strong>未启动</strong>`},
+		{name: "running", multica: &OverviewMultica{State: MulticaStateRunning, DaemonRunning: true}, wantStrong: `<strong>运行中</strong>`},
+		{name: "stopped", multica: &OverviewMultica{State: MulticaStateStopped, DaemonRunning: false}, wantStrong: `<strong>已停止</strong>`, wantLink: true},
+		{name: "daemon error state", multica: &OverviewMultica{State: MulticaStateDaemonError, DaemonRunning: false}, wantStrong: `<strong>daemon 异常</strong>`},
+		{name: "daemon failure", multica: &OverviewMultica{State: MulticaStateNeedLogin, DaemonRunning: false, DaemonFailure: &FailureInfo{Class: FailureUnknown, Reason: "startup failed"}}, wantStrong: `<strong>daemon 异常</strong>`},
+	}
+	for _, tc := range states {
+		t.Run(tc.name, func(t *testing.T) {
+			var buffer bytes.Buffer
+			data := overviewPageData{
+				Overview: Overview{
+					Hostname: "host", OS: "Ubuntu", Arch: "amd64", User: "ubuntu",
+					Device: "dev", Profile: "main", UpdatedLabel: "09:00 UTC",
+					Multica: tc.multica,
+				},
+				CSRF: "csrf",
+			}
+			if err := srv.overviewTmpl.Execute(&buffer, data); err != nil {
+				t.Fatal(err)
+			}
+			html := buffer.String()
+			if !strings.Contains(html, tc.wantStrong) {
+				t.Fatalf("overview card missing %q:\n%s", tc.wantStrong, html)
+			}
+			if tc.wantLink {
+				if !strings.Contains(html, `<a class="button-link" href="/multica">启动 daemon</a>`) {
+					t.Fatalf("stopped card missing start daemon link")
+				}
+			} else if strings.Contains(html, `href="/multica">启动 daemon</a>`) {
+				t.Fatalf("non-stopped card showed start daemon link")
+			}
+		})
 	}
 }

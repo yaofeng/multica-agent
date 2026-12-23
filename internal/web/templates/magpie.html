@@ -146,7 +146,7 @@
 {{if .Query.Limits}}
 {{range .Query.Limits}}
 <div class="magpie-limit item">
-<p><b>{{.Period}}</b>{{if .Model}} · {{.Model}}{{end}} · {{.Exhausted}}</p>
+<p><b>{{.Period}}</b>{{if and (not .Total) .Model}} · {{.Model}}{{end}} · {{.Exhausted}}</p>
 <p class="muted">tokens {{.Tokens}} / {{.TokenLimit}}　费用 {{.Cost}} / {{.CostLimit}}　账户已用 {{.AccountUse}}　停止线 {{.UsedPct}}{{if not .Total}}　重置时间 {{text .ResetAt}}{{end}}</p>
 </div>
 {{end}}

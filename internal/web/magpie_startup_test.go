@@ -56,7 +56,7 @@ func startupEnvFor(target, key, model string) func(string) string {
 
 func TestMagpieStartupInheritedRendersToolsSkipsClaudeAndShowsNotes(t *testing.T) {
 	var fail atomic.Bool
-	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+	rg := newMagpieHTTPTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -68,16 +68,16 @@ func TestMagpieStartupInheritedRendersToolsSkipsClaudeAndShowsNotes(t *testing.T
 		magpieWriteJSON(w, http.StatusOK, magpieTestModelsBody)
 	})
 	key := "sk-synthetic-startup-key-tail-987654321"
-	srv, env := startMagpieBEnv(t, g, func(env *testEnv) {
+	srv, env := startMagpieBEnv(t, nil, func(env *testEnv) {
 		env.cfg.AllowedTargets = nil
-		env.cfg.Env = startupEnvFor(g.target+"/v1/", key, "group/deepseek-v4.1-flash")
+		env.cfg.Env = startupEnvFor(rg.target+"/v1/", key, "group/deepseek-v4.1-flash")
 		seedStartupCodexCatalog(t, env.cfg.Home)
 	})
 	settingsBefore, userBefore := seedStartupClaudeFiles(t, env.cfg.Home)
 
 	srv.runtime.startupMagpieRender()
 
-	requests := g.requestSnapshot()
+	requests := rg.requestSnapshot()
 	if len(requests) != 1 || requests[0].Path != "/v1/models" {
 		t.Fatalf("startup gateway requests = %+v", requests)
 	}
@@ -102,7 +102,7 @@ func TestMagpieStartupInheritedRendersToolsSkipsClaudeAndShowsNotes(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(codexConfig), g.target) {
+	if !strings.Contains(string(codexConfig), rg.target) {
 		t.Fatalf("Codex configuration was not rendered:\n%s", codexConfig)
 	}
 
@@ -145,6 +145,142 @@ func TestMagpieStartupInheritedRendersToolsSkipsClaudeAndShowsNotes(t *testing.T
 	combined := page + rec.Body.String() + env.stderr.String() + env.stdout.String()
 	if strings.Contains(combined, "987654321") {
 		t.Fatal("Magpie key tail leaked into page, overview or logs")
+	}
+}
+
+func TestMagpieStartupInvalidEnvAddressUsesRendererWarning(t *testing.T) {
+	key := "sk-synthetic-startup-invalid-key-tail-112233445"
+	srv, env := startMagpieBEnv(t, nil, func(env *testEnv) {
+		env.cfg.AllowedTargets = []string{"https://invalid.example"}
+		env.cfg.Env = startupEnvFor("ftp://magpie.invalid/v1", key, "group/deepseek-v4.1-flash")
+		seedStartupCodexCatalog(t, env.cfg.Home)
+	})
+
+	srv.runtime.startupMagpieRender()
+
+	view := srv.runtime.magpiePageView()
+	if view.StartupRender == nil || view.StartupRender.Status != "failed" || view.StartupRender.Failure == nil {
+		t.Fatalf("invalid address startup render view = %+v", view.StartupRender)
+	}
+	reason := view.StartupRender.Failure.Reason
+	if !strings.Contains(reason, "invalid MAGPIE_BASE_URL") || !strings.Contains(reason, "URL scheme must be http or https") {
+		t.Fatalf("invalid address failure did not come from renderer warning: %q", reason)
+	}
+	if strings.Contains(reason, "112233445") {
+		t.Fatalf("invalid address failure leaked key tail: %q", reason)
+	}
+	for _, rel := range []string{".codex/config.toml", ".dsh/cordis.patch.yml", ".claude/settings.json", ".claude.json"} {
+		if _, err := os.Stat(filepath.Join(env.cfg.Home, rel)); !os.IsNotExist(err) {
+			t.Errorf("invalid address startup wrote %s (err=%v)", rel, err)
+		}
+	}
+	session, _ := newBAPISession(t, srv)
+	page := pageHTML(t, srv, session)
+	if !strings.Contains(page, "启动自动配置失败") || !strings.Contains(page, "invalid MAGPIE_BASE_URL") {
+		t.Fatal("Magpie page did not show renderer warning as startup failure")
+	}
+	if strings.Contains(page, "112233445") {
+		t.Fatal("Magpie page leaked key tail")
+	}
+}
+
+func countServiceCredentials(state State, service string) int {
+	count := 0
+	for _, envelope := range state.Credentials {
+		if envelope.Service == service {
+			count++
+		}
+	}
+	return count
+}
+
+func TestMagpieStartupReconcilesPendingDeleteCredentials(t *testing.T) {
+	for _, targetMode := range []string{ConnectionModeDisabled, ConnectionModeInherited} {
+		t.Run(targetMode, func(t *testing.T) {
+			g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
+			srv, env := startMagpieBEnv(t, g, func(env *testEnv) {
+				env.cfg.AllowedTargets = []string{g.target}
+				env.cfg.Env = func(string) string { return "" }
+			})
+			session, csrf := newBAPISession(t, srv)
+			for _, key := range []string{"sk-synthetic-pending-key-1", "sk-synthetic-pending-key-2"} {
+				code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/save", map[string]any{
+					"target": g.target, "api_key": key,
+				})
+				if code != http.StatusOK {
+					t.Fatalf("save code=%d payload=%v", code, payload)
+				}
+			}
+			snapshot, err := srv.runtime.store.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if snapshot.Connections.Magpie.Mode != ConnectionModeTakeover {
+				t.Fatalf("pre-pending Magpie mode = %q", snapshot.Connections.Magpie.Mode)
+			}
+			if count := countServiceCredentials(snapshot, ServiceMagpie); count < 2 {
+				t.Fatalf("pre-pending Magpie key envelopes = %d, want >= 2", count)
+			}
+			baseline := snapshot.Revision
+			pending := RuntimeModePending{
+				Version:           RuntimeModePendingVersion,
+				Service:           ServiceMagpie,
+				BaselineRevision:  baseline,
+				TargetRevision:    baseline + 1,
+				Mode:              targetMode,
+				Snapshot:          ServiceConnectionState{Mode: targetMode},
+				DeleteCredentials: true,
+			}
+			paths := RuntimeContractForHome(env.cfg.Home)
+			if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+				t.Fatal(err)
+			}
+			srv.Close()
+
+			restarted, err := New(env.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restarted.Close()
+			if recovery := restarted.runtime.recoveryErr(); recovery != nil {
+				t.Fatalf("restart recovery = %v", recovery)
+			}
+			if _, exists, loadErr := LoadRuntimeModePending(paths.Pending); loadErr != nil || exists {
+				t.Fatalf("pending after restart exists=%v err=%v", exists, loadErr)
+			}
+			marker, exists, err := LoadTakeoverMarker(paths.Marker)
+			if err != nil || !exists {
+				t.Fatalf("marker exists=%v err=%v", exists, err)
+			}
+			mode, err := RuntimeServiceMode(marker, exists, ServiceMagpie)
+			if err != nil || mode != targetMode {
+				t.Fatalf("marker Magpie mode = %q err=%v, want %q", mode, err, targetMode)
+			}
+			after, err := restarted.runtime.store.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Revision < pending.TargetRevision {
+				t.Fatalf("state revision = %d, want >= %d", after.Revision, pending.TargetRevision)
+			}
+			if after.Connections.Magpie.Mode != targetMode || after.Connections.Magpie.Saved != nil || after.Connections.Magpie.Effective != nil {
+				t.Fatalf("reconciled Magpie connection = %+v", after.Connections.Magpie)
+			}
+			if count := countServiceCredentials(after, ServiceMagpie); count != 0 {
+				t.Fatalf("reconciled state retained %d Magpie credential record(s)", count)
+			}
+			for id := range after.Credentials {
+				t.Errorf("reconciled state retained credential record %s", id)
+			}
+			view := restarted.runtime.magpiePageView()
+			if targetMode == ConnectionModeDisabled {
+				if view.Status.State != MagpieStateDisabled || view.Status.Label != "已停用" {
+					t.Fatalf("reconciled disabled view = %+v", view.Status)
+				}
+			} else if view.Status.State != MagpieStateUnconfigured || view.Status.Label != "未配置 Magpie" {
+				t.Fatalf("reconciled inherited view = %+v", view.Status)
+			}
+		})
 	}
 }
 
@@ -317,7 +453,7 @@ func TestMagpieStartupModeAndRecoveryDecisions(t *testing.T) {
 func TestMagpieStartupRenderSerializesWithModeChangeUnderWriteLock(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
-	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+	rg := newMagpieHTTPTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -326,10 +462,11 @@ func TestMagpieStartupRenderSerializesWithModeChangeUnderWriteLock(t *testing.T)
 		<-release
 		magpieWriteJSON(w, http.StatusOK, magpieTestModelsBody)
 	})
+	g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
 	key := "sk-synthetic-startup-serialize-key"
 	srv, env := startMagpieBEnv(t, g, func(env *testEnv) {
 		env.cfg.AllowedTargets = []string{g.target}
-		env.cfg.Env = startupEnvFor(g.target, key, "group/deepseek-v4.1-flash")
+		env.cfg.Env = startupEnvFor(rg.target, key, "group/deepseek-v4.1-flash")
 		seedStartupCodexCatalog(t, env.cfg.Home)
 	})
 	session, csrf := newBAPISession(t, srv)
@@ -346,7 +483,20 @@ func TestMagpieStartupRenderSerializesWithModeChangeUnderWriteLock(t *testing.T)
 		close(renderDone)
 	}()
 	<-started
-	payload, err := json.Marshal(map[string]any{"target": g.target, "api_key": key})
+	// The inherited startup URL is a plain HTTP test endpoint while the saved
+	// takeover target is HTTPS, so obtain the address-change confirmation
+	// before holding the save request at the renderer serialization lock.
+	previewCode, previewPayload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/preview", map[string]any{
+		"target": g.target,
+	})
+	if previewCode != http.StatusOK || previewPayload["address_changed"] != true {
+		t.Fatalf("preview code=%d payload=%v", previewCode, previewPayload)
+	}
+	confirmToken, _ := previewPayload["confirm_token"].(string)
+	if confirmToken == "" {
+		t.Fatal("address change preview did not issue confirm token")
+	}
+	payload, err := json.Marshal(map[string]any{"target": g.target, "api_key": key, "confirm_token": confirmToken})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +572,7 @@ func TestMagpieStartupRenderSerializesWithModeChangeUnderWriteLock(t *testing.T)
 func TestMagpieStartupFailureIsNonBlockingAndOverviewRetryRecovers(t *testing.T) {
 	var fail atomic.Bool
 	fail.Store(true)
-	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+	rg := newMagpieHTTPTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -434,9 +584,9 @@ func TestMagpieStartupFailureIsNonBlockingAndOverviewRetryRecovers(t *testing.T)
 		magpieWriteJSON(w, http.StatusOK, magpieTestModelsBody)
 	})
 	key := "sk-synthetic-startup-retry-key-tail-246813579"
-	srv, env := startMagpieBEnv(t, g, func(env *testEnv) {
+	srv, env := startMagpieBEnv(t, nil, func(env *testEnv) {
 		env.cfg.AllowedTargets = nil
-		env.cfg.Env = startupEnvFor(g.target, key, "group/deepseek-v4.1-flash")
+		env.cfg.Env = startupEnvFor(rg.target, key, "group/deepseek-v4.1-flash")
 		seedStartupCodexCatalog(t, env.cfg.Home)
 	})
 	seedStartupClaudeFiles(t, env.cfg.Home)
@@ -473,7 +623,7 @@ func TestMagpieStartupFailureIsNonBlockingAndOverviewRetryRecovers(t *testing.T)
 			t.Errorf("Magpie failure missing %q", want)
 		}
 	}
-	requestsBefore := len(g.requestSnapshot())
+	requestsBefore := len(rg.requestSnapshot())
 
 	fail.Store(false)
 	code, retryPayload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/startup-render/retry", map[string]any{})
@@ -490,14 +640,14 @@ func TestMagpieStartupFailureIsNonBlockingAndOverviewRetryRecovers(t *testing.T)
 	if strings.Contains(cardHTML, "246813579") {
 		t.Fatal("retry response leaked key tail")
 	}
-	if got := len(g.requestSnapshot()); got != requestsBefore+1 {
+	if got := len(rg.requestSnapshot()); got != requestsBefore+1 {
 		t.Fatalf("retry gateway requests = %d, want %d", got, requestsBefore+1)
 	}
 	codexConfig, err := os.ReadFile(filepath.Join(env.cfg.Home, ".codex", "config.toml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(codexConfig), g.target) {
+	if !strings.Contains(string(codexConfig), rg.target) {
 		t.Fatalf("retry did not render tools:\n%s", codexConfig)
 	}
 	view = srv.runtime.magpiePageView()

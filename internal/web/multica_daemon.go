@@ -187,6 +187,7 @@ func (d *DaemonRunner) confirmSnapshot() daemonConfirmSnapshot {
 
 func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor string) error {
 	d.mu.Lock()
+	d.intentionalStop = false
 	if d.cmd != nil {
 		select {
 		case <-d.done:
@@ -477,6 +478,7 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		d.mu.Unlock()
 		return nil
 	}
+	d.intentionalStop = true
 	select {
 	case <-done:
 		if d.cleanupErr == nil {
@@ -506,7 +508,6 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 			d.startedFor = ""
 			d.groupMarker = ""
 			d.stopDeadline = time.Time{}
-			d.intentionalStop = false
 			d.lastExit = ""
 			d.lastFailure = nil
 			d.mu.Unlock()
@@ -525,7 +526,6 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		return retryErr
 	default:
 	}
-	d.intentionalStop = true
 	d.stopDeadline = deadline
 	pid := cmd.Process.Pid
 	marker := d.groupMarker
@@ -680,6 +680,14 @@ func sanitizeStatusText(raw string) string {
 		return string(runes[:80])
 	}
 	return out
+}
+
+// IntentionalStop reports whether the current daemon child was stopped by an
+// explicit administrator action rather than exiting unexpectedly.
+func (d *DaemonRunner) IntentionalStop() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.intentionalStop
 }
 
 // StartedForMismatch compares the credential-derived fingerprint recorded

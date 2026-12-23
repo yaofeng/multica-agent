@@ -190,6 +190,8 @@ func overviewNoticeFor(view MulticaPageView) *OverviewNotice {
 		return &OverviewNotice{Priority: "待登录", Message: "Multica 尚未登录。", Action: "前往登录", Href: "/multica"}
 	case view.Status.State == MulticaStateRestart:
 		return &OverviewNotice{Priority: "待重启", Message: "登录已更新，daemon 仍在使用旧登录运行。", Action: "查看待重启", Href: "/multica"}
+	case view.Status.State == MulticaStateStopped:
+		return nil
 	default:
 		return &OverviewNotice{Priority: "运行正常", Message: "Multica daemon 正在运行。", Action: "查看详情", Href: "/multica"}
 	}

@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"sync"
 	"testing"
@@ -80,6 +81,43 @@ func newMagpieTestGateway(t *testing.T, handler http.HandlerFunc) *magpieTestGat
 	}()
 	t.Cleanup(func() { _ = server.Close() })
 	return g
+}
+
+// magpieHTTPTestGateway records requests for tests of the inherited startup
+// renderer, which uses the render package's default HTTP client and therefore
+// needs a plain HTTP endpoint rather than the strict page client's pinned
+// certificate gateway.
+type magpieHTTPTestGateway struct {
+	target string
+
+	mu       sync.Mutex
+	requests []magpieGatewayRequest
+}
+
+func newMagpieHTTPTestGateway(t *testing.T, handler http.HandlerFunc) *magpieHTTPTestGateway {
+	t.Helper()
+	g := &magpieHTTPTestGateway{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		g.requests = append(g.requests, magpieGatewayRequest{
+			Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery,
+			Host: r.Host, Authorization: append([]string(nil), r.Header.Values("Authorization")...),
+			Accept: r.Header.Get("Accept"),
+		})
+		g.mu.Unlock()
+		handler(w, r)
+	}))
+	g.target = server.URL
+	t.Cleanup(server.Close)
+	return g
+}
+
+func (g *magpieHTTPTestGateway) requestSnapshot() []magpieGatewayRequest {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	result := make([]magpieGatewayRequest, len(g.requests))
+	copy(result, g.requests)
+	return result
 }
 
 func generateMagpieTestCertificate(t *testing.T, dnsNames []string, ips []net.IP) ([]byte, []byte, *x509.Certificate) {

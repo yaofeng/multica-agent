@@ -916,7 +916,10 @@ func TestPendingStrictValidationRejectsUnknownFieldsAndBadRevisions(t *testing.T
 		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover","mode":"takeover",` + saved + `}}`,
 		`{"Version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover",` + saved + `}}`,
 		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"Mode":"takeover",` + saved + `}}`,
-		// Impossible combinations: takeover cannot delete credentials, cleanup requires disabled + delete, Magpie has no credentials.
+		// Impossible combinations: takeover cannot delete credentials, cleanup
+		// requires a disabled Multica transaction that deletes credentials,
+		// deletion is only valid for disabled/inherited targets, and Magpie
+		// takeover snapshots require matching saved/effective records.
 		takeoverPrefix + `,"delete_credentials":true}}`,
 		takeoverPrefix + `,` + validCleanup + `}}`,
 		`{"version":2,"service":"magpie","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"},"delete_credentials":true}`,
@@ -7966,4 +7969,188 @@ exit 0
 	if err := srv.runtime.stopDaemonOwned(); err != nil {
 		t.Fatalf("clear retained generation 2: %v", err)
 	}
+}
+
+func seedInheritedProfileLogin(t *testing.T, env *testEnv) {
+	t.Helper()
+	path, err := profileConfigPath(env.cfg.Home, NormalizeRuntimeProfile(env.cfg.Profile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`{"token":"pat-inherited-test","server_url":"https://example.test"}`)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func decodeMulticaPageView(t *testing.T, payload map[string]any) MulticaPageView {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var view MulticaPageView
+	if err := json.Unmarshal(raw, &view); err != nil {
+		t.Fatal(err)
+	}
+	return view
+}
+
+func TestDaemonManualStopStateAndOverviewCard(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "fake-multica")
+	body := "#!/bin/sh\nif [ \"$3\" = \"daemon\" ] && [ \"$4\" = \"start\" ]; then exec sleep 30; fi\nexit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := startBEnv(t, func(env *testEnv) {
+		env.cfg.MulticaCLI = script
+		env.cfg.DaemonStartGrace = 50 * time.Millisecond
+		env.cfg.DaemonStopGrace = 500 * time.Millisecond
+		seedInheritedProfileLogin(t, env)
+	})
+	session, csrf := newBAPISession(t, srv)
+
+	code, startPayload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/daemon/start", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("daemon start code=%d payload=%v", code, startPayload)
+	}
+	startView := decodeMulticaPageView(t, startPayload)
+	if startView.Status.State != MulticaStateRunning || startView.Status.Label != "运行中" {
+		t.Fatalf("started view = %+v", startView.Status)
+	}
+	if srv.runtime.daemon.IntentionalStop() {
+		t.Fatal("started daemon retained intentional stop marker")
+	}
+	code, prepare := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/daemon/stop/prepare", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("daemon stop prepare code=%d payload=%v", code, prepare)
+	}
+	token, _ := prepare["confirm_token"].(string)
+	code, stopPayload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/daemon/stop", map[string]any{"confirm_token": token})
+	if code != http.StatusOK {
+		t.Fatalf("daemon stop code=%d payload=%v", code, stopPayload)
+	}
+	stopView := decodeMulticaPageView(t, stopPayload)
+	if stopView.Status.State == MulticaStateDaemonError || stopView.Status.State != MulticaStateStopped {
+		t.Fatalf("manual stop state = %q, want stopped (view=%+v)", stopView.Status.State, stopView.Status)
+	}
+	if stopView.Status.Label != "已停止" || stopView.Status.Reason != "daemon 已由管理员手动停止。" || stopView.Status.NextStep != "需要时重新启动 daemon。" {
+		t.Fatalf("manual stop copy = %+v", stopView.Status)
+	}
+	if stopView.Daemon.Running || stopView.Daemon.Failure != nil || stopView.Status.DaemonRunning {
+		t.Fatalf("manual stop daemon/failure = %+v", stopView)
+	}
+	if !srv.runtime.daemon.IntentionalStop() {
+		t.Fatal("manual stop did not record intentional stop marker")
+	}
+	if notice := overviewNoticeFor(stopView); notice != nil {
+		t.Fatalf("stopped overview top notice = %+v, want nil", notice)
+	}
+
+	overviewPayload := apiJSONCallGet(t, srv, session, "/api/overview")
+	rawOverview, err := json.Marshal(overviewPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var overview Overview
+	if err := json.Unmarshal(rawOverview, &overview); err != nil {
+		t.Fatal(err)
+	}
+	if overview.Multica == nil || overview.Multica.State != MulticaStateStopped || overview.Multica.Label != "已停止" || overview.Multica.DaemonRunning || overview.Multica.Notice != nil {
+		t.Fatalf("stopped overview api = %+v", overview.Multica)
+	}
+	html := performRequest(srv, http.MethodGet, "/", nil, nil, session)
+	if html.Code != http.StatusOK {
+		t.Fatalf("overview status = %d", html.Code)
+	}
+	bodyHTML := html.Body.String()
+	for _, want := range []string{`<strong>已停止</strong>`, `<a class="button-link" href="/multica">启动 daemon</a>`} {
+		if !strings.Contains(bodyHTML, want) {
+			t.Errorf("stopped overview HTML missing %q", want)
+		}
+	}
+	if strings.Contains(bodyHTML, `class="notice row priority"`) || strings.Contains(bodyHTML, "未启动") {
+		t.Errorf("stopped overview HTML kept notice banner or wrong daemon card")
+	}
+
+	// Starting through the page API clears the intentional stop marker.
+	code, restartPayload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/daemon/start", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("daemon restart code=%d payload=%v", code, restartPayload)
+	}
+	if srv.runtime.daemon.IntentionalStop() {
+		t.Fatal("restart did not clear intentional stop marker")
+	}
+	restartView := decodeMulticaPageView(t, restartPayload)
+	if restartView.Status.State != MulticaStateRunning {
+		t.Fatalf("restarted state = %q, want running", restartView.Status.State)
+	}
+}
+
+func TestDaemonStartupFailureAndAbnormalExitStayDaemonError(t *testing.T) {
+	t.Run("startup failure", func(t *testing.T) {
+		script := filepath.Join(t.TempDir(), "fake-multica")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		srv, _ := startBEnv(t, func(env *testEnv) {
+			env.cfg.MulticaCLI = script
+			env.cfg.DaemonStartGrace = time.Second
+			seedInheritedProfileLogin(t, env)
+		})
+		session, csrf := newBAPISession(t, srv)
+		if code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/daemon/start", map[string]any{}); code == http.StatusOK {
+			t.Fatalf("failing daemon start unexpectedly succeeded: %v", payload)
+		}
+		view := srv.runtime.pageView()
+		if view.Status.State != MulticaStateDaemonError || view.Status.Label != "daemon 异常" {
+			t.Fatalf("startup failure state = %+v", view.Status)
+		}
+		if view.Status.State == MulticaStateStopped || view.Daemon.Failure == nil {
+			t.Fatalf("startup failure missing daemon failure: %+v", view)
+		}
+		if notice := overviewNoticeFor(view); notice == nil || notice.Priority != "登录或 daemon 异常" {
+			t.Fatalf("startup failure notice = %+v", notice)
+		}
+		html := performRequest(srv, http.MethodGet, "/", nil, nil, session).Body.String()
+		if !strings.Contains(html, `<strong>daemon 异常</strong>`) || strings.Contains(html, `href="/multica">启动 daemon</a>`) {
+			t.Errorf("startup failure overview card did not show daemon 异常")
+		}
+	})
+
+	t.Run("abnormal exit after start grace", func(t *testing.T) {
+		script := filepath.Join(t.TempDir(), "fake-multica")
+		body := "#!/bin/sh\nif [ \"$3\" = \"daemon\" ] && [ \"$4\" = \"start\" ]; then sleep 0.2; exit 1; fi\nexit 0\n"
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		srv, _ := startBEnv(t, func(env *testEnv) {
+			env.cfg.MulticaCLI = script
+			env.cfg.DaemonStartGrace = 20 * time.Millisecond
+			seedInheritedProfileLogin(t, env)
+		})
+		session, csrf := newBAPISession(t, srv)
+		code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/daemon/start", map[string]any{})
+		if code != http.StatusOK {
+			t.Fatalf("daemon start code=%d payload=%v", code, payload)
+		}
+		waitForTestCondition(t, 3*time.Second, "daemon abnormal exit recorded", func() bool {
+			view := srv.runtime.pageView()
+			return !view.Daemon.Running && view.Status.State == MulticaStateDaemonError
+		})
+		view := srv.runtime.pageView()
+		if view.Status.Label != "daemon 异常" || view.Status.State == MulticaStateStopped || view.Daemon.Failure == nil {
+			t.Fatalf("abnormal exit view = %+v", view)
+		}
+		if srv.runtime.daemon.IntentionalStop() {
+			t.Fatal("abnormal exit was marked as intentional stop")
+		}
+		html := performRequest(srv, http.MethodGet, "/", nil, nil, session).Body.String()
+		if !strings.Contains(html, `<strong>daemon 异常</strong>`) || strings.Contains(html, "未启动") {
+			t.Errorf("abnormal exit overview card did not show daemon 异常")
+		}
+	})
 }

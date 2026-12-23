@@ -75,7 +75,7 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	if failure != nil {
 		t.Fatalf("parse failure = %+v", failure)
 	}
-	if view.At != "14:32 UTC+8" || view.Status != "查询成功" {
+	if view.At != "2026-12-23 14:32 UTC+8" || view.Status != "查询成功" {
 		t.Fatalf("at/status = %q / %q", view.At, view.Status)
 	}
 	if view.Name != "示***" || view.Version != "1.2.3" || !view.ReadOnly {
@@ -116,7 +116,8 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 		first.Cost != "US$0.25" || first.CostLimit != "US$5" || first.AccountUse != "12.5%" || first.UsedPct != "90%" {
 		t.Fatalf("first limit = %+v", first)
 	}
-	if !view.Limits[1].Total || view.Limits[1].Period != "总额" || view.Limits[1].ResetAt != "未知" {
+	if !view.Limits[1].Total || view.Limits[1].Period != "总额" || view.Limits[1].Model != "" ||
+		view.Limits[1].Exhausted != "未耗尽" || view.Limits[1].ResetAt != "未知" {
 		t.Fatalf("total limit = %+v", view.Limits[1])
 	}
 	third := view.Limits[2]
@@ -132,17 +133,18 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	}
 	html := renderMagpieTestTemplate(t, "magpie-query-result", page)
 	for _, want := range []string{
-		"14:32 UTC+8 查询成功", "示***", "1.2.3", "只读", "只读密钥只能查看信息和用量，不能用于同步",
+		"2026-12-23 14:32 UTC+8 查询成功", "示***", "1.2.3", "只读", "只读密钥只能查看信息和用量，不能用于同步",
 		"今天", "2 次", "37 tokens", "US$0.0012", "输入 10", "输出 20", "缓存读取 3", "缓存写入 4",
 		"错误 1", "近 7 天", "近 30 天", "example/model", "示例模型", "claude-opus-x", "已耗尽",
+		"<b>总额</b> · 未耗尽", "<b>近 7 天</b> · m2 · 未知",
 		"账户已用 12.5%", "停止线 90%", "重置时间 2026-12-24 00:00:00 UTC+8",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("query HTML missing %q:\n%s", want, html)
 		}
 	}
-	if strings.Contains(html, "unpriced") || strings.Contains(html, ">7<") {
-		t.Errorf("query HTML leaked unpriced field:\n%s", html)
+	if strings.Contains(html, "unpriced") || strings.Contains(html, ">7<") || strings.Contains(html, "总额 · 未知") {
+		t.Errorf("query HTML has leaked/extra total limit fields:\n%s", html)
 	}
 	if strings.Contains(html, "读取 错误") {
 		t.Errorf("errors were mixed into detail line:\n%s", html)
@@ -225,6 +227,9 @@ func TestMagpieTotalLimitHidesResetTime(t *testing.T) {
 	if !strings.Contains(html, "账户已用 0%") {
 		t.Errorf("real zero account usage should show 0%%:\n%s", html)
 	}
+	if !strings.Contains(html, "<b>总额</b> · 未耗尽") || strings.Contains(html, "总额 · 未知") {
+		t.Errorf("total limit title wrong:\n%s", html)
+	}
 	raw = decodeMagpieTestJSON(t, `{"name":"x","readOnly":false,"limits":[{"period":"today"}]}`)
 	view, failure = parseMagpieQueryResponse(raw, time.Date(2026, 12, 23, 8, 30, 0, 0, time.UTC))
 	if failure != nil {
@@ -247,7 +252,7 @@ func TestParseMagpieModelsResponseAndDisplay(t *testing.T) {
 	if failure != nil {
 		t.Fatalf("parse failure = %+v", failure)
 	}
-	if view.At != "14:33 UTC+8" || view.Status != "刷新成功" || len(view.Models) != 3 {
+	if view.At != "2026-12-23 14:33 UTC+8" || view.Status != "刷新成功" || len(view.Models) != 3 {
 		t.Fatalf("models view = %+v", view)
 	}
 	if view.Models[0].ID != "example/model" || view.Models[0].Label != "示例模型" ||
@@ -262,7 +267,7 @@ func TestParseMagpieModelsResponseAndDisplay(t *testing.T) {
 	}
 	html := renderMagpieTestTemplate(t, "magpie-models-result", MagpiePageView{Models: view, KeyConfigured: true})
 	for _, want := range []string{
-		"14:33 UTC+8 刷新成功", "example/model", "示例模型",
+		"2026-12-23 14:33 UTC+8 刷新成功", "example/model", "示例模型",
 		"上下文 32,768", "最大输出 4,096", "文本", "文本、图像",
 	} {
 		if !strings.Contains(html, want) {

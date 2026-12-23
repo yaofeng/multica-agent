@@ -189,11 +189,15 @@ cp .env.example .env
    Web 模式下只清理空环境变量、初始化 gh，然后由 `tini` 托管
    `runtime-manager serve`；Web 管理台提供概览、Multica 连接/登录/工作区/daemon
    与运行锁/接管标记。管理监听完成绑定后，启动流程按 Magpie 模式决定是否自动
-   渲染工具配置：继承模式且设置了 `MAGPIE_BASE_URL` 时复用同一渲染器自动配置
-   DSH、Codex，并跳过 Claude 的两个文件（`~/.claude/settings.json` 与
-   `~/.claude.json`，避免明文写入密钥）；接管、停用或需人工恢复时不拉取模型、
-   不写任何工具文件；渲染失败不阻塞管理页、登录或 daemon。工具同步仍由后续段
-   接入。
+   渲染工具配置：继承模式且设置了 `MAGPIE_BASE_URL` 时复用旧入口的同一渲染器
+   自动配置 DSH、Codex：环境变量与地址处理保持不变，HTTP 客户端仍使用渲染器
+   默认客户端（遵循标准 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`、10 秒超时、
+   TLS ≥ 1.2、不跟随重定向），仅跳过 Claude 的两个文件（`~/.claude/settings.json`
+   与 `~/.claude.json`，避免明文写入密钥）并让请求随管理服务退出而取消；无效的
+   `MAGPIE_BASE_URL` 不会被 Web 目标校验预拒绝，由渲染器告警并在页面显示启动
+   自动配置失败。接管、停用或需人工恢复时不拉取模型、不写任何工具文件；渲染失败
+   不阻塞管理页、登录或 daemon。Web 的严格 HTTPS/目标核准校验只用于页面
+   「查询密钥」和「刷新模型」。工具同步仍由后续段接入。
 
 **Magpie 启动与概览卡片**：Web 启动自动渲染只写 DSH 与 Codex；Claude Code 的
 `~/.claude/settings.json` 与 `~/.claude.json` 保持原样，页面上说明「启动时的自动配置
@@ -206,9 +210,10 @@ Magpie。目前还没有已确认的同步范围，工具配置不会被改动�
 同步范围」说明、「已停用」与「恢复继承配置」、「需人工恢复」与恢复入口。`POST /api/magpie/startup-render/retry`
 （需会话与 CSRF）在继承模式且配置了环境变量地址时重试启动自动渲染；Magpie 确认
 对话框标题为「确认 Magpie 操作」，默认焦点在「取消」，取消令牌使用
-`POST /api/magpie/confirm/cancel`（需会话与 CSRF）。继承模式的 `MAGPIE_BASE_URL`
-不要求列入 `MULTICA_WEB_ALLOWED_TARGETS`，但仍必须是 HTTPS 服务根地址、每次请求重新
-解析并拒绝回环、链路本地、未指定和组播地址。
+`POST /api/magpie/confirm/cancel`（需会话与 CSRF）。继承模式启动自动渲染沿用旧入口的
+地址处理与渲染器默认客户端；只有页面「查询密钥」和「刷新模型」才重新解析并严格校验
+目标：继承模式的 `MAGPIE_BASE_URL` 视为已核准，不要求列入
+`MULTICA_WEB_ALLOWED_TARGETS`，但仍必须是 HTTPS 非回环根地址。
 
 **运行锁、状态与入口门禁**：Web 启动时先以非阻塞内核 flock 获取
 `~/.multica/web-runtime/runtime.lock`，拿到锁后才执行 pending/标记/状态预检与启动恢复，
@@ -230,24 +235,27 @@ Magpie 渲染在锁内且只在 Magpie 模式为继承时、先于 Multica 判�
 一次只允许一个，Magpie 模式切换事务在整次持锁期间完成并继续使用同一个
 `mode.pending` 文件。
 
-- 六种入口状态：`待登录`、`运行中`、`待重启`（登录已更新而 daemon 仍在使用旧登录
-  运行）、`daemon 异常`（登录与生效记录相符或外部登录可用，但 daemon 未运行/启动
-  失败/异常退出，列出失败分类并可单独重试）、`已停用`、`需人工恢复`（标记损坏、
-  pending 无法收敛、锁不可用或状态只读）。接管态先比较已保存记录（凭据版本 + 目标）
+- 七种入口状态：`待登录`、`运行中`、`已停止`（管理员在页面手动停止 daemon：
+  概览不显示顶部通知条，daemon 卡片显示「已停止」并提供「启动 daemon」链接到
+  `/multica`；启动失败或异常退出仍归`daemon 异常`，不显示为`未启动`）、`待重启`
+  （登录已更新而 daemon 仍在使用旧登录运行）、`daemon 异常`（登录与生效记录相符
+  或外部登录可用，但 daemon 未运行/启动失败/异常退出，列出失败分类并可单独重试）、
+  `已停用`、`需人工恢复`（标记损坏、pending 无法收敛、锁不可用或状态只读）。接管态先比较已保存记录（凭据版本 + 目标）
   与当前实际生效记录：不一致时状态固定为`待登录`（即使旧登录仍生效或 daemon 仍在
   运行旧登录），reason 说明旧登录是否仍生效、daemon 是否仍在跑旧登录；只有一致才
   继续判定`待重启`/`运行中`/`daemon 异常`。锁定被占用时顶部状态行之外再显示「另一个
   入口持有运行锁」；概览通知跟随该状态与既有优先级：需人工恢复 → 已停用 → 登录或
-  daemon 异常 → 待登录 → 待重启 → 运行正常。
+  daemon 异常 → 待登录 → 待重启 → 运行正常（`已停止`不显示顶部通知）。
 - 模式切换与凭据事务使用严格校验的 `mode.pending`（版本 2）：记录服务、基线修订号、
   目标修订号、完整目标连接快照（只引用已先密封保存的凭据版本，不含明文）以及可选
   cleanup 摘要。写入顺序为 pending → 标记（仅基线前向补齐需要写标记时；保留另一服务
   模式）→ `state.json`（带绝对修订号守卫）→ 删除 pending。基线前向补齐要求当前标记
   模式等于基线状态快照中该服务的模式（空值按继承；此时写成目标模式），或已等于目标
   模式（不重写标记）；第三种模式零写入并进入需人工恢复。事务自带 cleanup 时先写
-  `profile.cleanup` 记录再删 pending，随后尝试执行清理；没有自带 cleanup 的事务在
-  提交后的收尾里、删 pending 之前删除残留 `profile.cleanup`（事务自带 cleanup 时不删），
-  保存连接与恢复外部配置两条路径都如此。
+  `profile.cleanup` 记录再删 pending，随后尝试执行清理；没有自带 cleanup 的 Multica
+  事务在提交后的收尾里、删 pending 之前删除残留 `profile.cleanup`（事务自带 cleanup
+  时不删），Magpie 事务永不改写或删除 Multica 的 `profile.cleanup` 记录。保存连接与
+  恢复外部配置两条路径都如此。
   在线提交前分两类校验：候选自身的问题（形状、profile 字段、凭据引用、修订号与当前
   状态对不上）以及读取状态时的 I/O 错误直接失败、零写入，实例保持可写；盘上已有状态
   校验不过（标记损坏或模式非法、接管或停用态下标记归属其他 profile、在线已存在或损坏的
@@ -306,14 +314,27 @@ Magpie 渲染在锁内且只在 Magpie 模式为继承时、先于 Multica 判�
   修订号、不更新启动时间）；缺少快照时仍会创建，已有 pending 仍按规则恢复。锁占用/
   标记损坏/状态只读时不登录不启动并保留管理页供重试；管理监听端口绑定失败时服务以
   退出码 1 结束，并关闭运行时、取消启动自动流程并释放运行锁。
-- 服务地址只接受 HTTPS 根地址；主机是回环字面量（`127.0.0.1`、`::1`）或正好
-  `localhost` 的目标一律拒绝（即使列入 `MULTICA_WEB_ALLOWED_TARGETS`），因为 Web
-  出口代理无法约束直连回环；其余默认只允许公网目标，部署者可用
-  `MULTICA_WEB_ALLOWED_TARGETS` 逐字列出非公网目标。预览/保存归一化并显示前后地址，
-  解析失败允许保存/预览；地址变化必须重新输入 PAT，旧 PAT 不会发往新目标；保存即
-  接管但不登录、不启动 daemon，也不写宿主 `.env`。清除凭据进入已停用且不自动停止
-  运行中的 daemon；可选同时删除 profile 登录，仅当当前 profile 登录匹配当前生效或已保存
-  版本时允许（提交后清理幂等可重试）。
+- 服务地址（Multica 连接与 Magpie 页面连接共用同一套目标核准规则）只接受 HTTPS
+  根地址；主机是回环字面量（`127.0.0.1`、`::1`）或正好 `localhost` 的目标一律拒绝
+  （即使列入 `MULTICA_WEB_ALLOWED_TARGETS`，继承配置也拒绝），因为 Web 出口代理无法
+  约束直连回环；其余默认只允许公网目标，部署者可用 `MULTICA_WEB_ALLOWED_TARGETS`
+  逐字（规范化后完全相等）列出非公网目标。接管模式按该规则校验；继承模式中部署者
+  配置的 `MULTICA_SERVER_URL` / `MAGPIE_BASE_URL` 视为已核准，不要求列入名单，但
+  Web 页面查询与模型刷新仍要求 HTTPS 非回环根地址并在每次请求重新解析校验。
+  预览/保存归一化并显示前后地址，解析失败允许保存/预览；Multica 地址变化必须重新
+  输入 PAT，Magpie 地址变化必须重新输入密钥（空白或仅空白的密钥在弹出确认框前就被
+  拒绝），旧凭据不会发往新目标；保存即接管但不登录、不启动 daemon，也不写宿主
+  `.env`。清除凭据进入已停用且不自动停止运行中的 daemon；可选同时删除 profile 登录，
+  仅当当前 profile 登录匹配当前生效或已保存版本时允许（提交后清理幂等可重试）。
+- Magpie 页面「查询密钥」/「刷新模型」使用独立严格客户端：忽略环境代理、不跟随
+  重定向、TLS ≥ 1.2、响应上限 8 MiB，并按共享目标规则映射本地失败（分类
+  「目标未获核准」、原因「目标未经核准或连接到了非核准地址，已拒绝。」、下一步
+  「请核对目标地址或部署者核准名单后重试。」）；TLS 失败原因使用
+  「无法建立安全连接：证书或 TLS 版本不符合要求。」。查询时间带完整日期
+  （`YYYY-MM-DD HH:MM zone`）；「总额」额度行只显示总额与是否耗尽，不附加
+  「未知」模型。`MULTICA_WEB_MAGPIE_CA_FILE` 指向的 PEM 私有 CA 从系统根证书起步
+  追加（不是只信任该文件），且不得放在 `secrets/web` 或 `secrets/web-tls`，
+  见下文「Magpie 私有 CA」。
 - 登录固定执行 `multica --profile <p> login --token`（PAT 仅 stdin，隔离 HOME；环境
   清理继承凭据变量、`MULTICA_SERVER_URL`、`MULTICA_WORKSPACE_ID` 与全部代理/
   `NO_PROXY` 变量，去掉继承的 `MULTICA_DEBUG` 后为登录子进程显式设置
@@ -712,6 +733,17 @@ docker run --rm --entrypoint /bin/cat \
   multica-runtime:latest /run/web-tls/admin.crt | openssl x509 -noout -fingerprint -sha256
 ```
 
+**Magpie 私有 CA**：设置 `MULTICA_WEB_MAGPIE_CA_FILE` 后，Web 页面「查询密钥」与
+「刷新模型」的严格客户端会从系统根证书池（或测试注入的根证书池）起步，把该 PEM
+文件中的 CA 追加进去，而不是只信任该文件，因此公网网关仍可与私有 CA 网关共存。
+不要把 CA 文件放到 `secrets/web` 或 `secrets/web-tls`（这些目录由 `web-init` 和
+`start.sh` 的首次初始化 pristine 检查管理，并已整目录挂载）；请使用独立路径，
+例如宿主 `data/magpie-ca/ca.crt` 通过自定义 Compose 覆盖只读挂载到
+`/run/magpie-ca/ca.crt`，再设置
+`MULTICA_WEB_MAGPIE_CA_FILE=/run/magpie-ca/ca.crt`。`docker-compose.web.yml` 会
+把该环境变量传入容器，但不会默认添加挂载，避免影响既有部署。继承模式启动自动渲染
+沿用渲染器默认客户端与系统/环境信任（例如 `SSL_CERT_FILE`），不使用该变量。
+
 管理台只监听容器内 `8443`，Compose 只把宿主机端口发布到 `127.0.0.1`，并允许
 宿主机端口与容器端口不同：产品覆盖层固定 `MULTICA_WEB_LISTEN` 为 `:8443`，
 只把 `MULTICA_WEB_PORT` 作为宿主发布端口配置项。管理台只回应回环 Host（`localhost`、`127.0.0.1`、
@@ -1014,13 +1046,16 @@ DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在�
   且无法取得内置模板时降级为只写 TOML 并告警。TOML 按解析后的键路径/值区间修改，
   保留注释、点式键和子表，并回读确认非受管字段未变。
 - `MAGPIE_BASE_URL` 必须是绝对 `http`/`https` URL，允许带路径前缀（末尾 `/v1`
-  会自动去掉；旧 `render-config` 不额外拒绝 `/me` 或完整接口路径，后续 Web 入口
-  会拒绝完整接口地址）；拒绝 userinfo、query、fragment、重复 `/`、`.`/`..` 等
-  歧义路径。Codex 的 `model_catalog_json` 必须位于 `CODEX_HOME` 内，并拒绝符号链接。
-- 旧 `render-config` 拉取 `/v1/models` 时遵循标准环境代理
-  （`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），10 秒超时，强制 TLS ≥ 1.2，不跟随
+  会自动去掉；旧 `render-config` 与 Web 继承模式启动自动渲染不额外拒绝 `/me` 或
+  完整接口路径，地址无效时由渲染器告警并在页面显示启动自动配置失败；Web 页面
+  「查询密钥」/「刷新模型」会拒绝完整接口地址）；拒绝 userinfo、query、fragment、
+  重复 `/`、`.`/`..` 等歧义路径。Codex 的 `model_catalog_json` 必须位于
+  `CODEX_HOME` 内，并拒绝符号链接。
+- 旧 `render-config` 与 Web 继承模式启动自动渲染拉取 `/v1/models` 时遵循标准环境
+  代理（`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），10 秒超时，强制 TLS ≥ 1.2，不跟随
   HTTP 重定向（3xx 按拉取失败告警）；响应不完整或 JSON 后有多余数据会被拒绝并
-  告警。旧入口不强制 8 MiB 响应上限（可选配置），Web 入口强制 8 MiB。
+  告警。旧入口与继承启动自动渲染不强制 8 MiB 响应上限（可选配置），Web 页面
+  「查询密钥」/「刷新模型」强制 8 MiB。
 - **无 `MAGPIE_API_KEY` 时**：DSH/Claude 仍渲染 MCP 条目，但省略或移除受管的
   `Authorization` 头（用户自定义头保留）；Codex 保留同地址的手写 `http_headers`
   和 provider 明文 `experimental_bearer_token`，只移除受管环境变量引用

@@ -171,11 +171,32 @@ func defaultResolveHost(host string) ([]string, error) {
 	return out, nil
 }
 
-// ValidateMulticaTarget applies the HTTPS credential-target parser plus the
-// public-target allowlist policy. Exact allowlisted targets bypass the
-// private/loopback/link-local rejection.
-func ValidateMulticaTarget(cfg Config, raw string) (CredentialTarget, error) {
+// validateCredentialTargetForMode applies the shared HTTPS target policy to a
+// parsed canonical target. Loopback is always rejected (even when allowlisted
+// or inherited). Takeover targets default to public addresses; non-public
+// targets are allowed only when verbatim/canonically allowlisted. An inherited
+// deployer-configured target is pre-approved but still must be non-loopback.
+func validateCredentialTargetForMode(cfg Config, mode string, target CredentialTarget) error {
 	cfg = cfg.withDefaults()
+	if isLoopbackTargetHost(target.Host) {
+		return errors.New("回环目标（127.0.0.1/::1/localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者使用可经代理访问的非回环地址。")
+	}
+	if mode == ConnectionModeInherited {
+		return nil
+	}
+	resolver := cfg.ResolveHostIP
+	if resolver == nil {
+		resolver = defaultResolveHost
+	}
+	if isPrivateOrLocalHost(target.Host, resolver) && !targetAllowlisted(target, cfg.AllowedTargets) {
+		return errors.New("目标不受信任：默认只允许公网 HTTPS 地址；如确需此目标，请部署者在核准名单中逐字列出。")
+	}
+	return nil
+}
+
+// ValidateMulticaTarget applies the HTTPS credential-target parser plus the
+// shared public-target allowlist policy.
+func ValidateMulticaTarget(cfg Config, raw string) (CredentialTarget, error) {
 	target, err := ParseCredentialTarget(raw)
 	if err != nil {
 		switch {
@@ -191,15 +212,8 @@ func ValidateMulticaTarget(cfg Config, raw string) (CredentialTarget, error) {
 			return CredentialTarget{}, errors.New("服务根地址无效。")
 		}
 	}
-	if isLoopbackTargetHost(target.Host) {
-		return CredentialTarget{}, errors.New("回环目标（127.0.0.1/::1/localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者使用可经代理访问的非回环地址。")
-	}
-	resolver := cfg.ResolveHostIP
-	if resolver == nil {
-		resolver = defaultResolveHost
-	}
-	if isPrivateOrLocalHost(target.Host, resolver) && !targetAllowlisted(target, cfg.AllowedTargets) {
-		return CredentialTarget{}, errors.New("目标不受信任：默认只允许公网 HTTPS 地址；如确需此目标，请部署者在核准名单中逐字列出。")
+	if err := validateCredentialTargetForMode(cfg, ConnectionModeTakeover, target); err != nil {
+		return CredentialTarget{}, err
 	}
 	return target, nil
 }

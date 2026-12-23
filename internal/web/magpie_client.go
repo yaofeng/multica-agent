@@ -68,7 +68,7 @@ func magpieTimeoutFailure() FailureInfo {
 }
 
 func magpieCertFailure() FailureInfo {
-	return magpieFailure(FailureNetwork, "网关 TLS 证书校验失败。", "请确认服务根地址与证书；使用私有 CA 时由部署者挂载证书并设置 MULTICA_WEB_MAGPIE_CA_FILE。")
+	return magpieFailure(FailureNetwork, "无法建立安全连接：证书或 TLS 版本不符合要求。", "请确认服务根地址、证书与 TLS 版本；使用私有 CA 时由部署者挂载证书并设置 MULTICA_WEB_MAGPIE_CA_FILE。")
 }
 
 func magpieNetworkFailure() FailureInfo {
@@ -120,9 +120,14 @@ func magpieRootCAs(cfg Config) (*x509.CertPool, *FailureInfo) {
 		f := magpieFailure(FailureNetwork, "无法读取配置的私有 CA 文件。", "请部署者检查 MULTICA_WEB_MAGPIE_CA_FILE 指向的挂载文件。")
 		return nil, &f
 	}
+	// Start from the trusted system roots (or an injected root pool in
+	// tests) and append the configured private CA(s). Trusting only the file
+	// would break public gateways as soon as a private CA is configured.
 	var pool *x509.CertPool
 	if cfg.MagpieRootCAs != nil {
 		pool = cfg.MagpieRootCAs.Clone()
+	} else if system, err := x509.SystemCertPool(); err == nil && system != nil {
+		pool = system
 	} else {
 		pool = x509.NewCertPool()
 	}
@@ -133,11 +138,12 @@ func magpieRootCAs(cfg Config) (*x509.CertPool, *FailureInfo) {
 	return pool, nil
 }
 
-// newMagpieStrictHTTPClient builds the shared Magpie transport: it dials only
-// the pre-resolved validated IPs, never uses environment proxies, never
-// follows redirects, verifies TLS >= 1.2 with the target hostname and optional
-// private CA, and enforces the bounded timeout. Both JSON queries and the Web
-// startup renderer use this transport.
+// newMagpieStrictHTTPClient builds the Magpie transport used by the page's
+// key query and model refresh requests: it dials only the pre-resolved
+// validated IPs, never uses environment proxies, never follows redirects,
+// verifies TLS >= 1.2 with the target hostname and optional private CA, and
+// enforces the bounded timeout. Inherited startup auto-render does not use
+// this transport; it keeps the render package's default HTTP client.
 func newMagpieStrictHTTPClient(cfg Config, target CredentialTarget, addrs []string, timeout time.Duration, rootCAs *x509.CertPool) *http.Client {
 	cfg = cfg.withDefaults()
 	if timeout <= 0 {
@@ -191,9 +197,35 @@ func newMagpieStrictHTTPClient(cfg Config, target CredentialTarget, addrs []stri
 // this function.
 func fetchMagpieJSON(cfg Config, mode string, target CredentialTarget, key string, endpoint string) (map[string]any, *FailureInfo) {
 	cfg = cfg.withDefaults()
-	addrs, resolveFailure := resolveMagpieTargetForMode(cfg, mode, target)
-	if resolveFailure != nil {
-		return nil, resolveFailure
+	if mode != ConnectionModeInherited && mode != ConnectionModeTakeover {
+		f := magpieFailure("已停用", "Magpie 未处于可读取模式。", "请恢复继承配置或保存连接后重试。")
+		return nil, &f
+	}
+	rawAddrs, class, resolveErr := resolveMulticaTargetForMode(cfg, mode, target)
+	if resolveErr != nil {
+		if class == FailureTargetNotApproved {
+			f := failureForClass(FailureTargetNotApproved)
+			return nil, &f
+		}
+		f := magpieFailure(FailureNetwork, "无法解析 Magpie 网关地址。", "请检查服务根地址、DNS 和网络后重试。")
+		return nil, &f
+	}
+	seen := make(map[string]bool, len(rawAddrs))
+	addrs := make([]string, 0, len(rawAddrs))
+	for _, raw := range rawAddrs {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil {
+			continue
+		}
+		normalized := ip.String()
+		if !seen[normalized] {
+			seen[normalized] = true
+			addrs = append(addrs, normalized)
+		}
+	}
+	if len(addrs) == 0 {
+		f := magpieFailure(FailureNetwork, "无法解析 Magpie 网关地址。", "请检查服务根地址、DNS 和网络后重试。")
+		return nil, &f
 	}
 	if strings.TrimSpace(key) == "" {
 		f := magpieFailure("未配置密钥", "尚未配置 Magpie 密钥。", "请填写并保存 Magpie 密钥后重试。")
@@ -430,7 +462,7 @@ func formatMagpieTime(t time.Time) string {
 }
 
 func formatMagpieShortTime(t time.Time) string {
-	return t.Format("15:04") + " " + magpieZoneLabel(t)
+	return t.Format("2006-01-02 15:04") + " " + magpieZoneLabel(t)
 }
 
 type MagpieModelOption struct {
@@ -814,13 +846,23 @@ func parseMagpieLimit(raw any) (MagpieLimit, bool) {
 	} else if present {
 		limit.Model = model
 	}
+	exhaustedPresent := false
 	if exhausted, present, valid := magpieBoolField(object, "exhausted"); !valid {
 		return MagpieLimit{}, false
 	} else if present {
+		exhaustedPresent = true
 		limit.ExhaustedC = exhausted
 		if exhausted {
 			limit.Exhausted = "已耗尽"
 		} else {
+			limit.Exhausted = "未耗尽"
+		}
+	}
+	if limit.Total {
+		// A total/lifetime limit has no applicable model and an omitted
+		// exhausted flag means not exhausted.
+		limit.Model = ""
+		if !exhaustedPresent {
 			limit.Exhausted = "未耗尽"
 		}
 	}

@@ -37,6 +37,10 @@ const (
 	DefaultDaemonStopGrace  = 10 * time.Second
 	DefaultDaemonStartGrace = 500 * time.Millisecond
 	DefaultMagpieTimeout    = 10 * time.Second
+	// MaxMagpieTimeout keeps server-side Magpie requests clearly below the
+	// frontend's 20s request wait so a raised override cannot make the page
+	// time out before the server reports a failure.
+	MaxMagpieTimeout = 15 * time.Second
 )
 
 // Config holds all paths, timeouts and injectable dependencies of the web
@@ -223,7 +227,7 @@ func LoadConfig() Config {
 		StatusTimeout:    envDuration("MULTICA_WEB_STATUS_TIMEOUT", DefaultStatusTimeout),
 		DaemonStopGrace:  envDuration("MULTICA_WEB_DAEMON_STOP_GRACE", DefaultDaemonStopGrace),
 		DaemonStartGrace: envDuration("MULTICA_WEB_DAEMON_START_GRACE", DefaultDaemonStartGrace),
-		MagpieTimeout:    envDuration("MULTICA_WEB_MAGPIE_TIMEOUT", DefaultMagpieTimeout),
+		MagpieTimeout:    envBoundedDuration("MULTICA_WEB_MAGPIE_TIMEOUT", DefaultMagpieTimeout, MaxMagpieTimeout),
 		Now:              now,
 		StartedAt:        now(),
 		Stdout:           os.Stdout,

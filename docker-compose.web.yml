@@ -16,8 +16,19 @@ services:
       # The product overlay fixes the container listener; only the loopback
       # host publish port (MULTICA_WEB_PORT) is configurable.
       MULTICA_WEB_LISTEN: ":8443"
-      # Exact allowlist for non-public HTTPS targets (empty = public only).
+      # Exact/canonical allowlist for non-public HTTPS targets shared by
+      # Multica and Magpie page connections (empty = public only).
       MULTICA_WEB_ALLOWED_TARGETS: "${MULTICA_WEB_ALLOWED_TARGETS:-}"
+      # Optional PEM CA file for Web page Magpie key query/model refresh.
+      # Its certificates are appended to the system root pool, not trusted
+      # alone. Keep it outside ./secrets/web and ./secrets/web-tls (reserved
+      # for web-init/admin files and checked by start.sh): mount a host file
+      # such as ./data/magpie-ca/ca.crt read-only at /run/magpie-ca/ca.crt
+      # with a user Compose override, then set MULTICA_WEB_MAGPIE_CA_FILE to
+      # that container path. No mount is added here so existing deployments
+      # are unaffected; inherited startup auto-render uses the renderer's
+      # default client/system trust instead of this variable.
+      MULTICA_WEB_MAGPIE_CA_FILE: "${MULTICA_WEB_MAGPIE_CA_FILE:-}"
     ports:
       # Loopback-only host port; it may differ from the fixed container port.
       - "127.0.0.1:${MULTICA_WEB_PORT:-18443}:8443"

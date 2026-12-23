@@ -53,14 +53,10 @@ func (c *RuntimeController) magpieStartupRenderForPage(mode, raw string) *Magpie
 }
 
 type magpieStartupPlan struct {
-	Mode         string
-	Raw          string
-	Target       CredentialTarget
-	Key          string
-	DefaultModel string
-	SkipReason   string
-	Blocker      *FailureInfo
-	ParseFailure *FailureInfo
+	Mode       string
+	Raw        string
+	SkipReason string
+	Blocker    *FailureInfo
 }
 
 // magpieStartupPlan decides whether the Web startup path may render tools.
@@ -124,16 +120,52 @@ func (c *RuntimeController) magpieStartupPlan() magpieStartupPlan {
 		plan.SkipReason = "未配置 MAGPIE_BASE_URL，跳过启动自动渲染。"
 		return plan
 	}
-	target, _, parseErr := ParseMagpieTarget(raw)
-	if parseErr != nil {
-		failure := magpieFailure("配置无效", "MAGPIE_BASE_URL 不是有效的 HTTPS 服务根地址。", "请部署者修正环境变量，或在页面保存连接接管配置。")
-		plan.ParseFailure = &failure
-		return plan
-	}
-	plan.Target = target
-	plan.Key = strings.TrimSpace(cfg.Env("MAGPIE_API_KEY"))
-	plan.DefaultModel = strings.TrimSpace(cfg.Env("MAGPIE_DEFAULT_MODEL"))
+	// Address validation, normalization and HTTP/TLS client behavior stay in
+	// the render package, matching the legacy entry point. In particular an
+	// invalid environment address is reported by the renderer's own warning
+	// rather than pre-rejected here.
 	return plan
+}
+
+// magpieStartupRenderConfig mirrors render.LoadConfig for the inherited
+// startup path: environment values are passed unchanged, BaseURL keeps the
+// render package's trailing-slash and /v1 normalization, and HTTPClient stays
+// nil so render.NewRenderer uses its default client (including environment
+// proxy support and TLS >= 1.2). Only SkipClaude and Context differ from the
+// legacy entry: Claude's plaintext files are skipped and requests can be
+// canceled when the management service exits.
+func magpieStartupRenderConfig(c *RuntimeController) render.Config {
+	cfg := c.cfg.withDefaults()
+	envValue := func(name string) string { return strings.TrimSpace(cfg.Env(name)) }
+	base := strings.TrimRight(envValue("MAGPIE_BASE_URL"), "/")
+	base = strings.TrimSuffix(base, "/v1")
+	home := envValue("HOME")
+	if home == "" {
+		home = cfg.Home
+	}
+	dshHome := envValue("DSH_HOME")
+	if dshHome == "" {
+		dshHome = filepath.Join(home, ".dsh")
+	}
+	codexHome := envValue("CODEX_HOME")
+	if codexHome == "" {
+		codexHome = filepath.Join(home, ".codex")
+	}
+	codexPath, _ := cfg.LookPath("codex")
+	return render.Config{
+		BaseURL:      base,
+		APIKey:       envValue("MAGPIE_API_KEY"),
+		DefaultModel: envValue("MAGPIE_DEFAULT_MODEL"),
+		Home:         home,
+		DshHome:      dshHome,
+		CodexHome:    codexHome,
+		Stdout:       cfg.Stdout,
+		Stderr:       cfg.Stderr,
+		CodexPath:    codexPath,
+		Env:          cfg.Environ(),
+		SkipClaude:   true,
+		Context:      c.rootContext(),
+	}
 }
 
 func (c *RuntimeController) logMagpieStartupSkip(reason string) {
@@ -184,9 +216,6 @@ func (c *RuntimeController) runMagpieStartupRenderLocked(manualRetry bool) (Magp
 		c.logMagpieStartupSkip(plan.Blocker.Reason)
 		return MagpieStartupRenderView{}, nil, ""
 	}
-	if plan.ParseFailure != nil {
-		return c.storeMagpieStartupFailure(*plan.ParseFailure)
-	}
 	if plan.SkipReason != "" {
 		if manualRetry {
 			return MagpieStartupRenderView{}, nil, "当前不是继承配置模式或没有环境变量 Magpie 地址，无法重试启动自动渲染。"
@@ -196,19 +225,6 @@ func (c *RuntimeController) runMagpieStartupRenderLocked(manualRetry bool) (Magp
 	}
 
 	cfg := c.cfg.withDefaults()
-	addrs, resolveFailure := resolveMagpieTargetForMode(cfg, ConnectionModeInherited, plan.Target)
-	if resolveFailure != nil {
-		return c.storeMagpieStartupFailure(*resolveFailure)
-	}
-	rootCAs, caFailure := magpieRootCAs(cfg)
-	if caFailure != nil {
-		return c.storeMagpieStartupFailure(*caFailure)
-	}
-	timeout := cfg.MagpieTimeout
-	if timeout <= 0 {
-		timeout = DefaultMagpieTimeout
-	}
-	client := newMagpieStrictHTTPClient(cfg, plan.Target, addrs, timeout, rootCAs)
 	running := MagpieStartupRenderView{
 		Status: magpieStartupStatusRunning,
 		Detail: magpieStartupRunningDetail,
@@ -216,33 +232,7 @@ func (c *RuntimeController) runMagpieStartupRenderLocked(manualRetry bool) (Magp
 	}
 	c.setMagpieStartupRender(&running)
 
-	home := cfg.Home
-	dshHome := strings.TrimSpace(cfg.Env("DSH_HOME"))
-	if dshHome == "" {
-		dshHome = filepath.Join(home, ".dsh")
-	}
-	codexHome := strings.TrimSpace(cfg.Env("CODEX_HOME"))
-	if codexHome == "" {
-		codexHome = filepath.Join(home, ".codex")
-	}
-	codexPath, _ := cfg.LookPath("codex")
-	renderCfg := render.Config{
-		BaseURL:                DisplayMagpieTarget(plan.Target),
-		APIKey:                 plan.Key,
-		DefaultModel:           plan.DefaultModel,
-		Home:                   home,
-		DshHome:                dshHome,
-		CodexHome:              codexHome,
-		Stdout:                 cfg.Stdout,
-		Stderr:                 cfg.Stderr,
-		HTTPClient:             client,
-		CodexPath:              codexPath,
-		Env:                    cfg.Environ(),
-		MaxModelsResponseBytes: render.WebModelsResponseBytes,
-		SkipClaude:             true,
-		Context:                c.rootContext(),
-	}
-	result := render.RunDetailed(renderCfg)
+	result := render.RunDetailed(magpieStartupRenderConfig(c))
 	if result.Failed() {
 		return c.storeMagpieStartupFailure(magpieRenderFailure(result.Warnings))
 	}

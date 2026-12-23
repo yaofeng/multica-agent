@@ -2226,6 +2226,12 @@
         updateNormalized(preview);
         var token = preview.confirm_token || "";
         if (preview.address_changed) {
+          if (!key.trim()) {
+            showBox(connectionError, "地址已变化，请重新输入密钥；旧密钥不会发送到新目标。");
+            return cancelConfirmToken(token).then(function () {
+              return null;
+            });
+          }
           var message = preview.message || "保存后，原来的密钥不再使用，查询结果和模型列表会被清除。";
           return askConfirm(message).then(function (ok) {
             if (!ok) {

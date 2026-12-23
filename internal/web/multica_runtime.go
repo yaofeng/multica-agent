@@ -21,6 +21,7 @@ var errServiceShuttingDown = errors.New("管理服务正在停止，暂不接受
 const (
 	MulticaStateNeedLogin   = "need_login"
 	MulticaStateRunning     = "running"
+	MulticaStateStopped     = "stopped"
 	MulticaStateRestart     = "need_restart"
 	MulticaStateDaemonError = "daemon_error"
 	MulticaStateDisabled    = "disabled"
@@ -209,10 +210,10 @@ func (c *RuntimeController) recoveryErr() error {
 
 // preflightBeforeStart reads pending, marker and cleanup state before
 // Store.Start records the new startup timestamp and bumps the state revision.
-// A pending transaction for another service and a pending transaction without a
-// snapshot enter manual recovery without advancing the shared revision. A
-// Multica pending transaction is reconciled (forward-filled) first. Marker
-// profile ownership only applies while Multica is takeover or disabled.
+// A pending transaction with a state snapshot is reconciled (forward-filled)
+// first for its own service; a pending transaction without a snapshot enters
+// manual recovery without advancing the shared revision. Marker profile
+// ownership only applies while Multica is takeover or disabled.
 func (c *RuntimeController) preflightBeforeStart() error {
 	paths := RuntimeContractForHome(c.cfg.Home)
 	if _, exists, err := LoadRuntimeProfileRecovery(paths.Recovery); err != nil {
@@ -420,11 +421,13 @@ func (c *RuntimeController) finishCommittedPending(pending RuntimeModePending) e
 		if err := WriteRuntimeProfileCleanup(paths.Cleanup, record); err != nil {
 			return err
 		}
-	} else if err := RemoveRuntimeProfileCleanup(paths.Cleanup); err != nil {
-		// A residual cleanup record is only removed after the transaction has
-		// committed and before pending is deleted. A transaction with its own
-		// cleanup keeps (and later executes) that record.
-		return err
+	} else if pending.Service == ServiceMultica {
+		// Only a Multica transaction may clear a residual profile cleanup
+		// record. Magpie transactions never touch Multica's profile cleanup
+		// record; it belongs to an independent service.
+		if err := RemoveRuntimeProfileCleanup(paths.Cleanup); err != nil {
+			return err
+		}
 	}
 	if err := RemoveRuntimeModePending(paths.Pending); err != nil {
 		return err
@@ -1439,6 +1442,13 @@ func (c *RuntimeController) fillStatus(view *MulticaPageView, snapshot State, pr
 		}
 		view.Status.State = MulticaStateRunning
 		view.Status.Label = "运行中"
+		return
+	}
+	if c.daemon.IntentionalStop() && view.Daemon.Failure == nil {
+		view.Status.State = MulticaStateStopped
+		view.Status.Label = "已停止"
+		view.Status.Reason = "daemon 已由管理员手动停止。"
+		view.Status.NextStep = "需要时重新启动 daemon。"
 		return
 	}
 	if mode == ConnectionModeTakeover {

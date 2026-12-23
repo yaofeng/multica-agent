@@ -579,3 +579,154 @@ func TestMagpiePageNoInlineScriptOrStyle(t *testing.T) {
 	}
 	assertSecurityHeaders(t, rec, "/magpie")
 }
+
+func TestMagpieManualRecoveryNoteFollowsActualMode(t *testing.T) {
+	t.Run("takeover mismatch shows takeover note", func(t *testing.T) {
+		g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
+		srv, env := startMagpieBEnv(t, g, func(env *testEnv) {
+			env.cfg.AllowedTargets = []string{g.target}
+		})
+		session, csrf := newBAPISession(t, srv)
+		code, _ := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/save", map[string]any{
+			"target": g.target, "api_key": "sk-synthetic-recovery-takeover-key",
+		})
+		if code != http.StatusOK {
+			t.Fatalf("save code = %d", code)
+		}
+		paths := RuntimeContractForHome(env.cfg.Home)
+		marker, exists, err := LoadTakeoverMarker(paths.Marker)
+		if err != nil || !exists {
+			t.Fatalf("marker exists=%v err=%v", exists, err)
+		}
+		if _, err := WriteTakeoverMarkerForService(paths.Marker, marker, exists, srv.cfg.Profile, ServiceMagpie, ConnectionModeInherited); err != nil {
+			t.Fatal(err)
+		}
+		view := decodeMagpieView(t, apiJSONCallGet(t, srv, session, "/api/magpie"))
+		if view.Status.State != MagpieStateRecovery || view.Status.Mode != ConnectionModeTakeover {
+			t.Fatalf("takeover mismatch view = %+v", view.Status)
+		}
+		if view.NoSyncScopeText != MagpieTakeoverNoScopeText {
+			t.Fatalf("takeover mismatch NoSyncScopeText = %q", view.NoSyncScopeText)
+		}
+		if page := pageHTML(t, srv, session); !strings.Contains(page, MagpieTakeoverNoScopeText) {
+			t.Fatal("takeover mismatch page missing takeover note")
+		}
+	})
+
+	t.Run("inherited mismatch hides takeover note", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		paths := RuntimeContractForHome(env.cfg.Home)
+		if _, err := WriteTakeoverMarkerForService(paths.Marker, TakeoverMarker{}, false, srv.cfg.Profile, ServiceMagpie, RuntimeModeTakeover); err != nil {
+			t.Fatal(err)
+		}
+		session, _ := newBAPISession(t, srv)
+		view := decodeMagpieView(t, apiJSONCallGet(t, srv, session, "/api/magpie"))
+		if view.Status.State != MagpieStateRecovery || view.Status.Mode != ConnectionModeInherited {
+			t.Fatalf("inherited mismatch view = %+v", view.Status)
+		}
+		if view.NoSyncScopeText != "" {
+			t.Fatalf("inherited mismatch NoSyncScopeText = %q", view.NoSyncScopeText)
+		}
+		if page := pageHTML(t, srv, session); strings.Contains(page, MagpieTakeoverNoScopeText) {
+			t.Fatal("inherited mismatch page showed takeover note")
+		}
+	})
+
+	t.Run("disabled mismatch hides takeover note", func(t *testing.T) {
+		g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
+		srv, env := startMagpieBEnv(t, g, func(env *testEnv) {
+			env.cfg.AllowedTargets = []string{g.target}
+		})
+		session, csrf := newBAPISession(t, srv)
+		apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/save", map[string]any{
+			"target": g.target, "api_key": "sk-synthetic-recovery-disabled-key",
+		})
+		_, confirm := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/clear/confirm", map[string]any{})
+		token, _ := confirm["confirm_token"].(string)
+		code, _ := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/clear", map[string]any{"confirm_token": token})
+		if code != http.StatusOK {
+			t.Fatalf("clear code = %d", code)
+		}
+		paths := RuntimeContractForHome(env.cfg.Home)
+		marker, exists, err := LoadTakeoverMarker(paths.Marker)
+		if err != nil || !exists {
+			t.Fatalf("marker exists=%v err=%v", exists, err)
+		}
+		if _, err := WriteTakeoverMarkerForService(paths.Marker, marker, exists, srv.cfg.Profile, ServiceMagpie, ConnectionModeInherited); err != nil {
+			t.Fatal(err)
+		}
+		view := decodeMagpieView(t, apiJSONCallGet(t, srv, session, "/api/magpie"))
+		if view.Status.State != MagpieStateRecovery || view.Status.Mode != ConnectionModeDisabled {
+			t.Fatalf("disabled mismatch view = %+v", view.Status)
+		}
+		if view.NoSyncScopeText != "" {
+			t.Fatalf("disabled mismatch NoSyncScopeText = %q", view.NoSyncScopeText)
+		}
+		if page := pageHTML(t, srv, session); strings.Contains(page, MagpieTakeoverNoScopeText) {
+			t.Fatal("disabled mismatch page showed takeover note")
+		}
+	})
+}
+
+func TestMagpieTransactionsPreserveMulticaProfileCleanupRecord(t *testing.T) {
+	g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
+	srv, env := startMagpieBEnv(t, g, func(env *testEnv) {
+		env.cfg.AllowedTargets = []string{g.target}
+	})
+	paths := RuntimeContractForHome(env.cfg.Home)
+	cleanup := RuntimeProfileCleanup{
+		Version:     1,
+		Service:     ServiceMultica,
+		Profile:     "main",
+		TokenDigest: strings.Repeat("a", 64),
+		RequestedAt: "2026-12-23T08:30:00Z",
+	}
+	if err := WriteRuntimeProfileCleanup(paths.Cleanup, cleanup); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(paths.Cleanup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCleanupUntouched := func(step string) {
+		t.Helper()
+		after, readErr := os.ReadFile(paths.Cleanup)
+		if readErr != nil {
+			t.Fatalf("%s: cleanup record missing: %v", step, readErr)
+		}
+		if !bytes.Equal(after, before) {
+			t.Fatalf("%s: cleanup record changed:\nbefore=%s\nafter=%s", step, before, after)
+		}
+		loaded, exists, loadErr := LoadRuntimeProfileCleanup(paths.Cleanup)
+		if loadErr != nil || !exists || loaded != cleanup {
+			t.Fatalf("%s: cleanup record = %+v exists=%v err=%v", step, loaded, exists, loadErr)
+		}
+	}
+	checkOK := func(step string, code int, payload map[string]any) {
+		t.Helper()
+		if code != http.StatusOK {
+			t.Fatalf("%s code=%d payload=%v", step, code, payload)
+		}
+		assertCleanupUntouched(step)
+	}
+	session, csrf := newBAPISession(t, srv)
+
+	code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/save", map[string]any{
+		"target": g.target, "api_key": "sk-synthetic-cleanup-key-1",
+	})
+	checkOK("save", code, payload)
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/save", map[string]any{
+		"target": g.target, "api_key": "sk-synthetic-cleanup-key-2",
+	})
+	checkOK("save second key", code, payload)
+
+	_, confirm := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/clear/confirm", map[string]any{})
+	token, _ := confirm["confirm_token"].(string)
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/clear", map[string]any{"confirm_token": token})
+	checkOK("clear", code, payload)
+
+	_, confirm = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/restore/confirm", map[string]any{})
+	token, _ = confirm["confirm_token"].(string)
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/restore", map[string]any{"confirm_token": token})
+	checkOK("restore", code, payload)
+}

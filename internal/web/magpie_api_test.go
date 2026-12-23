@@ -133,7 +133,7 @@ func TestMagpieInheritedEnvPageQueryAndModelRefreshMemoryOnly(t *testing.T) {
 		t.Fatalf("query view missing in payload: %v", payload)
 	}
 	q := resultView.Query
-	if q.At != "16:32 UTC+8" || q.Status != "查询成功" || q.Name != "示***" || q.Version != "v1.0" || q.ReadOnly {
+	if q.At != "2026-12-23 16:32 UTC+8" || q.Status != "查询成功" || q.Name != "示***" || q.Version != "v1.0" || q.ReadOnly {
 		t.Fatalf("query view = %+v", q)
 	}
 	if len(q.Usage) != 3 || q.Usage[0].Total != "37" || q.Usage[0].Calls != "2" || q.Usage[0].Errors != "1" {
@@ -144,7 +144,7 @@ func TestMagpieInheritedEnvPageQueryAndModelRefreshMemoryOnly(t *testing.T) {
 	}
 	html = payload["query_html"].(string)
 	for _, want := range []string{
-		"16:32 UTC+8 查询成功", "示***", "v1.0", "2 次", "37 tokens", "US$0.0012",
+		"2026-12-23 16:32 UTC+8 查询成功", "示***", "v1.0", "2 次", "37 tokens", "US$0.0012",
 		"输入 10", "输出 20", "缓存读取 3", "缓存写入 4", "错误 1",
 	} {
 		if !strings.Contains(html, want) {
@@ -163,11 +163,11 @@ func TestMagpieInheritedEnvPageQueryAndModelRefreshMemoryOnly(t *testing.T) {
 	if resultView.Models == nil || len(resultView.Models.Models) != 1 {
 		t.Fatalf("models view = %+v", resultView.Models)
 	}
-	if resultView.Models.At != "16:32 UTC+8" || resultView.Models.Status != "刷新成功" || resultView.Models.Models[0].Context != "32,768" {
+	if resultView.Models.At != "2026-12-23 16:32 UTC+8" || resultView.Models.Status != "刷新成功" || resultView.Models.Models[0].Context != "32,768" {
 		t.Fatalf("models = %+v", resultView.Models)
 	}
 	modelsHTML := payload["models_html"].(string)
-	for _, want := range []string{"16:32 UTC+8 刷新成功", "demo/base", "基础模型", "上下文 32,768", "最大输出 4,096", "文本"} {
+	for _, want := range []string{"2026-12-23 16:32 UTC+8 刷新成功", "demo/base", "基础模型", "上下文 32,768", "最大输出 4,096", "文本"} {
 		if !strings.Contains(modelsHTML, want) {
 			t.Errorf("models html missing %q", want)
 		}
@@ -190,7 +190,7 @@ func TestMagpieInheritedEnvPageQueryAndModelRefreshMemoryOnly(t *testing.T) {
 	}
 
 	html = pageHTML(t, srv, session)
-	for _, want := range []string{"16:32 UTC+8 查询成功", "16:32 UTC+8 刷新成功", "上下文 32,768"} {
+	for _, want := range []string{"2026-12-23 16:32 UTC+8 查询成功", "2026-12-23 16:32 UTC+8 刷新成功", "上下文 32,768"} {
 		if !strings.Contains(html, want) {
 			t.Errorf("cached page missing %q", want)
 		}
@@ -320,6 +320,12 @@ func TestMagpieSavePreviewConfirmAddressChangeAndCacheBinding(t *testing.T) {
 	altTarget := g.target + "/alt"
 	srv, _ := startMagpieBEnv(t, g, func(env *testEnv) {
 		env.cfg.AllowedTargets = []string{g.target, altTarget}
+		env.cfg.ResolveHostIP = func(host string) ([]string, error) {
+			if host == "unapproved.example" {
+				return []string{"10.0.0.5"}, nil
+			}
+			return []string{"93.184.216.34"}, nil
+		}
 	})
 	session, csrf := newBAPISession(t, srv)
 	firstKey := "sk-synthetic-first-key"
@@ -338,8 +344,12 @@ func TestMagpieSavePreviewConfirmAddressChangeAndCacheBinding(t *testing.T) {
 		t.Fatalf("/me preview = %v", payload)
 	}
 	_, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/preview", map[string]any{"target": "https://unapproved.example"})
-	if payload["target_valid"] != false || !strings.Contains(payload["error"].(string), "目标不受信任") {
+	if payload["target_valid"] != false || payload["error"] != "目标不受信任：默认只允许公网 HTTPS 地址；如确需此目标，请部署者在核准名单中逐字列出。" {
 		t.Fatalf("unapproved preview = %v", payload)
+	}
+	_, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/preview", map[string]any{"target": "https://public.example"})
+	if payload["target_valid"] != true || payload["normalized_after"] != "https://public.example" {
+		t.Fatalf("public target without allowlist preview = %v", payload)
 	}
 	_, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/preview", map[string]any{"target": altTarget + "/v1/"})
 	if payload["target_valid"] != true || payload["normalized_after"] != altTarget {
@@ -656,6 +666,12 @@ func TestMagpieSaveValidationRejectsBadTargetsAndKeys(t *testing.T) {
 	g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
 	srv, _ := startMagpieBEnv(t, g, func(env *testEnv) {
 		env.cfg.AllowedTargets = []string{g.target}
+		env.cfg.ResolveHostIP = func(host string) ([]string, error) {
+			if host == "other.example" {
+				return []string{"10.0.0.5"}, nil
+			}
+			return []string{"93.184.216.34"}, nil
+		}
 	})
 	session, csrf := newBAPISession(t, srv)
 	cases := []struct {

@@ -556,6 +556,7 @@ start_web() {
         MULTICA_TOKEN= \
         MULTICA_WEB_ALLOWED_TARGETS="$TARGET,$MAGPIE_ALLOWED_TARGETS" \
         MULTICA_WEB_MAGPIE_CA_FILE=/tmp/e2e/magpie-certs/ca.crt \
+        SSL_CERT_FILE=/tmp/e2e/magpie-certs/ca.crt \
         MAGPIE_BASE_URL="$magpie_base" \
         MAGPIE_API_KEY="$magpie_key" \
         MAGPIE_DEFAULT_MODEL="$magpie_model" \
@@ -957,6 +958,14 @@ assert key not in html and key2 not in html
 assert read_json(state_path)["connections"]["magpie"]["mode"] == "inherited"
 assert gateway_lines() == []
 
+unapproved = preview(client, "https://10.255.255.1")
+assert unapproved.get("target_valid") is False, unapproved
+assert unapproved.get("error") == "目标不受信任：默认只允许公网 HTTPS 地址；如确需此目标，请部署者在核准名单中逐字列出。", unapproved
+loopback = preview(client, "https://127.0.0.1")
+assert loopback.get("target_valid") is False, loopback
+assert loopback.get("error") == "回环目标（127.0.0.1/::1/localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者使用可经代理访问的非回环地址。", loopback
+assert gateway_lines() == []
+
 bad = target + "/me"
 p = preview(client, bad)
 assert p.get("target_valid") is False, p
@@ -983,7 +992,7 @@ code, result, text = client.api("POST", "/api/magpie/key/query", {})
 assert code == 200 and result.get("ok") is True, result
 q = result["query"]
 assert q["name"] == "测***" and q["version"] == "v1.0-e2e" and q["read_only"] is False, q
-assert q["status"] == "查询成功" and " UTC" in q["at"], q
+assert q["status"] == "查询成功" and re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC(?:[+-]\d{1,2}(?::\d{2})?)?$", q["at"]), q
 assert q["usage"][0]["calls"] == "2" and q["usage"][0]["errors"] == "1", q["usage"]
 assert q["usage"][0]["total"] == "37" and q["usage"][1]["total"] == "160" and q["usage"][2]["total"] == "260", q["usage"]
 for needle in [
@@ -1047,13 +1056,16 @@ today = [item for item in limits if item["period"] == "今天"][0]
 total = [item for item in limits if item["total"] is True][0]
 assert today["exhausted"] == "已耗尽" and today["model"] == "demo/base", today
 assert today["reset_at"] == "2026-12-24 00:32:00 UTC+8", today
+assert total["model"] == "" and total["exhausted"] == "未耗尽", total
 assert total["reset_at"] == "未知", total
 for needle in [
     "已耗尽", "重置时间 2026-12-24 00:32:00 UTC+8",
     "tokens 500 / 1000", "US$0.2 / US$1", "账户已用 50%", "停止线 95%",
+    "<b>总额</b> · 未耗尽",
 ]:
     assert needle in result["query_html"], (needle, result["query_html"])
 assert "2026-12-31" not in result["query_html"], result["query_html"]
+assert "总额 · 未知" not in result["query_html"], result["query_html"]
 
 empty = target + "/empty"
 save_target(client, empty, key2, empty)

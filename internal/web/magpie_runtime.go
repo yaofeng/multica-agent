@@ -2,7 +2,6 @@ package web
 
 import (
 	"errors"
-	"net"
 	"strings"
 	"time"
 )
@@ -194,17 +193,8 @@ func validateMagpieSaveTarget(cfg Config, raw string) (CredentialTarget, error) 
 	if err != nil {
 		return CredentialTarget{}, err
 	}
-	cfg = cfg.withDefaults()
-	if !magpieTargetAllowlisted(target, cfg.AllowedTargets) {
-		return CredentialTarget{}, &MagpieTargetError{
-			Message: "目标不受信任：Magpie 根地址不在部署者核准名单中。",
-		}
-	}
-	if isLoopbackTargetHost(target.Host) {
-		return CredentialTarget{}, &MagpieTargetError{Message: "目标不受信任：不允许使用回环地址。"}
-	}
-	if ip := net.ParseIP(target.Host); ip != nil && isForbiddenMagpieIP(ip) {
-		return CredentialTarget{}, &MagpieTargetError{Message: "目标不受信任：不允许使用回环、链路本地或未指定地址。"}
+	if err := validateCredentialTargetForMode(cfg, ConnectionModeTakeover, target); err != nil {
+		return CredentialTarget{}, &MagpieTargetError{Message: err.Error()}
 	}
 	return target, nil
 }
@@ -656,7 +646,9 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 		view.Status.RecoveryAction = "请核对并修复 takeover.json 与 state.json 的 Magpie 模式，或恢复备份后重启服务。"
 		view.Status.NextStep = view.Status.RecoveryAction
 		view.Mode = mode
-		view.NoSyncScopeText = MagpieTakeoverNoScopeText
+		if mode == ConnectionModeTakeover {
+			view.NoSyncScopeText = MagpieTakeoverNoScopeText
+		}
 		return view
 	}
 	mode := magpieModeOf(snapshot)
@@ -721,7 +713,8 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 				view.Target = display
 				view.TargetInput = display
 				view.Effective = MagpieEffectiveView{Active: keyConfigured, Source: "环境变量", Target: display, KeyConfigured: keyConfigured}
-				if fail := magpieTargetPermitted(cfg, ConnectionModeInherited, target); fail != nil {
+				if policyErr := validateCredentialTargetForMode(cfg, ConnectionModeInherited, target); policyErr != nil {
+					fail := failureForClass(FailureTargetNotApproved)
 					view.Status.Reason = fail.Reason
 					view.Status.NextStep = fail.NextStep
 				}

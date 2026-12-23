@@ -34,3 +34,31 @@ func TestLoadConfigRemovesLoginRateLimitOverridesAndBoundsSessionDurations(t *te
 		t.Fatalf("SessionMax within upper bound = %v, want 2h", cfg.SessionMax)
 	}
 }
+
+func TestLoadConfigBoundsMagpieTimeoutBelowFrontendWait(t *testing.T) {
+	if MaxMagpieTimeout >= 20*time.Second || 20*time.Second-MaxMagpieTimeout < 5*time.Second {
+		t.Fatalf("MaxMagpieTimeout = %v, want clearly below the 20s frontend wait", MaxMagpieTimeout)
+	}
+	t.Setenv("MULTICA_WEB_MAGPIE_TIMEOUT", "30s")
+	if cfg := LoadConfig(); cfg.MagpieTimeout != DefaultMagpieTimeout {
+		t.Fatalf("timeout above upper bound = %v, want default %v", cfg.MagpieTimeout, DefaultMagpieTimeout)
+	}
+	t.Setenv("MULTICA_WEB_MAGPIE_TIMEOUT", "12s")
+	if cfg := LoadConfig(); cfg.MagpieTimeout != 12*time.Second {
+		t.Fatalf("timeout within upper bound = %v, want 12s", cfg.MagpieTimeout)
+	}
+	t.Setenv("MULTICA_WEB_MAGPIE_TIMEOUT", "15s")
+	if cfg := LoadConfig(); cfg.MagpieTimeout != MaxMagpieTimeout {
+		t.Fatalf("timeout at upper bound = %v, want %v", cfg.MagpieTimeout, MaxMagpieTimeout)
+	}
+	t.Setenv("MULTICA_WEB_MAGPIE_TIMEOUT", "16s")
+	if cfg := LoadConfig(); cfg.MagpieTimeout != DefaultMagpieTimeout {
+		t.Fatalf("timeout above upper bound by 1s = %v, want default %v", cfg.MagpieTimeout, DefaultMagpieTimeout)
+	}
+	for _, raw := range []string{"0", "0s", "-5s", "invalid", ""} {
+		t.Setenv("MULTICA_WEB_MAGPIE_TIMEOUT", raw)
+		if cfg := LoadConfig(); cfg.MagpieTimeout != DefaultMagpieTimeout {
+			t.Errorf("invalid timeout %q = %v, want default %v", raw, cfg.MagpieTimeout, DefaultMagpieTimeout)
+		}
+	}
+}

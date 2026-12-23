@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -264,8 +265,14 @@ func TestFetchMagpieJSONTLSCertificateAndHostnameFailures(t *testing.T) {
 		cfg := gatewayMagpieConfig(g)
 		cfg.MagpieRootCAs = nil
 		_, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), "synthetic-key", magpieMeEndpoint)
-		if failure == nil || failure.Class != FailureNetwork || !strings.Contains(failure.Reason, "证书") {
+		if failure == nil || failure.Class != FailureNetwork {
 			t.Fatalf("failure = %+v", failure)
+		}
+		if failure.Reason != "无法建立安全连接：证书或 TLS 版本不符合要求。" {
+			t.Fatalf("failure reason = %q", failure.Reason)
+		}
+		if strings.Contains(failure.Reason, "证书校验失败") {
+			t.Fatalf("legacy certificate wording used: %q", failure.Reason)
 		}
 		if !strings.Contains(failure.NextStep, "MULTICA_WEB_MAGPIE_CA_FILE") {
 			t.Fatalf("next step = %q", failure.NextStep)
@@ -281,7 +288,7 @@ func TestFetchMagpieJSONTLSCertificateAndHostnameFailures(t *testing.T) {
 			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, wrong.addr)
 		}
 		_, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), "synthetic-key", magpieMeEndpoint)
-		if failure == nil || failure.Class != FailureNetwork || !strings.Contains(failure.Reason, "证书") {
+		if failure == nil || failure.Class != FailureNetwork || failure.Reason != "无法建立安全连接：证书或 TLS 版本不符合要求。" {
 			t.Fatalf("failure = %+v", failure)
 		}
 	})
@@ -357,6 +364,68 @@ func TestFetchMagpieJSONPrivateCAFileAndBadCAFiles(t *testing.T) {
 	}
 }
 
+func TestMagpieCAFileKeepsExistingRootsAndAppendsPrivateCA(t *testing.T) {
+	systemGateway := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		magpieWriteJSON(w, http.StatusOK, `{"ok":true}`)
+	})
+	fileGateway := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		magpieWriteJSON(w, http.StatusOK, `{"ok":true}`)
+	})
+	caPath := filepath.Join(t.TempDir(), "private-ca.pem")
+	if err := os.WriteFile(caPath, fileGateway.certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		// Tests inject the "system" root pool because Go caches the host
+		// system pool process-wide; production leaves this nil and starts
+		// from x509.SystemCertPool.
+		MagpieRootCAs:  systemGateway.pool,
+		MagpieCAFile:   caPath,
+		AllowedTargets: []string{systemGateway.target, fileGateway.target},
+		ResolveHostIP: func(string) ([]string, error) {
+			return []string{"203.0.113.10"}, nil
+		},
+		Env:      func(string) string { return "" },
+		Environ:  func() []string { return []string{"HTTPS_PROXY=http://127.0.0.1:1"} },
+		ReadFile: os.ReadFile,
+	}
+	for _, g := range []*magpieTestGateway{systemGateway, fileGateway} {
+		gateway := g
+		cfg.DialProxy = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, gateway.addr)
+		}
+		if _, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, gateway.target), "synthetic-key", magpieMeEndpoint); failure != nil {
+			t.Fatalf("gateway %s rejected with CA file: %+v", gateway.target, failure)
+		}
+	}
+}
+
+func TestFetchMagpieJSONIgnoresHTTPSProxy(t *testing.T) {
+	var proxyHits int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&proxyHits, 1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	t.Setenv("HTTPS_PROXY", proxy.URL)
+	t.Setenv("https_proxy", proxy.URL)
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("http_proxy", proxy.URL)
+	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		magpieWriteJSON(w, http.StatusOK, `{"ok":true}`)
+	})
+	cfg := gatewayMagpieConfig(g)
+	if _, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), "synthetic-key", magpieMeEndpoint); failure != nil {
+		t.Fatalf("fetch failure = %+v", failure)
+	}
+	if hits := atomic.LoadInt32(&proxyHits); hits != 0 {
+		t.Fatalf("HTTPS_PROXY recording server received %d request(s), want 0", hits)
+	}
+	if got := len(g.requestSnapshot()); got != 1 {
+		t.Fatalf("gateway requests = %d, want 1", got)
+	}
+}
+
 func TestFetchMagpieJSONDialPinsValidatedAddressesAndResolvesEveryRequest(t *testing.T) {
 	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		magpieWriteJSON(w, http.StatusOK, `{"ok":true}`)
@@ -367,7 +436,7 @@ func TestFetchMagpieJSONDialPinsValidatedAddressesAndResolvesEveryRequest(t *tes
 	cfg := gatewayMagpieConfig(g)
 	cfg.ResolveHostIP = func(host string) ([]string, error) {
 		atomic.AddInt32(&resolves, 1)
-		return []string{"203.0.113.10", "203.0.113.11"}, nil
+		return []string{"203.0.113.10", " 203.0.113.10 ", "203.0.113.11", "not-an-ip"}, nil
 	}
 	cfg.DialProxy = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		mu.Lock()
@@ -470,5 +539,8 @@ func TestFetchMagpieJSONTLSMinVersionRejectsLegacyServer(t *testing.T) {
 	}
 	if failure.Class != FailureNetwork && failure.Class != FailureTimeout {
 		t.Fatalf("unexpected TLS failure class: %+v", failure)
+	}
+	if failure.Class == FailureNetwork && failure.Reason != "无法建立安全连接：证书或 TLS 版本不符合要求。" {
+		t.Fatalf("legacy TLS failure reason = %q", failure.Reason)
 	}
 }
