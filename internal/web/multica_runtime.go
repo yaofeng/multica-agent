@@ -1177,6 +1177,12 @@ func removeProfileLoginFieldsRaw(raw []byte) ([]byte, error) {
 func (c *RuntimeController) pageView() MulticaPageView { return c.buildPageView(true) }
 
 func (c *RuntimeController) buildPageView(probeVersion bool) MulticaPageView {
+	return c.buildPageViewWithOptions(probeVersion, true)
+}
+
+// buildPageViewWithOptions lets page shells and the overview skip the daemon
+// status CLI probe while keeping the exact same state classification.
+func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon bool) MulticaPageView {
 	cfg := c.cfg
 	profile := NormalizeRuntimeProfile(cfg.Profile)
 	view := MulticaPageView{Profile: profile, ProfileFixed: true}
@@ -1247,7 +1253,10 @@ func (c *RuntimeController) buildPageView(probeVersion bool) MulticaPageView {
 	}
 	if snapErr != nil {
 		c.daemon.SetContext(ConnectionModeInherited, CredentialTarget{})
-		view.Daemon = c.daemon.StatusView()
+		view.Daemon = c.daemon.LivenessView()
+		if probeDaemon {
+			view.Daemon = c.daemon.StatusView()
+		}
 		view.Status.DaemonRunning = view.Daemon.Running
 		view.StateError = "状态存储只读"
 		view.Status.Blocked = true
@@ -1307,7 +1316,10 @@ func (c *RuntimeController) buildPageView(probeVersion bool) MulticaPageView {
 			}
 		}
 		c.daemon.SetContext(mode, daemonTarget)
-		view.Daemon = c.daemon.StatusView()
+		view.Daemon = c.daemon.LivenessView()
+		if probeDaemon {
+			view.Daemon = c.daemon.StatusView()
+		}
 		view.Status.DaemonRunning = view.Daemon.Running
 		if mode == ConnectionModeInherited && view.Daemon.Running && !view.Effective.Active {
 			view.InheritedNote += "现有 daemon 未切换到继承配置。"

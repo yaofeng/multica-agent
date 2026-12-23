@@ -53,6 +53,7 @@ type Server struct {
 
 type overviewPageData struct {
 	Overview Overview
+	Shell    ShellView
 	CSRF     string
 }
 
@@ -64,6 +65,7 @@ type loginPageData struct {
 type placeholderPageData struct {
 	Title  string
 	Active string
+	Shell  ShellView
 	CSRF   string
 }
 
@@ -467,8 +469,10 @@ func (s *Server) renderLogin(w http.ResponseWriter, r *http.Request, status int,
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if session, ok := s.sessionFromRequest(r); ok {
+		overview := s.collectOverview(false)
 		s.renderTemplate(w, http.StatusOK, s.overviewTmpl, overviewPageData{
-			Overview: s.collectOverview(false),
+			Overview: overview,
+			Shell:    shellViewFromOverview(overview),
 			CSRF:     session.csrfToken,
 		})
 		return
@@ -634,6 +638,7 @@ func (s *Server) handlePlaceholder(title, active string) http.HandlerFunc {
 		s.renderTemplate(w, http.StatusOK, s.placeholderTmpl, placeholderPageData{
 			Title:  title,
 			Active: active,
+			Shell:  s.shellForPlaceholder(active),
 			CSRF:   session.csrfToken,
 		})
 	}

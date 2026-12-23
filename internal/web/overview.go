@@ -83,6 +83,7 @@ type OverviewMultica struct {
 	EffectiveTarget  string          `json:"effective_target,omitempty"`
 	EffectiveSource  string          `json:"effective_source,omitempty"`
 	Notice           *OverviewNotice `json:"notice,omitempty"`
+	ServiceURL       string          `json:"-"`
 }
 
 // OverviewMagpie is the read-only summary card for Magpie. It is rendered in
@@ -199,6 +200,10 @@ func overviewNoticeFor(view MulticaPageView) *OverviewNotice {
 }
 
 func applyRuntimeOverview(overview *Overview, view MulticaPageView) {
+	serviceURL := view.Effective.Target
+	if serviceURL == "" {
+		serviceURL = view.Saved.Target
+	}
 	summary := &OverviewMultica{
 		State: view.Status.State, Label: view.Status.Label, Mode: view.Status.Mode,
 		DaemonState: view.Daemon.State, DaemonLabel: view.Daemon.Label,
@@ -206,7 +211,7 @@ func applyRuntimeOverview(overview *Overview, view MulticaPageView) {
 		DaemonFailure: view.Daemon.Failure, LastLogin: view.LastLogin,
 		DefaultWorkspace: view.DefaultWorkspace,
 		EffectiveTarget:  view.Effective.Target, EffectiveSource: view.Effective.Source,
-		Notice: overviewNoticeFor(view),
+		Notice: overviewNoticeFor(view), ServiceURL: serviceURL,
 	}
 	overview.Multica = summary
 	if view.DefaultWorkspace != "" {
@@ -222,10 +227,147 @@ func (s *Server) collectOverview(full bool) Overview {
 		overview = CollectOverviewShellWithState(s.cfg, s.stateErr)
 	}
 	if s.runtime != nil {
-		applyRuntimeOverview(&overview, s.runtime.buildPageView(false))
+		applyRuntimeOverview(&overview, s.runtime.buildPageViewWithOptions(false, false))
 		applyMagpieOverview(&overview, s.runtime.magpiePageView())
 	}
+	if overview.Multica != nil && overview.Multica.ServiceURL == "" {
+		if target, err := ValidateInheritedServerURL(s.cfg.withDefaults().ServerURL); err == nil {
+			overview.Multica.ServiceURL = target.String()
+		}
+	}
 	return overview
+}
+
+// ShellView holds the cheap, already-rendered runtime summary used by the
+// left sidebar and bottom runtime status on every authenticated page.
+type ShellView struct {
+	Active      string
+	Hostname    string
+	StatusLabel string
+	StatusTone  string
+	Uptime      string
+	MulticaDot  string
+	MagpieDot   string
+}
+
+func shellStateTone(state string) string {
+	if state == "ready" {
+		return "ok"
+	}
+	return "warn"
+}
+
+func shellMulticaDotFromView(view *MulticaPageView) string {
+	if view == nil {
+		return ""
+	}
+	if notice := overviewNoticeFor(*view); notice != nil && notice.Priority != "运行正常" {
+		return "warn"
+	}
+	if view.Daemon.Running {
+		return "ok"
+	}
+	return ""
+}
+
+func shellMagpieDotFromView(view *MagpiePageView) string {
+	if view == nil {
+		return ""
+	}
+	switch view.Status.State {
+	case MagpieStateRecovery, MagpieStateDisabled:
+		return "warn"
+	}
+	if view.StartupRender != nil && (view.StartupRender.Status == magpieStartupStatusPartial || view.StartupRender.Status == magpieStartupStatusFailed) {
+		return "warn"
+	}
+	return ""
+}
+
+func shellMulticaDotFromOverview(card *OverviewMultica) string {
+	if card == nil {
+		return ""
+	}
+	if card.Notice != nil && card.Notice.Priority != "运行正常" {
+		return "warn"
+	}
+	if card.DaemonRunning {
+		return "ok"
+	}
+	return ""
+}
+
+func shellMagpieDotFromOverview(card *OverviewMagpie) string {
+	if card == nil {
+		return ""
+	}
+	switch card.State {
+	case MagpieStateRecovery, MagpieStateDisabled:
+		return "warn"
+	}
+	if card.StartupRender != nil && (card.StartupRender.Status == magpieStartupStatusPartial || card.StartupRender.Status == magpieStartupStatusFailed) {
+		return "warn"
+	}
+	return ""
+}
+
+func shellViewFromOverview(overview Overview) ShellView {
+	return ShellView{
+		Active:      "overview",
+		Hostname:    overview.Hostname,
+		StatusLabel: overview.State.Label,
+		StatusTone:  shellStateTone(overview.State.Status),
+		Uptime:      overview.Uptime,
+		MulticaDot:  shellMulticaDotFromOverview(overview.Multica),
+		MagpieDot:   shellMagpieDotFromOverview(overview.Magpie),
+	}
+}
+
+func (s *Server) shellBase(active string) ShellView {
+	cfg := s.cfg.withDefaults()
+	hostname := "未知"
+	if value, err := cfg.Hostname(); err == nil && value != "" {
+		hostname = value
+	}
+	state := classifyStateOverview(s.stateErr)
+	return ShellView{
+		Active:      active,
+		Hostname:    hostname,
+		StatusLabel: state.Label,
+		StatusTone:  shellStateTone(state.Status),
+		Uptime:      formatUptime(cfg.Now().Sub(cfg.StartedAt)),
+	}
+}
+
+func (s *Server) shellForMultica(view MulticaPageView) ShellView {
+	shell := s.shellBase("multica")
+	shell.MulticaDot = shellMulticaDotFromView(&view)
+	if s.runtime != nil {
+		magpie := s.runtime.magpiePageView()
+		shell.MagpieDot = shellMagpieDotFromView(&magpie)
+	}
+	return shell
+}
+
+func (s *Server) shellForMagpie(view MagpiePageView) ShellView {
+	shell := s.shellBase("magpie")
+	shell.MagpieDot = shellMagpieDotFromView(&view)
+	if s.runtime != nil {
+		multica := s.runtime.buildPageViewWithOptions(false, false)
+		shell.MulticaDot = shellMulticaDotFromView(&multica)
+	}
+	return shell
+}
+
+func (s *Server) shellForPlaceholder(active string) ShellView {
+	shell := s.shellBase(active)
+	if s.runtime != nil {
+		multica := s.runtime.buildPageViewWithOptions(false, false)
+		shell.MulticaDot = shellMulticaDotFromView(&multica)
+		magpie := s.runtime.magpiePageView()
+		shell.MagpieDot = shellMagpieDotFromView(&magpie)
+	}
+	return shell
 }
 
 var cliNames = []string{"multica", "claude", "codex", "dsh"}

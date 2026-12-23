@@ -527,6 +527,115 @@ type MagpieQueryView struct {
 	Limits   []MagpieLimit       `json:"limits"`
 }
 
+// MagpieLimitBar is a display-ready limit bar. Missing or unparseable numbers
+// produce HasBar=false so the template shows text only.
+type MagpieLimitBar struct {
+	Limit     MagpieLimit
+	HasBar    bool
+	Percent   int
+	Exhausted bool
+}
+
+// MagpieTopBar is a display-ready bar for a recent-30-day popular model.
+type MagpieTopBar struct {
+	ID      string
+	Tokens  string
+	HasBar  bool
+	Percent int
+}
+
+func parseMagpieBarNumber(raw string) (*big.Rat, bool) {
+	text := strings.TrimSpace(raw)
+	if text == "" || text == MagpieUnknownText {
+		return nil, false
+	}
+	text = strings.ReplaceAll(text, ",", "")
+	text = strings.TrimPrefix(text, "US$")
+	text = strings.TrimPrefix(text, "$")
+	text = strings.TrimPrefix(text, "¥")
+	if text == "" {
+		return nil, false
+	}
+	value, ok := new(big.Rat).SetString(text)
+	if !ok || value.Sign() < 0 {
+		return nil, false
+	}
+	return value, true
+}
+
+func magpieBarPercent(used, limit *big.Rat) int {
+	if used == nil || limit == nil || limit.Sign() <= 0 {
+		return 0
+	}
+	ratio := new(big.Rat).Quo(used, limit)
+	percent := new(big.Rat).Mul(ratio, big.NewRat(100, 1))
+	value, _ := percent.Float64()
+	if value < 0 {
+		return 0
+	}
+	if value > 100 {
+		return 100
+	}
+	return int(value + 0.5)
+}
+
+func (q *MagpieQueryView) LimitBars() []MagpieLimitBar {
+	if q == nil {
+		return nil
+	}
+	bars := make([]MagpieLimitBar, 0, len(q.Limits))
+	for _, limit := range q.Limits {
+		bar := MagpieLimitBar{
+			Limit:     limit,
+			Exhausted: limit.ExhaustedC || limit.Exhausted == "已耗尽",
+		}
+		if used, ok := parseMagpieBarNumber(limit.Tokens); ok {
+			if total, ok := parseMagpieBarNumber(limit.TokenLimit); ok && total.Sign() > 0 {
+				bar.HasBar = true
+				bar.Percent = magpieBarPercent(used, total)
+			}
+		}
+		if !bar.HasBar {
+			if used, ok := parseMagpieBarNumber(limit.Cost); ok {
+				if total, ok := parseMagpieBarNumber(limit.CostLimit); ok && total.Sign() > 0 {
+					bar.HasBar = true
+					bar.Percent = magpieBarPercent(used, total)
+				}
+			}
+		}
+		bars = append(bars, bar)
+	}
+	return bars
+}
+
+func (q *MagpieQueryView) TopBars() []MagpieTopBar {
+	if q == nil {
+		return nil
+	}
+	values := make([]*big.Rat, len(q.Top))
+	var max *big.Rat
+	for i, item := range q.Top {
+		value, ok := parseMagpieBarNumber(item.Tokens)
+		if !ok {
+			continue
+		}
+		values[i] = value
+		if max == nil || value.Cmp(max) > 0 {
+			max = value
+		}
+	}
+	bars := make([]MagpieTopBar, 0, len(q.Top))
+	for i, item := range q.Top {
+		bar := MagpieTopBar{ID: item.ID, Tokens: item.Tokens}
+		if max != nil && max.Sign() > 0 && values[i] != nil {
+			bar.HasBar = true
+			bar.Percent = magpieBarPercent(values[i], max)
+		}
+		bars = append(bars, bar)
+	}
+	return bars
+}
+
 type MagpieModelEntry struct {
 	ID         string `json:"id"`
 	Label      string `json:"label"`

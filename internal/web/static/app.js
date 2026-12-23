@@ -240,8 +240,13 @@
     var patInput = document.getElementById("multica-pat");
     var previewBox = document.getElementById("connection-preview");
     var connectionError = document.getElementById("connection-error");
-    var dirtyHint = document.getElementById("dirty-hint");
-    var dirtyDialog = document.getElementById("dirty-dialog");
+    var drawer = document.getElementById("multica-edit-drawer");
+    var scrim = document.getElementById("multica-edit-scrim");
+    var openEditButton = document.getElementById("open-multica-edit");
+    var closeEditButton = document.getElementById("multica-edit-close");
+    var unsavedDialog = document.getElementById("unsaved-dialog");
+    var unsavedContinue = document.getElementById("unsaved-continue");
+    var unsavedDiscard = document.getElementById("unsaved-discard");
     var loginButton = document.getElementById("open-login");
     var actionError = document.getElementById("action-error");
     var actionStatus = document.getElementById("action-status");
@@ -446,15 +451,8 @@
 
     function setDirty(value) {
       dirty = !!value;
-      form.setAttribute("data-dirty", dirty ? "true" : "false");
-      if (dirtyHint) {
-        dirtyHint.hidden = !dirty;
-      }
-      if (loginButton) {
-        loginButton.disabled = dirty || loginButton.getAttribute("data-version-disabled") === "1";
-      }
-      if (dirty) {
-        showBox(confirmWarning, "");
+      if (form) {
+        form.setAttribute("data-dirty", dirty ? "true" : "false");
       }
     }
 
@@ -616,38 +614,172 @@
       });
     }
     var discardButton = document.getElementById("connection-discard");
-    if (discardButton) {
-      discardButton.addEventListener("click", function () {
-        window.location.reload();
-      });
+    var initialTarget = targetInput ? targetInput.value : "";
+    var drawerOpener = null;
+
+    function resetConnDraft() {
+      if (targetInput) {
+        targetInput.value = initialTarget;
+      }
+      if (patInput) {
+        patInput.value = "";
+      }
+      setDirty(false);
+      clearConnError();
+      showBox(previewBox, "");
+      if (previewTimer) {
+        window.clearTimeout(previewTimer);
+        previewTimer = null;
+      }
+      previewInputSeq++;
+      previewRequestSeq++;
+      previewState = { revision: previewInputSeq, value: initialTarget, status: "idle" };
     }
 
-    var dirtySave = document.getElementById("dirty-save");
-    var dirtyDiscard = document.getElementById("dirty-discard");
-    function closeDirty() {
-      if (dirtyDialog) {
-        dirtyDialog.hidden = true;
+    function unsavedDialogVisible() {
+      if (!unsavedDialog) {
+        return false;
+      }
+      if (typeof unsavedDialog.open === "boolean") {
+        return unsavedDialog.open;
+      }
+      return !!(unsavedDialog.hasAttribute && unsavedDialog.hasAttribute("open"));
+    }
+
+    function closeUnsavedDialog() {
+      if (!unsavedDialog) {
+        return;
+      }
+      if (unsavedDialogVisible()) {
+        if (unsavedDialog.close) {
+          try {
+            unsavedDialog.close();
+          } catch (e) {}
+        } else if (unsavedDialog.removeAttribute) {
+          unsavedDialog.removeAttribute("open");
+        }
       }
     }
-    if (dirtySave) {
-      dirtySave.addEventListener("click", function () {
-        submitConnection().then(function (ok) {
-          if (!ok) {
-            closeDirty();
-          }
-        });
-      });
-    }
-    if (dirtyDiscard) {
-      dirtyDiscard.addEventListener("click", function () {
-        if (patInput) {
-          patInput.value = "";
+
+    function openUnsavedDialog() {
+      if (!unsavedDialog || unsavedDialogVisible()) {
+        return;
+      }
+      try {
+        if (unsavedDialog.showModal) {
+          unsavedDialog.showModal();
+        } else {
+          unsavedDialog.setAttribute("open", "");
         }
-        setDirty(false);
-        closeDirty();
-        window.location.reload();
+        if (unsavedContinue && unsavedContinue.focus) {
+          unsavedContinue.focus();
+        }
+      } catch (e) {}
+    }
+
+    function closeConnDrawer() {
+      if (!drawer) {
+        return;
+      }
+      drawer.hidden = true;
+      if (scrim) {
+        scrim.hidden = true;
+      }
+      resetConnDraft();
+      var opener = drawerOpener || openEditButton;
+      drawerOpener = null;
+      if (opener && opener.focus) {
+        opener.focus();
+      }
+    }
+
+    function requestCloseConnDrawer() {
+      if (!drawer || drawer.hidden) {
+        return;
+      }
+      if (dirty) {
+        openUnsavedDialog();
+        return;
+      }
+      closeConnDrawer();
+    }
+
+    function openConnDrawer() {
+      if (!drawer) {
+        return;
+      }
+      drawerOpener = (document.activeElement && document.activeElement.focus) ? document.activeElement : (openEditButton || null);
+      resetConnDraft();
+      drawer.hidden = false;
+      if (scrim) {
+        scrim.hidden = false;
+      }
+      if (targetInput && targetInput.focus) {
+        targetInput.focus();
+      } else if (closeEditButton && closeEditButton.focus) {
+        closeEditButton.focus();
+      }
+    }
+
+    if (openEditButton) {
+      openEditButton.addEventListener("click", openConnDrawer);
+    }
+    if (closeEditButton) {
+      closeEditButton.addEventListener("click", requestCloseConnDrawer);
+    }
+    if (discardButton) {
+      discardButton.addEventListener("click", requestCloseConnDrawer);
+    }
+    if (scrim) {
+      scrim.addEventListener("click", requestCloseConnDrawer);
+    }
+    if (unsavedContinue) {
+      unsavedContinue.addEventListener("click", function () {
+        closeUnsavedDialog();
+        if (targetInput && targetInput.focus) {
+          targetInput.focus();
+        }
       });
     }
+    if (unsavedDiscard) {
+      unsavedDiscard.addEventListener("click", function () {
+        closeUnsavedDialog();
+        closeConnDrawer();
+      });
+    }
+    if (unsavedDialog) {
+      unsavedDialog.addEventListener("cancel", function (event) {
+        if (event && event.preventDefault) {
+          event.preventDefault();
+        }
+        closeUnsavedDialog();
+        if (targetInput && targetInput.focus) {
+          targetInput.focus();
+        }
+      });
+    }
+    window.addEventListener("keydown", function (event) {
+      if (!event || event.key !== "Escape") {
+        return;
+      }
+      if (unsavedDialogVisible()) {
+        if (event.preventDefault) {
+          event.preventDefault();
+        }
+        closeUnsavedDialog();
+        if (targetInput && targetInput.focus) {
+          targetInput.focus();
+        }
+        return;
+      }
+      if (!drawer || drawer.hidden) {
+        return;
+      }
+      if (event.preventDefault) {
+        event.preventDefault();
+      }
+      requestCloseConnDrawer();
+    });
 
     function pageLeavingNow() {
       if (pageLeaving) {
@@ -761,6 +893,9 @@
           }
           if (!confirmDialogVisible()) {
             throw new Error("dialog did not open");
+          }
+          if (confirmCancel && confirmCancel.focus) {
+            confirmCancel.focus();
           }
           round.visible = true;
         } catch (e) {
@@ -934,16 +1069,6 @@
         return data.error;
       }
       return failure.reason || fallback;
-    }
-
-    function requireCleanDraft() {
-      if (!dirty) {
-        return true;
-      }
-      if (dirtyDialog) {
-        dirtyDialog.hidden = false;
-      }
-      return false;
     }
 
     var validatedOperationStatuses = ["running", "success", "failed", "conflict"];
@@ -1227,18 +1352,12 @@
 
     if (loginButton) {
       loginButton.addEventListener("click", function () {
-        if (!requireCleanDraft()) {
-          return;
-        }
         startLoginConfirm(false);
       });
     }
     var retry1 = document.getElementById("retry-step-1");
     if (retry1) {
       retry1.addEventListener("click", function () {
-        if (!requireCleanDraft()) {
-          return;
-        }
         startLoginConfirm(true);
       });
     }
@@ -2102,6 +2221,17 @@
     var queryResult = document.getElementById("magpie-query-result");
     var modelsResult = document.getElementById("magpie-models-result");
     var statusBody = document.getElementById("magpie-status-body");
+    var drawer = document.getElementById("magpie-edit-drawer");
+    var scrim = document.getElementById("magpie-edit-scrim");
+    var openEditButton = document.getElementById("open-magpie-edit");
+    var closeEditButton = document.getElementById("magpie-edit-close");
+    var cancelEditButton = document.getElementById("magpie-edit-cancel");
+    var unsavedDialog = document.getElementById("unsaved-dialog");
+    var unsavedContinue = document.getElementById("unsaved-continue");
+    var unsavedDiscard = document.getElementById("unsaved-discard");
+    var searchInput = document.getElementById("magpie-model-search");
+    var searchEmpty = document.getElementById("magpie-model-search-empty");
+    var topModels = document.getElementById("magpie-top-models-content");
     var clearButton = document.getElementById("magpie-clear");
     var restoreButton = document.getElementById("magpie-restore");
     var confirmDialog = document.getElementById("magpie-confirm-dialog");
@@ -2117,6 +2247,20 @@
     var startupPollTimer = null;
     var startupPollGeneration = 0;
     var redirecting = false;
+    var dirty = false;
+    var initialTarget = targetInput ? targetInput.value : "";
+    var initialNormalized = normalizedTarget ? normalizedTarget.textContent : "";
+    var initialPageTarget = page.getAttribute("data-target");
+    if (initialPageTarget === null || typeof initialPageTarget === "undefined") {
+      initialPageTarget = initialNormalized;
+    }
+
+    function setDirty(value) {
+      dirty = !!value;
+      if (form) {
+        form.setAttribute("data-dirty", dirty ? "true" : "false");
+      }
+    }
 
     function showBox(element, message) {
       if (!element) {
@@ -2298,6 +2442,47 @@
       }
     }
 
+    function syncTopModels() {
+      if (!queryResult || !topModels) {
+        return;
+      }
+      if (typeof queryResult.querySelector !== "function") {
+        return;
+      }
+      var source = queryResult.querySelector(".magpie-top-models-src");
+      if (source) {
+        topModels.innerHTML = source.innerHTML;
+      } else {
+        topModels.innerHTML = '<p class="muted">近 30 天暂无模型使用记录。</p>';
+      }
+    }
+
+    function applyModelFilter() {
+      if (!modelsResult) {
+        return;
+      }
+      var query = searchInput && searchInput.value ? String(searchInput.value).trim().toLowerCase() : "";
+      var rows = [];
+      if (typeof modelsResult.querySelectorAll === "function") {
+        rows = modelsResult.querySelectorAll("[data-magpie-model-row]");
+      }
+      var visible = 0;
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        var text = row && row.textContent ? String(row.textContent).toLowerCase() : "";
+        var match = !query || text.indexOf(query) !== -1;
+        if (row) {
+          row.hidden = !match;
+        }
+        if (match) {
+          visible++;
+        }
+      }
+      if (searchEmpty) {
+        searchEmpty.hidden = !(query && rows.length > 0 && visible === 0);
+      }
+    }
+
     function applyResult(data, kind) {
       if (!data) {
         return;
@@ -2311,9 +2496,11 @@
       }
       if (kind === "query" && typeof data.query_html === "string" && queryResult) {
         queryResult.innerHTML = data.query_html;
+        syncTopModels();
       }
       if (kind === "models" && typeof data.models_html === "string" && modelsResult) {
         modelsResult.innerHTML = data.models_html;
+        applyModelFilter();
       }
       if (data.view && data.view.status && data.view.status.state) {
         page.setAttribute("data-magpie-state", data.view.status.state);
@@ -2458,6 +2645,9 @@
         return;
       }
       container.textContent = "";
+      if (container === modelsResult && searchEmpty) {
+        searchEmpty.hidden = true;
+      }
       var box = document.createElement("div");
       box.className = "error";
       box.setAttribute("role", "alert");
@@ -2482,6 +2672,7 @@
         queryButton.textContent = "查询中…";
       }
       setResultProgress(queryResult, "正在查询密钥…");
+      syncTopModels();
       requestJSON("/api/magpie/key/query", {}, 20000).then(function (res) {
         if (!res || res.redirect) {
           return;
@@ -2512,6 +2703,9 @@
         modelsButton.textContent = "刷新中…";
       }
       setResultProgress(modelsResult, "正在刷新模型目录…");
+      if (searchEmpty) {
+        searchEmpty.hidden = true;
+      }
       requestJSON("/api/magpie/models/refresh", {}, 20000).then(function (res) {
         if (!res || res.redirect) {
           return;
@@ -2631,6 +2825,7 @@
           if (keyInput) {
             keyInput.value = "";
           }
+          setDirty(false);
           window.location.reload();
         });
       }).catch(function (err) {
@@ -2694,7 +2889,184 @@
       });
     }
 
+    function unsavedDialogVisible() {
+      if (!unsavedDialog) {
+        return false;
+      }
+      if (typeof unsavedDialog.open === "boolean") {
+        return unsavedDialog.open;
+      }
+      return !!(unsavedDialog.hasAttribute && unsavedDialog.hasAttribute("open"));
+    }
+
+    function closeUnsavedDialog() {
+      if (!unsavedDialog) {
+        return;
+      }
+      if (unsavedDialogVisible()) {
+        if (unsavedDialog.close) {
+          try {
+            unsavedDialog.close();
+          } catch (e) {}
+        } else if (unsavedDialog.removeAttribute) {
+          unsavedDialog.removeAttribute("open");
+        }
+      }
+    }
+
+    function openUnsavedDialog() {
+      if (!unsavedDialog || unsavedDialogVisible()) {
+        return;
+      }
+      try {
+        if (unsavedDialog.showModal) {
+          unsavedDialog.showModal();
+        } else {
+          unsavedDialog.setAttribute("open", "");
+        }
+        if (unsavedContinue && unsavedContinue.focus) {
+          unsavedContinue.focus();
+        }
+      } catch (e) {}
+    }
+
+    var drawerOpener = null;
+
+    function resetDraft() {
+      if (targetInput) {
+        targetInput.value = initialTarget;
+      }
+      if (keyInput) {
+        keyInput.value = "";
+      }
+      if (normalizedTarget) {
+        normalizedTarget.textContent = initialNormalized;
+      }
+      if (initialPageTarget !== null && typeof initialPageTarget !== "undefined") {
+        page.setAttribute("data-target", initialPageTarget);
+      }
+      showBox(previewBox, "");
+      showBox(connectionError, "");
+      setDirty(false);
+    }
+
+    function closeDrawer() {
+      if (!drawer) {
+        return;
+      }
+      drawer.hidden = true;
+      if (scrim) {
+        scrim.hidden = true;
+      }
+      resetDraft();
+      var opener = drawerOpener || openEditButton;
+      drawerOpener = null;
+      if (opener && opener.focus) {
+        opener.focus();
+      }
+    }
+
+    function requestCloseDrawer() {
+      if (!drawer || drawer.hidden) {
+        return;
+      }
+      if (dirty) {
+        openUnsavedDialog();
+        return;
+      }
+      closeDrawer();
+    }
+
+    function openDrawer() {
+      if (!drawer) {
+        return;
+      }
+      drawerOpener = (document.activeElement && document.activeElement.focus) ? document.activeElement : (openEditButton || null);
+      resetDraft();
+      drawer.hidden = false;
+      if (scrim) {
+        scrim.hidden = false;
+      }
+      if (targetInput && targetInput.focus) {
+        targetInput.focus();
+      } else if (closeEditButton && closeEditButton.focus) {
+        closeEditButton.focus();
+      }
+    }
+
+    if (openEditButton) {
+      openEditButton.addEventListener("click", openDrawer);
+    }
+    if (closeEditButton) {
+      closeEditButton.addEventListener("click", requestCloseDrawer);
+    }
+    if (cancelEditButton) {
+      cancelEditButton.addEventListener("click", requestCloseDrawer);
+    }
+    if (scrim) {
+      scrim.addEventListener("click", requestCloseDrawer);
+    }
+    if (unsavedContinue) {
+      unsavedContinue.addEventListener("click", function () {
+        closeUnsavedDialog();
+        if (targetInput && targetInput.focus) {
+          targetInput.focus();
+        }
+      });
+    }
+    if (unsavedDiscard) {
+      unsavedDiscard.addEventListener("click", function () {
+        closeUnsavedDialog();
+        closeDrawer();
+      });
+    }
+    if (unsavedDialog) {
+      unsavedDialog.addEventListener("cancel", function (event) {
+        if (event && event.preventDefault) {
+          event.preventDefault();
+        }
+        closeUnsavedDialog();
+        if (targetInput && targetInput.focus) {
+          targetInput.focus();
+        }
+      });
+    }
+    if (searchInput) {
+      searchInput.addEventListener("input", applyModelFilter);
+    }
+    window.addEventListener("keydown", function (event) {
+      if (!event || event.key !== "Escape") {
+        return;
+      }
+      if (unsavedDialogVisible()) {
+        if (event.preventDefault) {
+          event.preventDefault();
+        }
+        closeUnsavedDialog();
+        if (targetInput && targetInput.focus) {
+          targetInput.focus();
+        }
+        return;
+      }
+      if (!drawer || drawer.hidden) {
+        return;
+      }
+      if (event.preventDefault) {
+        event.preventDefault();
+      }
+      requestCloseDrawer();
+    });
+
     if (form) {
+      [targetInput, keyInput].forEach(function (input) {
+        if (!input) {
+          return;
+        }
+        input.addEventListener("input", function () {
+          setDirty(true);
+          showBox(connectionError, "");
+        });
+      });
       form.addEventListener("submit", function (event) {
         event.preventDefault();
         submitSave();

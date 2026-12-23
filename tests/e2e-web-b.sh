@@ -814,6 +814,7 @@ def login_client():
     assert code in (200, 302, 303), code
     code, page = client.request("GET", "/")
     assert code == 200 and "Multica" in page
+    assert 'class="shell"' in page and 'id="overview-multica-card"' in page
     match = re.search(r'name="csrf-token" content="([^"]+)"', page)
     assert match, "session csrf missing"
     client.csrf = match.group(1)
@@ -954,6 +955,9 @@ assert page["status"]["label"] == "未配置 Magpie", page["status"]
 assert page.get("target") in ("", None) and page.get("key_configured") is False, page
 html = page_html(client)
 assert "未配置 Magpie" in html and "查询密钥" in html and "尚未开放" not in html
+for needle in ['class="shell"', 'id="open-magpie-edit"', 'id="magpie-edit-drawer"', 'id="magpie-model-search"', 'id="magpie-confirm-cancel" autofocus']:
+    assert needle in html, needle
+assert "去同步" not in html
 assert key not in html and key2 not in html
 assert read_json(state_path)["connections"]["magpie"]["mode"] == "inherited"
 assert gateway_lines() == []

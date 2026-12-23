@@ -8,8 +8,9 @@ import (
 )
 
 type magpiePageData struct {
-	View MagpiePageView
-	CSRF string
+	View  MagpiePageView
+	Shell ShellView
+	CSRF  string
 }
 
 func magpieConfirmBinding(sessionID, action, payload string, snapshot State) ConfirmBinding {
@@ -61,9 +62,11 @@ func (s *Server) handleMagpiePage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
+	view := s.runtime.magpiePageView()
 	s.renderTemplate(w, http.StatusOK, s.magpieTmpl, magpiePageData{
-		View: s.runtime.magpiePageView(),
-		CSRF: session.csrfToken,
+		View:  view,
+		Shell: s.shellForMagpie(view),
+		CSRF:  session.csrfToken,
 	})
 }
 

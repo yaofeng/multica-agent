@@ -10,8 +10,9 @@ import (
 )
 
 type multicaPageData struct {
-	View MulticaPageView
-	CSRF string
+	View  MulticaPageView
+	Shell ShellView
+	CSRF  string
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -144,9 +145,11 @@ func (s *Server) handleMulticaPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
+	view := s.runtime.pageView()
 	s.renderTemplate(w, http.StatusOK, s.multicaTmpl, multicaPageData{
-		View: s.runtime.pageView(),
-		CSRF: session.csrfToken,
+		View:  view,
+		Shell: s.shellForMultica(view),
+		CSRF:  session.csrfToken,
 	})
 }
 

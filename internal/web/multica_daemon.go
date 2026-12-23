@@ -700,19 +700,17 @@ func (d *DaemonRunner) StartedForMismatch(current string) bool {
 	return startedFor != "" && current != "" && startedFor != current
 }
 
-// StatusView returns liveness plus a sanitized `daemon status --output json`
-// summary. Only an explicit allowlist of scalar fields is extracted.
-func (d *DaemonRunner) StatusView() DaemonStatusView {
+// LivenessView returns only in-process daemon liveness and sanitized details.
+// It never invokes the daemon CLI, so page shells and navigation indicators
+// can render cheaply without adding side effects.
+func (d *DaemonRunner) LivenessView() DaemonStatusView {
 	d.mu.Lock()
 	cmd := d.cmd
 	done := d.done
 	running := cmd != nil
-	started := d.startedAt
 	lastExit := d.lastExit
 	intentionalStop := d.intentionalStop
 	lastStarted := d.lastStarted
-	contextMode := d.contextMode
-	contextTarget := d.contextTarget
 	var lastFailure *FailureInfo
 	if d.lastFailure != nil {
 		copied := *d.lastFailure
@@ -738,7 +736,6 @@ func (d *DaemonRunner) StatusView() DaemonStatusView {
 		view.State = "running"
 		view.Label = "运行中"
 		view.Detail = "由当前管理服务启动并持有"
-		_ = started
 	} else {
 		view.State = "stopped"
 		view.Label = "未运行"
@@ -750,9 +747,20 @@ func (d *DaemonRunner) StatusView() DaemonStatusView {
 			view.Detail = "尚未由当前管理服务启动"
 		}
 	}
-	if !running {
+	return view
+}
+
+// StatusView returns liveness plus a sanitized `daemon status --output json`
+// summary. Only an explicit allowlist of scalar fields is extracted.
+func (d *DaemonRunner) StatusView() DaemonStatusView {
+	view := d.LivenessView()
+	if !view.Running {
 		return view
 	}
+	d.mu.Lock()
+	contextMode := d.contextMode
+	contextTarget := d.contextTarget
+	d.mu.Unlock()
 	if contextMode == "" {
 		contextMode = ConnectionModeInherited
 	}
