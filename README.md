@@ -244,9 +244,12 @@ Magpie 渲染在锁内且只在 Magpie 模式为继承时、先于 Multica 判�
   pending；写入 pending 后只有前向应用步骤失败时，才在当前写锁内幂等重试一次；再次
   失败则保留 pending 并将当前进程切为只读（原因「模式切换尚未完成」），后续任何写入
   都被拒绝且不会覆盖已有 pending，重启后按上述基线/目标规则继续收敛。前向提交发生在
-  pending 已落盘之后：此时校验失败（已有 `profile.recovery`、已有 pending、标记或修订号
-  不符等）不重试，保留 pending 且不覆盖其他路径并进入需人工恢复；该路径不能承诺零写入
-  （pending 已经写入），与下文“接纳新写入时”的零写入检查分开。接纳新写入时（写 pending
+  pending 已落盘之后：此时 `verifyPendingLocked` 校验本事务的形状与 profile 归属、标记
+  模式与 profile、修订号以及快照引用的凭据，失败时（例如修订号不符、标记模式既非基线
+  也非目标、快照引用的凭据不可用）不重试，保留 pending 且不覆盖其他路径并进入需人工
+  恢复；已有 `profile.recovery` 与已有 `mode.pending` 由 `verifyPendingWriteStateLocked`
+  在接纳新事务（写 pending 之前）处理。该路径不能承诺零写入（pending 已经写入），与下文
+  “接纳新写入时”的零写入检查分开。接纳新写入时（写 pending
   之前，包括所有写入口共用的 `beginWrite` 与在线提交前校验）在取得写互斥锁前后都检查
   只读、停机状态，并在持锁后检查人工恢复、盘上已有 `mode.pending` 与 `profile.recovery`：
   存在或损坏即零写入拒绝（409）并进入需人工恢复（已有 pending 沿用「模式切换尚未完成」），
@@ -387,10 +390,12 @@ Magpie 渲染在锁内且只在 Magpie 模式为继承时、先于 Multica 判�
   与修改时间），并明确区分「未写入」与「已写入但状态未提交」。
   发布 profile 之前先写 `~/.multica/web-runtime/profile.recovery` 不含明文的恢复记录
   （固定字段：profile、固定原因代码与时间，绝不包含 PAT、token、服务地址或 profile
-  内容），原因代码为 `profile_publish`；记录写不出来就不发布，profile 零写入。登录子
-  进程写这条记录之前先检查是否已有记录：已存在或损坏时不覆盖、不发布 profile、进入
-  人工恢复，并在第 1 步给出原因和下一步；因此本次登录自己刚写下的记录不会被当作在线
-  既有记录拒绝。`profile.recovery` 的程序写者只有 Web 管理服务的登录写回/回滚路径
+  内容），原因代码为 `profile_publish`；记录写不出来就不发布，profile 零写入。已有
+  `profile.recovery`（无论有效还是损坏）时，登录请求在接纳阶段（`beginWrite`）就直接
+  返回 409「profile 需要人工核对」，不会创建登录操作，也没有步骤 1；登录进程在写这条
+  记录之前也会再检查，若记录是在登录获准之后才出现（或出现在发布前），则不覆盖、不发布
+  profile、进入人工恢复，并在步骤 1 给出原因和下一步；因此本次登录自己刚写下的记录不会
+  被当作在线既有记录拒绝。`profile.recovery` 的程序写者只有 Web 管理服务的登录写回/回滚路径
   （`loginExec`，手动登录与启动自动登录）：它们由本进程单一写互斥锁 `opMu` 串行化
   （`beginWrite` 取得，登录操作在消费确认令牌后持有到操作结束），`runtime.lock` 又保证
   Web 与旧入口不同时运行；旧入口 gate 只读检查该路径是否存在或损坏，不创建、不修改、
@@ -1114,7 +1119,10 @@ profile 字节不变、改地址重输 PAT、清除不停止 daemon、恢复与�
 首阶段先分别核对第三来源（挂载的合成 PAT 文件）已配置、CLI 确有登录调用且
 profile 只含合成 `token`/`server_url`，再期望登录后的有效来源为 `profile`；
 日志核对 login/workspace/status 带 `debug=yes`、daemon start 带 `debug=no`，且不含
-响应体文本或任何合成 PAT。
+响应体文本或任何合成 PAT。B 脚本的假 DOM 前端 harness 先把克隆中的
+`internal/web/static/app.js` 与 `tests/frontend_confirm_harness.js` 拷入容器再由 Node
+执行，验证的是仓库工作副本里的脚本行为而不是镜像实际下发的那份 `/static/app.js`；
+镜像脚本字节与浏览器行为仍需终轮另行核对。
 
 `e2e-web-a.sh` 的夹具说明：镜像以 UID 1000 运行，临时目录里的 Web 叶子目录和
 口令备份目录由一次性 root 容器 `chown 1000:1000` 并设为 0700，因此“目录
