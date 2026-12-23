@@ -394,6 +394,11 @@ func (c *RuntimeController) finishCommittedPending(pending RuntimeModePending) e
 		if err := WriteRuntimeProfileCleanup(paths.Cleanup, record); err != nil {
 			return err
 		}
+	} else if err := RemoveRuntimeProfileCleanup(paths.Cleanup); err != nil {
+		// A residual cleanup record is only removed after the transaction has
+		// committed and before pending is deleted. A transaction with its own
+		// cleanup keeps (and later executes) that record.
+		return err
 	}
 	if err := RemoveRuntimeModePending(paths.Pending); err != nil {
 		return err
@@ -418,21 +423,104 @@ type pendingRecoveryPlan struct {
 	writeMarker  bool
 }
 
-// verifyPendingLocked validates a pending transaction against the current
-// state and marker before any write. Both startup recovery and online
-// forward-fill use this decision function so they cannot diverge.
-func (c *RuntimeController) verifyPendingLocked(pending RuntimeModePending) (pendingRecoveryPlan, error) {
+// validatePendingShapeAndProfile validates the candidate/journal shape and
+// profile ownership fields without reading persisted runtime state.
+func validatePendingShapeAndProfile(pending RuntimeModePending, profile string) error {
 	if err := pending.Validate(); err != nil {
-		return pendingRecoveryPlan{}, err
+		return err
 	}
-	profile := NormalizeRuntimeProfile(c.cfg.Profile)
 	if pending.Cleanup != nil && pending.Cleanup.Profile != profile {
-		return pendingRecoveryPlan{}, fmt.Errorf("%w: pending cleanup profile does not match runtime profile", ErrRuntimeMarkerCorrupt)
+		return fmt.Errorf("%w: pending cleanup profile does not match runtime profile", ErrRuntimeMarkerCorrupt)
 	}
 	for _, record := range []*ConnectionRecord{pending.Snapshot.Saved, pending.Snapshot.Effective} {
 		if record != nil && record.Profile != "" && record.Profile != profile {
-			return pendingRecoveryPlan{}, fmt.Errorf("%w: pending snapshot profile does not match runtime profile", ErrRuntimeMarkerCorrupt)
+			return fmt.Errorf("%w: pending snapshot profile does not match runtime profile", ErrRuntimeMarkerCorrupt)
 		}
+	}
+	return nil
+}
+
+func pendingBaselineMode(snapshot State, service string) string {
+	mode := stateConnectionForService(&snapshot, service).Mode
+	if mode == "" {
+		return ConnectionModeInherited
+	}
+	return mode
+}
+
+func markerModeMatchesBaselineOrTarget(markerMode, baselineMode, targetMode string) bool {
+	return markerMode == baselineMode || markerMode == targetMode
+}
+
+// validatePendingCandidateLocked validates a new pending candidate against the
+// current state snapshot before any write. Candidate shape, profile, credential
+// reference and revision problems are returned as operation errors without
+// switching the controller to manual recovery.
+func (c *RuntimeController) validatePendingCandidateLocked(pending RuntimeModePending, snapshot State) error {
+	profile := NormalizeRuntimeProfile(c.cfg.Profile)
+	if err := validatePendingShapeAndProfile(pending, profile); err != nil {
+		return err
+	}
+	for _, record := range []*ConnectionRecord{pending.Snapshot.Saved, pending.Snapshot.Effective} {
+		if err := validateConnectionRecord(pending.Service, record, snapshot.Credentials); err != nil {
+			return fmt.Errorf("%w: pending snapshot credential unavailable: %v", ErrRuntimeMarkerCorrupt, err)
+		}
+	}
+	if snapshot.Revision != pending.BaselineRevision {
+		return fmt.Errorf("%w: pending baseline revision %d does not match state revision %d", ErrRuntimeStateMismatch, pending.BaselineRevision, snapshot.Revision)
+	}
+	return nil
+}
+
+// verifyPendingWriteStateLocked validates persisted runtime state before a new
+// pending transaction is written or a credential is sealed. Persisted-state
+// failures (corrupt marker or invalid mode, marker profile owned by another
+// profile, existing pending, or a marker mode matching neither baseline nor
+// target) switch the controller to manual recovery and must be zero-write.
+func (c *RuntimeController) verifyPendingWriteStateLocked(snapshot State, targetMode string) error {
+	paths := RuntimeContractForHome(c.cfg.Home)
+	if _, exists, err := LoadRuntimeModePending(paths.Pending); err != nil {
+		c.setRecovery(err)
+		return err
+	} else if exists {
+		c.setRecovery(ErrRuntimeTransitionPending)
+		return ErrRuntimeTransitionPending
+	}
+	marker, markerExists, err := LoadTakeoverMarker(paths.Marker)
+	if err != nil {
+		c.setRecovery(err)
+		return err
+	}
+	markerMode, err := RuntimeServiceMode(marker, markerExists, ServiceMultica)
+	if err != nil {
+		c.setRecovery(err)
+		return err
+	}
+	profile := NormalizeRuntimeProfile(c.cfg.Profile)
+	if markerExists && markerMode != ConnectionModeInherited && marker.Profile != profile {
+		err := fmt.Errorf("%w: marker profile does not match requested profile", ErrRuntimeStateMismatch)
+		c.setRecovery(err)
+		return err
+	}
+	baselineMode := pendingBaselineMode(snapshot, ServiceMultica)
+	if !markerModeMatchesBaselineOrTarget(markerMode, baselineMode, targetMode) {
+		err := fmt.Errorf("%w: marker mode %s matches neither baseline %s nor target %s", ErrRuntimeStateMismatch, markerMode, baselineMode, targetMode)
+		c.setRecovery(err)
+		return err
+	}
+	return nil
+}
+
+// verifyPendingLocked validates a pending transaction against the current
+// state and marker before any write. Both startup recovery and online
+// forward-fill use this decision function so they cannot diverge. The
+// baseline forward rule requires the marker mode to equal either the baseline
+// state mode (then rewrite it to the target mode) or the target mode (do not
+// rewrite); a third mode requires manual recovery.
+func (c *RuntimeController) verifyPendingLocked(pending RuntimeModePending) (pendingRecoveryPlan, error) {
+	profile := NormalizeRuntimeProfile(c.cfg.Profile)
+	if err := validatePendingShapeAndProfile(pending, profile); err != nil {
+		return pendingRecoveryPlan{}, err
 	}
 	paths := RuntimeContractForHome(c.cfg.Home)
 	marker, markerExists, err := LoadTakeoverMarker(paths.Marker)
@@ -451,14 +539,17 @@ func (c *RuntimeController) verifyPendingLocked(pending RuntimeModePending) (pen
 	if err != nil {
 		return pendingRecoveryPlan{}, err
 	}
-	if err := validateConnectionRecord(pending.Service, pending.Snapshot.Saved, snapshot.Credentials); err != nil {
-		return pendingRecoveryPlan{}, fmt.Errorf("%w: pending snapshot credential unavailable: %v", ErrRuntimeMarkerCorrupt, err)
-	}
-	if err := validateConnectionRecord(pending.Service, pending.Snapshot.Effective, snapshot.Credentials); err != nil {
-		return pendingRecoveryPlan{}, fmt.Errorf("%w: pending snapshot credential unavailable: %v", ErrRuntimeMarkerCorrupt, err)
+	for _, record := range []*ConnectionRecord{pending.Snapshot.Saved, pending.Snapshot.Effective} {
+		if err := validateConnectionRecord(pending.Service, record, snapshot.Credentials); err != nil {
+			return pendingRecoveryPlan{}, fmt.Errorf("%w: pending snapshot credential unavailable: %v", ErrRuntimeMarkerCorrupt, err)
+		}
 	}
 	switch snapshot.Revision {
 	case pending.BaselineRevision:
+		baselineMode := pendingBaselineMode(snapshot, pending.Service)
+		if !markerModeMatchesBaselineOrTarget(markerMode, baselineMode, pending.Mode) {
+			return pendingRecoveryPlan{}, fmt.Errorf("%w: marker mode %s matches neither baseline %s nor target %s", ErrRuntimeStateMismatch, markerMode, baselineMode, pending.Mode)
+		}
 		return pendingRecoveryPlan{
 			pending: pending, snapshot: snapshot, forward: true,
 			marker: marker, markerExists: markerExists,
@@ -505,6 +596,7 @@ func (c *RuntimeController) applyPendingRecoveryPlan(plan pendingRecoveryPlan) e
 func (c *RuntimeController) reconcilePendingLocked(pending RuntimeModePending) error {
 	plan, err := c.verifyPendingLocked(pending)
 	if err != nil {
+		c.setRecovery(err)
 		return err
 	}
 	return c.applyPendingRecoveryPlan(plan)
@@ -515,6 +607,7 @@ func (c *RuntimeController) reconcilePendingLocked(pending RuntimeModePending) e
 func (c *RuntimeController) forwardCommitPendingLocked(pending RuntimeModePending) error {
 	plan, err := c.verifyPendingLocked(pending)
 	if err != nil {
+		c.setRecovery(err)
 		return err
 	}
 	return c.applyPendingRecoveryPlan(plan)
@@ -522,26 +615,35 @@ func (c *RuntimeController) forwardCommitPendingLocked(pending RuntimeModePendin
 
 // commitPendingLocked writes pending, verifies it before touching the marker or
 // state, commits the target snapshot with an absolute revision guard, and
-// removes pending only after the state commit succeeds. If a forward step
-// fails, it is retried once while the write lock is held; a second failure
-// leaves the journal in place and switches this process to read-only recovery
-// so no later write can overwrite the pending transaction.
+// removes pending only after the state commit succeeds. Candidate problems and
+// state read errors fail zero-write without making the instance read-only;
+// persisted-state validation failures enter manual recovery. If an apply step
+// fails after pending is durable, it is retried once while the write lock is
+// held; a second failure leaves the journal in place and switches this process
+// to read-only recovery so no later write can overwrite the pending transaction.
 func (c *RuntimeController) commitPendingLocked(pending RuntimeModePending) error {
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return err
+	}
+	if err := c.validatePendingCandidateLocked(pending, snapshot); err != nil {
+		return err
+	}
+	if err := c.verifyPendingWriteStateLocked(snapshot, pending.Mode); err != nil {
+		return err
+	}
 	paths := RuntimeContractForHome(c.cfg.Home)
-	if _, exists, err := LoadRuntimeModePending(paths.Pending); err != nil {
-		return err
-	} else if exists {
-		return ErrRuntimeTransitionPending
-	}
-	if _, err := c.verifyPendingLocked(pending); err != nil {
-		c.setRecovery(err)
-		return err
-	}
 	if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
 		return err
 	}
 	if err := c.forwardCommitPendingLocked(pending); err != nil {
+		if c.recoveryErr() != nil {
+			return err
+		}
 		if retryErr := c.forwardCommitPendingLocked(pending); retryErr != nil {
+			if c.recoveryErr() != nil {
+				return retryErr
+			}
 			wrapped := fmt.Errorf("%w: %v", ErrRuntimeTransitionPending, retryErr)
 			c.setRecovery(wrapped)
 			return wrapped
@@ -650,13 +752,12 @@ func (c *RuntimeController) saveConnectionLocked(input SaveConnectionInput) erro
 		}
 		newPAT = []byte(normalized)
 	}
+	if err := c.verifyPendingWriteStateLocked(snapshot, ConnectionModeTakeover); err != nil {
+		return err
+	}
 	clearResults := saved == nil || saved.Target != target || patInput != ""
 	now := c.cfg.Now().UTC().Format(time.RFC3339Nano)
 	profile := NormalizeRuntimeProfile(c.cfg.Profile)
-	mode := snapshot.Connections.Multica.Mode
-	if mode == "" {
-		mode = ConnectionModeInherited
-	}
 	var savedRecord *ConnectionRecord
 	if patInput != "" {
 		version := nextMulticaPATVersion(&snapshot)
@@ -690,10 +791,6 @@ func (c *RuntimeController) saveConnectionLocked(input SaveConnectionInput) erro
 		Version: RuntimeModePendingVersion, Service: ServiceMultica,
 		BaselineRevision: baseline, TargetRevision: baseline + 1,
 		Mode: ConnectionModeTakeover, Snapshot: targetConn,
-	}
-	paths := RuntimeContractForHome(c.cfg.Home)
-	if err := RemoveRuntimeProfileCleanup(paths.Cleanup); err != nil {
-		return err
 	}
 	if err := c.commitPendingLocked(pending); err != nil {
 		return err
@@ -731,12 +828,7 @@ func (c *RuntimeController) restoreExternalLocked() error {
 	if err != nil {
 		return err
 	}
-	mode := snapshot.Connections.Multica.Mode
-	if mode == "" {
-		mode = ConnectionModeInherited
-	}
-	paths := RuntimeContractForHome(c.cfg.Home)
-	if err := RemoveRuntimeProfileCleanup(paths.Cleanup); err != nil {
+	if err := c.verifyPendingWriteStateLocked(snapshot, ConnectionModeInherited); err != nil {
 		return err
 	}
 	baseline := snapshot.Revision
