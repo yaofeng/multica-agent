@@ -451,15 +451,69 @@ func LoadRuntimeProfileRecovery(path string) (RuntimeProfileRecovery, bool, erro
 	return record, true, nil
 }
 
-func WriteRuntimeProfileRecovery(path string, record RuntimeProfileRecovery) error {
+func runtimeProfileRecoveryBytes(record RuntimeProfileRecovery) ([]byte, error) {
 	if err := record.Validate(); err != nil {
-		return err
+		return nil, err
 	}
 	raw, err := json.Marshal(record)
 	if err != nil {
+		return nil, err
+	}
+	return append(raw, '\n'), nil
+}
+
+// WriteRuntimeProfileRecovery atomically creates a new profile.recovery file.
+// It never replaces an existing path object (a valid or corrupt record,
+// directory, symlink or other entry); callers seeing an existing object must
+// enter manual recovery without publishing the profile. This is the first
+// write of a login round.
+func WriteRuntimeProfileRecovery(path string, record RuntimeProfileRecovery) error {
+	raw, err := runtimeProfileRecoveryBytes(record)
+	if err != nil {
 		return err
 	}
-	return writePrivateFileAtomic(path, append(raw, '\n'))
+	if err := writePrivateFileCreate(path, raw); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if _, statErr := os.Lstat(path); statErr == nil {
+			return fmt.Errorf("%w: %v", os.ErrExist, err)
+		}
+		return err
+	}
+	return nil
+}
+
+// UpdateRuntimeProfileRecovery rewrites only the exact recovery record created
+// by the current login round (expectedRaw). If the path was removed, replaced,
+// or changed into a non-regular object/symlink, it returns an error and leaves
+// the path untouched so no external object is overwritten.
+func UpdateRuntimeProfileRecovery(path string, expectedRaw []byte, record RuntimeProfileRecovery) error {
+	raw, err := runtimeProfileRecoveryBytes(record)
+	if err != nil {
+		return err
+	}
+	check := func() error {
+		info, statErr := os.Lstat(path)
+		if statErr != nil {
+			return statErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: recovery record is not a regular file", ErrRuntimeProfileRecovery)
+		}
+		current, readErr := readLimitedFile(path, maximumRuntimePendingLen)
+		if readErr != nil {
+			return readErr
+		}
+		if !bytes.Equal(current, expectedRaw) {
+			return fmt.Errorf("%w: recovery record changed", ErrRuntimeProfileRecovery)
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	return writePrivateFileAtomicModeChecked(path, raw, 0o600, check)
 }
 
 func RemoveRuntimeProfileRecovery(path string) error {

@@ -6052,8 +6052,8 @@ func TestLoginProfileRecoveryRecordWriteFailureLeavesProfileUnpublished(t *testi
 			}
 			failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-recovery-write", "", "main", nil)
 			restarted.runtime.profileRecoveryWriteHook = nil
-			if failure == nil || failure.Class != FailureWriteVerification || !strings.Contains(failure.Reason, "恢复记录") {
-				t.Fatalf("recovery record write failure = %+v", failure)
+			if failure == nil || failure.Class != FailureWriteVerification || !failure.manualRecovery || !strings.Contains(failure.Reason, "profile.recovery") {
+				t.Fatalf("recovery record write failure = %+v, want manual recovery", failure)
 			}
 			if existingProfile {
 				assertFileBytesEqual(t, profilePath, original)
@@ -6061,10 +6061,225 @@ func TestLoginProfileRecoveryRecordWriteFailureLeavesProfileUnpublished(t *testi
 				t.Fatalf("profile was published despite recovery record write failure: %v", statErr)
 			}
 			assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
-			if restarted.runtime.recoveryErr() != nil {
-				t.Fatalf("unpublished login entered recovery: %v", restarted.runtime.recoveryErr())
+			if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+				t.Fatalf("unpublished login recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
 			}
 		})
+	}
+}
+
+func TestRuntimeProfileRecoveryCreateOnlyAndOwnedUpdate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, RuntimeProfileRecoveryName)
+	base := RuntimeProfileRecovery{
+		Version: 1, Service: ServiceMultica, Profile: "main",
+		ReasonCode: RuntimeProfileRecoveryProfilePublish, RecordedAt: "2026-12-23T08:30:00Z",
+	}
+	if err := WriteRuntimeProfileRecovery(path, base); err != nil {
+		t.Fatal(err)
+	}
+	first := mustReadFileBytes(t, path)
+	changed := base
+	changed.RecordedAt = "2026-12-23T08:31:00Z"
+	if err := WriteRuntimeProfileRecovery(path, changed); err == nil {
+		t.Fatal("create-only write overwrote an existing recovery record")
+	}
+	assertFileBytesEqual(t, path, first)
+
+	updated := base
+	updated.ReasonCode = RuntimeProfileRecoveryRollbackFailed
+	if err := UpdateRuntimeProfileRecovery(path, first, updated); err != nil {
+		t.Fatalf("owned update failed: %v", err)
+	}
+	got, exists, err := LoadRuntimeProfileRecovery(path)
+	if err != nil || !exists || got.ReasonCode != RuntimeProfileRecoveryRollbackFailed {
+		t.Fatalf("updated record = (%+v, %v, %v)", got, exists, err)
+	}
+	updatedRaw := mustReadFileBytes(t, path)
+
+	// A record replaced by another object must not be overwritten by a
+	// later rollback-reason update.
+	external := []byte(`{"version":1,"service":"multica","profile":"main","reason_code":"profile_publish","recorded_at":"2026-12-23T09:00:00Z"}` + "\n")
+	if err := os.WriteFile(path, external, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateRuntimeProfileRecovery(path, updatedRaw, base); err == nil {
+		t.Fatal("owned update overwrote a record replaced by another writer")
+	}
+	assertFileBytesEqual(t, path, external)
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateRuntimeProfileRecovery(path, updatedRaw, base); err == nil {
+		t.Fatal("owned update recreated a removed record")
+	}
+	if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("owned update recreated recovery path: %v", statErr)
+	}
+}
+
+func TestLoginRecoveryCreateOnlyPreservesExistingObjectsAndEntersManualRecovery(t *testing.T) {
+	validRecord := []byte(`{"version":1,"service":"multica","profile":"main","reason_code":"profile_publish","recorded_at":"2026-12-23T08:30:00Z"}` + "\n")
+	corruptRecord := []byte("synthetic-corrupt-recovery-bytes\n")
+	cases := []struct {
+		name string
+		body []byte
+		kind string
+	}{
+		{name: "valid_record", body: validRecord, kind: "file"},
+		{name: "corrupt_file", body: corruptRecord, kind: "file"},
+	}
+	for _, tc := range cases {
+		for _, existingProfile := range []bool{false, true} {
+			name := tc.name + "/absent_profile"
+			if existingProfile {
+				name = tc.name + "/existing_profile"
+			}
+			t.Run(name, func(t *testing.T) {
+				srv, env := startBEnv(t, nil)
+				_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+				defer stop()
+				srv.Close()
+				restarted, err := New(env.cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(restarted.Close)
+				saveTestConnection(t, restarted, target.String(), "pat-recovery-create-only")
+				profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+				var original []byte
+				if existingProfile {
+					profilePath, original = originalProfile(t, env, target)
+				}
+				stateBefore := mustReadFileBytes(t, env.cfg.StateFile)
+				paths := RuntimeContractForHome(env.cfg.Home)
+				if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				restarted.runtime.profileRecoveryWriteHook = func() {
+					if writeErr := os.WriteFile(paths.Recovery, tc.body, 0o600); writeErr != nil {
+						t.Errorf("inject recovery object: %v", writeErr)
+						return
+					}
+					// Re-assert the injected bytes immediately before the login
+					// attempts its create-only recovery write.
+					if got := mustReadFileBytes(t, paths.Recovery); !bytes.Equal(got, tc.body) {
+						t.Errorf("injected recovery bytes changed: %q", got)
+					}
+				}
+				failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-recovery-create-only", "", "main", nil)
+				restarted.runtime.profileRecoveryWriteHook = nil
+				if failure == nil || failure.Class != FailureWriteVerification || !failure.manualRecovery ||
+					!strings.Contains(failure.Reason, "profile.recovery") || !strings.Contains(failure.NextStep, "profile.recovery") {
+					t.Fatalf("login failure = %+v, want manual recovery with profile.recovery guidance", failure)
+				}
+				assertFileBytesEqual(t, paths.Recovery, tc.body)
+				if existingProfile {
+					assertFileBytesEqual(t, profilePath, original)
+				} else if _, statErr := os.Stat(profilePath); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("profile was published despite existing recovery object: %v", statErr)
+				}
+				assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+				if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+					t.Fatalf("recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
+				}
+				view := restarted.runtime.pageView()
+				if view.Status.State != MulticaStateRecovery || !view.Status.ManualRecovery {
+					t.Fatalf("page recovery status = %+v", view.Status)
+				}
+			})
+		}
+	}
+
+	t.Run("symlink", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+		defer stop()
+		srv.Close()
+		restarted, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(restarted.Close)
+		saveTestConnection(t, restarted, target.String(), "pat-recovery-symlink")
+		profilePath, original := originalProfile(t, env, target)
+		stateBefore := mustReadFileBytes(t, env.cfg.StateFile)
+		paths := RuntimeContractForHome(env.cfg.Home)
+		if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		targetPath := filepath.Join(t.TempDir(), "recovery-target")
+		targetBytes := []byte("synthetic-symlink-target\n")
+		if err := os.WriteFile(targetPath, targetBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		restarted.runtime.profileRecoveryWriteHook = func() {
+			if linkErr := os.Symlink(targetPath, paths.Recovery); linkErr != nil {
+				t.Errorf("inject recovery symlink: %v", linkErr)
+			}
+		}
+		failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-recovery-symlink", "", "main", nil)
+		restarted.runtime.profileRecoveryWriteHook = nil
+		if failure == nil || failure.Class != FailureWriteVerification || !failure.manualRecovery {
+			t.Fatalf("login failure = %+v, want manual recovery", failure)
+		}
+		info, statErr := os.Lstat(paths.Recovery)
+		if statErr != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("recovery symlink was replaced: info=%v err=%v", info, statErr)
+		}
+		assertFileBytesEqual(t, targetPath, targetBytes)
+		assertFileBytesEqual(t, profilePath, original)
+		assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+		if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+			t.Fatalf("recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
+		}
+	})
+}
+
+func TestLoginRollbackReasonUpdateDoesNotOverwriteChangedRecoveryRecord(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+	defer stop()
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	saveTestConnection(t, restarted, target.String(), "pat-rollback-record-replaced")
+	profilePath, _ := originalProfile(t, env, target)
+	otherProcess := []byte(fmt.Sprintf(`{"token":"pat-rollback-record-replaced","server_url":%q,"theme":"other-process"}`, target.String()))
+	stateBefore := mustReadFileBytes(t, env.cfg.StateFile)
+	paths := RuntimeContractForHome(env.cfg.Home)
+	if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	external := []byte(`{"version":1,"service":"multica","profile":"main","reason_code":"profile_publish","recorded_at":"2026-12-23T09:00:00Z"}` + "\n")
+	restarted.runtime.store.beforeWriteState = func(*State) error { return errors.New("synthetic state commit failure") }
+	restarted.runtime.profilePublishHook = func(phase, path string) {
+		switch phase {
+		case "merge_after_publish":
+			if writeErr := os.WriteFile(paths.Recovery, external, 0o600); writeErr != nil {
+				t.Errorf("replace recovery record: %v", writeErr)
+			}
+		case "rollback_before_publish":
+			if writeErr := os.WriteFile(path, otherProcess, 0o640); writeErr != nil {
+				t.Errorf("write concurrent profile change: %v", writeErr)
+			}
+		}
+	}
+	failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-rollback-record-replaced", "", "main", nil)
+	restarted.runtime.store.beforeWriteState = nil
+	restarted.runtime.profilePublishHook = nil
+	if failure == nil || !failure.rollbackFailed || failure.Class != FailureWriteVerification {
+		t.Fatalf("rollback failure = %+v, want rollback failure", failure)
+	}
+	assertFileBytesEqual(t, paths.Recovery, external)
+	assertFileBytesEqual(t, profilePath, otherProcess)
+	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+		t.Fatalf("recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
 	}
 }
 
