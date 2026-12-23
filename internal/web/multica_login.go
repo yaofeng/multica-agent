@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -655,32 +654,6 @@ func verifyPublishedLoginProfile(realCfg ProfileConfig, readErr error, candidate
 		return errors.New("profile 回读服务地址与规范目标不一致")
 	}
 	return nil
-}
-
-func mergeLoginFields(home, profile string, isolated ProfileConfig, target CredentialTarget) error {
-	path, err := profileConfigPath(home, profile)
-	if err != nil {
-		return err
-	}
-	if err := ensurePrivateDir(filepath.Dir(path)); err != nil {
-		return err
-	}
-	original, snapErr := snapshotProfileFile(path)
-	if snapErr != nil {
-		return snapErr
-	}
-	updated, err := mergedLoginProfileCandidate(original, isolated)
-	if err != nil {
-		return err
-	}
-	_ = target
-	mode := os.FileMode(0o600)
-	if original.exists {
-		mode = original.mode
-	}
-	return writePrivateFileAtomicModeChecked(path, updated, mode, func() error {
-		return profileMatchesSnapshot(path, original)
-	})
 }
 
 type WorkspaceOption struct {

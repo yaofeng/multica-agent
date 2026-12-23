@@ -2495,7 +2495,7 @@ func TestClassifyCLIErrorExtractsOnlyDebugMarkersAndFallsBack(t *testing.T) {
 	}
 }
 
-func TestMergeAllowlistOnlyAcceptsWorkspaceIDAndStripsOldWorkspaceID(t *testing.T) {
+func TestMergedLoginProfileAllowlistAndWorkspaceIDStripping(t *testing.T) {
 	env := newTestEnv(t)
 	target, err := ParseCredentialTarget("https://example.test")
 	if err != nil {
@@ -2528,8 +2528,16 @@ func TestMergeAllowlistOnlyAcceptsWorkspaceIDAndStripsOldWorkspaceID(t *testing.
 	if err := os.WriteFile(path, old, 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if err := mergeLoginFields(env.cfg.Home, "main", isolated, target); err != nil {
-		t.Fatalf("mergeLoginFields: %v", err)
+	original, err := snapshotProfileFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := mergedLoginProfileCandidate(original, isolated)
+	if err != nil {
+		t.Fatalf("mergedLoginProfileCandidate: %v", err)
+	}
+	if err := (&RuntimeController{}).publishMergedLoginProfile(path, original, candidate); err != nil {
+		t.Fatalf("publishMergedLoginProfile: %v", err)
 	}
 	raw, _ := os.ReadFile(path)
 	var fields map[string]json.RawMessage
@@ -3365,7 +3373,7 @@ func TestClearUsesActualEffectiveVersionAndPreservesUserProfileFields(t *testing
 	}
 }
 
-func TestMergeLoginFieldsPrePublishErrorLeavesProfileUntouched(t *testing.T) {
+func TestMergedLoginProfileCandidatePrePublishErrorLeavesProfileUntouched(t *testing.T) {
 	env := newTestEnv(t)
 	profilePath, _ := profileConfigPath(env.cfg.Home, "main")
 	if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
@@ -3378,8 +3386,11 @@ func TestMergeLoginFieldsPrePublishErrorLeavesProfileUntouched(t *testing.T) {
 	infoBefore, _ := os.Stat(profilePath)
 	rawURL, _ := json.Marshal("https://example.test")
 	isolated := ProfileConfig{Raw: map[string]json.RawMessage{"server_url": rawURL}}
-	target, _ := ParseCredentialTarget("https://example.test")
-	if err := mergeLoginFields(env.cfg.Home, "main", isolated, target); err == nil {
+	snapshot, err := snapshotProfileFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mergedLoginProfileCandidate(snapshot, isolated); err == nil {
 		t.Fatal("merge without token succeeded")
 	}
 	assertFileBytesEqual(t, profilePath, original)
@@ -4356,6 +4367,9 @@ func TestLoginConfirmTokenRejectsOtherSessionAddressChangeAndNewDaemon(t *testin
 		if code != http.StatusConflict {
 			t.Fatalf("stale login start status=%d body=%v, want 409", code, payload)
 		}
+		if payload["error"] != "连接或 daemon 状态已变化，请重新确认。" {
+			t.Fatalf("stale login start error=%v", payload["error"])
+		}
 		if _, err := os.Stat(loginMarker); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("stale login token invoked CLI: %v", err)
 		}
@@ -4397,10 +4411,58 @@ func TestLoginConfirmTokenRejectsOtherSessionAddressChangeAndNewDaemon(t *testin
 		if code != http.StatusConflict {
 			t.Fatalf("stale login start status=%d body=%v, want 409", code, payload)
 		}
+		if payload["error"] != "连接或 daemon 状态已变化，请重新确认。" {
+			t.Fatalf("stale login start error=%v", payload["error"])
+		}
 		if _, err := os.Stat(loginMarker); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("stale login token invoked CLI: %v", err)
 		}
 	})
+}
+
+func TestCrossSessionConfirmTokenRejectedWithoutConsuming(t *testing.T) {
+	loginMarker := filepath.Join(t.TempDir(), "login-invoked")
+	script := filepath.Join(t.TempDir(), "fake-multica")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nif [ \"$3\" = \"login\" ]; then echo invoked >> "+loginMarker+"; fi\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := startBEnv(t, func(env *testEnv) { env.cfg.MulticaCLI = script })
+	target, _ := ParseCredentialTarget("https://example.test")
+	saveTestConnection(t, srv, target.String(), "pat-old")
+	sessionA, csrfA := newBAPISession(t, srv)
+	sessionB, csrfB := newBAPISession(t, srv)
+
+	code, confirm := apiJSONCall(t, srv, sessionA, csrfA, http.MethodPost, "/api/multica/login/confirm", map[string]any{"interrupt_daemon": false, "only_step1": true})
+	if code != http.StatusOK {
+		t.Fatalf("login confirm status=%d body=%v", code, confirm)
+	}
+	token, _ := confirm["confirm_token"].(string)
+	if token == "" {
+		t.Fatal("login confirm missing token")
+	}
+	// Session B submits session A's token: invalid binding must not consume it.
+	code, payload := apiJSONCall(t, srv, sessionB, csrfB, http.MethodPost, "/api/multica/login", map[string]any{"confirm_token": token, "interrupt_daemon": false, "only_step1": true})
+	if code != http.StatusForbidden || payload["error"] != "确认已失效，请重新发起并确认。" {
+		t.Fatalf("cross-session login token status=%d body=%v, want 403 invalid", code, payload)
+	}
+	if _, err := os.Stat(loginMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cross-session token invoked CLI: %v", err)
+	}
+	// The original session can still use the unconsumed token.
+	code, started := apiJSONCall(t, srv, sessionA, csrfA, http.MethodPost, "/api/multica/login", map[string]any{"confirm_token": token, "interrupt_daemon": false, "only_step1": true})
+	if code != http.StatusAccepted || started["operation_id"] == "" {
+		t.Fatalf("original session token status=%d body=%v, want 202", code, started)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(loginMarker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("original session login did not invoke CLI after cross-session rejection")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func TestWorkspaceChangeRequiresOneTimeTokenAndRejectsOtherSessionChange(t *testing.T) {
