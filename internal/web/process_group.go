@@ -135,9 +135,11 @@ func signalOwnedProcessGroup(identity processGroupIdentity, sig syscall.Signal, 
 // main process has been reaped. Numeric PGID signals are never sent here: each
 // member must first be pinned to a kernel-held identity, that identity must be
 // proven to hold this generation's marker open object, and only then is that
-// individual identity signalled. A missing group is complete cleanup; missing
-// identities, failed proof, or a member vanishing before its signal return
-// ErrDaemonGroupUnconfirmed without sending any numeric group signal.
+// individual identity signalled. A missing group is complete cleanup. A member
+// that disappears while the group still exists is retried until the deadline
+// (or completion when the probe reports the group gone); only a still-running
+// member whose identity cannot be obtained or proven returns
+// ErrDaemonGroupUnconfirmed early, without sending any numeric group signal.
 func cleanupProcessGroup(identity processGroupIdentity, deadline time.Time, ops processGroupOps) error {
 	if identity.pid <= 0 {
 		return nil
@@ -151,57 +153,80 @@ func cleanupProcessGroup(identity processGroupIdentity, deadline time.Time, ops 
 			return nil
 		}
 		members, err := ops.listMembers(identity.pid)
-		if err != nil || len(members) == 0 {
+		if err != nil {
 			return ErrDaemonGroupUnconfirmed
 		}
-		identities := make([]processGroupMemberIdentity, 0, len(members))
-		closeAll := func() {
+		if len(members) > 0 {
+			identities := make([]processGroupMemberIdentity, 0, len(members))
+			closeAll := func() {
+				for _, id := range identities {
+					ops.closeIdentity(id)
+				}
+			}
+			for _, member := range members {
+				if member <= 0 {
+					closeAll()
+					return ErrDaemonGroupUnconfirmed
+				}
+				id, err := ops.openIdentity(member)
+				if err != nil {
+					if errors.Is(err, syscall.ESRCH) {
+						continue
+					}
+					closeAll()
+					return ErrDaemonGroupUnconfirmed
+				}
+				identities = append(identities, id)
+			}
+			proven := make([]processGroupMemberIdentity, 0, len(identities))
+			var liveMembers map[int]bool
+			liveChecked := false
+			unproven := false
 			for _, id := range identities {
-				ops.closeIdentity(id)
+				if id.pid <= 0 {
+					unproven = true
+					break
+				}
+				if ops.memberOwned(id, identity.marker) {
+					proven = append(proven, id)
+					continue
+				}
+				if !liveChecked {
+					current, listErr := ops.listMembers(identity.pid)
+					if listErr != nil {
+						unproven = true
+						break
+					}
+					liveMembers = make(map[int]bool, len(current))
+					for _, member := range current {
+						liveMembers[member] = true
+					}
+					liveChecked = true
+				}
+				if liveMembers[id.pid] {
+					unproven = true
+					break
+				}
+				// The member exited between listing and proof (Linux listing
+				// skips zombies, so it no longer appears); keep waiting for the
+				// remaining group to disappear.
 			}
-		}
-		for _, member := range members {
-			if member <= 0 {
+			if unproven {
 				closeAll()
 				return ErrDaemonGroupUnconfirmed
 			}
-			id, err := ops.openIdentity(member)
-			if err != nil {
+			for _, id := range proven {
+				err := ops.signalIdentity(id, syscall.SIGKILL)
+				if err == nil || errors.Is(err, syscall.ESRCH) {
+					continue
+				}
 				closeAll()
 				return ErrDaemonGroupUnconfirmed
 			}
-			identities = append(identities, id)
-		}
-		proven := true
-		for _, id := range identities {
-			if !ops.memberOwned(id, identity.marker) {
-				proven = false
-				break
-			}
-		}
-		if !proven {
 			closeAll()
-			return ErrDaemonGroupUnconfirmed
 		}
-		vanished := false
-		for _, id := range identities {
-			err := ops.signalIdentity(id, syscall.SIGKILL)
-			if err == nil {
-				continue
-			}
-			if errors.Is(err, syscall.ESRCH) {
-				vanished = true
-				continue
-			}
-			closeAll()
-			return ErrDaemonGroupUnconfirmed
-		}
-		closeAll()
 		if !ops.probe(identity.pid) {
 			return nil
-		}
-		if vanished {
-			return ErrDaemonGroupUnconfirmed
 		}
 		if !time.Now().Before(deadline) {
 			return ErrDaemonGroupUnconfirmed

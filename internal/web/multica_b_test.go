@@ -7270,8 +7270,12 @@ func TestCleanupProcessGroupAfterReapMemberVanishesBeforeSignalNeverSignalsGroup
 	groupSignals := 0
 	var memberSignals []processGroupMemberIdentity
 	closed := 0
+	probes := 0
 	ops := processGroupOps{
-		probe: func(int) bool { return true },
+		probe: func(int) bool {
+			probes++
+			return true
+		},
 		signal: func(int, syscall.Signal) error {
 			groupSignals++
 			return nil
@@ -7292,18 +7296,219 @@ func TestCleanupProcessGroupAfterReapMemberVanishesBeforeSignalNeverSignalsGroup
 		},
 		closeIdentity: func(processGroupMemberIdentity) { closed++ },
 	}
-	err := cleanupProcessGroup(processGroupIdentity{pid: 4200, marker: "identity"}, time.Now().Add(time.Second), ops)
+	err := cleanupProcessGroup(processGroupIdentity{pid: 4200, marker: "identity"}, time.Now().Add(80*time.Millisecond), ops)
 	if !errors.Is(err, ErrDaemonGroupUnconfirmed) {
 		t.Fatalf("vanished member cleanup err=%v, want ErrDaemonGroupUnconfirmed", err)
+	}
+	if probes < 4 {
+		t.Fatalf("vanished member cleanup returned after %d probes, want retries until deadline", probes)
 	}
 	if groupSignals != 0 {
 		t.Fatalf("vanished member sent %d numeric group signals, want 0", groupSignals)
 	}
-	if len(memberSignals) != 1 || memberSignals[0].pid != 4201 || memberSignals[0].handle != 91 {
-		t.Fatalf("member identity signals = %+v, want only the proven identity", memberSignals)
+	if len(memberSignals) == 0 {
+		t.Fatal("vanished member was never signalled through its proven identity")
+	}
+	for _, identity := range memberSignals {
+		if identity.pid != 4201 || identity.handle != 91 {
+			t.Fatalf("member identity signals = %+v, want only the proven identity", memberSignals)
+		}
+	}
+	if closed != len(memberSignals) {
+		t.Fatalf("vanished member identity close count = %d, want %d", closed, len(memberSignals))
+	}
+}
+
+func TestCleanupProcessGroupAfterReapEmptyMembersWaitsForProbeDisappearance(t *testing.T) {
+	groupSignals := 0
+	memberSignals := 0
+	probes := 0
+	lists := 0
+	ops := processGroupOps{
+		probe: func(int) bool {
+			probes++
+			return probes < 4
+		},
+		signal: func(int, syscall.Signal) error {
+			groupSignals++
+			return nil
+		},
+		listMembers: func(int) ([]int, error) {
+			lists++
+			return nil, nil
+		},
+		openIdentity: func(int) (processGroupMemberIdentity, error) {
+			return processGroupMemberIdentity{}, errors.New("empty member list must not open identities")
+		},
+		memberOwned: func(processGroupMemberIdentity, string) bool { return false },
+		signalIdentity: func(processGroupMemberIdentity, syscall.Signal) error {
+			memberSignals++
+			return nil
+		},
+		closeIdentity: func(processGroupMemberIdentity) {},
+	}
+	err := cleanupProcessGroup(processGroupIdentity{pid: 4300, marker: "identity"}, time.Now().Add(time.Second), ops)
+	if err != nil {
+		t.Fatalf("empty member list cleanup err=%v, want nil after probe disappeared", err)
+	}
+	if groupSignals != 0 || memberSignals != 0 {
+		t.Fatalf("empty member list sent signals: group=%d member=%d, want 0/0", groupSignals, memberSignals)
+	}
+	if probes < 4 || lists < 2 {
+		t.Fatalf("empty member list cleanup probes=%d lists=%d, want retries before probe disappeared", probes, lists)
+	}
+}
+
+func TestCleanupProcessGroupAfterReapVanishedMemberAtOpenProcessesRemainingMember(t *testing.T) {
+	groupSignals := 0
+	var memberSignals []processGroupMemberIdentity
+	closed := 0
+	probeGone := false
+	ops := processGroupOps{
+		probe: func(int) bool { return !probeGone },
+		signal: func(int, syscall.Signal) error {
+			groupSignals++
+			return nil
+		},
+		listMembers: func(int) ([]int, error) { return []int{4401, 4402}, nil },
+		openIdentity: func(pid int) (processGroupMemberIdentity, error) {
+			if pid == 4401 {
+				return processGroupMemberIdentity{}, syscall.ESRCH
+			}
+			if pid != 4402 {
+				return processGroupMemberIdentity{}, errors.New("unexpected member pid")
+			}
+			return processGroupMemberIdentity{pid: pid, handle: 102}, nil
+		},
+		memberOwned: func(identity processGroupMemberIdentity, marker string) bool {
+			return identity.pid == 4402 && identity.handle == 102 && marker == "identity"
+		},
+		signalIdentity: func(identity processGroupMemberIdentity, sig syscall.Signal) error {
+			memberSignals = append(memberSignals, identity)
+			if sig != syscall.SIGKILL {
+				t.Errorf("member signal = %v, want SIGKILL", sig)
+			}
+			probeGone = true
+			return nil
+		},
+		closeIdentity: func(processGroupMemberIdentity) { closed++ },
+	}
+	err := cleanupProcessGroup(processGroupIdentity{pid: 4400, marker: "identity"}, time.Now().Add(time.Second), ops)
+	if err != nil {
+		t.Fatalf("vanished member at open cleanup err=%v, want nil", err)
+	}
+	if groupSignals != 0 {
+		t.Fatalf("vanished member at open sent %d numeric group signals, want 0", groupSignals)
+	}
+	if len(memberSignals) != 1 || memberSignals[0].pid != 4402 || memberSignals[0].handle != 102 {
+		t.Fatalf("member identity signals = %+v, want remaining proven member only", memberSignals)
 	}
 	if closed != 1 {
-		t.Fatalf("vanished member identity close count = %d, want 1", closed)
+		t.Fatalf("acquired identity close count = %d, want 1", closed)
+	}
+}
+
+func TestCleanupProcessGroupAfterReapSignalESRCHContinuesUntilProbeDisappears(t *testing.T) {
+	groupSignals := 0
+	var memberSignals []processGroupMemberIdentity
+	closed := 0
+	probes := 0
+	lists := 0
+	ops := processGroupOps{
+		probe: func(int) bool {
+			probes++
+			return probes < 4
+		},
+		signal: func(int, syscall.Signal) error {
+			groupSignals++
+			return nil
+		},
+		listMembers: func(int) ([]int, error) {
+			lists++
+			return []int{4501}, nil
+		},
+		openIdentity: func(pid int) (processGroupMemberIdentity, error) {
+			return processGroupMemberIdentity{pid: pid, handle: 103}, nil
+		},
+		memberOwned: func(identity processGroupMemberIdentity, marker string) bool {
+			return identity.pid == 4501 && identity.handle == 103 && marker == "identity"
+		},
+		signalIdentity: func(identity processGroupMemberIdentity, sig syscall.Signal) error {
+			memberSignals = append(memberSignals, identity)
+			if sig != syscall.SIGKILL {
+				t.Errorf("member signal = %v, want SIGKILL", sig)
+			}
+			return syscall.ESRCH
+		},
+		closeIdentity: func(processGroupMemberIdentity) { closed++ },
+	}
+	err := cleanupProcessGroup(processGroupIdentity{pid: 4500, marker: "identity"}, time.Now().Add(time.Second), ops)
+	if err != nil {
+		t.Fatalf("signal ESRCH cleanup err=%v, want nil after probe disappeared", err)
+	}
+	if groupSignals != 0 {
+		t.Fatalf("signal ESRCH sent %d numeric group signals, want 0", groupSignals)
+	}
+	if probes < 4 || lists < 2 {
+		t.Fatalf("signal ESRCH cleanup probes=%d lists=%d, want retry before probe disappeared", probes, lists)
+	}
+	if len(memberSignals) < 2 {
+		t.Fatalf("signal ESRCH tried %d identities, want retries before probe disappeared", len(memberSignals))
+	}
+	for _, identity := range memberSignals {
+		if identity.pid != 4501 || identity.handle != 103 {
+			t.Fatalf("member identity signals = %+v, want only proven identity", memberSignals)
+		}
+	}
+	if closed != len(memberSignals) {
+		t.Fatalf("signal ESRCH identity close count = %d, want %d", closed, len(memberSignals))
+	}
+}
+
+func TestCleanupProcessGroupAfterReapVanishedUnprovenMemberWaitsForProbeDisappearance(t *testing.T) {
+	groupSignals := 0
+	memberSignals := 0
+	closed := 0
+	probes := 0
+	lists := 0
+	ops := processGroupOps{
+		probe: func(int) bool {
+			probes++
+			return probes < 4
+		},
+		signal: func(int, syscall.Signal) error {
+			groupSignals++
+			return nil
+		},
+		listMembers: func(int) ([]int, error) {
+			lists++
+			if lists == 1 {
+				return []int{4601}, nil
+			}
+			return nil, nil
+		},
+		openIdentity: func(pid int) (processGroupMemberIdentity, error) {
+			return processGroupMemberIdentity{pid: pid, handle: 112}, nil
+		},
+		memberOwned: func(processGroupMemberIdentity, string) bool { return false },
+		signalIdentity: func(processGroupMemberIdentity, syscall.Signal) error {
+			memberSignals++
+			return nil
+		},
+		closeIdentity: func(processGroupMemberIdentity) { closed++ },
+	}
+	err := cleanupProcessGroup(processGroupIdentity{pid: 4600, marker: "identity"}, time.Now().Add(time.Second), ops)
+	if err != nil {
+		t.Fatalf("vanished unproven member cleanup err=%v, want nil after probe disappeared", err)
+	}
+	if groupSignals != 0 || memberSignals != 0 {
+		t.Fatalf("vanished unproven member sent signals: group=%d member=%d, want 0/0", groupSignals, memberSignals)
+	}
+	if closed != 1 {
+		t.Fatalf("vanished unproven identity close count = %d, want 1", closed)
+	}
+	if probes < 4 || lists < 3 {
+		t.Fatalf("vanished unproven member cleanup probes=%d lists=%d, want retry with empty live list", probes, lists)
 	}
 }
 

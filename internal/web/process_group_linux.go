@@ -46,7 +46,8 @@ func listProcessGroupMembers(pid int) ([]int, error) {
 		if err != nil || member <= 0 {
 			continue
 		}
-		if linuxProcessGroup(member) == pid {
+		pgrp, state, ok := linuxProcessGroupState(member)
+		if ok && pgrp == pid && state != 'Z' && state != 'X' && state != 'x' {
 			members = append(members, member)
 		}
 	}
@@ -133,20 +134,28 @@ func linuxPidfdSendSignalTrap() uintptr {
 }
 
 func linuxProcessGroup(pid int) int {
+	pgrp, _, ok := linuxProcessGroupState(pid)
+	if !ok {
+		return 0
+	}
+	return pgrp
+}
+
+func linuxProcessGroupState(pid int) (int, byte, bool) {
 	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return 0
+		return 0, 0, false
 	}
 	// Process name may contain spaces or parentheses; fields after the last
 	// ')' are: state ppid pgrp ...
 	end := bytes.LastIndexByte(raw, ')')
 	if end < 0 || end+2 >= len(raw) {
-		return 0
+		return 0, 0, false
 	}
 	fields := strings.Fields(string(raw[end+2:]))
-	if len(fields) < 3 {
-		return 0
+	if len(fields) < 3 || len(fields[0]) == 0 {
+		return 0, 0, false
 	}
 	pgrp, _ := strconv.Atoi(fields[2])
-	return pgrp
+	return pgrp, fields[0][0], true
 }
