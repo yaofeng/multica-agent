@@ -335,6 +335,42 @@ func (d *DaemonRunner) Running() bool {
 	}
 }
 
+// RetainedCleanup reports a daemon generation whose main process exited but
+// whose process-group cleanup was not confirmed. The PID and cleanup error are
+// kept until a bounded recheck succeeds or a new generation is rejected.
+func (d *DaemonRunner) RetainedCleanup() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cmd == nil || d.done == nil {
+		return false
+	}
+	select {
+	case <-d.done:
+		return d.cleanupErr != nil
+	default:
+		return false
+	}
+}
+
+// NeedsStop is true for a running daemon or a retained generation awaiting
+// process-group cleanup confirmation.
+func (d *DaemonRunner) NeedsStop() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cmd == nil {
+		return false
+	}
+	if d.done == nil {
+		return true
+	}
+	select {
+	case <-d.done:
+		return d.cleanupErr != nil
+	default:
+		return true
+	}
+}
+
 // Stop terminates only the child process started by this runner. It waits for
 // the configured grace period and then kills that exact process group.
 func (d *DaemonRunner) Stop(grace time.Duration) error {
@@ -373,9 +409,48 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 	}
 	select {
 	case <-done:
-		err := d.cleanupErr
+		if d.cleanupErr == nil {
+			d.mu.Unlock()
+			return nil
+		}
+		pid := d.pid
+		if pid <= 0 && cmd.Process != nil {
+			pid = cmd.Process.Pid
+		}
+		retryDeadline := time.Now().Add(500 * time.Millisecond)
+		if !deadline.IsZero() && deadline.Before(retryDeadline) {
+			retryDeadline = deadline
+		}
+		cleanupFn := d.cleanupGroupOverride
+		if cleanupFn == nil {
+			cleanupFn = cleanupProcessGroup
+		}
+		retryErr := cleanupFn(pid, retryDeadline)
+		if retryErr == nil {
+			d.cleanupErr = nil
+			d.cmd = nil
+			d.pid = 0
+			d.done = nil
+			d.exited = nil
+			d.startedFor = ""
+			d.stopDeadline = time.Time{}
+			d.intentionalStop = false
+			d.lastExit = ""
+			d.lastFailure = nil
+			d.mu.Unlock()
+			return nil
+		}
+		if !errors.Is(retryErr, ErrDaemonGroupUnconfirmed) {
+			retryErr = fmt.Errorf("%w: %v", ErrDaemonGroupUnconfirmed, retryErr)
+		}
+		d.cleanupErr = retryErr
+		d.lastExit = "daemon 进程组清理未完成；残留进程组仍需处理。"
+		failure := failureForClass(FailureUnknown)
+		failure.Reason = d.lastExit
+		failure.NextStep = "请检查残留 daemon 进程；清理完成前不会启动新的 daemon。"
+		d.lastFailure = &failure
 		d.mu.Unlock()
-		return err
+		return retryErr
 	default:
 	}
 	d.intentionalStop = true

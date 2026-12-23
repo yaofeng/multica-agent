@@ -396,7 +396,7 @@ func (m *OperationManager) runLogin(opID string, target CredentialTarget, pat st
 			expectedRevision = snapshot.Revision
 		}
 	}
-	if interruptDaemon && c.daemon.Running() {
+	if interruptDaemon && c.daemon.NeedsStop() {
 		if err := guard(); err != nil {
 			m.failConflict(opID, 3)
 			return
@@ -574,7 +574,7 @@ func (c *RuntimeController) stopDaemonOwned() error {
 }
 
 func (c *RuntimeController) stopDaemonOwnedLocked() error {
-	if c.daemon == nil || !c.daemon.Running() {
+	if c.daemon == nil || !c.daemon.NeedsStop() {
 		return nil
 	}
 	return c.stopDaemon(c.rootContext(), c.cfg.DaemonStopGrace)

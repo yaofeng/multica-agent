@@ -4160,6 +4160,21 @@ exit 0
 	if cleanupCalls != 1 {
 		t.Fatalf("cleanup calls after stop = %d, want 1", cleanupCalls)
 	}
+	if !runner.RetainedCleanup() || !runner.NeedsStop() {
+		t.Fatalf("runner did not retain failed generation: retained=%v needsStop=%v", runner.RetainedCleanup(), runner.NeedsStop())
+	}
+	if err := runner.Stop(time.Second); !errors.Is(err, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("second stop cleanup failure err=%v, want ErrDaemonGroupUnconfirmed", err)
+	}
+	if cleanupCalls != 2 {
+		t.Fatalf("second stop did not recheck retained group: calls=%d, want 2", cleanupCalls)
+	}
+	if err := runner.StopUntil(time.Now().Add(500 * time.Millisecond)); !errors.Is(err, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("StopUntil retained cleanup failure err=%v, want ErrDaemonGroupUnconfirmed", err)
+	}
+	if cleanupCalls != 3 {
+		t.Fatalf("StopUntil did not recheck retained group: calls=%d, want 3", cleanupCalls)
+	}
 	view := runner.StatusView()
 	if view.Running || view.Failure == nil || !strings.Contains(view.Detail, "进程组清理") {
 		t.Fatalf("active stop cleanup failure not shown truthfully: %+v", view)
@@ -4171,14 +4186,24 @@ exit 0
 	if !strings.Contains(startErr.Error(), "上一代 daemon 进程组") {
 		t.Fatalf("next generation refusal lacks explicit reason: %v", startErr)
 	}
-	if cleanupCalls < 2 {
-		t.Fatalf("Start did not retry cleanup: calls=%d", cleanupCalls)
+	if cleanupCalls != 4 {
+		t.Fatalf("Start did not retry cleanup: calls=%d, want 4", cleanupCalls)
 	}
 	startsRaw, _ := os.ReadFile(startsPath)
 	if count := strings.Count(string(startsRaw), "start"); count != 1 {
 		t.Fatalf("next generation started despite retained group: starts=%d raw=%q", count, startsRaw)
 	}
+	// The retained group has now exited: a stop rechecks and clears retention.
 	runner.cleanupGroupOverride = nil
+	if err := runner.Stop(time.Second); err != nil {
+		t.Fatalf("stop after retained group exited: %v", err)
+	}
+	if runner.RetainedCleanup() || runner.NeedsStop() || runner.Running() {
+		t.Fatalf("retained generation not cleared after confirmed cleanup: retained=%v needsStop=%v running=%v", runner.RetainedCleanup(), runner.NeedsStop(), runner.Running())
+	}
+	if view := runner.StatusView(); view.Running || view.Failure != nil || view.State != "stopped" {
+		t.Fatalf("status not back to normal stopped after cleanup confirmation: %+v", view)
+	}
 	if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
 		t.Fatalf("start after successful cleanup retry: %v", err)
 	}
@@ -4191,6 +4216,127 @@ exit 0
 	}
 	if err := runner.Stop(time.Second); err != nil {
 		t.Fatalf("stop second generation: %v", err)
+	}
+}
+
+func TestRetainedDaemonCleanupBlocksStopAndLoginUntilConfirmed(t *testing.T) {
+	env := newTestEnv(t)
+	startsPath := filepath.Join(env.dir, "starts.log")
+	loginMarker := filepath.Join(env.dir, "login-invoked")
+	script := filepath.Join(env.dir, "fake-multica")
+	body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
+  echo start >> %q
+  trap 'exit 0' TERM
+  while :; do sleep 0.05; done
+fi
+if [ "$3" = "login" ]; then
+  echo login >> %q
+fi
+exit 0
+`, startsPath, loginMarker)
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env.cfg.MulticaCLI = script
+	env.cfg.RunCommand = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("multica 0.17.1\n"), nil
+	}
+	env.cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"93.184.216.34"}, nil }
+	env.cfg.Env = func(string) string { return "" }
+	env.cfg.Environ = func() []string { return []string{"PATH=/usr/bin:/bin"} }
+	env.cfg.DaemonStartGrace = 50 * time.Millisecond
+	env.cfg.DaemonStopGrace = 500 * time.Millisecond
+	srv, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	target, _ := ParseCredentialTarget("https://example.test")
+	saveTestConnection(t, srv, target.String(), "pat-retained-stop")
+	cleanupErr := func(int, time.Time) error {
+		return errors.New("synthetic injected cleanup failure")
+	}
+	srv.runtime.daemon.cleanupGroupOverride = cleanupErr
+	if err := srv.runtime.daemon.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	if err := srv.runtime.stopDaemonOwned(); !errors.Is(err, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("first stop err=%v, want ErrDaemonGroupUnconfirmed", err)
+	}
+	if !srv.runtime.daemon.RetainedCleanup() {
+		t.Fatal("failed cleanup did not retain daemon generation")
+	}
+	session, csrf := newBAPISession(t, srv)
+	code, prepare := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/daemon/stop/prepare", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("stop prepare status=%d body=%v", code, prepare)
+	}
+	impact, _ := prepare["impact"].(string)
+	if !strings.Contains(impact, "复核残留进程组") || strings.Contains(impact, "不会执行其他操作") {
+		t.Fatalf("retained stop prepare impact=%q, want process-group recheck wording", impact)
+	}
+	token, _ := prepare["confirm_token"].(string)
+	code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/daemon/stop", map[string]any{"confirm_token": token})
+	if code != http.StatusConflict {
+		t.Fatalf("retained stop status=%d body=%v, want 409", code, payload)
+	}
+	// Main process exited and process group is now confirmed gone: stop clears retention.
+	srv.runtime.daemon.cleanupGroupOverride = nil
+	code, prepare = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/daemon/stop/prepare", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("second stop prepare status=%d body=%v", code, prepare)
+	}
+	token, _ = prepare["confirm_token"].(string)
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/daemon/stop", map[string]any{"confirm_token": token})
+	if code != http.StatusOK {
+		t.Fatalf("confirmed stop status=%d body=%v, want 200", code, payload)
+	}
+	if srv.runtime.daemon.NeedsStop() || srv.runtime.daemon.RetainedCleanup() {
+		t.Fatal("confirmed stop did not clear retained generation")
+	}
+	daemonView, _ := payload["daemon"].(map[string]any)
+	if daemonView["state"] != "stopped" || daemonView["running"] != false || daemonView["failure"] != nil {
+		t.Fatalf("confirmed stop page daemon view=%v, want normal stopped", daemonView)
+	}
+
+	// runLogin's interrupt-daemon condition must also cover a retained generation.
+	srv.runtime.daemon.cleanupGroupOverride = cleanupErr
+	if err := srv.runtime.daemon.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+		t.Fatalf("start second daemon: %v", err)
+	}
+	if err := srv.runtime.stopDaemonOwned(); !errors.Is(err, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("second retained stop err=%v, want ErrDaemonGroupUnconfirmed", err)
+	}
+	release, err := srv.runtime.beginWrite()
+	if err != nil {
+		t.Fatalf("beginWrite: %v", err)
+	}
+	op, err := srv.runtime.ops.StartLoginOwned("session-retained", true, false, release)
+	if err != nil {
+		release()
+		t.Fatalf("StartLoginOwned: %v", err)
+	}
+	waitForTestCondition(t, 2*time.Second, "retained daemon login terminal", func() bool {
+		current, ok := srv.runtime.ops.snapshotOperation(op.ID, "session-retained")
+		return ok && current.Status != "running"
+	})
+	current, _ := srv.runtime.ops.snapshotOperation(op.ID, "session-retained")
+	if current.Status != "failed" || len(current.Steps) != 3 {
+		t.Fatalf("login with retained daemon operation = %+v", current)
+	}
+	if current.Steps[0].Status != "failed" || current.Steps[0].Failure == nil ||
+		!strings.Contains(current.Steps[0].Failure.Reason, "中断 daemon 失败") {
+		t.Fatalf("step 1 = %+v, want daemon interruption failure", current.Steps[0])
+	}
+	if current.Steps[1].Status != "skipped" || current.Steps[2].Status != "skipped" {
+		t.Fatalf("steps after retained daemon interruption failure = %+v", current.Steps)
+	}
+	if _, statErr := os.Stat(loginMarker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("login ran despite retained daemon stop failure: %v", statErr)
+	}
+	srv.runtime.daemon.cleanupGroupOverride = nil
+	if err := srv.runtime.daemon.Stop(time.Second); err != nil {
+		t.Fatalf("final retained daemon cleanup: %v", err)
 	}
 }
 

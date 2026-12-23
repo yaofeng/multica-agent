@@ -62,6 +62,7 @@ type confirmContext struct {
 	Snapshot       State
 	DaemonInstance uint64
 	DaemonRunning  bool
+	DaemonRetained bool
 }
 
 // captureConfirmContext reads the state snapshot and daemon identity once so a
@@ -72,7 +73,8 @@ func (s *Server) captureConfirmContext() (confirmContext, error) {
 		return confirmContext{}, err
 	}
 	instance, running := s.runtime.daemon.Identity()
-	return confirmContext{Snapshot: snapshot, DaemonInstance: instance, DaemonRunning: running}, nil
+	retained := s.runtime.daemon.RetainedCleanup()
+	return confirmContext{Snapshot: snapshot, DaemonInstance: instance, DaemonRunning: running, DaemonRetained: retained}, nil
 }
 
 func (c confirmContext) binding(session sessionRecord, action, payload string) ConfirmBinding {
@@ -610,7 +612,11 @@ func (s *Server) handleDaemonStopPrepare(w http.ResponseWriter, r *http.Request)
 	}
 	impact := "仅停止当前管理服务自己启动的 daemon 子进程；正在运行的任务可能中断。"
 	if !ctx.DaemonRunning {
-		impact = "daemon 当前未运行；确认后不会执行其他操作。"
+		if ctx.DaemonRetained {
+			impact = "daemon 主进程已退出，但进程组清理尚未确认；确认后将复核残留进程组，仍未确认时返回错误。"
+		} else {
+			impact = "daemon 当前未运行；确认后不会执行其他操作。"
+		}
 	}
 	binding := ctx.binding(session, "daemon_stop", "")
 	token, err := s.confirm.Issue(binding)
