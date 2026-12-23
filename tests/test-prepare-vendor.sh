@@ -660,7 +660,7 @@ make_repo() {
     done
     printf '%s\n' "$(npm_stamp_hash)" > "$root/offline/npm-global/.multica-npm.sha256"
 
-    printf '#!/bin/sh\necho "multica 0.0.0"\n' > "$root/offline/bin/multica"
+    printf '#!/bin/sh\necho "multica %s"\n' "$MULTICA_VERSION" > "$root/offline/bin/multica"
     chmod +x "$root/offline/bin/multica"
     printf 'dsh-bundle\n' > "$root/offline/dsh-bundle/dsh-runtime.tgz"
     local i
@@ -1020,6 +1020,128 @@ fi
 [ ! -e "$repo/offline/bin/multica" ] || { cat "$log" >&2; echo "FAIL pinned-fail: partial multica binary left behind" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS pinned-fail: URL and MULTICA_VERSION reported, no partial binary"
+
+# 6b-3. A cached Multica CLI reporting another version is re-downloaded from
+#       the pinned default URL without --force.
+pinned_multica_version="$MULTICA_VERSION"
+mkdir -p "$WORK/multica-pinned-src"
+printf '#!/bin/sh\necho "multica %s"\n' "$pinned_multica_version" > "$WORK/multica-pinned-src/multica"
+chmod +x "$WORK/multica-pinned-src/multica"
+tar -czf "$WORK/multica-pinned.tar.gz" -C "$WORK/multica-pinned-src" multica
+repo="$WORK/multica-cache-mismatch"
+make_repo "$repo"
+printf '#!/bin/sh\necho "multica 0.0.0"\n' > "$repo/offline/bin/multica"
+chmod +x "$repo/offline/bin/multica"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-cache-mismatch.log"
+run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_CURL_LOG="$WORK/multica-cache-mismatch.curl.log" \
+    FAKE_MULTICA_TARBALL="$WORK/multica-pinned.tar.gz" || {
+    cat "$log" >&2
+    echo "FAIL multica-cache-mismatch: prepare failed after stale cache mismatch" >&2
+    exit 1
+}
+grep -Fq "$default_multica_url" "$WORK/multica-cache-mismatch.curl.log" || { cat "$log" "$WORK/multica-cache-mismatch.curl.log" >&2; echo "FAIL multica-cache-mismatch: pinned URL not requested" >&2; exit 1; }
+if grep -Fq 'releases/latest' "$log" "$WORK/multica-cache-mismatch.curl.log"; then
+    cat "$log" "$WORK/multica-cache-mismatch.curl.log" >&2
+    echo "FAIL multica-cache-mismatch: stale cache path requested releases/latest" >&2
+    exit 1
+fi
+[ "$("$repo/offline/bin/multica" version)" = "multica ${pinned_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-cache-mismatch: requested binary not installed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-cache-mismatch: stale cached version re-downloaded default"
+
+# 6b-4. The same version check applies when MULTICA_VERSION overrides the
+#       default: a cached default binary is replaced without --force.
+repo="$WORK/multica-override-version-mismatch"
+make_repo "$repo"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-override-version-mismatch.log"
+run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    MULTICA_VERSION="$override_multica_version" \
+    FAKE_CURL_LOG="$WORK/multica-override-version-mismatch.curl.log" \
+    FAKE_MULTICA_TARBALL="$WORK/multica-override.tar.gz" || {
+    cat "$log" >&2
+    echo "FAIL multica-override-version-mismatch: prepare failed with override mismatch" >&2
+    exit 1
+}
+grep -Fq "$override_multica_url" "$WORK/multica-override-version-mismatch.curl.log" || { cat "$log" "$WORK/multica-override-version-mismatch.curl.log" >&2; echo "FAIL multica-override-version-mismatch: override URL not requested" >&2; exit 1; }
+if grep -Fq "releases/download/v${MULTICA_VERSION}/" "$WORK/multica-override-version-mismatch.curl.log"; then
+    cat "$WORK/multica-override-version-mismatch.curl.log" >&2
+    echo "FAIL multica-override-version-mismatch: pinned default downloaded instead of override" >&2
+    exit 1
+fi
+if grep -Fq 'releases/latest' "$log" "$WORK/multica-override-version-mismatch.curl.log"; then
+    cat "$log" "$WORK/multica-override-version-mismatch.curl.log" >&2
+    echo "FAIL multica-override-version-mismatch: override mismatch path requested releases/latest" >&2
+    exit 1
+fi
+[ "$("$repo/offline/bin/multica" version)" = "multica ${override_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-override-version-mismatch: override binary not installed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-override-version-mismatch: cached default replaced by override"
+
+# 6b-5. Matching cached Multica CLI versions are reused with no download, for
+#       both the pinned default and an explicit override.
+for match_mode in default override; do
+    repo="$WORK/multica-cache-match-$match_mode"
+    make_repo "$repo"
+    if [ "$match_mode" = override ]; then
+        requested_multica_version="$override_multica_version"
+        printf '#!/bin/sh\necho "multica %s"\n' "$requested_multica_version" > "$repo/offline/bin/multica"
+        chmod +x "$repo/offline/bin/multica"
+    else
+        requested_multica_version="$MULTICA_VERSION"
+    fi
+    mkdir -p "$repo/.tmp"
+    log="$WORK/multica-cache-match-$match_mode.log"
+    if [ "$match_mode" = override ]; then
+        run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+            MULTICA_VERSION="$requested_multica_version" \
+            FAKE_CURL_LOG="$WORK/multica-cache-match-$match_mode.curl.log" \
+            FAKE_CURL_FAIL_ALL=1 || {
+            cat "$log" >&2
+            echo "FAIL multica-cache-match-$match_mode: matching cache failed" >&2
+            exit 1
+        }
+    else
+        run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+            FAKE_CURL_LOG="$WORK/multica-cache-match-$match_mode.curl.log" \
+            FAKE_CURL_FAIL_ALL=1 || {
+            cat "$log" >&2
+            echo "FAIL multica-cache-match-$match_mode: matching cache failed" >&2
+            exit 1
+        }
+    fi
+    [ ! -e "$WORK/multica-cache-match-$match_mode.curl.log" ] || { cat "$WORK/multica-cache-match-$match_mode.curl.log" >&2; echo "FAIL multica-cache-match-$match_mode: matching cache invoked download" >&2; exit 1; }
+    grep -Fq "Multica CLI already present (${requested_multica_version})" "$log" || { cat "$log" >&2; echo "FAIL multica-cache-match-$match_mode: reuse message missing" >&2; exit 1; }
+    [ "$("$repo/offline/bin/multica" version)" = "multica ${requested_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-cache-match-$match_mode: cached binary changed" >&2; exit 1; }
+    assert_no_asset_leftovers "$repo" || exit 1
+done
+echo "PASS multica-cache-match: matching cached version reused without download"
+
+# 6b-6. An unreadable cached version forces a re-download instead of reuse.
+repo="$WORK/multica-cache-unreadable"
+make_repo "$repo"
+printf '#!/bin/sh\nexit 1\n' > "$repo/offline/bin/multica"
+chmod +x "$repo/offline/bin/multica"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-cache-unreadable.log"
+run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_CURL_LOG="$WORK/multica-cache-unreadable.curl.log" \
+    FAKE_MULTICA_TARBALL="$WORK/multica-pinned.tar.gz" || {
+    cat "$log" >&2
+    echo "FAIL multica-cache-unreadable: prepare failed after unreadable version" >&2
+    exit 1
+}
+grep -Fq "$default_multica_url" "$WORK/multica-cache-unreadable.curl.log" || { cat "$log" "$WORK/multica-cache-unreadable.curl.log" >&2; echo "FAIL multica-cache-unreadable: pinned URL not requested" >&2; exit 1; }
+if grep -Fq 'releases/latest' "$log" "$WORK/multica-cache-unreadable.curl.log"; then
+    cat "$log" "$WORK/multica-cache-unreadable.curl.log" >&2
+    echo "FAIL multica-cache-unreadable: unreadable cache path requested releases/latest" >&2
+    exit 1
+fi
+[ "$("$repo/offline/bin/multica" version)" = "multica ${pinned_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-cache-unreadable: requested binary not installed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-cache-unreadable: unreadable cached version re-downloaded"
 
 # 6c. Node archive download retries transient failures, then verifies and replaces.
 #     The trusted digest is locked locally, so no SHA256SUMS request is made.

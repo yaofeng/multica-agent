@@ -140,6 +140,20 @@ sha256_file() {
     sha256sum "$1" | awk '{print $1}'
 }
 
+# Print the version reported by a staged Multica CLI binary, or return non-zero
+# when the binary cannot be executed or does not report a usable version. The
+# caller re-downloads the requested version instead of reusing an unreadable
+# or mismatched cache entry.
+multica_bin_version() {
+    local bin="$1" raw version
+    if ! raw="$("$bin" version 2>/dev/null)"; then
+        return 1
+    fi
+    version="$(printf '%s\n' "$raw" | awk 'NR == 1 { sub(/\r$/, "", $2); print $2 }')" || return 1
+    [ -n "$version" ] || return 1
+    printf '%s\n' "$version"
+}
+
 # Refuse a symlinked cache root or symlinked cache parent before any cleanup or
 # replacement. Every temporary path lives under the exclusive staging root
 # inside offline/, which is checked here as well. Only the documented macOS
@@ -672,10 +686,23 @@ fi
 # with internal/web/multica_types.go VerifiedMulticaCLIVersions and the
 # verified list in tests/verify-image.sh. An explicit MULTICA_VERSION=<version>
 # overrides the default; there is no implicit latest-release lookup.
+# A cached binary is reused only when its reported version matches the
+# requested version; a mismatch or unreadable version re-downloads it.
 # ---------------------------------------------------------------------------
 MULTICA_BIN="$OFFLINE/bin/multica"
 assert_file_target "$MULTICA_BIN"
-if [ ! -x "$MULTICA_BIN" ] || [ "$FORCE" = 1 ]; then
+cached_multica_version=""
+if [ -x "$MULTICA_BIN" ]; then
+    cached_multica_version="$(multica_bin_version "$MULTICA_BIN" || true)"
+fi
+if [ "$FORCE" = 1 ] || [ ! -x "$MULTICA_BIN" ] || [ "$cached_multica_version" != "$MULTICA_VERSION" ]; then
+    if [ "$FORCE" = 0 ] && [ -x "$MULTICA_BIN" ]; then
+        if [ -n "$cached_multica_version" ]; then
+            info "Cached Multica CLI version ${cached_multica_version} differs from requested ${MULTICA_VERSION}; re-downloading"
+        else
+            warn "Could not read cached Multica CLI version from ${MULTICA_BIN}; re-downloading ${MULTICA_VERSION}"
+        fi
+    fi
     MULTICA_STAGE="$STAGE_ROOT/multica"
     mkdir -p "$MULTICA_STAGE" || die "Could not create a staging directory for the Multica CLI"
     info "Downloading Multica CLI ${MULTICA_VERSION} (set MULTICA_VERSION=<version> to override default ${MULTICA_VERSION_DEFAULT})"
@@ -696,7 +723,7 @@ if [ ! -x "$MULTICA_BIN" ] || [ "$FORCE" = 1 ]; then
     fi
     ok "Multica CLI $( "$MULTICA_BIN" version | head -n 1 | awk '{print $2}' )"
 else
-    ok "Multica CLI already present ($( "$MULTICA_BIN" version | head -n 1 | awk '{print $2}' ))"
+    ok "Multica CLI already present (${cached_multica_version})"
 fi
 
 # ---------------------------------------------------------------------------

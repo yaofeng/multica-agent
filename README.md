@@ -53,7 +53,7 @@ Multica runtime。首次启动时完成 Multica 登录。
 ### 1. 宿主上下载离线素材（只做一次，联网）
 
 ```bash
-./scripts/prepare.sh          # 已有素材会跳过；--force 强制重新下载
+./scripts/prepare.sh          # 已有且版本匹配的素材会跳过；--force 强制重新下载
 ```
 
 下载内容：
@@ -63,7 +63,7 @@ Multica runtime。首次启动时完成 Multica 登录。
 | Ubuntu `.deb` | `offline/debs/` | 在临时 `ubuntu:24.04` 容器里按基础镜像解析依赖，走 USTC 镜像 |
 | Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9；版本、架构和 SHA-256 锁定在 `scripts/versions.env`，缓存命中只做本地校验 |
 | claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制 |
-| Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64`；默认固定 0.17.1（版本锁定在 `scripts/versions.env`），显式设置 `MULTICA_VERSION=<版本>` 可覆盖 |
+| Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64`；默认固定 0.17.1（版本锁定在 `scripts/versions.env`），显式设置 `MULTICA_VERSION=<版本>` 可覆盖；暂存二进制仅在报出的版本与本次请求一致时复用，不一致或读不出版本会重新下载 |
 | GitHub CLI | `offline/gh/gh_*.deb` | 官方 release Debian 包，构建时由 apt 本地安装；默认 2.107.0 的版本、架构和 SHA-256 锁定在 `scripts/versions.env`。自定义 `GH_VERSION` 需提供可信的 `GH_SHA256`，或首次联网取得官方校验清单并在验证成功后按版本和架构原子保存摘要 |
 | DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
 | Go 工具链 1.27.5 | `offline/go/go1.27.5.linux-amd64.tar.gz` | 官方 linux-amd64 tarball，版本、架构与 SHA-256 锁定在 `scripts/versions.env`（复用缓存也校验） |
@@ -81,8 +81,8 @@ Multica CLI 的默认版本同样锁定在 `scripts/versions.env`（当前 0.17.
 缓存根、缓存文件/目录以及仓库父路径中的符号链接；仅豁免 macOS 上直接位于根目录的 `/var`、
 `/tmp` 平台链接（其它根级或用户目录符号链接都拒绝）。若仓库路径或当前目录经过符号链接，先在真实
 仓库目录执行 `cd -P .` 后重跑 `./scripts/prepare.sh`；
-缓存命中只做本地校验，不访问网络（自定义 `GH_VERSION` 且本地还没有可信
-摘要时才会联网读取官方校验清单）。curl 设置了连接超时和低速中断；npm 使用内置重试参数
+缓存命中只做本地校验，不访问网络（暂存的 Multica CLI 版本与本次请求不一致或读不出版本时会重新下载；
+自定义 `GH_VERSION` 且本地还没有可信摘要时才会联网读取官方校验清单）。curl 设置了连接超时和低速中断；npm 使用内置重试参数
 安装到独立前缀，要求戳是普通文件（不跟随符号链接读取），同时保留 npm 自身生成的 `bin/*`
 相对符号链接，确认 `claude`、`codex`、`dsh`、`pnpm` 都在后再连同戳替换；apt 在容器内
 配置 `Acquire::Retries` 与 `APT::Update::Error-Mode "any"`，每次下载尝试都从清空后的新目录
