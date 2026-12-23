@@ -123,6 +123,9 @@
     if (this.env) {
       this.env.focused = this;
       this.env.focusedId = this.id;
+      if (this.env.document) {
+        this.env.document.activeElement = this;
+      }
     }
   };
   Object.defineProperty(FakeElement.prototype, "textContent", {
@@ -334,6 +337,14 @@
       return env.elements[id];
     };
 
+    env.attachTo = function (parentId, ids) {
+      var parent = env.el(parentId);
+      ids.forEach(function (id) {
+        env.el(id).parentNode = parent;
+      });
+      return parent;
+    };
+
     env.window = {};
     env.window.Date = { now: function () { return env.now; } };
     env.window.setTimeout = env.setTimeout;
@@ -366,10 +377,12 @@
     csrfMeta.setAttribute("name", "csrf-token");
     csrfMeta.setAttribute("content", "csrf-test-value");
 
+    var bodyEl = new FakeElement(env, "body", "BODY");
     env.document = {
       readyState: "complete",
-      body: new FakeElement(env, "body", "BODY"),
+      body: bodyEl,
       documentElement: new FakeElement(env, "html", "HTML"),
+      activeElement: bodyEl,
       getElementById: function (id) { return env.elements[id] || null; },
       querySelector: function (selector) {
         if (selector === 'meta[name="csrf-token"]') {
@@ -398,6 +411,7 @@
     env.el("multica-edit-scrim").hidden = true;
     env.el("multica-edit-close", "BUTTON");
     env.el("connection-discard", "BUTTON");
+    env.el("connection-save", "BUTTON");
     env.el("open-login", "BUTTON");
     env.el("action-error");
     env.el("action-status");
@@ -452,6 +466,12 @@
       env.el("magpie-models-result");
       env.el("magpie-model-search", "INPUT");
       env.el("magpie-model-search-empty").hidden = true;
+      env.el("magpie-title-line", "P").innerHTML = '<i class="led ok"></i>已接管';
+      env.el("magpie-status-title-src", "DIV").hidden = true;
+      env.el("magpie-status-title-src").innerHTML = '<i class="led ok"></i>已接管';
+      var gatewayVersion = env.el("magpie-gateway-version", "B");
+      gatewayVersion.textContent = "尚未查询";
+      env.el("magpie-top-models", "DIV").hidden = true;
       env.el("magpie-top-models-content");
       env.el("open-magpie-edit", "BUTTON");
       env.el("magpie-edit-drawer", "ASIDE").hidden = true;
@@ -1425,6 +1445,7 @@
     await env.flush();
     assert(!env.el("connection-preview").hidden, "preview failure hidden");
     assert(env.el("connection-preview").textContent === "预览地址无效", "preview failure text wrong");
+    assert(env.el("connection-preview").getAttribute("class") === "warn", "preview failure did not use warning color");
     // Blur with unchanged content must not re-issue the failed preview.
     env.el("multica-target").dispatchEvent({ type: "change" });
     await env.advance(500);
@@ -1584,6 +1605,9 @@
         if (calls === 2) {
           return { status: 500, data: { error: "启动重试服务失败" } };
         }
+        if (calls === 3) {
+          return { reject: new Error("network down") };
+        }
         return magpieFragmentResponse("<p>Q</p>", "<p>M</p>", "<p>NEW_STARTUP_STATUS</p>");
       }
       return { status: 404, data: {} };
@@ -1607,8 +1631,17 @@
     await env.flush();
     assertContains(body.textContent, "启动重试服务失败", "startup retry local error missing");
     assertNotContains(body.textContent, "NEW_STARTUP_STATUS", "old startup status remained after local failure");
+    assert(body.getAttribute("data-startup-render-status") === "failed", "magpie retry HTTP failure did not return state to failed");
     var retry = body.children[0].children[1];
     assert(retry && retry.getAttribute("data-magpie-retry") === "startup", "startup retry local button missing");
+    env.el("magpie-page").dispatchEvent({ type: "click", target: retry });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/startup-render/retry").length === 3, "startup retry network attempt missing");
+    assert(body.getAttribute("data-startup-render-status") === "failed", "magpie retry network failure did not return state to failed");
+    assertContains(body.textContent, "无法连接管理服务，请重试。", "startup retry network error missing");
+    assertNotContains(body.textContent, "启动重试服务失败", "old startup retry error remained after network failure");
+    var retryAgain = body.children[0].children[1];
+    assert(retryAgain && retryAgain.getAttribute("data-magpie-retry") === "startup", "startup retry network button missing");
   });
 
   scenario("magpie save preview validation and address-change confirmation", async function () {
@@ -1642,6 +1675,7 @@
       return { status: 404, data: {} };
     };
     env.load();
+    env.el("open-magpie-edit").click();
     env.el("magpie-target").value = "https://bad.example/me";
     env.el("magpie-key").value = "sk-synthetic-harness-key";
     env.el("magpie-connection-form").dispatchEvent({ type: "submit" });
@@ -1713,6 +1747,7 @@
       return { status: 404, data: {} };
     };
     env.load();
+    env.el("open-magpie-edit").click();
     env.el("magpie-target").value = "https://new.example";
     env.el("magpie-key").value = "";
     env.el("magpie-connection-form").dispatchEvent({ type: "submit" });
@@ -1831,6 +1866,9 @@
         if (attempts === 1) {
           return { status: 409, data: { error: "当前不是继承配置模式或没有环境变量 Magpie 地址，无法重试启动自动渲染。" } };
         }
+        if (attempts === 2) {
+          return { reject: new Error("network down") };
+        }
         return {
           status: 200,
           data: {
@@ -1857,12 +1895,20 @@
     assert(env.requestsTo("/api/magpie/startup-render/retry").length === 1, "overview retry request missing");
     assertContains(box.textContent, "继承配置", "overview conflict failure reason missing");
     assertNotContains(box.textContent, "OLD_FAILURE_DETAIL", "overview old failure remained during retry");
+    assert(box.getAttribute("data-overview-magpie-startup") === "failed", "overview conflict retry failure did not set failed state");
     var localRetry = box.children[0].children[1];
     assert(localRetry && localRetry.getAttribute("data-overview-magpie-retry") === "startup", "overview local retry button missing");
     assert(localRetry.className === "btn sm", "overview local retry button missing btn sm style");
     card.dispatchEvent({ type: "click", target: localRetry });
     await env.flush();
     assert(env.requestsTo("/api/magpie/startup-render/retry").length === 2, "overview retry button did not re-request");
+    assert(box.getAttribute("data-overview-magpie-startup") === "failed", "overview retry network error did not return state to failed");
+    assertContains(box.textContent, "无法连接管理服务，请重试。", "overview retry network error missing");
+    var networkRetry = box.children[0].children[1];
+    assert(networkRetry && networkRetry.getAttribute("data-overview-magpie-retry") === "startup", "overview network retry button missing");
+    card.dispatchEvent({ type: "click", target: networkRetry });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/startup-render/retry").length === 3, "overview retry button did not re-request after network error");
     assertContains(card.innerHTML, "已按环境变量自动配置工具", "overview card fragment not applied");
     assertNotContains(card.innerHTML, "data-overview-magpie-retry", "overview success card kept retry button");
     assert(card.getAttribute("data-magpie-state") === "inherited", "overview card state attribute not updated");
@@ -2916,6 +2962,8 @@
     };
     env.load();
     var content = env.el("magpie-top-models-content");
+    var panel = env.el("magpie-top-models");
+    assert(panel.hidden, "top models side did not start hidden without query result");
     content.innerHTML = "TOP_OLD";
     env.el("magpie-query-result").querySelector = function (selector) {
       if (selector !== ".magpie-top-models-src") {
@@ -2929,9 +2977,523 @@
     env.el("magpie-query-button").click();
     await env.flush();
     assert(content.innerHTML === "TOP_NEW", "top models side not synced from successful query: " + content.innerHTML);
+    assert(!panel.hidden, "top models side not shown after query success");
     env.el("magpie-query-button").click();
     await env.flush();
     assertContains(content.innerHTML, "近 30 天暂无模型使用记录。", "top models side not cleared on query failure");
+    assert(panel.hidden, "top models side not hidden after query failure");
+  });
+
+
+  // ---- Keyboard, drawer confirm, focus trap, and retry follow-up scenarios ----
+
+  function windowKeydown(env, key, options) {
+    options = options || {};
+    var event = {
+      type: "keydown",
+      key: key,
+      shiftKey: !!options.shiftKey,
+      target: options.target,
+      defaultPrevented: false,
+      preventDefault: function () { this.defaultPrevented = true; }
+    };
+    env.window.dispatchEvent(event);
+    return event;
+  }
+
+  function beforeUnloadEvent() {
+    return {
+      type: "beforeunload",
+      defaultPrevented: false,
+      preventDefault: function () { this.defaultPrevented = true; }
+    };
+  }
+
+  function assertDrawerFocusLoop(env, drawerId, ids) {
+    var drawer = env.el(drawerId);
+    env.attachTo(drawerId, ids);
+    var elements = ids.map(function (id) { return env.el(id); });
+    var first = elements[0];
+    var last = elements[elements.length - 1];
+
+    last.focus();
+    var tab = windowKeydown(env, "Tab", { target: last });
+    assert(tab.defaultPrevented, drawerId + " Tab from last was not handled");
+    assert(env.focusedId === first.id, drawerId + " Tab from last did not wrap to first: " + env.focusedId);
+    assert(env.document.activeElement === first, drawerId + " activeElement did not move to first");
+    assert(env.document.activeElement !== env.document.body, drawerId + " focus landed on body");
+
+    first.focus();
+    tab = windowKeydown(env, "Tab", { target: first, shiftKey: true });
+    assert(tab.defaultPrevented, drawerId + " Shift+Tab from first was not handled");
+    assert(env.focusedId === last.id, drawerId + " Shift+Tab from first did not wrap to last: " + env.focusedId);
+
+    env.document.activeElement = env.document.body;
+    tab = windowKeydown(env, "Tab", { target: env.document.body });
+    assert(tab.defaultPrevented, drawerId + " Tab from body was not handled");
+    assert(env.focusedId === first.id, drawerId + " Tab from body did not focus first: " + env.focusedId);
+    assert(env.document.activeElement !== env.document.body, drawerId + " Tab from body left focus on body");
+
+    env.document.activeElement = env.document.body;
+    tab = windowKeydown(env, "Tab", { target: env.document.body, shiftKey: true });
+    assert(tab.defaultPrevented, drawerId + " Shift+Tab from body was not handled");
+    assert(env.focusedId === last.id, drawerId + " Shift+Tab from body did not focus last: " + env.focusedId);
+
+    var only = elements[1];
+    elements.forEach(function (el) {
+      if (el !== only) {
+        el.disabled = true;
+      }
+    });
+    only.focus();
+    tab = windowKeydown(env, "Tab", { target: only });
+    assert(tab.defaultPrevented && env.focusedId === only.id, drawerId + " single focusable did not stay put on Tab");
+    tab = windowKeydown(env, "Tab", { target: only, shiftKey: true });
+    assert(tab.defaultPrevented && env.focusedId === only.id, drawerId + " single focusable did not stay put on Shift+Tab");
+    elements.forEach(function (el) { el.disabled = false; });
+    assert(env.el("shell").hasAttribute("inert"), drawerId + " focus trap removed shell inert");
+  }
+
+  scenario("multica drawer focus trap loops and skips dialog open", async function () {
+    var env = createEnv();
+    env.load();
+    env.el("open-multica-edit").click();
+    assertDrawerFocusLoop(env, "multica-edit-drawer", [
+      "multica-edit-close", "multica-target", "multica-pat", "connection-discard", "connection-save"
+    ]);
+    env.el("multica-target").value = "https://changed.example";
+    env.el("multica-target").dispatchEvent({ type: "input" });
+    env.el("multica-edit-close").click();
+    assert(env.unsavedDialog.open, "multica unsaved dialog not open for focus skip check");
+    var target = env.el("multica-target");
+    target.focus();
+    var tab = windowKeydown(env, "Tab", { target: target });
+    assert(!tab.defaultPrevented, "multica focus trap handled Tab while unsaved dialog was open");
+    assert(env.focusedId === "multica-target", "multica focus trap moved focus while unsaved dialog was open");
+    env.el("unsaved-discard").click();
+    await env.flush();
+    assert(env.el("multica-edit-drawer").hidden, "multica discard did not close drawer after focus check");
+  });
+
+  scenario("magpie drawer focus trap loops and skips dialog open", async function () {
+    var env = createEnv({ magpie: true });
+    env.load();
+    env.el("open-magpie-edit").click();
+    assertDrawerFocusLoop(env, "magpie-edit-drawer", [
+      "magpie-edit-close", "magpie-target", "magpie-key", "magpie-edit-cancel", "magpie-save"
+    ]);
+    env.el("magpie-target").value = "https://changed.example";
+    env.el("magpie-target").dispatchEvent({ type: "input" });
+    env.el("magpie-edit-close").click();
+    assert(env.unsavedDialog.open, "magpie unsaved dialog not open for focus skip check");
+    var target = env.el("magpie-target");
+    target.focus();
+    var tab = windowKeydown(env, "Tab", { target: target });
+    assert(!tab.defaultPrevented, "magpie focus trap handled Tab while unsaved dialog was open");
+    assert(env.focusedId === "magpie-target", "magpie focus trap moved focus while unsaved dialog was open");
+    env.el("unsaved-discard").click();
+    await env.flush();
+    assert(env.el("magpie-edit-drawer").hidden, "magpie discard did not close drawer after focus check");
+  });
+
+  scenario("multica scrim closes clean drawer and asks when dirty", async function () {
+    var env = createEnv();
+    env.load();
+    var drawer = env.el("multica-edit-drawer");
+    var scrim = env.el("multica-edit-scrim");
+    env.el("open-multica-edit").click();
+    scrim.click();
+    assert(drawer.hidden && scrim.hidden, "multica scrim did not close clean drawer");
+    assert(!env.el("shell").hasAttribute("inert"), "multica scrim close did not restore shell inert");
+    assert(!env.unsavedDialog.open, "multica clean scrim close opened unsaved dialog");
+    env.el("open-multica-edit").click();
+    env.el("multica-target").value = "https://changed.example";
+    env.el("multica-target").dispatchEvent({ type: "input" });
+    scrim.click();
+    assert(env.unsavedDialog.open && !drawer.hidden && !scrim.hidden, "multica dirty scrim click did not ask before closing");
+    assert(env.focusedId === "unsaved-continue", "multica dirty scrim dialog focus wrong: " + env.focusedId);
+    env.el("unsaved-discard").click();
+    await env.flush();
+    assert(drawer.hidden && scrim.hidden && !env.unsavedDialog.open, "multica dirty scrim discard did not close drawer");
+    assert(env.el("multica-target").value === "https://example.test", "multica dirty scrim discard did not reset draft");
+  });
+
+  scenario("magpie scrim closes clean drawer and asks when dirty", async function () {
+    var env = createEnv({ magpie: true });
+    env.load();
+    var drawer = env.el("magpie-edit-drawer");
+    var scrim = env.el("magpie-edit-scrim");
+    env.el("open-magpie-edit").click();
+    scrim.click();
+    assert(drawer.hidden && scrim.hidden, "magpie scrim did not close clean drawer");
+    assert(!env.el("shell").hasAttribute("inert"), "magpie scrim close did not restore shell inert");
+    assert(!env.unsavedDialog.open, "magpie clean scrim close opened unsaved dialog");
+    env.el("open-magpie-edit").click();
+    env.el("magpie-target").value = "https://changed.example";
+    env.el("magpie-target").dispatchEvent({ type: "input" });
+    scrim.click();
+    assert(env.unsavedDialog.open && !drawer.hidden && !scrim.hidden, "magpie dirty scrim click did not ask before closing");
+    assert(env.focusedId === "unsaved-continue", "magpie dirty scrim dialog focus wrong: " + env.focusedId);
+    env.el("unsaved-discard").click();
+    await env.flush();
+    assert(drawer.hidden && scrim.hidden && !env.unsavedDialog.open, "magpie dirty scrim discard did not close drawer");
+    assert(env.el("magpie-target").value === "https://old.example", "magpie dirty scrim discard did not reset draft");
+  });
+
+  scenario("multica beforeunload prompts only when dirty", async function () {
+    var env = createEnv();
+    env.load();
+    var clean = beforeUnloadEvent();
+    env.window.dispatchEvent(clean);
+    assert(!clean.defaultPrevented, "multica clean page prompted beforeunload");
+    env.el("open-multica-edit").click();
+    env.el("multica-target").value = "https://changed.example";
+    env.el("multica-target").dispatchEvent({ type: "input" });
+    var dirty = beforeUnloadEvent();
+    env.window.dispatchEvent(dirty);
+    assert(dirty.defaultPrevented && dirty.returnValue === "", "multica dirty page did not prompt beforeunload");
+    env.el("connection-discard").click();
+    env.el("unsaved-discard").click();
+    await env.flush();
+    var cleanAgain = beforeUnloadEvent();
+    env.window.dispatchEvent(cleanAgain);
+    assert(!cleanAgain.defaultPrevented, "multica page still prompted after discarding edits");
+  });
+
+  function magpieConfirmResponder(env, token) {
+    return function (req) {
+      if (req.path === "/api/magpie/connection/preview" && req.method === "POST") {
+        return {
+          status: 200,
+          data: {
+            target_valid: true,
+            normalized_before: "https://old.example",
+            normalized_after: "https://new.example",
+            address_changed: true,
+            requires_key: true,
+            confirm_token: token,
+            message: "保存后，原来的密钥不再使用，查询结果和模型列表会被清除。"
+          }
+        };
+      }
+      if (req.path === "/api/magpie/confirm/cancel" && req.method === "POST") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/magpie/connection/save" && req.method === "POST") {
+        return { status: 200, data: { status: { state: "takeover" } } };
+      }
+      return { status: 404, data: {} };
+    };
+  }
+
+  function openMagpieAddressConfirm(env, token, markDirty) {
+    env.respond = magpieConfirmResponder(env, token);
+    env.load();
+    env.el("open-magpie-edit").click();
+    env.el("magpie-target").value = "https://new.example";
+    if (markDirty) {
+      env.el("magpie-target").dispatchEvent({ type: "input" });
+    }
+    env.el("magpie-key").value = "sk-synthetic-harness-key";
+    if (markDirty) {
+      env.el("magpie-key").dispatchEvent({ type: "input" });
+    }
+    env.el("magpie-connection-form").dispatchEvent({ type: "submit" });
+  }
+
+  scenario("magpie 保存确认框 + Esc", async function () {
+    var env = createEnv({ magpie: true });
+    openMagpieAddressConfirm(env, "confirm-esc-token", true);
+    await env.flush();
+    assert(env.magpieDialog.open, "magpie save confirm dialog not open");
+    assert(!env.el("magpie-edit-drawer").hidden, "magpie drawer closed before confirm");
+    var confirmTab = windowKeydown(env, "Tab", { target: env.el("magpie-target") });
+    assert(!confirmTab.defaultPrevented, "magpie focus trap handled Tab while confirm open");
+    windowKeydown(env, "Escape", { target: env.el("magpie-target") });
+    assert(env.magpieDialog.open, "window Escape closed topmost magpie confirm dialog");
+    assert(!env.el("magpie-edit-drawer").hidden, "window Escape closed magpie drawer while confirm open");
+    assert(env.requestsTo("/api/magpie/connection/save").length === 0, "window Escape saved magpie connection");
+    env.magpieDialog.pressEscape();
+    await env.flush();
+    assert(!env.magpieDialog.open, "dialog Escape did not close magpie confirm dialog");
+    assert(!env.el("magpie-edit-drawer").hidden, "dialog Escape closed magpie drawer too");
+    var cancels = env.requestsTo("/api/magpie/confirm/cancel");
+    assert(cancels.length === 1 && cancels[0].body.confirm_token === "confirm-esc-token", "dialog Escape did not cancel confirm token");
+    assert(env.requestsTo("/api/magpie/connection/save").length === 0, "cancelled confirm still saved magpie connection");
+  });
+
+  scenario("magpie 确认框挂着时放弃修改", async function () {
+    var env = createEnv({ magpie: true });
+    openMagpieAddressConfirm(env, "confirm-discard-token", true);
+    await env.flush();
+    assert(env.magpieDialog.open, "magpie save confirm dialog not open before discard");
+    env.el("magpie-edit-cancel").click();
+    assert(env.unsavedDialog.open, "magpie unsaved dialog not opened while confirm hanging");
+    env.el("unsaved-discard").click();
+    await env.flush();
+    assert(!env.unsavedDialog.open && env.el("magpie-edit-drawer").hidden, "magpie discard did not close drawers");
+    assert(!env.magpieDialog.open, "magpie discard did not close hanging confirm dialog");
+    assert(env.requestsTo("/api/magpie/connection/save").length === 0, "magpie discard while confirm hanging still saved");
+    var cancels = env.requestsTo("/api/magpie/confirm/cancel");
+    assert(cancels.length === 1 && cancels[0].body.confirm_token === "confirm-discard-token", "magpie discard did not cancel hanging confirm token");
+  });
+
+  scenario("magpie 确认框挂着时修改草稿不保存", async function () {
+    var env = createEnv({ magpie: true });
+    openMagpieAddressConfirm(env, "confirm-draft-token", true);
+    await env.flush();
+    assert(env.magpieDialog.open, "magpie save confirm dialog not open before draft edit");
+    env.el("magpie-target").value = "https://changed.example";
+    env.el("magpie-target").dispatchEvent({ type: "input" });
+    env.el("magpie-confirm-ok").click();
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/connection/save").length === 0, "magpie save submitted after draft changed");
+    var cancels = env.requestsTo("/api/magpie/confirm/cancel");
+    assert(cancels.length === 1 && cancels[0].body.confirm_token === "confirm-draft-token", "draft change did not cancel confirm token");
+  });
+
+  scenario("multica 确认框 Esc 与关闭抽屉取消确认", async function () {
+    var env = createEnv();
+    var confirmCount = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/multica/connection/clear/confirm" && req.method === "POST") {
+        confirmCount++;
+        return {
+          status: 200,
+          data: {
+            confirm_token: "clear-confirm-" + confirmCount,
+            preview: {
+              profiles: ["main"],
+              profile_login: true,
+              profile_matches_web: true,
+              daemon_impact: "",
+              external_copies: ""
+            }
+          }
+        };
+      }
+      if (req.path === "/api/multica/confirm/cancel" && req.method === "POST") {
+        return { status: 200, data: { status: "cancelled", cancelled: true, expired: false } };
+      }
+      if (req.path === "/api/multica/connection/clear" && req.method === "POST") {
+        return { status: 200, data: { ok: true } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("open-multica-edit").click();
+    env.el("open-clear").click();
+    await env.flush();
+    assert(env.dialog.open, "multica clear confirm dialog not open");
+    assert(!env.el("multica-edit-drawer").hidden, "multica drawer closed before confirm");
+    windowKeydown(env, "Escape", { target: env.el("multica-target") });
+    assert(env.dialog.open && !env.el("multica-edit-drawer").hidden, "multica window Escape closed confirm/drawer");
+    var tab = windowKeydown(env, "Tab", { target: env.el("multica-target") });
+    assert(!tab.defaultPrevented, "multica focus trap handled Tab while confirm open");
+    env.dialog.pressEscape();
+    await env.flush();
+    assert(!env.dialog.open, "multica dialog Escape did not close confirm");
+    assert(!env.el("multica-edit-drawer").hidden, "multica dialog Escape closed drawer too");
+    var cancels = env.requestsTo("/api/multica/confirm/cancel");
+    assert(cancels.length === 1 && cancels[0].body.confirm_token === "clear-confirm-1", "multica dialog Escape did not cancel token");
+    assert(env.requestsTo("/api/multica/connection/clear").length === 0, "multica cancel still cleared connection");
+    env.el("open-clear").click();
+    await env.flush();
+    assert(env.dialog.open, "multica second clear confirm dialog not open");
+    env.el("connection-discard").click();
+    await env.flush();
+    assert(!env.dialog.open, "multica closing drawer did not close attached confirm dialog");
+    assert(env.el("multica-edit-drawer").hidden, "multica drawer did not close");
+    cancels = env.requestsTo("/api/multica/confirm/cancel");
+    assert(cancels.length === 2 && cancels[1].body.confirm_token === "clear-confirm-2", "multica drawer close did not cancel attached confirm token");
+    assert(env.requestsTo("/api/multica/connection/clear").length === 0, "multica drawer close still cleared connection");
+  });
+
+  scenario("multica preview rejection uses warn class and save clears preview", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/connection/preview" && req.method === "POST") {
+        return { status: 400, data: { error: "预览被拒绝：合成原因" } };
+      }
+      if (req.path === "/api/multica/connection/save" && req.method === "POST") {
+        return { status: 400, data: { error: "保存失败：合成原因" } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("open-multica-edit").click();
+    setTargetAndInput(env, "https://rejected.example");
+    await env.advance(250);
+    var preview = env.el("connection-preview");
+    assert(!preview.hidden, "multica rejected preview was hidden");
+    assertContains(preview.textContent, "预览被拒绝：合成原因", "multica rejected preview text missing");
+    assert(preview.getAttribute("class") === "warn", "multica rejected preview did not use warn class");
+    assert(env.el("connection-error").hidden, "multica rejected preview showed red error too");
+    env.el("connection-form").dispatchEvent({ type: "submit" });
+    await env.flush();
+    assert(preview.hidden && preview.textContent === "", "multica save click did not clear preview box first");
+    assert(!env.el("connection-error").hidden, "multica save failure red error hidden");
+    assertContains(env.el("connection-error").textContent, "保存失败：合成原因", "multica save failure red error missing");
+    assert(env.requestsTo("/api/multica/connection/save").length === 1, "multica save request missing");
+  });
+
+  scenario("overview startup retry 409 busy keeps running and polls server state", async function () {
+    var env = createEnv({});
+    env.el("magpie-card", "ARTICLE");
+    var box = env.el("overview-magpie-startup", "DIV");
+    box.setAttribute("data-overview-magpie-startup", "failed");
+    box.textContent = "OLD_FAILURE";
+    var retryCount = 0;
+    var polls = 0;
+    var stateAtPoll = "";
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render/retry" && req.method === "POST") {
+        retryCount++;
+        return { status: 409, data: { error: "另一个操作正在进行，请稍后重试。" } };
+      }
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        polls++;
+        stateAtPoll = box.getAttribute("data-overview-magpie-startup");
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: { status: "success", detail: "已按环境变量自动配置工具，Claude 的密钥未写入。" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "success" } },
+            status_html: "",
+            card_html: "<small>Magpie</small><strong>使用环境配置</strong><div id=\"overview-magpie-startup\">SERVER_BUSY_SUCCESS</div>"
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var button = env.document.createElement("button");
+    button.setAttribute("data-overview-magpie-retry", "startup");
+    box.appendChild(button);
+    env.el("magpie-card").dispatchEvent({ type: "click", target: button });
+    await env.flush();
+    assert(retryCount === 1, "overview busy retry request missing");
+    assert(box.getAttribute("data-overview-magpie-startup") === "running", "overview 409 busy did not keep running state");
+    assertContains(box.textContent, "正在重试启动自动配置", "overview 409 busy did not keep progress text");
+    assertNotContains(box.textContent, "另一个操作正在进行", "overview 409 busy surfaced busy as failure");
+    assertNotContains(box.textContent, "OLD_FAILURE", "overview 409 busy kept old failure");
+    assert(polls === 0, "overview 409 busy polled before 2s");
+    await env.advance(2000);
+    assert(polls === 1, "overview 409 busy retry did not start polling");
+    assert(stateAtPoll === "running", "overview 409 busy state was not running when polling began: " + stateAtPoll);
+    assertContains(env.el("magpie-card").innerHTML, "SERVER_BUSY_SUCCESS", "overview 409 busy poll did not apply server state");
+    await env.advance(10000);
+    assert(polls === 1, "overview 409 busy polling did not stop after server success");
+  });
+
+  scenario("magpie startup retry 409 busy keeps running and polls server state", async function () {
+    var env = createEnv({ magpie: true });
+    var body = env.el("magpie-status-body");
+    body.setAttribute("data-startup-render-status", "failed");
+    body.innerHTML = "<div>OLD_FAILURE</div>";
+    var retryCount = 0;
+    var polls = 0;
+    var stateAtPoll = "";
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render/retry" && req.method === "POST") {
+        retryCount++;
+        return { status: 409, data: { error: "另一个操作正在进行，请稍后重试。" } };
+      }
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        polls++;
+        stateAtPoll = body.getAttribute("data-startup-render-status");
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: { status: "success", detail: "已按环境变量自动配置工具，Claude 的密钥未写入。" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "success" } },
+            status_html: "<p>SERVER_BUSY_SUCCESS</p>",
+            card_html: ""
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var button = env.document.createElement("button");
+    button.setAttribute("data-magpie-retry", "startup");
+    env.el("magpie-page").dispatchEvent({ type: "click", target: button });
+    await env.flush();
+    assert(retryCount === 1, "magpie busy retry request missing");
+    assert(body.getAttribute("data-startup-render-status") === "running", "magpie 409 busy did not keep running state");
+    assertContains(body.textContent, "正在重试启动自动配置", "magpie 409 busy did not keep progress text");
+    assertNotContains(body.textContent, "另一个操作正在进行", "magpie 409 busy surfaced busy as failure");
+    assertNotContains(body.textContent, "OLD_FAILURE", "magpie 409 busy kept old failure");
+    assert(polls === 0, "magpie 409 busy polled before 2s");
+    await env.advance(2000);
+    assert(polls === 1, "magpie 409 busy retry did not start polling");
+    assert(stateAtPoll === "running", "magpie 409 busy state was not running when polling began: " + stateAtPoll);
+    assertContains(body.innerHTML, "SERVER_BUSY_SUCCESS", "magpie 409 busy poll did not apply server state");
+    await env.advance(10000);
+    assert(polls === 1, "magpie 409 busy polling did not stop after server success");
+  });
+
+  scenario("magpie query result updates title gateway version and top models visibility", async function () {
+    var env = createEnv({ magpie: true });
+    var calls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/key/query" && req.method === "POST") {
+        calls++;
+        if (calls === 1) {
+          return {
+            status: 200,
+            data: {
+              ok: true,
+              failure: null,
+              query: null,
+              models: null,
+              view: { status: { state: "takeover", label: "已接管", mode: "takeover" }, target: "https://magpie.example" },
+              status_html: "<p>STATUS</p>",
+              query_html: "<div class=\"magpie-title-src\">QUERY_TITLE</div><div class=\"magpie-gateway-version-src\">v2.0</div><div class=\"magpie-top-models-src\"><div>TOP_NEW</div></div><p>QUERY_OK</p>",
+              models_html: "<p>M</p>"
+            }
+          };
+        }
+        return { status: 500, data: { error: "查询失败" } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var queryResult = env.el("magpie-query-result");
+    var titleLine = env.el("magpie-title-line");
+    var version = env.el("magpie-gateway-version");
+    var panel = env.el("magpie-top-models");
+    var content = env.el("magpie-top-models-content");
+    queryResult.querySelector = function (selector) {
+      if (this.innerHTML.indexOf("QUERY_OK") === -1) {
+        return null;
+      }
+      if (selector === ".magpie-title-src") {
+        return { innerHTML: '<i class="led ok"></i>密钥「新密钥」 · 2026-12-23 08:30 UTC 查询成功 <span class="tag">只读</span>' };
+      }
+      if (selector === ".magpie-gateway-version-src") {
+        return { textContent: "v2.0" };
+      }
+      if (selector === ".magpie-top-models-src") {
+        return { innerHTML: "<div>TOP_NEW</div>" };
+      }
+      return null;
+    };
+    env.el("magpie-query-button").click();
+    await env.flush();
+    assertContains(titleLine.innerHTML, "密钥「新密钥」", "query success did not update title line");
+    assertContains(titleLine.innerHTML, "只读", "query title readonly marker missing");
+    assert(version.textContent === "v2.0", "query success did not update gateway version: " + version.textContent);
+    assert(!panel.hidden, "query success did not show top models panel");
+    assert(content.innerHTML === "<div>TOP_NEW</div>", "query success did not sync top models content");
+    env.el("magpie-query-button").click();
+    await env.flush();
+    assert(titleLine.innerHTML === env.el("magpie-status-title-src").innerHTML, "query failure did not restore title line from status");
+    assert(version.textContent === "尚未查询", "query failure did not reset gateway version");
+    assert(panel.hidden, "query failure did not hide top models panel");
+    assertContains(content.innerHTML, "近 30 天暂无模型使用记录。", "query failure did not reset top models content");
   });
 
   async function main() {

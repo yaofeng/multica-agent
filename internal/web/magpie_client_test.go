@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -541,5 +542,93 @@ func TestFetchMagpieJSONTLSMinVersionRejectsLegacyServer(t *testing.T) {
 	}
 	if failure.Class == FailureNetwork && failure.Reason != "无法建立安全连接：证书或 TLS 版本不符合要求。" {
 		t.Fatalf("legacy TLS failure reason = %q", failure.Reason)
+	}
+}
+
+func TestParseMagpieBarNumber(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+		ok   bool
+	}{
+		{name: "plain", raw: "1234", want: "1234", ok: true},
+		{name: "thousands separators", raw: "1,234,567.5", want: "2469135/2", ok: true},
+		{name: "US dollar prefix", raw: "US$12.50", want: "25/2", ok: true},
+		{name: "dollar prefix", raw: "$12.50", want: "25/2", ok: true},
+		{name: "yuan prefix", raw: "¥12.50", want: "25/2", ok: true},
+		{name: "empty", raw: "", ok: false},
+		{name: "whitespace", raw: "   ", ok: false},
+		{name: "unknown", raw: "未知", ok: false},
+		{name: "negative", raw: "-5", ok: false},
+		{name: "prefix only", raw: "US$", ok: false},
+		{name: "exponent", raw: "1.5e3", want: "1500", ok: true},
+		{name: "negative exponent", raw: "1e-3", want: "1/1000", ok: true},
+		{name: "huge exponent rejected safely", raw: "1e999999999", ok: false},
+		{name: "long exponent rejected safely", raw: "1e" + strings.Repeat("9", 30), ok: false},
+		{name: "hex huge exponent rejected safely", raw: "0x1p999999999", ok: false},
+		{name: "max exponent accepted", raw: "1e1000", ok: true},
+		{name: "exponent too large", raw: "1e1001", ok: false},
+		{name: "exponent too small", raw: "1e-1001", ok: false},
+		{name: "exact max length", raw: strings.Repeat("9", 40), ok: true},
+		{name: "over max length", raw: strings.Repeat("9", 41), ok: false},
+		{name: "over max length with spaces", raw: "  " + strings.Repeat("9", 41) + "  ", ok: false},
+		{name: "garbage", raw: "12abc", ok: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseMagpieBarNumber(tc.raw)
+			if ok != tc.ok {
+				t.Fatalf("parseMagpieBarNumber(%q) ok = %v, want %v", tc.raw, ok, tc.ok)
+			}
+			if !tc.ok {
+				return
+			}
+			if tc.want == "" {
+				return
+			}
+			want, ok := new(big.Rat).SetString(tc.want)
+			if !ok {
+				t.Fatalf("invalid expected rational %q", tc.want)
+			}
+			if got == nil || got.Cmp(want) != 0 {
+				t.Fatalf("parseMagpieBarNumber(%q) = %v, want %v", tc.raw, got, want)
+			}
+		})
+	}
+}
+
+func TestMagpieBarPercent(t *testing.T) {
+	rat := func(value string) *big.Rat {
+		v, ok := new(big.Rat).SetString(value)
+		if !ok {
+			t.Fatalf("invalid test rational %q", value)
+		}
+		return v
+	}
+	tests := []struct {
+		name  string
+		used  *big.Rat
+		limit *big.Rat
+		want  int
+	}{
+		{name: "half", used: rat("50"), limit: rat("100"), want: 50},
+		{name: "rounding", used: rat("2"), limit: rat("3"), want: 67},
+		{name: "thousands and prefix parsed", used: rat("1234.5"), limit: rat("10000"), want: 12},
+		{name: "nil used", used: nil, limit: rat("100"), want: 0},
+		{name: "nil limit", used: rat("50"), limit: nil, want: 0},
+		{name: "zero limit", used: rat("50"), limit: rat("0"), want: 0},
+		{name: "negative limit", used: rat("50"), limit: rat("-10"), want: 0},
+		{name: "negative used", used: rat("-5"), limit: rat("100"), want: 0},
+		{name: "over limit clamps", used: rat("150"), limit: rat("100"), want: 100},
+		{name: "over 100 percent clamps", used: rat("3"), limit: rat("2"), want: 100},
+		{name: "huge value clamps", used: rat("1e1000"), limit: rat("1"), want: 100},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := magpieBarPercent(tc.used, tc.limit); got != tc.want {
+				t.Fatalf("magpieBarPercent(%v, %v) = %d, want %d", tc.used, tc.limit, got, tc.want)
+			}
+		})
 	}
 }

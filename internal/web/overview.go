@@ -683,10 +683,11 @@ func CollectOverviewWithState(cfg Config, stateErr error) Overview {
 func collectOverviewBase(cfg Config, stateErr error) Overview {
 	cfg = cfg.withDefaults()
 	now := cfg.Now()
+	generatedAt := now.UTC().Format(time.RFC3339Nano)
 	overview := Overview{
 		State:            classifyStateOverview(stateErr),
-		GeneratedAt:      now.UTC().Format(time.RFC3339Nano),
-		UpdatedLabel:     now.Format("15:04 MST"),
+		GeneratedAt:      generatedAt,
+		UpdatedLabel:     formatAdminTime(generatedAt, now).Display,
 		Arch:             runtime.GOARCH,
 		Uptime:           formatUptime(now.Sub(cfg.StartedAt)),
 		Device:           cfg.DeviceName,

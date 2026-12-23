@@ -46,20 +46,23 @@
 <main class="main" id="magpie-page" data-magpie-state="{{.View.Status.State}}" data-target="{{.View.Target}}">
 <section class="page">
 <header class="phead">
-<div><h1>Magpie</h1><p class="sub">{{if .View.Query}}<i class="led ok"></i>密钥「{{.View.Query.Name}}」 · {{text .View.Query.At}} {{.View.Query.Status}}{{else}}<i class="led {{if eq .View.Status.State "takeover"}}ok{{else if or (eq .View.Status.State "manual_recovery") (eq .View.Status.State "disabled")}}warn{{end}}"></i>{{.View.Status.Label}}{{end}}</p></div>
+<div><h1>Magpie</h1><p class="sub" id="magpie-title-line">{{template "magpie-title-row" .View}}</p></div>
 <div class="pact"><button type="button" id="magpie-query-button" class="btn" aria-label="密钥查询">查询密钥</button></div>
 </header>
+<div id="magpie-status-title-src" hidden>{{template "magpie-title-status" .View.Status}}</div>
 
 <article class="card compact" id="magpie-connection-card">
 <header class="chead"><h2>连接</h2><span class="badge {{if or (eq .View.Status.State "takeover") (eq .View.Status.State "inherited")}}ok{{else if or (eq .View.Status.State "manual_recovery") (eq .View.Status.State "disabled")}}warn{{end}}">{{if .View.KeySource}}{{.View.KeySource}}{{else}}未配置{{end}}</span><span class="spacer"></span><button type="button" id="open-magpie-edit" class="btn sm"><svg class="ico"><use href="#i-edit"/></svg>修改连接</button></header>
 <dl class="kv cols3">
 <div><dt>服务根地址</dt><dd>{{if .View.Target}}<code>{{.View.Target}}</code>{{else}}未设置{{end}}</dd></div>
-<div><dt>密钥</dt><dd><b id="magpie-key-state">{{if .View.KeyConfigured}}已配置{{else}}未配置{{end}}</b> <span class="muted">（{{.View.KeySource}}）</span></dd></div>
-<div><dt>当前地址</dt><dd><code id="magpie-normalized-target">{{if .View.Target}}{{.View.Target}}{{else}}未配置{{end}}</code></dd></div>
+<div><dt>密钥</dt><dd><b id="magpie-key-state">{{if .View.KeyConfigured}}已配置{{else}}未配置{{end}}</b>{{if .View.KeyConfigured}} <span class="muted">（{{.View.KeySource}}）</span>{{end}}</dd></div>
+<div><dt>网关版本</dt><dd><b id="magpie-gateway-version">{{if .View.Query}}{{text .View.Query.Version}}{{else}}尚未查询{{end}}</b></dd></div>
 </dl>
+<div id="magpie-status-body" data-status-state="{{.View.Status.State}}" data-startup-render-status="{{if .View.StartupRender}}{{.View.StartupRender.Status}}{{end}}"{{if not .View.HasStatusContent}} hidden{{end}}>{{template "magpie-status-body" .View}}</div>
 <details class="more"><summary>技术详情</summary>
 <dl class="kv cols2">
 <div><dt>来源</dt><dd>{{.View.KeySource}}</dd></div>
+<div><dt>当前地址</dt><dd><code id="magpie-normalized-target">{{if .View.Target}}{{.View.Target}}{{else}}未配置{{end}}</code></dd></div>
 {{if .View.AllowedTargetsSet}}<div><dt>部署者核准目标</dt><dd>{{range .View.AllowedTargets}}<code>{{.}}</code> {{end}}</dd></div>{{end}}
 {{if .View.Saved.Target}}<div><dt>已保存地址</dt><dd><code>{{.View.Saved.Target}}</code></dd></div>{{end}}
 {{if .View.Effective.Source}}<div><dt>生效来源</dt><dd>{{.View.Effective.Source}}</dd></div>{{end}}
@@ -80,10 +83,6 @@
 <div id="magpie-action-error" class="error" role="alert" hidden></div>
 </article>
 
-<article class="card compact" id="magpie-status-card" data-status-state="{{.View.Status.State}}">
-<div id="magpie-status-body" data-startup-render-status="{{if .View.StartupRender}}{{.View.StartupRender.Status}}{{end}}">{{template "magpie-status-body" .View}}</div>
-</article>
-
 <section id="magpie-query-card" aria-label="密钥查询">
 <div id="magpie-query-result">{{template "magpie-query-result" .View}}</div>
 </section>
@@ -94,7 +93,7 @@
 <button type="button" id="magpie-models-button" class="btn sm">刷新模型</button></header>
 <div class="split">
 <div id="magpie-models-result" class="models-left">{{template "magpie-models-result" .View}}</div>
-<div class="side" id="magpie-top-models">
+<div class="side" id="magpie-top-models"{{if not .View.Query}} hidden{{end}}>
 <p class="mini">近 30 天常用</p>
 <div id="magpie-top-models-content">{{template "magpie-top-models" .View.Query}}</div>
 </div>
@@ -152,13 +151,18 @@
 </body>
 </html>
 
-{{define "magpie-status-body"}}
-<div class="row"><h3 class="end0">当前状态</h3><span class="status-badge status-{{.Status.State}} end">{{.Status.Label}}</span></div>
-<p class="status-line">{{.Status.Label}}</p>
-{{if .Status.Reason}}<p class="muted">{{.Status.Reason}}</p>{{end}}
-{{if .NoSyncScopeText}}<p class="muted">{{.NoSyncScopeText}}</p>{{end}}
-{{if .ClaudeStartupSkipped}}<div class="warn">{{if .ClaudeStartupPrefix}}{{.ClaudeStartupPrefix}}<a href="/sync">工具同步</a>{{.ClaudeStartupSuffix}}{{else}}{{.ClaudeStartupText}} <a href="/sync">工具同步</a>{{end}}</div>{{end}}
-{{if .StartupRender}}
+{{define "magpie-title-status"}}<i class="led {{if eq .State "takeover"}}ok{{else if or (eq .State "manual_recovery") (eq .State "disabled")}}warn{{end}}"></i>{{.Label}}{{end}}
+
+{{define "magpie-title-row"}}{{if .Query}}<i class="led ok"></i>密钥「{{.Query.Name}}」 · {{text .Query.At}} {{.Query.Status}}{{if .Query.ReadOnly}} <span class="tag">只读</span>{{end}}{{else}}{{template "magpie-title-status" .Status}}{{end}}{{end}}
+
+{{define "magpie-status-body"}}{{if .HasStatusContent}}
+{{if .StatusBannerTitle}}
+<div class="hero" role="alert">
+<span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
+<div class="htext"><strong>{{.StatusBannerTitle}}</strong><span>{{.StatusBannerBody}}</span></div>
+</div>
+{{end}}
+{{if .ShowStartupRender}}
 {{if eq .StartupRender.Status "failed"}}
 <div class="error" data-magpie-startup="failed" role="alert">
 <p class="failure-reason"><b>{{if .StartupRender.Failure}}{{.StartupRender.Failure.Class}}{{else}}渲染失败{{end}}</b>：{{if .StartupRender.Failure}}{{.StartupRender.Failure.Reason}}{{else}}启动自动配置失败。{{end}}</p>
@@ -176,12 +180,12 @@
 {{if and (ne .StartupRender.Status "success") (ne .StartupRender.Status "running")}}<button type="button" class="btn sm" data-magpie-retry="startup">重试</button>{{end}}
 {{end}}
 {{end}}
-{{if .Status.NextStep}}<p class="muted">下一步：{{.Status.NextStep}}</p>{{end}}
-{{if .Status.LockHeld}}<div class="warn">{{.Status.LockMessage}}</div>{{end}}
-{{if .Status.ManualRecovery}}<div class="warn">需人工恢复：{{.Status.BlockedReason}}。{{.Status.RecoveryAction}}</div>{{end}}
-{{if .Target}}<p class="muted">当前地址：<code>{{.Target}}</code>{{if .KeyConfigured}} · 密钥已配置{{else}} · 密钥未配置{{end}}</p>{{end}}
-{{if .ReadOnlyTag}}<p><span class="tag">{{.ReadOnlyTag}}</span> {{.ReadOnlyNote}}</p>{{end}}
-{{end}}
+{{if .ShowStatusReason}}<p class="muted">{{.Status.Reason}}</p>{{end}}
+{{if .NoSyncScopeText}}<p class="muted">{{.NoSyncScopeText}}</p>{{end}}
+{{if .ShowStatusNextStep}}<p class="muted">下一步：{{.Status.NextStep}}</p>{{end}}
+{{if .ClaudeStartupSkipped}}<div class="warn">{{if .ClaudeStartupPrefix}}{{.ClaudeStartupPrefix}}<a href="/sync">工具同步</a>{{.ClaudeStartupSuffix}}{{else}}{{.ClaudeStartupText}} <a href="/sync">工具同步</a>{{end}}</div>{{end}}
+{{if .ReadOnlyTag}}<p><span class="tag">{{.ReadOnlyTag}}</span></p>{{end}}
+{{end}}{{end}}
 
 {{define "magpie-top-models"}}
 {{if .}}
@@ -199,6 +203,8 @@
 {{end}}
 
 {{define "magpie-query-result"}}
+<div class="magpie-title-src" hidden>{{template "magpie-title-row" .}}</div>
+<div class="magpie-gateway-version-src" hidden>{{if .Query}}{{text .Query.Version}}{{else}}尚未查询{{end}}</div>
 {{if .QueryFailure}}
 <div class="error card" role="alert">
 <p><b>{{.QueryFailure.Class}}</b>：{{.QueryFailure.Reason}}</p>
@@ -207,14 +213,10 @@
 </div>
 {{else if .Query}}
 <div class="magpie-query" data-magpie-query-state="success">
-<div class="card compact">
-<p><b>密钥「{{.Query.Name}}」</b> · 版本 {{.Query.Version}}{{if .Query.ReadOnly}} <span class="tag">只读</span>{{end}}</p>
-<p class="muted magpie-query-meta">{{text .Query.At}} {{.Query.Status}}</p>
-{{if .Query.ReadOnly}}<p class="muted">只读密钥只能查看信息和用量，不能用于同步</p>{{end}}
-</div>
 <div class="grid g3">
 <article class="card magpie-usage">
 <header class="chead"><h2>网关用量</h2><span class="cmute">请求 · tokens · 估算费用</span></header>
+{{if .Query.ReadOnly}}<p class="muted">只读密钥只能查看信息和用量，不能用于同步</p>{{end}}
 <table class="tbl">
 <thead><tr><th>周期</th><th class="num">请求</th><th class="num">tokens</th><th class="num">估算费用</th></tr></thead>
 <tbody>
@@ -224,12 +226,15 @@
 </tbody>
 </table>
 <div class="usage-details">
+<p class="mini">用量构成</p>
+<table class="tbl magpie-usage-breakdown">
+<thead><tr><th>周期</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th><th class="num">缓存写入</th><th class="num">错误</th></tr></thead>
+<tbody>
 {{range .Query.Usage}}
-<div class="magpie-usage-period" data-magpie-period="{{.Key}}">
-<p class="mini">{{.Label}}构成</p>
-<p class="muted">输入 {{.Input}}　输出 {{.Output}}　缓存读取 {{.CacheRead}}　缓存写入 {{.CacheWrite}}　错误 {{.Errors}}</p>
-</div>
+<tr data-magpie-period="{{.Key}}"><td><b>{{.Label}}</b></td><td class="num">{{.Input}}</td><td class="num">{{.Output}}</td><td class="num">{{.CacheRead}}</td><td class="num">{{.CacheWrite}}</td><td class="num">{{.Errors}}</td></tr>
 {{end}}
+</tbody>
+</table>
 </div>
 </article>
 <article class="card magpie-limits">
@@ -240,7 +245,7 @@
 <div class="magpie-limit item">
 <p class="limit-title"><b>{{.Limit.Period}}</b>{{if .Limit.Model}} · {{.Limit.Model}}{{end}} · {{.Limit.Exhausted}}</p>
 {{if .HasBar}}<progress class="pbar{{if .Exhausted}} err{{end}}" value="{{.Percent}}" max="100">{{.Percent}}%</progress>{{end}}
-<p class="muted">tokens {{.Limit.Tokens}} / {{.Limit.TokenLimit}}　费用 {{.Limit.Cost}} / {{.Limit.CostLimit}}　账户已用 {{.Limit.AccountUse}}　停止线 {{.Limit.UsedPct}}{{if not .Limit.Total}}　重置时间 {{text .Limit.ResetAt}}{{end}}</p>
+<p class="muted"><span class="nowrap">tokens {{.Limit.Tokens}} / {{.Limit.TokenLimit}}</span>　<span class="nowrap">费用 {{.Limit.Cost}} / {{.Limit.CostLimit}}</span>　<span class="nowrap">账户已用 {{.Limit.AccountUse}}</span>　<span class="nowrap">停止线 {{.Limit.UsedPct}}</span>{{if not .Limit.Total}}　<span class="nowrap">重置时间 {{text .Limit.ResetAt}}</span>{{end}}</p>
 </div>
 {{end}}
 </div>
@@ -248,18 +253,17 @@
 </article>
 <article class="card magpie-key-models">
 <header class="chead"><h2>密钥模型与档位</h2><span class="cmute">{{len .Query.Models}} 个模型</span></header>
-<p><b>密钥模型 {{len .Query.Models}} 个</b>{{if .Query.Tiers}} · Claude 档位：{{range .Query.Tiers}}{{.Tier}} → {{.Model}}　{{end}}{{else}} · Claude 档位未设置{{end}}</p>
 {{if .Query.Models}}
 <ul class="list">
-{{range .Query.Models}}<li><code>{{.ID}}</code><small>{{.Label}}</small></li>{{end}}
+{{range .Query.Models}}<li><code>{{.ID}}</code>{{if and .Label (ne .Label "未知")}}<small>{{.Label}}</small>{{end}}</li>{{end}}
 </ul>
 {{else}}<p class="muted">这组密钥没有可用模型。</p>{{end}}
-<p class="mini">Claude 档位</p>
 {{if .Query.Tiers}}
+<p class="mini">Claude 档位</p>
 <table class="tbl tiers"><tbody>
 {{range .Query.Tiers}}<tr><th>{{.Tier}}</th><td><code>{{.Model}}</code></td></tr>{{end}}
 </tbody></table>
-{{else}}<p class="muted">Claude 档位未设置</p><p class="muted">网关未返回 Claude 档位配置。</p>{{end}}
+{{else}}<p class="muted">网关未返回 Claude 档位配置。</p>{{end}}
 </article>
 </div>
 <div class="magpie-top-models-src" hidden>{{template "magpie-top-models" .Query}}</div>
@@ -286,7 +290,7 @@
 <thead><tr><th>模型</th><th class="num">上下文窗口</th><th class="num">最大输出</th><th>输入类型</th></tr></thead>
 <tbody>
 {{range .Models.Models}}
-<tr class="magpie-model-row" data-magpie-model-row><td><code>{{.ID}}</code>{{if .Label}} <small class="muted">{{.Label}}</small>{{end}}</td><td class="num" aria-label="上下文 {{.Context}}">{{.Context}}</td><td class="num" aria-label="最大输出 {{.MaxOutput}}">{{.MaxOutput}}</td><td>{{.Modalities}}</td></tr>
+<tr class="magpie-model-row" data-magpie-model-row><td><code>{{.ID}}</code>{{if and .Label (ne .Label "未知")}} <small class="muted">{{.Label}}</small>{{end}}</td><td class="num" aria-label="上下文 {{.Context}}">{{.Context}}</td><td class="num" aria-label="最大输出 {{.MaxOutput}}">{{.MaxOutput}}</td><td>{{.Modalities}}</td></tr>
 {{end}}
 </tbody>
 </table></div>

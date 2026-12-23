@@ -330,6 +330,58 @@ assert_not_contains() {
     if [ -f "$file" ] && [ -r "$file" ] && ! grep -Fq -- "$needle" "$file"; then pass "$desc"; else fail "$desc" "unexpected: $needle in $file"; fi
 }
 
+assert_no_external_resource_requests() {
+    local desc="$1" file="$2" found
+    if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+        fail "$desc" "missing: $file"
+        return
+    fi
+    if found="$(python3 - "$file" <<'PY'
+import sys
+from html.parser import HTMLParser
+
+REQUEST_ATTRS = {
+    "script": "src",
+    "link": "href",
+    "img": "src",
+    "iframe": "src",
+    "source": "src",
+}
+
+class ExternalRequestParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.found = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_name = REQUEST_ATTRS.get(tag.lower())
+        if not attr_name:
+            return
+        for name, value in attrs:
+            if name.lower() != attr_name or value is None:
+                continue
+            value = value.strip()
+            if value.startswith("http://") or value.startswith("https://") or value.startswith("//"):
+                self.found.append(f"<{tag} {attr_name}={value!r}>")
+
+def main():
+    parser = ExternalRequestParser()
+    with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+        parser.feed(handle.read())
+        parser.close()
+    if parser.found:
+        print("; ".join(parser.found))
+        sys.exit(1)
+
+main()
+PY
+)"; then
+        pass "$desc"
+    else
+        fail "$desc" "external resource requests: ${found:-unknown}"
+    fi
+}
+
 failure_detail() {
     # Print only the assertion location and a sanitized diagnostic summary;
     # never echo raw init/container logs into the acceptance output.
@@ -1879,7 +1931,7 @@ assert_eq "login page does not leak master key" "ok" "$(fixture_secret_absent_fr
 assert_eq "login page does not leak digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "login.html")"
 assert_not_contains "login page does not leak host name" "multica-docker" "$TMP/login.html"
 assert_not_contains "login page does not leak /workspace" "/workspace" "$TMP/login.html"
-assert_not_contains "login page has no external resources" "https://" "$TMP/login.html"
+assert_no_external_resource_requests "login page has no external resource requests" "$TMP/login.html"
 assert_true "login page has no inline script" bash -c '! grep -Fq "<script>" "$1"' _ "$TMP/login.html"
 assert_security_headers "login page" "$TMP/login.headers"
 web_curl -D "$TMP/appjs.headers" -o "$TMP/app.js" "$URL/static/app.js"
@@ -2011,6 +2063,7 @@ SCOPE="overview"
 web_curl -b "$TMP/jar1.txt" -D "$TMP/overview.headers" -o "$TMP/overview.html" -w '%{http_code}' "$URL/" >"$TMP/overview.code"
 assert_eq "authenticated GET / returns overview 200" "200" "$(cat "$TMP/overview.code")"
 assert_contains "overview shows the heading" "运行概览" "$TMP/overview.html"
+assert_true "overview updated time uses admin format with exact title" grep -Eq '<time title="[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [^"]+" datetime="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})">[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}</time>' "$TMP/overview.html"
 assert_contains "overview renders Plan A sidebar shell" 'class="shell"' "$TMP/overview.html"
 assert_contains "overview renders Plan A summary tiles" 'class="tiles"' "$TMP/overview.html"
 assert_contains "overview renders Plan A Multica card" 'id="overview-multica-card"' "$TMP/overview.html"
@@ -2029,7 +2082,7 @@ assert_true "overview shows current instance uptime" grep -Eq '运行 [0-9]+ (�
 assert_eq "overview does not leak admin password" "ok" "$(password_absent_from_files "$WEB_HOST_DIR" "overview.html")"
 assert_eq "overview does not leak master key" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_master" "overview.html")"
 assert_eq "overview does not leak digest" "ok" "$(fixture_secret_absent_from_files "project/secrets/web/web_admin_digest" "overview.html")"
-assert_not_contains "overview has no external resources" "https://" "$TMP/overview.html"
+assert_no_external_resource_requests "overview has no external resource requests" "$TMP/overview.html"
 assert_security_headers "overview" "$TMP/overview.headers"
 SESSION_CSRF="$(extract_csrf_meta "$TMP/overview.html")"
 if [ -n "$SESSION_CSRF" ] && [ "$SESSION_CSRF" != "$PRE_CSRF" ]; then

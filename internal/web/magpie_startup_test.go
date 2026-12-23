@@ -491,9 +491,14 @@ func TestMagpieStartupModeAndRecoveryDecisions(t *testing.T) {
 		}
 		session, _ := newBAPISession(t, srv)
 		page := pageHTML(t, srv, session)
-		for _, want := range []string{"运行标记与状态不一致", "需人工恢复", "重试"} {
+		for _, want := range []string{"运行标记与状态不一致", "需人工恢复", view.Status.RecoveryAction} {
 			if !strings.Contains(page, want) {
 				t.Errorf("magpie page mismatch recovery missing %q", want)
+			}
+		}
+		for _, unwanted := range []string{`data-magpie-startup="failed"`, `data-magpie-retry="startup"`, "下一步：", "重试"} {
+			if strings.Contains(page, unwanted) {
+				t.Errorf("magpie page mismatch recovery repeated startup details %q", unwanted)
 			}
 		}
 		raw, _ := json.Marshal(apiJSONCallGet(t, srv, session, "/api/overview")["magpie"])
@@ -537,9 +542,14 @@ func TestMagpieStartupModeAndRecoveryDecisions(t *testing.T) {
 		}
 		session, _ := newBAPISession(t, srv)
 		page := pageHTML(t, srv, session)
-		for _, want := range []string{"运行锁占用", "另一个入口持有运行锁", "下一步：", "重试"} {
+		for _, want := range []string{"另一个入口持有运行锁", "当前页面只读，不会修改 Magpie 连接。"} {
 			if !strings.Contains(page, want) {
 				t.Errorf("magpie page lock busy missing %q", want)
+			}
+		}
+		for _, unwanted := range []string{"运行锁占用", "下一步：", "重试", `data-magpie-startup="failed"`, `data-magpie-retry="startup"`} {
+			if strings.Contains(page, unwanted) {
+				t.Errorf("magpie page lock busy repeated startup details %q", unwanted)
 			}
 		}
 	})
@@ -566,9 +576,14 @@ func TestMagpieStartupModeAndRecoveryDecisions(t *testing.T) {
 		}
 		session, _ := newBAPISession(t, srv)
 		page := pageHTML(t, srv, session)
-		for _, want := range []string{"状态存储只读", "下一步：", "重试"} {
+		for _, want := range []string{"状态存储只读", "需人工恢复", view.Status.RecoveryAction} {
 			if !strings.Contains(page, want) {
 				t.Errorf("magpie page state read-only missing %q", want)
+			}
+		}
+		for _, unwanted := range []string{"下一步：", "重试", `data-magpie-startup="failed"`, `data-magpie-retry="startup"`} {
+			if strings.Contains(page, unwanted) {
+				t.Errorf("magpie page state read-only repeated startup details %q", unwanted)
 			}
 		}
 	})

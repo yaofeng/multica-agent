@@ -7,12 +7,14 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 type multicaPageData struct {
 	View  MulticaPageView
 	Shell ShellView
 	CSRF  string
+	Now   time.Time
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -150,6 +152,7 @@ func (s *Server) handleMulticaPage(w http.ResponseWriter, r *http.Request) {
 		View:  view,
 		Shell: s.shellForMultica(view),
 		CSRF:  session.csrfToken,
+		Now:   s.cfg.Now(),
 	})
 }
 

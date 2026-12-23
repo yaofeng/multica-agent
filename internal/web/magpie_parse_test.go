@@ -134,8 +134,10 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	html := renderMagpieTestTemplate(t, "magpie-query-result", page)
 	for _, want := range []string{
 		"2026-12-23 14:32 UTC+8 查询成功", "示***", "1.2.3", "只读", "只读密钥只能查看信息和用量，不能用于同步",
-		"今天", "2 次", "37 tokens", "US$0.0012", "输入 10", "输出 20", "缓存读取 3", "缓存写入 4",
-		"错误 1", "近 7 天", "近 30 天", "example/model", "示例模型", "claude-opus-x", "已耗尽",
+		"今天", "2 次", "37 tokens", "US$0.0012", "近 7 天", "近 30 天", "example/model", "示例模型", "claude-opus-x", "已耗尽",
+		"<table class=\"tbl magpie-usage-breakdown\">",
+		"<thead><tr><th>周期</th><th class=\"num\">输入</th><th class=\"num\">输出</th><th class=\"num\">缓存读取</th><th class=\"num\">缓存写入</th><th class=\"num\">错误</th></tr></thead>",
+		"<tr data-magpie-period=\"today\"><td><b>今天</b></td><td class=\"num\">10</td><td class=\"num\">20</td><td class=\"num\">3</td><td class=\"num\">4</td><td class=\"num\">1</td></tr>",
 		"<b>总额</b> · 未耗尽", "<b>近 7 天</b> · m2 · 未知",
 		"账户已用 12.5%", "停止线 90%", "重置时间 2026-12-24 00:00:00 UTC+8",
 	} {
@@ -145,6 +147,11 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	}
 	if strings.Contains(html, "unpriced") || strings.Contains(html, ">7<") || strings.Contains(html, "总额 · 未知") {
 		t.Errorf("query HTML has leaked/extra total limit fields:\n%s", html)
+	}
+	for _, key := range []string{"today", "7d", "30d"} {
+		if got := strings.Count(html, `data-magpie-period="`+key+`"`); got != 2 {
+			t.Errorf("period %q rendered %d rows, want 2 (summary + breakdown):\n%s", key, got, html)
+		}
 	}
 	if strings.Contains(html, "读取 错误") {
 		t.Errorf("errors were mixed into detail line:\n%s", html)
@@ -175,11 +182,17 @@ func TestParseMagpieQueryResponseMissingFieldsShowUnknown(t *testing.T) {
 	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
 	for _, want := range []string{
 		"未设额度限制", "近 30 天暂无模型使用记录。", "这组密钥没有可用模型。",
-		"网关未返回 Claude 档位配置。", "Claude 档位未设置",
+		"网关未返回 Claude 档位配置。", "0 个模型",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("empty query HTML missing %q:\n%s", want, html)
 		}
+	}
+	if strings.Contains(html, "Claude 档位未设置") || strings.Contains(html, `<p class="mini">Claude 档位</p>`) {
+		t.Errorf("empty query moved/duplicated tier subtitle copy:\n%s", html)
+	}
+	if got := strings.Count(html, "网关未返回 Claude 档位配置。"); got != 1 {
+		t.Errorf("empty query rendered tier empty copy %d times, want 1:\n%s", got, html)
 	}
 	if strings.Contains(html, "只读") {
 		t.Errorf("non-readonly query showed readonly tag:\n%s", html)
@@ -335,6 +348,9 @@ func TestParseMagpieModelsResponseAndDisplay(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Errorf("models HTML missing %q:\n%s", want, html)
 		}
+	}
+	if strings.Contains(html, "未知") {
+		t.Errorf("models HTML rendered an unknown display label:\n%s", html)
 	}
 	empty, failure := parseMagpieModelsResponse(decodeMagpieTestJSON(t, `{"data":[]}`), now)
 	if failure != nil {

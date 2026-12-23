@@ -81,6 +81,114 @@ type MagpiePageView struct {
 	StartupRender *MagpieStartupRenderView `json:"startup_render,omitempty"`
 }
 
+// StatusBannerTitle returns the single action-needed banner title for the
+// status area, or empty when no banner should be shown.
+func (v MagpiePageView) StatusBannerTitle() string {
+	if v.Status.ManualRecovery {
+		return "需人工恢复"
+	}
+	if v.Status.LockHeld {
+		return "另一个入口持有运行锁"
+	}
+	return ""
+}
+
+// StatusBannerBody returns the banner description. The lock prompt keeps the
+// existing wording but drops the duplicated leading title phrase.
+func (v MagpiePageView) StatusBannerBody() string {
+	if v.Status.ManualRecovery {
+		reason := strings.TrimSpace(v.Status.BlockedReason)
+		if reason == "" {
+			reason = "运行状态需要人工恢复"
+		}
+		action := strings.TrimSpace(v.Status.RecoveryAction)
+		body := sentenceWithPeriod(reason)
+		if action != "" {
+			body += action
+		}
+		return body
+	}
+	if v.Status.LockHeld {
+		message := strings.TrimSpace(v.Status.LockMessage)
+		if message == "" {
+			return "当前页面只读，不会修改 Magpie 连接。"
+		}
+		if trimmed := strings.TrimSpace(strings.TrimPrefix(message, "另一个入口持有运行锁；")); trimmed != "" {
+			return trimmed
+		}
+		return message
+	}
+	return ""
+}
+
+func sentenceWithPeriod(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if strings.HasSuffix(value, "。") || strings.HasSuffix(value, "！") || strings.HasSuffix(value, "？") {
+		return value
+	}
+	return value + "。"
+}
+
+func (v MagpiePageView) statusLineDuplicatesBanner(line string) bool {
+	line = strings.TrimSpace(line)
+	if line == "" || v.StatusBannerTitle() == "" {
+		return false
+	}
+	if strings.Contains(v.StatusBannerBody(), line) {
+		return true
+	}
+	if v.Status.ManualRecovery {
+		return line == strings.TrimSpace(v.Status.BlockedReason) || line == strings.TrimSpace(v.Status.RecoveryAction)
+	}
+	if v.Status.LockHeld {
+		return strings.Contains(v.Status.LockMessage, line)
+	}
+	return false
+}
+
+// ShowStartupRender suppresses startup result panels while an action-needed
+// banner explains the same condition. Success/running lines are notifications,
+// not failure boxes, and stay visible.
+func (v MagpiePageView) ShowStartupRender() bool {
+	if v.StartupRender == nil {
+		return false
+	}
+	if v.StatusBannerTitle() == "" {
+		return true
+	}
+	switch v.StartupRender.Status {
+	case magpieStartupStatusFailed, magpieStartupStatusPartial, magpieStartupStatusPending:
+		return false
+	default:
+		return true
+	}
+}
+
+func (v MagpiePageView) ShowStatusReason() bool {
+	line := strings.TrimSpace(v.Status.Reason)
+	return line != "" && !v.statusLineDuplicatesBanner(line)
+}
+
+func (v MagpiePageView) ShowStatusNextStep() bool {
+	line := strings.TrimSpace(v.Status.NextStep)
+	return line != "" && !v.statusLineDuplicatesBanner(line)
+}
+
+// HasStatusContent reports whether the status body has anything to show; the
+// page hides the whole block when it is empty.
+func (v MagpiePageView) HasStatusContent() bool {
+	return v.StatusBannerTitle() != "" ||
+		v.ShowStartupRender() ||
+		v.ShowStatusReason() ||
+		strings.TrimSpace(v.NoSyncScopeText) != "" ||
+		v.ShowStatusNextStep() ||
+		v.ClaudeStartupSkipped ||
+		strings.TrimSpace(v.ReadOnlyTag) != ""
+}
+
 type MagpieStartupRenderView struct {
 	Status  string       `json:"status,omitempty"`
 	Detail  string       `json:"detail,omitempty"`

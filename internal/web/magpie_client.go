@@ -544,8 +544,17 @@ type MagpieTopBar struct {
 	Percent int
 }
 
+const (
+	magpieBarNumberMaxLen      = 40
+	magpieBarMaxExponentDigits = 6
+	magpieBarMaxExponent       = 1000
+)
+
 func parseMagpieBarNumber(raw string) (*big.Rat, bool) {
 	text := strings.TrimSpace(raw)
+	if len(raw) > magpieBarNumberMaxLen || len(text) > magpieBarNumberMaxLen {
+		return nil, false
+	}
 	if text == "" || text == MagpieUnknownText {
 		return nil, false
 	}
@@ -553,7 +562,10 @@ func parseMagpieBarNumber(raw string) (*big.Rat, bool) {
 	text = strings.TrimPrefix(text, "US$")
 	text = strings.TrimPrefix(text, "$")
 	text = strings.TrimPrefix(text, "¥")
-	if text == "" {
+	if text == "" || len(text) > magpieBarNumberMaxLen {
+		return nil, false
+	}
+	if !safeMagpieBarExponent(text) {
 		return nil, false
 	}
 	value, ok := new(big.Rat).SetString(text)
@@ -561,6 +573,38 @@ func parseMagpieBarNumber(raw string) (*big.Rat, bool) {
 		return nil, false
 	}
 	return value, true
+}
+
+// safeMagpieBarExponent bounds exponent notation before big.Rat.SetString can
+// allocate huge integers for inputs such as "1e999999999".
+func safeMagpieBarExponent(text string) bool {
+	hex := strings.HasPrefix(text, "0x") || strings.HasPrefix(text, "0X")
+	marker := -1
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		isMarker := c == 'e' || c == 'E' || c == 'p' || c == 'P'
+		if hex {
+			isMarker = c == 'p' || c == 'P'
+		}
+		if isMarker {
+			if marker >= 0 {
+				return false
+			}
+			marker = i
+		}
+	}
+	if marker < 0 {
+		return true
+	}
+	exponent := text[marker+1:]
+	if exponent == "" || len(exponent) > magpieBarMaxExponentDigits {
+		return false
+	}
+	value, err := strconv.Atoi(exponent)
+	if err != nil || value < -magpieBarMaxExponent || value > magpieBarMaxExponent {
+		return false
+	}
+	return true
 }
 
 func magpieBarPercent(used, limit *big.Rat) int {

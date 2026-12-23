@@ -400,3 +400,113 @@ func TestOverviewSummaryTilesShowStatusDots(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanAStatusDotsAreNeverStyledAsBoxes(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("static", "app.css"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	css := regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(string(raw), "")
+	for _, selector := range cssSelectorPreludes(css) {
+		for _, complex := range splitTopLevelCSS(selector, ',') {
+			for _, compound := range splitCSSCompounds(complex) {
+				switch compound {
+				case ".warn", ".error", ".notice":
+					t.Errorf("app.css has bare box selector %q in %q; scope it so .dot/.led never receive box styles", compound, strings.TrimSpace(selector))
+				}
+			}
+		}
+	}
+	for _, want := range []string{
+		".dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ln2);flex:none;padding:0;border:0}",
+		".dot.warn{background:var(--wn)}",
+		".led{width:9px;height:9px;border-radius:50%;background:var(--ln2);flex:none;display:inline-block;padding:0;border:0}",
+		".led.warn{background:var(--wn)}",
+		".warn:where(:not(.dot):not(.led)){",
+		".error:where(:not(.dot):not(.led)){",
+		".notice:where(:not(.dot):not(.led)){",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("app.css missing status marker guard %q", want)
+		}
+	}
+}
+
+func cssSelectorPreludes(css string) []string {
+	var out []string
+	start := 0
+	depth := 0
+	for i := 0; i < len(css); i++ {
+		switch css[i] {
+		case '{':
+			prelude := strings.TrimSpace(css[start:i])
+			if prelude != "" && !strings.HasPrefix(prelude, "@") {
+				out = append(out, prelude)
+			}
+			depth++
+			start = i + 1
+		case '}':
+			depth--
+			if depth < 0 {
+				depth = 0
+			}
+			start = i + 1
+		case ';':
+			if depth == 0 {
+				start = i + 1
+			}
+		}
+	}
+	return out
+}
+
+func splitTopLevelCSS(value string, separator byte) []string {
+	var out []string
+	start := 0
+	paren := 0
+	for i := 0; i < len(value); i++ {
+		switch value[i] {
+		case '(':
+			paren++
+		case ')':
+			if paren > 0 {
+				paren--
+			}
+		default:
+			if value[i] == separator && paren == 0 {
+				out = append(out, value[start:i])
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, value[start:])
+	return out
+}
+
+func splitCSSCompounds(selector string) []string {
+	var out []string
+	start := 0
+	paren := 0
+	flush := func(end int) {
+		if compound := strings.TrimSpace(selector[start:end]); compound != "" {
+			out = append(out, compound)
+		}
+	}
+	for i := 0; i < len(selector); i++ {
+		switch selector[i] {
+		case '(':
+			paren++
+		case ')':
+			if paren > 0 {
+				paren--
+			}
+		case ' ', '\t', '\n', '\r', '>', '+', '~':
+			if paren == 0 {
+				flush(i)
+				start = i + 1
+			}
+		}
+	}
+	flush(len(selector))
+	return out
+}

@@ -111,7 +111,8 @@ func TestMagpieInheritedEnvPageQueryAndModelRefreshMemoryOnly(t *testing.T) {
 	}
 	html := pageHTML(t, srv, session)
 	for _, want := range []string{
-		"使用环境配置", `value="` + g.target + `"`, "当前地址：<code>" + g.target + "</code>",
+		"使用环境配置", `value="` + g.target + `"`, "当前地址</dt><dd><code id=\"magpie-normalized-target\">" + g.target + "</code></dd>",
+		"服务根地址</dt><dd><code>" + g.target + "</code></dd>", "网关版本</dt><dd><b id=\"magpie-gateway-version\">尚未查询</b></dd>",
 		"已配置", "环境变量", "已配置密钥，尚未查询", "点击「查询密钥」查看名称、用量与额度。",
 		"已配置密钥，尚未刷新模型目录", "点击「刷新模型」查看可用模型、上下文窗口与输出上限。",
 	} {
@@ -145,7 +146,8 @@ func TestMagpieInheritedEnvPageQueryAndModelRefreshMemoryOnly(t *testing.T) {
 	html = payload["query_html"].(string)
 	for _, want := range []string{
 		"2026-12-23 16:32 UTC+8 查询成功", "示***", "v1.0", "2 次", "37 tokens", "US$0.0012",
-		"输入 10", "输出 20", "缓存读取 3", "缓存写入 4", "错误 1",
+		"<thead><tr><th>周期</th><th class=\"num\">输入</th><th class=\"num\">输出</th><th class=\"num\">缓存读取</th><th class=\"num\">缓存写入</th><th class=\"num\">错误</th></tr></thead>",
+		"<tr data-magpie-period=\"today\"><td><b>今天</b></td><td class=\"num\">10</td><td class=\"num\">20</td><td class=\"num\">3</td><td class=\"num\">4</td><td class=\"num\">1</td></tr>",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("query html missing %q", want)

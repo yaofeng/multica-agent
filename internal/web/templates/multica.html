@@ -54,21 +54,23 @@
 </div>
 </header>
 <div id="daemon-error" class="error" role="alert" hidden></div>
-{{if .View.Status.LockHeld}}
-<div class="warn banner" data-status-state="{{.View.Status.State}}" role="alert">另一个入口持有运行锁；当前不会登录、不会启动 daemon、不会修改凭据。</div>
-{{else if .View.Status.LockMessage}}
-<div class="warn banner" data-status-state="{{.View.Status.State}}" role="alert">{{.View.Status.LockMessage}}</div>
-{{end}}
 {{if .View.Status.ManualRecovery}}
-<div class="warn banner" data-status-state="{{.View.Status.State}}" role="alert">需人工恢复：{{.View.Status.BlockedReason}}。{{.View.Status.RecoveryAction}}</div>
+<div class="hero banner" data-status-state="{{.View.Status.State}}" role="alert">
+<span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
+<div class="htext"><strong>需人工恢复</strong><span>{{.View.Status.BlockedReason}}。{{.View.Status.RecoveryAction}}</span></div>
+</div>
+{{else if or .View.Status.LockHeld .View.Status.LockMessage}}
+<div class="hero banner" data-status-state="{{.View.Status.State}}" role="alert">
+<span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
+<div class="htext"><strong>另一个入口持有运行锁</strong><span>{{.View.LockBannerBody}}</span></div>
+</div>
 {{end}}
 
 <article class="card compact" id="effective-card" data-status-state="{{.View.Status.State}}">
 <header class="chead"><h2>当前生效</h2><span class="badge {{if .View.Status.DaemonRunning}}ok{{else if or (eq .View.Status.State "manual_recovery") (eq .View.Status.State "need_login") (eq .View.Status.State "need_restart")}}warn{{end}}">{{.View.Status.Label}}</span><span class="spacer"></span><span class="cmute">profile {{.View.Profile}}（固定，仅展示）</span></header>
-<p class="status-line">{{.View.Status.Label}}</p>
-{{if .View.Status.Reason}}<p class="muted">原因：{{.View.Status.Reason}}</p>{{end}}
+{{if and .View.Status.Reason (not .View.Status.ManualRecovery)}}<p class="muted">原因：{{.View.Status.Reason}}</p>{{end}}
 {{if .View.Status.Failure}}<p class="muted">失败分类：{{.View.Status.Failure.Class}} · {{.View.Status.Failure.Reason}} {{.View.Status.Failure.NextStep}}</p>{{end}}
-{{if .View.Status.NextStep}}<p class="muted">下一步：{{.View.Status.NextStep}}</p>{{end}}
+{{if and .View.Status.NextStep (not .View.Status.ManualRecovery)}}<p class="muted">下一步：{{.View.Status.NextStep}}</p>{{end}}
 {{if .View.InheritedNote}}<p class="muted" id="inherited-note">{{.View.InheritedNote}}</p>{{end}}
 {{if .View.Version.Reason}}<p class="muted">登录入口说明：{{.View.Version.Reason}}{{if .View.Version.Note}}（{{.View.Version.Note}}）{{end}}</p>{{end}}
 <dl class="kv cols3">
@@ -87,13 +89,20 @@
 <li>{{index .View.SourcesView "secret_file_label"}}：<b>{{index .View.SourcesView "secret_file"}}</b></li>
 </ul></div>
 {{end}}
+{{if or (gt .View.Daemon.Workspaces 0) .View.Daemon.Version .View.Daemon.Device .View.Daemon.LastExit .View.DaemonImpact}}
 <div id="daemon-card" class="more">
 <p class="mini">daemon 详情</p>
-<p>状态：<strong>{{.View.Daemon.Label}}</strong> <span class="muted">{{.View.Daemon.Detail}}</span></p>
-{{if .View.Daemon.StatusSummary}}<p class="muted">摘要：{{.View.Daemon.StatusSummary}}{{if .View.Daemon.Workspaces}} · 工作区 {{.View.Daemon.Workspaces}}{{end}}{{if .View.Daemon.Version}} · 版本 {{.View.Daemon.Version}}{{end}}{{if .View.Daemon.Device}} · 设备 {{.View.Daemon.Device}}{{end}}</p>{{end}}
+{{if or (gt .View.Daemon.Workspaces 0) .View.Daemon.Version .View.Daemon.Device}}
+<dl class="kv cols3">
+{{if gt .View.Daemon.Workspaces 0}}<div><dt>工作区</dt><dd>{{.View.Daemon.Workspaces}}</dd></div>{{end}}
+{{if .View.Daemon.Version}}<div><dt>版本</dt><dd>{{.View.Daemon.Version}}</dd></div>{{end}}
+{{if .View.Daemon.Device}}<div><dt>设备</dt><dd>{{.View.Daemon.Device}}</dd></div>{{end}}
+</dl>
+{{end}}
 {{if .View.Daemon.LastExit}}<p class="warn">{{.View.Daemon.LastExit}}</p>{{end}}
 {{if .View.DaemonImpact}}<p class="muted">{{.View.DaemonImpact}}</p>{{end}}
 </div>
+{{end}}
 </article>
 
 <div class="grid g2">
@@ -101,7 +110,7 @@
 <header class="chead"><h2>登录结果</h2><span class="spacer"></span><button type="button" id="open-login" class="btn primary sm" {{if not .View.Status.VersionVerified}}disabled{{end}}>执行登录…</button></header>
 <div id="last-login-card">
 <p class="mini">最近登录</p>
-{{if .View.LastLogin}}<p><strong>{{.View.LastLogin.Status}}</strong> · {{.View.LastLogin.At}}</p><p class="muted">{{.View.LastLogin.Detail}}</p>{{else}}<p class="muted">暂无记录</p>{{end}}
+{{if .View.LastLogin}}{{$login := adminTime .View.LastLogin.At .Now}}<p><strong>{{.View.LastLogin.Status}}</strong>{{if .View.LastLogin.At}} · <time title="{{$login.Title}}" datetime="{{$login.Datetime}}">{{$login.Display}}</time>{{end}}</p><p class="muted">{{.View.LastLogin.Detail}}</p>{{else}}<p class="muted">暂无记录</p>{{end}}
 </div>
 <div id="login-steps" data-operation-id="">
 <p class="muted" id="login-empty">尚未开始登录。</p>

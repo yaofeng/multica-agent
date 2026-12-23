@@ -55,6 +55,7 @@ type overviewPageData struct {
 	Overview Overview
 	Shell    ShellView
 	CSRF     string
+	Now      time.Time
 }
 
 type loginPageData struct {
@@ -81,6 +82,7 @@ func parsePageTemplate(name string) (*template.Template, error) {
 		"text": func(value string) template.HTML {
 			return template.HTML(template.HTMLEscapeString(value))
 		},
+		"adminTime": formatAdminTime,
 	}
 	return template.New(name + ".html").Funcs(funcs).Parse(string(data))
 }
@@ -474,6 +476,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 			Overview: overview,
 			Shell:    shellViewFromOverview(overview),
 			CSRF:     session.csrfToken,
+			Now:      s.cfg.Now(),
 		})
 		return
 	}

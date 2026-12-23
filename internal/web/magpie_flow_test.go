@@ -105,8 +105,11 @@ func TestMagpieReadOnlyKeyShowsBlockingCopy(t *testing.T) {
 		t.Errorf("query html missing readonly copy:\n%s", html)
 	}
 	statusHTML := payload["status_html"].(string)
-	if !strings.Contains(statusHTML, "只读") || !strings.Contains(statusHTML, "只读密钥只能查看信息和用量，不能用于同步") {
-		t.Errorf("status html missing readonly copy:\n%s", statusHTML)
+	if !strings.Contains(statusHTML, `<span class="tag">`+MagpieReadOnlyTag+`</span>`) {
+		t.Errorf("status html missing readonly marker:\n%s", statusHTML)
+	}
+	if strings.Contains(statusHTML, MagpieReadOnlyNote) {
+		t.Errorf("status html repeats readonly note moved to usage card:\n%s", statusHTML)
 	}
 	page := pageHTML(t, srv, session)
 	if !strings.Contains(page, "只读密钥只能查看信息和用量，不能用于同步") {

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRunDetailedSkipsClaudeWhenAutoStartup(t *testing.T) {
@@ -171,6 +172,59 @@ func TestRunDetailedMarksWrittenIncompleteWhenStepWarnsButCompletes(t *testing.T
 	}
 	if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
 		t.Fatal("retry changed config.toml mtime")
+	}
+
+	// DSH half: an existing rendered configuration stays untouched when a
+	// symlinked profile emits a warning, but the step still reports Written
+	// across retries so startup does not treat it as never applied.
+	dshFiles := []string{
+		filepath.Join(home, ".dsh", "cordis.patch.yml"),
+		filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml"),
+	}
+	beforeContents := make(map[string]string, len(dshFiles))
+	beforeModTimes := make(map[string]time.Time, len(dshFiles))
+	for _, path := range dshFiles {
+		beforeContents[path] = readFile(t, path)
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeModTimes[path] = info.ModTime()
+	}
+	outside := filepath.Join(t.TempDir(), "outside-profile")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(home, ".dsh", "profiles", "other")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		result := RunDetailed(cfg)
+		if len(result.Steps) != 2 {
+			t.Fatalf("DSH attempt %d steps = %+v", attempt, result.Steps)
+		}
+		dsh := result.Steps[0]
+		if dsh.Success || !dsh.Written {
+			t.Fatalf("DSH attempt %d step = %+v, want warning with written", attempt, dsh)
+		}
+		if !strings.Contains(dsh.Error, "skipping DSH profile") {
+			t.Fatalf("DSH attempt %d error = %q, want skipped profile warning", attempt, dsh.Error)
+		}
+		if !result.Failed() {
+			t.Fatalf("DSH attempt %d result did not fail on skipped profile warning", attempt)
+		}
+		for _, path := range dshFiles {
+			if after := readFile(t, path); after != beforeContents[path] {
+				t.Fatalf("DSH attempt %d rewrote %s:\n%s", attempt, path, after)
+			}
+			afterInfo, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !afterInfo.ModTime().Equal(beforeModTimes[path]) {
+				t.Fatalf("DSH attempt %d changed %s mtime", attempt, path)
+			}
+		}
 	}
 }
 

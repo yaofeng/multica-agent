@@ -1001,11 +1001,14 @@ assert q["usage"][0]["calls"] == "2" and q["usage"][0]["errors"] == "1", q["usag
 assert q["usage"][0]["total"] == "37" and q["usage"][1]["total"] == "160" and q["usage"][2]["total"] == "260", q["usage"]
 for needle in [
     "查询成功", "测***", "v1.0-e2e", "2 次", "37 tokens", "US$0.0012",
-    "输入 10", "输出 20", "缓存读取 3", "缓存写入 4", "错误 1",
+    '<table class="tbl magpie-usage-breakdown">',
+    '<thead><tr><th>周期</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th><th class="num">缓存写入</th><th class="num">错误</th></tr></thead>',
+    '<tr data-magpie-period="today"><td><b>今天</b></td><td class="num">10</td><td class="num">20</td><td class="num">3</td><td class="num">4</td><td class="num">1</td></tr>',
     "近 7 天", "160 tokens", "近 30 天", "260 tokens",
-    "近 30 天常用", "demo/base", "demo/pro", "账户已用 12.5%", "停止线 80%",
+    "demo/base", "demo/pro", "账户已用 12.5%", "停止线 80%",
 ]:
     assert needle in result["query_html"], (needle, result["query_html"])
+assert "近 30 天常用" not in result["query_html"], result["query_html"]
 assert "unpriced" not in result["query_html"], result["query_html"]
 assert open(state_path, "rb").read() == before_state, "query changed state.json"
 assert gateway_lines() == ["GET /v1/magpie/me"], gateway_lines()
@@ -1029,6 +1032,7 @@ page = get_magpie(client)
 assert page["query"]["status"] == "查询成功" and page["models"]["status"] == "刷新成功", page
 html = page_html(client)
 assert "查询成功" in html and "刷新成功" in html and "上下文 1,048,576" in html
+assert "近 30 天常用" in html
 assert key not in html and key2 not in html
 
 readonly = target + "/readonly"
@@ -1081,9 +1085,10 @@ for item in q["usage"]:
     assert item["total"] == "未知", item
 for needle in [
     "未设额度限制", "近 30 天暂无模型使用记录。", "这组密钥没有可用模型。",
-    "网关未返回 Claude 档位配置。", "密钥模型 0 个",
+    "网关未返回 Claude 档位配置。", "0 个模型",
 ]:
     assert needle in result["query_html"], (needle, result["query_html"])
+assert "密钥模型 0 个" not in result["query_html"], result["query_html"]
 code, result, text = client.api("POST", "/api/magpie/models/refresh", {})
 assert code == 200 and result.get("ok") is True, result
 assert not result["models"].get("models"), result["models"]
@@ -1195,6 +1200,7 @@ if ! docker exec -i -u ubuntu "$NAME" env WEB_PORT="$WEB_PORT" TARGET="$TARGET" 
     FAKE_PAT="$FAKE_PAT" FAKE_PAT2="$FAKE_PAT2" python3 - "initial-save" <<'PY'
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, "/tmp/e2e")
@@ -1204,11 +1210,19 @@ target = os.environ["TARGET"]
 pat = os.environ["FAKE_PAT"]
 pat2 = os.environ["FAKE_PAT2"]
 profile_path = "/tmp/e2e/home/.multica/profiles/main/config.json"
+ADMIN_TIME = r'<time title="\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [^"]+" datetime="[^"]+">\d{2}-\d{2} \d{2}:\d{2}</time>'
 
 client = api_lib.login_client()
 page = api_lib.get_page(client)
 assert page["status"]["mode"] == "inherited", page["status"]
 assert page["status"]["state"] == "running", page["status"]
+assert page["last_login"]["status"] == "成功", page.get("last_login")
+code, multica_html = client.request("GET", "/multica")
+assert code == 200, (code, multica_html[:200])
+assert len(re.findall(ADMIN_TIME, multica_html)) >= 1, multica_html[:2000]
+code, overview_html = client.request("GET", "/")
+assert code == 200, (code, overview_html[:200])
+assert len(re.findall(ADMIN_TIME, overview_html)) >= 2, overview_html[:2000]
 assert page["sources"]["secret_file"] is True, page["sources"]
 assert page["sources_view"]["secret_file"] == "已配置", page["sources_view"]
 with open("/tmp/e2e/cli.log", encoding="utf-8") as fh:

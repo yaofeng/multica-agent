@@ -1366,6 +1366,20 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 	return view
 }
 
+// LockBannerBody returns the description used below the single action-needed
+// "另一个入口持有运行锁" banner. The lock-held state keeps the established copy;
+// other lock messages drop a duplicated leading title if present.
+func (v MulticaPageView) LockBannerBody() string {
+	if v.Status.LockHeld {
+		return "当前不会登录、不会启动 daemon、不会修改凭据。"
+	}
+	message := strings.TrimSpace(v.Status.LockMessage)
+	if trimmed := strings.TrimSpace(strings.TrimPrefix(message, "另一个入口持有运行锁；")); trimmed != "" {
+		return trimmed
+	}
+	return message
+}
+
 func (c *RuntimeController) fillRecoveryOrDisabled(view *MulticaPageView) {
 	if view.Status.ManualRecovery {
 		view.Status.State = MulticaStateRecovery

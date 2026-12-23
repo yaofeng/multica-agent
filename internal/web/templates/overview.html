@@ -46,7 +46,7 @@
 <main class="main" data-state-status="{{.Overview.State.Status}}">
 <section class="page">
 <header class="phead">
-<div><h1>运行概览</h1><p class="sub">{{.Overview.Hostname}} · {{.Overview.UpdatedLabel}} 更新</p></div>
+<div><h1>运行概览</h1><p class="sub">{{.Overview.Hostname}} · {{if .Overview.GeneratedAt}}{{$updated := adminTime .Overview.GeneratedAt .Now}}<time title="{{$updated.Title}}" datetime="{{$updated.Datetime}}">{{$updated.Display}}</time>{{else}}{{.Overview.UpdatedLabel}}{{end}} 更新</p></div>
 <div class="pact"><button type="button" id="refresh" class="btn"><svg class="ico"><use href="#i-sync"/></svg>刷新</button></div>
 </header>
 {{if eq .Overview.State.Status "read_only"}}
@@ -56,16 +56,16 @@
 <div class="hact"><a class="btn primary" href="#state-store">{{.Overview.State.PrimaryAction}} →</a></div>
 </div>
 {{end}}
-{{if and .Overview.Multica .Overview.Multica.Notice}}
-<div class="hero notice-priority" data-notice-priority="{{.Overview.Multica.Notice.Priority}}" role="status">
-<span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
+{{if and .Overview.Multica .Overview.Multica.Notice (ne .Overview.Multica.Notice.Priority "运行正常")}}
+<div class="hero notice-priority{{if eq .Overview.Multica.Notice.Priority "已停用"}} info{{end}}" data-notice-priority="{{.Overview.Multica.Notice.Priority}}" role="status">
+<span class="hico"><svg class="ico"><use href="{{if eq .Overview.Multica.Notice.Priority "已停用"}}#i-info{{else}}#i-alert{{end}}"/></svg></span>
 <div class="htext"><strong>{{.Overview.Multica.Notice.Priority}}</strong><span>{{.Overview.Multica.Notice.Message}}</span></div>
 <div class="hact"><a class="btn" href="{{.Overview.Multica.Notice.Href}}">{{.Overview.Multica.Notice.Action}} →</a></div>
 </div>
 {{end}}
 <div class="tiles">
 <article class="tile"><span class="tlabel">daemon</span><span class="tval"><i class="led{{with .Overview.DaemonDotClass}} {{.}}{{end}}"></i><strong>{{if .Overview.Multica}}{{if .Overview.Multica.DaemonRunning}}运行中{{else if eq .Overview.Multica.State "stopped"}}已停止{{else if or (eq .Overview.Multica.State "daemon_error") .Overview.Multica.DaemonFailure}}daemon 异常{{else}}未启动{{end}}{{else}}未启动{{end}}</strong></span><span class="tsup">设备 {{.Overview.Device}} · profile {{.Overview.Profile}}{{if and .Overview.Multica .Overview.Multica.DaemonDetail}} · {{.Overview.Multica.DaemonDetail}}{{end}}</span>{{if and .Overview.Multica (eq .Overview.Multica.State "stopped")}}<a class="button-link" href="/multica">启动 daemon</a>{{end}}</article>
-<article class="tile"><span class="tlabel">最近登录</span><span class="tval"><i class="led{{with .Overview.LoginDotClass}} {{.}}{{end}}"></i><strong>{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.Status}}{{else}}暂无记录{{end}}{{else}}暂无记录{{end}}</strong></span><span class="tsup">{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.At}} · {{.Overview.Multica.LastLogin.Detail}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}</span></article>
+<article class="tile"><span class="tlabel">最近登录</span><span class="tval"><i class="led{{with .Overview.LoginDotClass}} {{.}}{{end}}"></i><strong>{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.Status}}{{else}}暂无记录{{end}}{{else}}暂无记录{{end}}</strong></span><span class="tsup">{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{if .Overview.Multica.LastLogin.At}}{{$login := adminTime .Overview.Multica.LastLogin.At .Now}}<time title="{{$login.Title}}" datetime="{{$login.Datetime}}">{{$login.Display}}</time> · {{end}}{{.Overview.Multica.LastLogin.Detail}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}</span></article>
 <article class="tile"><span class="tlabel">最近同步</span><span class="tval"><i class="led"></i><strong>尚未同步</strong></span><span class="tsup">暂无记录 · 未选择工具</span></article>
 </div>
 <div class="grid g2 ov">
