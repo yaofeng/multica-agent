@@ -4284,6 +4284,7 @@ exit 0
 	if err != nil || pid <= 0 {
 		t.Fatalf("pid=%q err=%v", pidRaw, err)
 	}
+	registerDaemonBusyLoopCleanup(t, srv.runtime.daemon, pid)
 	restartDone := make(chan error, 1)
 	go func() { restartDone <- srv.runtime.restartDaemonOwned() }()
 	waitForTestCondition(t, 2*time.Second, "restart stop phase TERM", func() bool {
@@ -4583,6 +4584,7 @@ exit 0
 	if err != nil || pid <= 0 {
 		t.Fatalf("pid=%q err=%v", pidRaw, err)
 	}
+	registerDaemonBusyLoopCleanup(t, runner, pid)
 	started := time.Now()
 	err = runner.StopUntil(time.Now().Add(-time.Millisecond))
 	elapsed := time.Since(started)

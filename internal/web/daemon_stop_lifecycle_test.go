@@ -211,7 +211,16 @@ exit 0
 		if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
 			t.Fatalf("start daemon: %v", err)
 		}
-		t.Cleanup(func() { _ = runner.Stop(time.Second) })
+		waitForTestCondition(t, 2*time.Second, "daemon pid", func() bool {
+			_, err := os.Stat(pidPath)
+			return err == nil
+		})
+		pidRaw, _ := os.ReadFile(pidPath)
+		pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+		if err != nil || pid <= 0 {
+			t.Fatalf("daemon pid=%q err=%v", pidRaw, err)
+		}
+		registerDaemonBusyLoopCleanup(t, runner, pid)
 		waitForTestCondition(t, 2*time.Second, "daemon ready", func() bool {
 			_, err := os.Stat(readyPath)
 			return err == nil
@@ -222,11 +231,6 @@ exit 0
 		raw, err := os.ReadFile(termPath)
 		if err != nil || !strings.Contains(string(raw), "term") {
 			t.Fatalf("main process did not receive TERM: raw=%q err=%v", raw, err)
-		}
-		pidRaw, _ := os.ReadFile(pidPath)
-		pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
-		if err != nil || pid <= 0 {
-			t.Fatalf("daemon pid=%q err=%v", pidRaw, err)
 		}
 		waitForTestCondition(t, 2*time.Second, "main process killed", func() bool {
 			return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
