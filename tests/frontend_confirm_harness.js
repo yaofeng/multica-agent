@@ -175,12 +175,13 @@
 
   function responseFor(status, data) {
     status = status || 200;
+    var payload = typeof data === "undefined" ? {} : data;
     return {
       ok: status >= 200 && status < 300,
       status: status,
       redirected: false,
-      json: function () { return Promise.resolve(data || {}); },
-      text: function () { return Promise.resolve(JSON.stringify(data || {})); }
+      json: function () { return Promise.resolve(payload); },
+      text: function () { return Promise.resolve(JSON.stringify(payload)); }
     };
   }
 
@@ -985,6 +986,84 @@
     for (var i = 0; i < env.historyCalls.length; i++) {
       assertNotContains(env.historyCalls[i], "done=1", "unreadable poll response marked operation done");
     }
+  });
+
+  async function checkInvalidOperationPoll(label, opId, invalidPayload) {
+    var env = createEnv();
+    var pollCount = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        return loginConfirmResponse(label + "-token");
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/multica/login") {
+        return { status: 202, data: { operation_id: opId, operation: { steps: [] } } };
+      }
+      if (req.path === "/api/multica/operations/" + opId) {
+        pollCount++;
+        if (pollCount === 1) {
+          return {
+            status: 200,
+            data: {
+              id: opId,
+              kind: "login",
+              status: "running",
+              steps: [{ step: 1, name: "登录并写入 profile", status: "running" }],
+              message: "正在执行登录"
+            }
+          };
+        }
+        return { status: 200, data: invalidPayload };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await openLoginRound(env);
+    env.el("confirm-ok").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/operations/" + opId).length === 1, label + ": initial operation poll missing");
+    assert(env.el("step-list").children.length === 1, label + ": initial operation step not rendered");
+    assertContains(env.el("step-list").children[0].textContent, "1. 登录并写入 profile：running", label + ": initial step text missing");
+    assertContains(env.el("action-status").textContent, "正在执行登录", label + ": initial operation message missing");
+    await env.advance(600);
+    assert(env.requestsTo("/api/multica/operations/" + opId).length >= 2, label + ": invalid operation response was not retried");
+    assert(env.el("step-list").children.length === 1, label + ": invalid operation response rendered or erased displayed steps");
+    assertContains(env.el("step-list").children[0].textContent, "1. 登录并写入 profile：running", label + ": displayed step changed after invalid response");
+    assertContains(env.el("action-status").textContent, "正在执行登录", label + ": displayed message changed after invalid response");
+    assertNotContains(env.el("step-list").children[0].textContent, "不应渲染", label + ": invalid operation steps were rendered");
+    assertNotContains(env.el("action-status").textContent, "不应覆盖", label + ": invalid operation message was rendered");
+    await env.advance(1300000);
+    assert(env.requestsTo("/api/multica/operations/" + opId).length === 1200, label + ": invalid operation response did not stop at the poll retry limit");
+    assertContains(env.el("action-error").textContent, "已达到重试上限", label + ": retry limit wording missing");
+    assertContains(env.el("action-error").textContent, "已保留当前显示的结果", label + ": retained-result wording missing");
+    assert(env.el("step-list").children.length === 1, label + ": retry limit erased displayed steps");
+    assertContains(env.el("step-list").children[0].textContent, "1. 登录并写入 profile：running", label + ": retry limit changed displayed step");
+    assert(env.historyCalls.length === 1 && env.historyCalls[0] === "/multica?op=" + opId,
+      label + ": unexpected operation history after invalid poll: " + JSON.stringify(env.historyCalls));
+    for (var i = 0; i < env.historyCalls.length; i++) {
+      assertNotContains(env.historyCalls[i], "done=1", label + ": invalid operation response marked operation done");
+    }
+    assert(env.reloads === 0, label + ": invalid operation response reloaded the page");
+  }
+
+  scenario("operation poll 200 empty object is treated as unreadable", async function () {
+    await checkInvalidOperationPoll("empty", "op-poll-empty", {});
+  });
+
+  scenario("operation poll 200 null is treated as unreadable", async function () {
+    await checkInvalidOperationPoll("null", "op-poll-null", null);
+  });
+
+  scenario("operation poll unknown status is treated as unreadable", async function () {
+    await checkInvalidOperationPoll("unknown", "op-poll-unknown", {
+      id: "op-poll-unknown",
+      kind: "login",
+      status: "queued",
+      steps: [{ step: 1, name: "不应渲染的步骤", status: "failed" }],
+      message: "不应覆盖"
+    });
   });
 
   scenario("daemon error without classification is shown verbatim", async function () {

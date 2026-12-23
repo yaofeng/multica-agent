@@ -5276,6 +5276,41 @@ func TestFrontendOperationPollingHandles404AndRetryLimit(t *testing.T) {
 	}
 }
 
+func TestFrontendOperationPollingValidatesPayloadBeforeRendering(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("static", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(raw)
+	for _, want := range []string{
+		`var validatedOperationStatuses = ["running", "success", "failed", "conflict"];`,
+		`function isValidOperation(op, expectedId) {`,
+		`if (!isValidOperation(op, id)) {`,
+		`if (!isTerminalOperationStatus(op.status)) {`,
+		`throw responseUnreadableError();`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("app.js missing operation payload validation %q", want)
+		}
+	}
+	start := strings.Index(script, "function pollOperation(")
+	end := strings.Index(script[start:], "\n    }")
+	body := script[start:]
+	if end > 0 {
+		body = script[start : start+end]
+	}
+	validate := strings.Index(body, "if (!isValidOperation(op, id))")
+	render := strings.Index(body, "renderOperation(op)")
+	terminal := strings.Index(body, "if (!isTerminalOperationStatus(op.status))")
+	done := strings.Index(body, "done=1")
+	if validate < 0 || render < 0 || validate > render {
+		t.Errorf("pollOperation must validate the operation payload before rendering")
+	}
+	if terminal < 0 || done < 0 || terminal > done {
+		t.Errorf("pollOperation must only mark done for validated terminal statuses")
+	}
+}
+
 func TestFrontendConnectionPreviewTracksCurrentInput(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("static", "app.js"))
 	if err != nil {

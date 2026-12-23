@@ -894,6 +894,60 @@
       return false;
     }
 
+    var validatedOperationStatuses = ["running", "success", "failed", "conflict"];
+
+    function isTerminalOperationStatus(status) {
+      return status === "success" || status === "failed" || status === "conflict";
+    }
+
+    function isValidOperationStep(step) {
+      if (!step || typeof step !== "object" || Array.isArray(step)) {
+        return false;
+      }
+      if (typeof step.step !== "number" || !isFinite(step.step) || Math.floor(step.step) !== step.step) {
+        return false;
+      }
+      if (typeof step.name !== "string" || typeof step.status !== "string" || !step.status) {
+        return false;
+      }
+      if (typeof step.detail !== "undefined" && typeof step.detail !== "string") {
+        return false;
+      }
+      if (typeof step.failure !== "undefined" && step.failure !== null) {
+        if (typeof step.failure !== "object" || Array.isArray(step.failure)) {
+          return false;
+        }
+        if (typeof step.failure.class !== "string" || typeof step.failure.reason !== "string" || typeof step.failure.next_step !== "string") {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    function isValidOperation(op, expectedId) {
+      if (!op || typeof op !== "object" || Array.isArray(op)) {
+        return false;
+      }
+      if (typeof op.id !== "string" || op.id !== expectedId) {
+        return false;
+      }
+      if (validatedOperationStatuses.indexOf(op.status) === -1) {
+        return false;
+      }
+      if (!Array.isArray(op.steps)) {
+        return false;
+      }
+      for (var i = 0; i < op.steps.length; i++) {
+        if (!isValidOperationStep(op.steps[i])) {
+          return false;
+        }
+      }
+      if (typeof op.message !== "undefined" && typeof op.message !== "string") {
+        return false;
+      }
+      return true;
+    }
+
     function renderOperation(op) {
       var list = document.getElementById("step-list");
       var empty = document.getElementById("login-empty");
@@ -946,14 +1000,20 @@
             return;
           }
           var op = res.data;
-          renderOperation(op);
-          if (op.status === "running" && attempts < maxAttempts) {
-            window.setTimeout(tick, 500);
-            return;
+          if (!isValidOperation(op, id)) {
+            throw responseUnreadableError();
           }
+          renderOperation(op);
           if (op.status === "running") {
+            if (attempts < maxAttempts) {
+              window.setTimeout(tick, 500);
+              return;
+            }
             showBox(actionError, "操作仍在进行，已达到轮询上限；已保留当前显示的结果，请稍后手动刷新。");
             return;
+          }
+          if (!isTerminalOperationStatus(op.status)) {
+            throw responseUnreadableError();
           }
           // Reload once so status/cards reflect the completed operation; the
           // random operation ID stays in the URL (never persisted storage).
