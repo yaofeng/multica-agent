@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -32,6 +33,15 @@ type DaemonStatusView struct {
 	Failure       *FailureInfo `json:"failure,omitempty"`
 }
 
+var (
+	// ErrDaemonStopTimeout means the daemon main process did not exit before
+	// the stop deadline; the stop is unconfirmed.
+	ErrDaemonStopTimeout = errors.New("daemon 主进程未在截止时间内退出")
+	// ErrDaemonGroupUnconfirmed means the daemon main process exited but its
+	// process group cleanup was not confirmed before the deadline.
+	ErrDaemonGroupUnconfirmed = errors.New("daemon 主进程已退出，但进程组清理未确认")
+)
+
 // DaemonRunner owns at most one daemon child started by this Go process.
 type DaemonRunner struct {
 	cfg             Config
@@ -39,6 +49,7 @@ type DaemonRunner struct {
 	cmd             *exec.Cmd
 	pid             int
 	done            chan struct{}
+	exited          chan struct{}
 	startedAt       time.Time
 	intentionalStop bool
 	lastExit        string
@@ -51,6 +62,9 @@ type DaemonRunner struct {
 	contextMode     string
 	contextTarget   CredentialTarget
 	instance        uint64
+	// cleanupGroupOverride is a test seam for injecting process-group cleanup
+	// failures. It is nil in production.
+	cleanupGroupOverride func(pid int, deadline time.Time) error
 }
 
 func NewDaemonRunner(cfg Config) *DaemonRunner {
@@ -134,7 +148,33 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	if d.cmd != nil {
 		select {
 		case <-d.done:
+			if d.cleanupErr != nil {
+				cleanupFn := d.cleanupGroupOverride
+				if cleanupFn == nil {
+					cleanupFn = cleanupProcessGroup
+				}
+				retryErr := cleanupFn(d.pid, time.Now().Add(500*time.Millisecond))
+				if retryErr != nil {
+					if !errors.Is(retryErr, ErrDaemonGroupUnconfirmed) {
+						retryErr = fmt.Errorf("%w: %v", ErrDaemonGroupUnconfirmed, retryErr)
+					}
+					d.cleanupErr = retryErr
+					d.lastExit = "上一代 daemon 进程组清理未完成，不能启动新的 daemon。"
+					failure := failureForClass(FailureUnknown)
+					failure.Reason = d.lastExit
+					failure.NextStep = "请检查残留 daemon 进程，等待进程组清理完成后重试。"
+					d.lastFailure = &failure
+					d.mu.Unlock()
+					return fmt.Errorf("上一代 daemon 进程组尚未完成清理，拒绝启动新的 daemon: %w", ErrDaemonGroupUnconfirmed)
+				}
+			}
 			d.cmd = nil
+			d.pid = 0
+			d.done = nil
+			d.exited = nil
+			d.cleanupErr = nil
+			d.startedFor = ""
+			d.stopDeadline = time.Time{}
 		default:
 			d.mu.Unlock()
 			return errors.New("daemon 已在运行。")
@@ -184,9 +224,14 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	}
 	done := make(chan struct{})
 	exited := make(chan struct{})
+	cleanupFn := d.cleanupGroupOverride
+	if cleanupFn == nil {
+		cleanupFn = cleanupProcessGroup
+	}
 	d.cmd = cmd
 	d.pid = cmd.Process.Pid
 	d.done = done
+	d.exited = exited
 	d.startedAt = d.cfg.Now()
 	d.lastStarted = d.startedAt.UTC().Format(time.RFC3339Nano)
 	d.intentionalStop = false
@@ -199,7 +244,7 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	d.instance++
 	grace := d.cfg.DaemonStartGrace
 	pid := cmd.Process.Pid
-	go func(cmd *exec.Cmd, done chan struct{}, exited chan struct{}, pid int) {
+	go func(cmd *exec.Cmd, done chan struct{}, exited chan struct{}, pid int, cleanupFn func(int, time.Time) error) {
 		err := cmd.Wait()
 		// Signal the start grace window first, then clear the entire process
 		// group before recording exit or closing done, so a restart can never
@@ -208,18 +253,23 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 		d.mu.Lock()
 		cleanupDeadline := d.stopDeadline
 		d.mu.Unlock()
-		cleanupErr := cleanupProcessGroup(pid, cleanupDeadline)
+		cleanupErr := cleanupFn(pid, cleanupDeadline)
+		if cleanupErr != nil && !errors.Is(cleanupErr, ErrDaemonGroupUnconfirmed) {
+			cleanupErr = fmt.Errorf("%w: %v", ErrDaemonGroupUnconfirmed, cleanupErr)
+		}
 		d.mu.Lock()
 		if d.cmd == cmd {
 			d.cleanupErr = cleanupErr
-			if !d.intentionalStop {
-				if cleanupErr != nil {
-					d.lastExit = "daemon 进程组未在截止时间内完成清理。"
-					failure := failureForClass(FailureUnknown)
-					failure.Reason = d.lastExit
-					failure.NextStep = "请检查残留 daemon 进程后重试。"
-					d.lastFailure = &failure
-				} else {
+			if cleanupErr != nil {
+				// Retain this generation's process group and error. It is not
+				// handled: Start must retry cleanup before allowing a new child.
+				d.lastExit = "daemon 进程组清理未完成；残留进程组仍需处理。"
+				failure := failureForClass(FailureUnknown)
+				failure.Reason = d.lastExit
+				failure.NextStep = "请检查残留 daemon 进程；清理完成前不会启动新的 daemon。"
+				d.lastFailure = &failure
+			} else {
+				if !d.intentionalStop {
 					if err != nil {
 						d.lastExit = "daemon 异常退出；可在管理台单独重试启动。"
 					} else {
@@ -230,14 +280,15 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 					failure.NextStep = "请在管理台单独重试启动 daemon。"
 					d.lastFailure = &failure
 				}
+				d.cmd = nil
+				d.pid = 0
+				d.startedFor = ""
+				d.exited = nil
 			}
-			d.cmd = nil
-			d.pid = 0
-			d.startedFor = ""
 		}
 		d.mu.Unlock()
 		close(done)
-	}(cmd, done, exited, pid)
+	}(cmd, done, exited, pid, cleanupFn)
 	d.mu.Unlock()
 	if grace > 0 {
 		select {
@@ -315,6 +366,7 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 	d.mu.Lock()
 	cmd := d.cmd
 	done := d.done
+	exited := d.exited
 	if cmd == nil || cmd.Process == nil {
 		d.mu.Unlock()
 		return nil
@@ -335,8 +387,35 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		defer d.mu.Unlock()
 		return d.cleanupErr
 	}
+	mainExited := func() bool {
+		if exited == nil {
+			return false
+		}
+		select {
+		case <-exited:
+			return true
+		default:
+			return false
+		}
+	}
+	unconfirmed := func() error {
+		if mainExited() {
+			return ErrDaemonGroupUnconfirmed
+		}
+		return ErrDaemonStopTimeout
+	}
+	killGroup := func() {
+		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+			_ = cmd.Process.Signal(syscall.SIGKILL)
+		}
+	}
 	if !time.Now().Before(deadline) {
-		return errors.New("停止 daemon 已超过退出预算。")
+		mainWasExited := mainExited()
+		killGroup()
+		if mainWasExited {
+			return ErrDaemonGroupUnconfirmed
+		}
+		return ErrDaemonStopTimeout
 	}
 	// The child was started in its own process group (Setpgid). Signal the
 	// whole group so task processes cannot outlive the daemon.
@@ -358,12 +437,10 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		return errors.New("daemon 停止被取消。")
 	case <-termTimer.C:
 	}
-	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-		_ = cmd.Process.Signal(syscall.SIGKILL)
-	}
+	killGroup()
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
-		return errors.New("daemon 子进程未在截止时间内退出。")
+		return unconfirmed()
 	}
 	killTimer := time.NewTimer(remaining)
 	defer killTimer.Stop()
@@ -373,7 +450,12 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 	case <-ctx.Done():
 		return errors.New("daemon 停止被取消。")
 	case <-killTimer.C:
-		return errors.New("daemon 子进程未在截止时间内退出。")
+		select {
+		case <-done:
+			return cleanupErr()
+		default:
+		}
+		return unconfirmed()
 	}
 }
 
@@ -397,7 +479,7 @@ func cleanupProcessGroup(pid int, deadline time.Time) error {
 			return nil
 		}
 		if !time.Now().Before(deadline) {
-			return errors.New("daemon 进程组未在截止时间内完成清理。")
+			return ErrDaemonGroupUnconfirmed
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

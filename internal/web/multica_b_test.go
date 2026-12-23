@@ -3725,6 +3725,233 @@ exit 0
 	lock.Release()
 }
 
+func TestShutdownKeepsLockWhenWriteCrossesReservePoint(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	saveTestConnection(t, srv, "https://example.test", "pat-shutdown-write")
+	entered := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var once sync.Once
+	srv.runtime.store.beforeWriteState = func(*State) error {
+		once.Do(func() { close(entered) })
+		<-releaseWrite
+		return nil
+	}
+	saveDone := make(chan error, 1)
+	go func() {
+		saveDone <- srv.runtime.saveConnection(SaveConnectionInput{Target: "https://example.test", PAT: "pat-shutdown-write-2"})
+	}()
+	<-entered
+	stderrBefore := env.stderr.String()
+	grace := 600 * time.Millisecond
+	started := time.Now()
+	srv.runtime.shutdown(grace)
+	elapsed := time.Since(started)
+	close(releaseWrite)
+	if err := <-saveDone; err != nil {
+		t.Fatalf("blocked write failed after shutdown: %v", err)
+	}
+	reserve := grace / 3
+	writeWait := grace - reserve
+	if elapsed < writeWait-100*time.Millisecond {
+		t.Fatalf("shutdown returned after %v, before reserve point wait %v", elapsed, writeWait)
+	}
+	if elapsed > grace+200*time.Millisecond {
+		t.Fatalf("shutdown exceeded total budget: %v (grace %v)", elapsed, grace)
+	}
+	if _, err := AcquireRuntimeLock(env.cfg.Home); !errors.Is(err, ErrRuntimeLockBusy) {
+		t.Fatalf("runtime lock released while write was still in flight: %v", err)
+	}
+	added := strings.TrimPrefix(env.stderr.String(), stderrBefore)
+	lines := strings.Split(strings.TrimSpace(added), "\n")
+	if len(lines) != 1 || strings.TrimSpace(lines[0]) == "" {
+		t.Fatalf("shutdown incomplete stderr lines = %q, want one line", added)
+	}
+	if strings.Contains(added, "pat-shutdown-write") {
+		t.Fatalf("shutdown stderr leaked secret: %q", added)
+	}
+	if srv.runtime.lock != nil {
+		_ = srv.runtime.lock.Release()
+		srv.runtime.lock = nil
+	}
+}
+
+func TestShutdownKeepsLockWhenDaemonGroupCleanupUnconfirmed(t *testing.T) {
+	env := newTestEnv(t)
+	script := filepath.Join(env.dir, "fake-multica")
+	body := `if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
+  trap 'exit 0' TERM
+  while :; do sleep 0.05; done
+fi
+exit 0
+`
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env.cfg.MulticaCLI = script
+	env.cfg.RunCommand = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("multica 0.17.1\n"), nil
+	}
+	env.cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"93.184.216.34"}, nil }
+	env.cfg.Env = func(string) string { return "" }
+	env.cfg.Environ = func() []string { return []string{"PATH=/usr/bin:/bin"} }
+	env.cfg.DaemonStartGrace = 50 * time.Millisecond
+	env.cfg.DaemonStopGrace = 500 * time.Millisecond
+	srv, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	srv.runtime.daemon.cleanupGroupOverride = func(int, time.Time) error {
+		return errors.New("synthetic group cleanup failure")
+	}
+	target, _ := ParseCredentialTarget("https://example.test")
+	if err := srv.runtime.daemon.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	stderrBefore := env.stderr.String()
+	srv.Close()
+	if _, err := AcquireRuntimeLock(env.cfg.Home); !errors.Is(err, ErrRuntimeLockBusy) {
+		t.Fatalf("runtime lock released with daemon stop unconfirmed: %v", err)
+	}
+	view := srv.runtime.daemon.StatusView()
+	if view.Running {
+		t.Fatalf("daemon still reports running after failed cleanup: %+v", view)
+	}
+	if view.Failure == nil || !strings.Contains(view.Detail, "进程组清理") {
+		t.Fatalf("status does not show cleanup failure truthfully: %+v", view)
+	}
+	added := strings.TrimPrefix(env.stderr.String(), stderrBefore)
+	lines := strings.Split(strings.TrimSpace(added), "\n")
+	if len(lines) != 1 || strings.TrimSpace(lines[0]) == "" {
+		t.Fatalf("shutdown incomplete stderr lines = %q, want one line", added)
+	}
+	if strings.Contains(added, "synthetic") {
+		t.Fatalf("shutdown stderr leaked cleanup error: %q", added)
+	}
+	if srv.runtime.lock != nil {
+		_ = srv.runtime.lock.Release()
+		srv.runtime.lock = nil
+	}
+	srv.runtime.daemon.cleanupGroupOverride = nil
+}
+
+func TestStopUntilPastDeadlineKillsGroupWithoutWaiting(t *testing.T) {
+	env := newTestEnv(t)
+	pidPath := filepath.Join(env.dir, "daemon.pid")
+	script := filepath.Join(env.dir, "fake-multica")
+	body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
+  echo $$ > %q
+  trap '' TERM
+  while :; do sleep 0.05; done
+fi
+exit 0
+`, pidPath)
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := env.cfg.withDefaults()
+	cfg.MulticaCLI = script
+	cfg.DaemonStartGrace = 50 * time.Millisecond
+	runner := NewDaemonRunner(cfg)
+	target, _ := ParseCredentialTarget("https://example.test")
+	if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	waitForTestCondition(t, 2*time.Second, "daemon pid", func() bool {
+		_, err := os.Stat(pidPath)
+		return err == nil
+	})
+	pidRaw, _ := os.ReadFile(pidPath)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("pid=%q err=%v", pidRaw, err)
+	}
+	started := time.Now()
+	err = runner.StopUntil(time.Now().Add(-time.Millisecond))
+	elapsed := time.Since(started)
+	if !errors.Is(err, ErrDaemonStopTimeout) {
+		t.Fatalf("stop past deadline err=%v, want ErrDaemonStopTimeout", err)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("stop past deadline waited instead of killing immediately: %v", elapsed)
+	}
+	waitForTestCondition(t, 2*time.Second, "daemon process group killed", func() bool {
+		return errors.Is(syscall.Kill(-pid, 0), syscall.ESRCH)
+	})
+}
+
+func TestDaemonRunnerRetainsFailedCleanupAndBlocksNextGeneration(t *testing.T) {
+	env := newTestEnv(t)
+	startsPath := filepath.Join(env.dir, "starts.log")
+	script := filepath.Join(env.dir, "fake-multica")
+	body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
+  echo start >> %q
+  trap 'exit 0' TERM
+  while :; do sleep 0.05; done
+fi
+exit 0
+`, startsPath)
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := env.cfg.withDefaults()
+	cfg.MulticaCLI = script
+	cfg.DaemonStartGrace = 50 * time.Millisecond
+	cfg.DaemonStopGrace = 500 * time.Millisecond
+	runner := NewDaemonRunner(cfg)
+	target, _ := ParseCredentialTarget("https://example.test")
+	cleanupCalls := 0
+	runner.cleanupGroupOverride = func(int, time.Time) error {
+		cleanupCalls++
+		return errors.New("synthetic injected cleanup failure")
+	}
+	if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	waitForTestCondition(t, 2*time.Second, "first daemon start", func() bool {
+		raw, err := os.ReadFile(startsPath)
+		return err == nil && strings.Count(string(raw), "start") == 1
+	})
+	if err := runner.Stop(time.Second); !errors.Is(err, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("stop cleanup failure err=%v, want ErrDaemonGroupUnconfirmed", err)
+	}
+	if cleanupCalls != 1 {
+		t.Fatalf("cleanup calls after stop = %d, want 1", cleanupCalls)
+	}
+	view := runner.StatusView()
+	if view.Running || view.Failure == nil || !strings.Contains(view.Detail, "进程组清理") {
+		t.Fatalf("active stop cleanup failure not shown truthfully: %+v", view)
+	}
+	startErr := runner.Start(ConnectionModeTakeover, target, "fp")
+	if startErr == nil || !errors.Is(startErr, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("next generation start err=%v, want ErrDaemonGroupUnconfirmed", startErr)
+	}
+	if !strings.Contains(startErr.Error(), "上一代 daemon 进程组") {
+		t.Fatalf("next generation refusal lacks explicit reason: %v", startErr)
+	}
+	if cleanupCalls < 2 {
+		t.Fatalf("Start did not retry cleanup: calls=%d", cleanupCalls)
+	}
+	startsRaw, _ := os.ReadFile(startsPath)
+	if count := strings.Count(string(startsRaw), "start"); count != 1 {
+		t.Fatalf("next generation started despite retained group: starts=%d raw=%q", count, startsRaw)
+	}
+	runner.cleanupGroupOverride = nil
+	if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+		t.Fatalf("start after successful cleanup retry: %v", err)
+	}
+	waitForTestCondition(t, 2*time.Second, "second daemon start", func() bool {
+		raw, err := os.ReadFile(startsPath)
+		return err == nil && strings.Count(string(raw), "start") == 2
+	})
+	if !runner.Running() {
+		t.Fatal("second generation not running after cleanup retry succeeded")
+	}
+	if err := runner.Stop(time.Second); err != nil {
+		t.Fatalf("stop second generation: %v", err)
+	}
+}
+
 func TestLoginInterruptDaemonStopFailureAbortsWithoutProfileOrCLI(t *testing.T) {
 	env := newTestEnv(t)
 	script := filepath.Join(env.dir, "fake-multica")

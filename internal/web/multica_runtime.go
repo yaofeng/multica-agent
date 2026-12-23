@@ -1450,27 +1450,57 @@ func (c *RuntimeController) close() {
 	c.shutdown(grace)
 }
 
+func shutdownDaemonReserve(grace time.Duration) time.Duration {
+	reserve := grace / 3
+	if reserve > 2*time.Second {
+		reserve = 2 * time.Second
+	}
+	if reserve < 0 {
+		reserve = 0
+	}
+	return reserve
+}
+
+func shutdownIncompleteMessage(writesDone, stopConfirmed bool) string {
+	switch {
+	case !writesDone && !stopConfirmed:
+		return "[web] shutdown incomplete: in-flight write and daemon stop unconfirmed; runtime lock retained until process exit"
+	case !writesDone:
+		return "[web] shutdown incomplete: in-flight write still running; runtime lock retained until process exit"
+	default:
+		return "[web] shutdown incomplete: daemon stop unconfirmed; runtime lock retained until process exit"
+	}
+}
+
 func (c *RuntimeController) shutdown(grace time.Duration) {
 	c.shutdownOnce.Do(func() {
 		if grace <= 0 || grace > 7*time.Second {
 			grace = 7 * time.Second
 		}
 		deadline := time.Now().Add(grace)
+		writeDeadline := deadline.Add(-shutdownDaemonReserve(grace))
 		// 1. Stop accepting new runtime writes, then cancel in-flight CLI and
 		// proxy work so the current operation can unwind quickly.
 		c.shutting.Store(true)
 		if c.cancel != nil {
 			c.cancel()
 		}
-		// 2. Wait for the in-flight operation (if any) to release opMu. New
-		// writers are already rejected by beginWrite.
-		c.waitInFlightWrites(deadline)
-		// 3. Stop the owned daemon inside the remaining shared budget.
+		// 2. Wait for the in-flight operation (if any) to release opMu, but
+		// leave the reserved daemon finalization budget untouched.
+		writesDone := c.waitInFlightWrites(writeDeadline)
+		// 3. Stop the owned daemon inside the reserved budget.
+		stopConfirmed := true
 		if c.daemon != nil {
-			_ = c.daemon.StopUntil(deadline)
+			if err := c.daemon.StopUntil(deadline); err != nil {
+				stopConfirmed = false
+			}
 		}
-		// 4. Release the shared runtime lock only after cleanup completes.
-		if c.lock != nil {
+		// 4. Release the shared runtime lock only when writes finished and the
+		// daemon stop was confirmed. Otherwise keep the lock until the process
+		// exits so no other entry can overlap unconfirmed work.
+		if !writesDone || !stopConfirmed {
+			fmt.Fprintln(c.cfg.Stderr, shutdownIncompleteMessage(writesDone, stopConfirmed))
+		} else if c.lock != nil {
 			_ = c.lock.Release()
 			c.lock = nil
 		}
@@ -1479,20 +1509,28 @@ func (c *RuntimeController) shutdown(grace time.Duration) {
 	<-c.shutdownDone
 }
 
-func (c *RuntimeController) waitInFlightWrites(deadline time.Time) {
+func (c *RuntimeController) waitInFlightWrites(deadline time.Time) bool {
 	if c.opMu == nil {
-		return
+		return true
 	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
-		return
+		select {
+		case c.opMu <- struct{}{}:
+			<-c.opMu
+			return true
+		default:
+			return false
+		}
 	}
 	timer := time.NewTimer(remaining)
 	defer timer.Stop()
 	select {
 	case c.opMu <- struct{}{}:
 		<-c.opMu
+		return true
 	case <-timer.C:
+		return false
 	}
 }
 
