@@ -1594,7 +1594,14 @@ assert open("/tmp/e2e/home/.claude/settings.json", "rb").read() == settings_befo
 assert open("/tmp/e2e/home/.claude.json", "rb").read() == user_before
 
 os.remove("/tmp/e2e/magpie-fail")
-code, payload, text = client.api("POST", "/api/magpie/startup-render/retry", {})
+# Startup auto-render may still hold the write lock right after the status
+# flips to partial; wait for that same 409 lock response instead of failing.
+for _ in range(60):
+    code, payload, text = client.api("POST", "/api/magpie/startup-render/retry", {})
+    if code == 409 and isinstance(payload, dict) and payload.get("error") == "另一个操作正在进行，请稍后重试。":
+        time.sleep(0.5)
+        continue
+    break
 assert code == 200 and payload.get("ok") is True and payload.get("failure") is None, (code, payload)
 assert payload["startup_render"]["status"] == "success", payload
 assert "已按环境变量自动配置工具" in payload["card_html"], payload["card_html"]
