@@ -2744,6 +2744,20 @@ func TestClassifyCLIErrorExtractsOnlyDebugMarkersAndFallsBack(t *testing.T) {
 	if queryInfo.Class != FailureUnknown || queryInfo.Reason != "命令未完成，未获得可识别的服务端响应。" {
 		t.Fatalf("query 302 marker = %+v, want unknown unchanged", queryInfo)
 	}
+	for _, bodyText := range []string{
+		"json: cannot unmarshal number into Go value of type []main.workspaceSummary",
+		"invalid character 'n' looking for beginning of value",
+		"unexpected end of json input",
+	} {
+		queryInfo = classifyCLIQueryError(errors.New("exit status 1"), []byte(`[debug] http: GET /api/workspaces status=302 body={"message":"`+bodyText+`"}`), nil, false)
+		if queryInfo.Class != FailureUnknown || queryInfo.Reason != "命令未完成，未获得可识别的服务端响应。" {
+			t.Fatalf("query 302 body %q = %+v, want unknown unchanged", bodyText, queryInfo)
+		}
+	}
+	queryInfo = classifyCLIQueryError(errors.New("exit status 1"), []byte("[debug] http: GET /api/workspaces status=302 body={\"message\":\"json: cannot unmarshal number\"}\nlist workspaces: json: cannot unmarshal number into Go value of type []main.workspaceSummary"), nil, false)
+	if queryInfo.Class != FailureServerError || queryInfo.Reason != "目标服务返回了服务端错误或无效响应。" {
+		t.Fatalf("query 302 body followed by CLI decode diagnostic = %+v, want server error", queryInfo)
+	}
 }
 
 func TestMergedLoginProfileAllowlistAndWorkspaceIDStripping(t *testing.T) {

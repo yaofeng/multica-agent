@@ -292,9 +292,26 @@ const (
 )
 
 // goJSONDecodeFailure reports whether lowercased CLI stderr contains a Go
-// encoding/json decode error raised while parsing a command response. These
-// fixed decoder sentences are matched in memory only and never returned.
+// encoding/json decode error raised while parsing a command response. Only
+// CLI diagnostic lines are inspected; HTTP debug lines and response-body text
+// after body= are ignored.
 func goJSONDecodeFailure(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "[debug] http:") {
+			continue
+		}
+		if body := strings.Index(line, "body="); body >= 0 {
+			line = line[:body]
+		}
+		if goJSONDecodeFailureLine(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func goJSONDecodeFailureLine(text string) bool {
 	if strings.Contains(text, "json: cannot unmarshal ") ||
 		strings.Contains(text, "unexpected end of json input") {
 		return true
