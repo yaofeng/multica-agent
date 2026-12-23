@@ -494,6 +494,7 @@ wait_inherited_startup() {
         sleep 0.2
     done
     [ "$done" = 1 ] || fail "inherited startup login/daemon did not finish"
+    wait_startup_write_lock
 }
 
 run_frontend_harness() {
@@ -520,6 +521,39 @@ wait_takeover_daemon() {
         sleep 0.2
     done
     [ "$done" = 1 ] || fail "takeover startup did not auto-start daemon"
+    wait_startup_write_lock
+}
+
+# startupAuto holds the process write mutex during daemon.Start's start grace
+# window, after the daemon marker appears. Probe with a bounded retry on the
+# exact busy wording until a harmless daemon/start call succeeds or reports the
+# daemon is already running; never rely on a fixed sleep.
+wait_startup_write_lock() {
+    docker exec -i -u ubuntu "$NAME" env WEB_PORT="$WEB_PORT" python3 - <<'PY'
+import sys
+import time
+
+sys.path.insert(0, "/tmp/e2e")
+import api_lib
+
+BUSY = "另一个运行写操作正在进行；请稍后重试。"
+client = api_lib.login_client()
+deadline = time.monotonic() + 10
+last = None
+while True:
+    code, payload, _ = client.api("POST", "/api/multica/daemon/start", None)
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if code == 200 or (code == 409 and error == "daemon 已在运行。"):
+        sys.exit(0)
+    if code != 409 or error != BUSY:
+        print(f"startup write lock probe failed: status={code} payload={payload}", file=sys.stderr)
+        sys.exit(1)
+    last = error
+    if time.monotonic() >= deadline:
+        print(f"timed out waiting for startupAuto write lock: {last}", file=sys.stderr)
+        sys.exit(1)
+    time.sleep(0.05)
+PY
 }
 
 assert_no_container() {
