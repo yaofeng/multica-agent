@@ -184,6 +184,18 @@
     };
   }
 
+  function unreadableResponse(status) {
+    status = status || 200;
+    var fail = function () { return Promise.reject(new Error("synthetic response body read failure")); };
+    return {
+      ok: status >= 200 && status < 300,
+      status: status,
+      redirected: false,
+      json: fail,
+      text: fail
+    };
+  }
+
   function createEnv(options) {
     options = options || {};
     var env = {
@@ -389,6 +401,9 @@
       if (!result) {
         result = { status: 200, data: {} };
       }
+      if (result.bodyReadError) {
+        return Promise.resolve(unreadableResponse(result.status));
+      }
       return Promise.resolve(responseFor(result.status, result.data));
     };
 
@@ -482,7 +497,7 @@
     await env.flush();
     assert(env.requestsTo("/api/multica/login/confirm").length === 1, "double click issued multiple preview requests");
     assert(!env.dialog.open, "dialog opened before preview");
-    pending[0].resolve(200, loginConfirmResponse("slow-token"));
+    pending[0].resolve(200, loginConfirmResponse("slow-token").data);
     await env.flush();
     assert(env.dialog.open, "dialog did not open after slow preview");
     env.el("confirm-cancel").click();
@@ -570,7 +585,7 @@
     assert(env.requestsTo("/api/multica/login/confirm").length === 1, "preview request missing");
     env.window.dispatchEvent({ type: "pagehide" });
     env.window.dispatchEvent({ type: "pageshow" });
-    pendingPreview[0].resolve(200, loginConfirmResponse("stale-preview"));
+    pendingPreview[0].resolve(200, loginConfirmResponse("stale-preview").data);
     await env.flush();
     assert(!env.dialog.open, "stale preview opened a dialog after pagehide");
     // Entry is usable after BFCache return.
@@ -776,6 +791,200 @@
     await openLoginRound(env);
     assert(env.requestsTo("/api/multica/login/confirm").length === 2, "busy not released after execution timeout");
     assert(env.dialog.open, "entry not usable after execution timeout");
+  });
+
+  scenario("login success response body read failure reports unknown result", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        return loginConfirmResponse("body-login-" + env.requestsTo("/api/multica/login/confirm").length);
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/multica/login") {
+        return { status: 202, bodyReadError: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await openLoginRound(env);
+    env.el("confirm-ok").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/login").length === 1, "login execution request missing");
+    var error = env.el("action-error").textContent;
+    assertContains(error, "结果未知", "login body read failure did not report unknown result");
+    assertNotContains(error, "重试", "login body read failure induced a retry prompt");
+    assert(env.requestsTo("/api/multica/login").length === 1, "login body read failure retried automatically");
+    for (var i = 0; i < env.historyCalls.length; i++) {
+      assertNotContains(env.historyCalls[i], "undefined", "login body read failure wrote undefined URL");
+      assertNotContains(env.historyCalls[i], "op=", "login body read failure wrote an operation URL");
+    }
+    assert(env.requests.filter(function (req) { return req.path.indexOf("/api/multica/operations/") === 0; }).length === 0,
+      "login body read failure started operation polling");
+    await openLoginRound(env);
+    assert(env.requestsTo("/api/multica/login/confirm").length === 2, "busy not released after login body read failure");
+    assert(env.dialog.open, "login entry not usable after body read failure");
+  });
+
+  scenario("clear success response body read failure reports unknown result", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/connection/clear/confirm") {
+        return {
+          status: 200,
+          data: {
+            confirm_token: "clear-body-token",
+            preview: { profiles: ["main"], profile_login: false, daemon_impact: "", external_copies: "", profile_matches_web: false }
+          }
+        };
+      }
+      if (req.path === "/api/multica/connection/clear") {
+        return { status: 200, bodyReadError: true };
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("open-clear").click();
+    await env.flush();
+    assert(env.dialog.open, "clear dialog not open");
+    env.el("confirm-ok").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/connection/clear").length === 1, "clear request missing");
+    assertContains(env.el("action-error").textContent, "结果未知", "clear body read failure did not report unknown result");
+    assert(env.reloads === 0, "clear body read failure reloaded the page");
+    assert(env.requestsTo("/api/multica/connection/clear").length === 1, "clear body read failure retried automatically");
+    env.el("open-clear").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/connection/clear/confirm").length === 2, "busy not released after clear body read failure");
+    assert(env.dialog.open, "clear entry not usable after body read failure");
+  });
+
+  scenario("restore success response body read failure reports unknown result", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/connection/restore/confirm") {
+        return { status: 200, data: { confirm_token: "restore-body-token", message: "恢复外部配置" } };
+      }
+      if (req.path === "/api/multica/connection/restore") {
+        return { status: 200, bodyReadError: true };
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("open-restore").click();
+    await env.flush();
+    assert(env.dialog.open, "restore confirm dialog not open");
+    env.el("confirm-ok").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/connection/restore").length === 1, "restore request missing");
+    assertContains(env.el("action-error").textContent, "结果未知", "restore body read failure did not report unknown result");
+    assert(env.reloads === 0, "restore body read failure reloaded the page");
+    assert(env.requestsTo("/api/multica/connection/restore").length === 1, "restore body read failure retried automatically");
+    env.el("open-restore").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/connection/restore/confirm").length === 2, "busy not released after restore body read failure");
+    assert(env.dialog.open, "restore entry not usable after body read failure");
+  });
+
+  scenario("login success response missing operation_id reports unknown result", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        return loginConfirmResponse("missing-op-" + env.requestsTo("/api/multica/login/confirm").length);
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/multica/login") {
+        return { status: 202, data: { operation: { steps: [] } } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await openLoginRound(env);
+    env.el("confirm-ok").click();
+    await env.flush();
+    assertContains(env.el("action-error").textContent, "结果未知", "missing operation_id did not report unknown result");
+    for (var i = 0; i < env.historyCalls.length; i++) {
+      assertNotContains(env.historyCalls[i], "undefined", "missing operation_id wrote undefined URL");
+      assertNotContains(env.historyCalls[i], "op=", "missing operation_id wrote an operation URL");
+    }
+    assert(env.requests.filter(function (req) { return req.path.indexOf("/api/multica/operations/") === 0; }).length === 0,
+      "missing operation_id started operation polling");
+    await openLoginRound(env);
+    assert(env.requestsTo("/api/multica/login/confirm").length === 2, "busy not released after missing operation_id");
+    assert(env.dialog.open, "login entry not usable after missing operation_id");
+  });
+
+  scenario("confirm preparation response missing confirm_token reports unknown result", async function () {
+    async function checkMissingToken(path, trigger, errorBoxId) {
+      var env = createEnv();
+      env.respond = function (req) {
+        if (req.path === path) {
+          return { status: 200, data: {} };
+        }
+        if (req.path === "/api/multica/confirm/cancel") {
+          return { status: 200, data: { status: "cancelled", cancelled: true } };
+        }
+        return { status: 404, data: {} };
+      };
+      env.load();
+      trigger(env);
+      await env.flush();
+      assertContains(env.el(errorBoxId).textContent, "结果未知", path + " missing confirm_token did not report unknown result");
+      assert(!env.dialog.open, path + " opened confirmation dialog without token");
+      trigger(env);
+      await env.flush();
+      assert(env.requestsTo(path).length === 2, path + " busy not released after missing confirm_token");
+    }
+    await checkMissingToken("/api/multica/login/confirm", function (env) { env.el("open-login").click(); }, "action-error");
+    await checkMissingToken("/api/multica/connection/clear/confirm", function (env) { env.el("open-clear").click(); }, "action-error");
+    await checkMissingToken("/api/multica/connection/restore/confirm", function (env) { env.el("open-restore").click(); }, "action-error");
+    await checkMissingToken("/api/multica/workspaces/preview", function (env) {
+      env.el("workspace-select").value = "ws-2";
+      env.el("workspace-change").click();
+    }, "workspace-error");
+    await checkMissingToken("/api/multica/daemon/stop/prepare", function (env) { env.el("daemon-stop").click(); }, "daemon-error");
+    await checkMissingToken("/api/multica/daemon/restart/prepare", function (env) { env.el("daemon-restart").click(); }, "daemon-error");
+  });
+
+  scenario("unreadable operation poll response is not rendered as state", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        return loginConfirmResponse("poll-body-token");
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/multica/login") {
+        return { status: 202, data: { operation_id: "op-poll-body", operation: { steps: [] } } };
+      }
+      if (req.path.indexOf("/api/multica/operations/") === 0) {
+        return { status: 200, bodyReadError: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await openLoginRound(env);
+    env.el("confirm-ok").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/operations/op-poll-body").length === 1, "operation poll request missing");
+    assert(env.historyCalls.length === 1 && env.historyCalls[0] === "/multica?op=op-poll-body",
+      "unexpected operation history after unreadable poll: " + JSON.stringify(env.historyCalls));
+    assert(env.el("step-list").children.length === 0, "unreadable poll response rendered operation state");
+    await env.advance(10000);
+    assert(env.reloads === 0, "unreadable poll response reloaded the page as completed");
+    for (var i = 0; i < env.historyCalls.length; i++) {
+      assertNotContains(env.historyCalls[i], "done=1", "unreadable poll response marked operation done");
+    }
   });
 
   scenario("daemon error without classification is shown verbatim", async function () {

@@ -277,6 +277,24 @@
       el.hidden = !message;
     }
 
+    function responseUnreadableError() {
+      var err = new Error("response body unreadable");
+      err.responseUnreadable = true;
+      return err;
+    }
+
+    function responseBody(response) {
+      try {
+        return Promise.resolve(response.json());
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+
+    function responseUnknownMessage(detail) {
+      return (detail || "响应无法读取") + "，结果未知；操作可能已执行，请刷新页面确认当前状态，不要重复提交。";
+    }
+
     function postJSON(path, body, timeoutMs) {
       var limit = typeof timeoutMs === "number" ? timeoutMs : POST_TIMEOUT_MS;
       return new Promise(function (resolve, reject) {
@@ -339,8 +357,14 @@
             window.location.assign("/");
             return;
           }
-          return Promise.resolve(response.json()).catch(function () { return {}; }).then(function (data) {
+          return responseBody(response).then(function (data) {
             finishResolve({ ok: response.ok, status: response.status, data: data || {} });
+          }, function () {
+            if (response.ok) {
+              finishReject(responseUnreadableError());
+              return;
+            }
+            finishResolve({ ok: false, status: response.status, data: {} });
           });
         }).catch(function (err) {
           finishReject(err);
@@ -357,8 +381,13 @@
           window.location.assign("/");
           return { ok: false, status: 401, data: {} };
         }
-        return response.json().catch(function () { return {}; }).then(function (data) {
+        return responseBody(response).then(function (data) {
           return { ok: response.ok, status: response.status, data: data || {} };
+        }, function () {
+          if (response.ok) {
+            throw responseUnreadableError();
+          }
+          return { ok: false, status: response.status, data: {} };
         });
       });
     }
@@ -422,12 +451,12 @@
           text += " · 需要 PAT";
         }
         showBox(previewBox, text);
-      }).catch(function () {
+      }).catch(function (err) {
         if (seq !== previewRequestSeq || revision !== previewInputSeq || !targetInput || targetInput.value !== requestedTarget) {
           return;
         }
         previewState = { revision: revision, value: requestedTarget, status: "done" };
-        showBox(previewBox, "无法连接管理服务，请重试。");
+        showBox(previewBox, requestFailureMessage(err));
       });
     }
 
@@ -769,6 +798,8 @@
         }
         if (err && err.requestTimedOut) {
           showBox(box, "确认令牌注销请求超时，注销失败；请刷新页面后重新发起操作。");
+        } else if (err && err.responseUnreadable) {
+          showBox(box, responseUnknownMessage("响应无法读取"));
         } else {
           showBox(box, "无法连接管理服务，确认令牌注销失败。");
         }
@@ -812,7 +843,33 @@
       if (err && err.requestTimedOut) {
         return "执行请求超时，结果未知；操作可能已执行，请刷新页面确认实际状态，不要重复提交。";
       }
+      if (err && err.responseUnreadable) {
+        return responseUnknownMessage("响应无法读取");
+      }
       return "连接中断，结果未知；操作可能已执行，请刷新页面确认当前状态，不要重复提交。";
+    }
+
+    function requestFailureMessage(err) {
+      if (err && err.responseUnreadable) {
+        return responseUnknownMessage("响应无法读取");
+      }
+      return "无法连接管理服务，请重试。";
+    }
+
+    function confirmRequestErrorMessage(err) {
+      if (err && err.responseUnreadable) {
+        return responseUnknownMessage("响应无法读取");
+      }
+      return "无法连接管理服务，请重试。";
+    }
+
+    function hasConfirmToken(data) {
+      return !!data && typeof data.confirm_token === "string" && data.confirm_token.length > 0;
+    }
+
+    function failUnknownResponse(errorBox, flow, detail) {
+      showBox(errorBox, responseUnknownMessage(detail));
+      endConfirmFlow(flow);
     }
 
     function formatDaemonFailure(data, fallback) {
@@ -964,13 +1021,17 @@
                 endConfirmFlow(flow);
                 return;
               }
+              if (!hasConfirmToken(again.data)) {
+                failUnknownResponse(actionError, flow, "响应缺少必要字段");
+                return;
+              }
               // 重新申请的令牌必须用最新预览重新展示并再次确认。
               return showLoginConfirm(flow, again.data.preview || {}, again.data.confirm_token, true, onlyStep1);
-            }, function () {
+            }, function (err) {
               if (!confirmFlowActive(flow)) {
                 return;
               }
-              showBox(actionError, "无法连接管理服务，请重试。");
+              showBox(actionError, confirmRequestErrorMessage(err));
               endConfirmFlow(flow);
             });
           });
@@ -994,12 +1055,16 @@
           endConfirmFlow(flow);
           return;
         }
+        if (!hasConfirmToken(res.data)) {
+          failUnknownResponse(actionError, flow, "响应缺少必要字段");
+          return;
+        }
         return showLoginConfirm(flow, res.data.preview || {}, res.data.confirm_token, false, onlyStep1);
-      }, function () {
+      }, function (err) {
         if (!confirmFlowActive(flow)) {
           return;
         }
-        showBox(actionError, "无法连接管理服务，请重试。");
+        showBox(actionError, confirmRequestErrorMessage(err));
         endConfirmFlow(flow);
       }).catch(function (err) {
         if (!confirmFlowActive(flow)) {
@@ -1025,14 +1090,19 @@
           endConfirmFlow(flow);
           return;
         }
+        var operationId = startRes.data ? startRes.data.operation_id : "";
+        if (typeof operationId !== "string" || operationId.length === 0) {
+          failUnknownResponse(actionError, flow, "响应缺少必要字段");
+          return;
+        }
         var op = startRes.data.operation;
         if (window.history && window.history.replaceState) {
-          window.history.replaceState(null, "", "/multica?op=" + encodeURIComponent(startRes.data.operation_id));
+          window.history.replaceState(null, "", "/multica?op=" + encodeURIComponent(operationId));
         }
         if (op) {
           renderOperation(op);
         }
-        pollOperation(startRes.data.operation_id, false);
+        pollOperation(operationId, false);
         endConfirmFlow(flow);
       }, function (err) {
         if (!confirmFlowActive(flow)) {
@@ -1124,13 +1194,17 @@
                 endConfirmFlow(flow);
                 return;
               }
+              if (!hasConfirmToken(again.data)) {
+                failUnknownResponse(actionError, flow, "响应缺少必要字段");
+                return;
+              }
               // 重新申请的令牌必须用最新预览重新展示并再次确认。
               return showClearConfirm(flow, again.data.preview || {}, again.data.confirm_token, true, false);
-            }, function () {
+            }, function (err) {
               if (!confirmFlowActive(flow)) {
                 return;
               }
-              showBox(actionError, "无法连接管理服务，请重试。");
+              showBox(actionError, confirmRequestErrorMessage(err));
               endConfirmFlow(flow);
             });
           });
@@ -1156,12 +1230,16 @@
             endConfirmFlow(flow);
             return;
           }
+          if (!hasConfirmToken(res.data)) {
+            failUnknownResponse(actionError, flow, "响应缺少必要字段");
+            return;
+          }
           return showClearConfirm(flow, res.data.preview || {}, res.data.confirm_token, false, true);
-        }, function () {
+        }, function (err) {
           if (!confirmFlowActive(flow)) {
             return;
           }
-          showBox(actionError, "无法连接管理服务，请重试。");
+          showBox(actionError, confirmRequestErrorMessage(err));
           endConfirmFlow(flow);
         }).catch(function (err) {
           if (!confirmFlowActive(flow)) {
@@ -1188,6 +1266,10 @@
           if (!confirmRes.ok) {
             showBox(actionError, confirmRes.data.error || "无法确认恢复。");
             endConfirmFlow(flow);
+            return;
+          }
+          if (!hasConfirmToken(confirmRes.data)) {
+            failUnknownResponse(actionError, flow, "响应缺少必要字段");
             return;
           }
           var token = confirmRes.data.confirm_token;
@@ -1223,11 +1305,11 @@
               endConfirmFlow(flow);
             });
           });
-        }, function () {
+        }, function (err) {
           if (!confirmFlowActive(flow)) {
             return;
           }
-          showBox(actionError, "无法连接管理服务，请重试。");
+          showBox(actionError, confirmRequestErrorMessage(err));
           endConfirmFlow(flow);
         }).catch(function (err) {
           if (!confirmFlowActive(flow)) {
@@ -1254,8 +1336,8 @@
             return;
           }
           window.setTimeout(function () { window.location.reload(); }, 300);
-        }).catch(function () {
-          showBox(workspaceError, "无法连接管理服务，请重试。");
+        }).catch(function (err) {
+          showBox(workspaceError, requestFailureMessage(err));
         });
       });
     }
@@ -1280,6 +1362,10 @@
           if (!res.ok) {
             showBox(workspaceError, res.data.error || "无法预览工作区更改。");
             endConfirmFlow(flow);
+            return;
+          }
+          if (!hasConfirmToken(res.data)) {
+            failUnknownResponse(workspaceError, flow, "响应缺少必要字段");
             return;
           }
           var preview = res.data;
@@ -1316,11 +1402,11 @@
               endConfirmFlow(flow);
             });
           });
-        }, function () {
+        }, function (err) {
           if (!confirmFlowActive(flow)) {
             return;
           }
-          showBox(workspaceError, "无法连接管理服务，请重试。");
+          showBox(workspaceError, confirmRequestErrorMessage(err));
           endConfirmFlow(flow);
         }).catch(function (err) {
           if (!confirmFlowActive(flow)) {
@@ -1346,8 +1432,8 @@
             return;
           }
           window.setTimeout(function () { window.location.reload(); }, 500);
-        }).catch(function () {
-          showBox(actionError, "无法连接管理服务，请重试。");
+        }).catch(function (err) {
+          showBox(actionError, requestFailureMessage(err));
         });
       });
     }
@@ -1384,6 +1470,10 @@
             endConfirmFlow(flow);
             return;
           }
+          if (!hasConfirmToken(prep.data)) {
+            failUnknownResponse(daemonError, flow, "响应缺少必要字段");
+            return;
+          }
           var token = prep.data.confirm_token;
           return confirmWithToken({
             title: "确认 daemon 操作",
@@ -1417,11 +1507,11 @@
               endConfirmFlow(flow);
             });
           });
-        }, function () {
+        }, function (err) {
           if (!confirmFlowActive(flow)) {
             return;
           }
-          showBox(daemonError, "无法连接管理服务，请重试。");
+          showBox(daemonError, confirmRequestErrorMessage(err));
           endConfirmFlow(flow);
         }).catch(function (err) {
           if (!confirmFlowActive(flow)) {
