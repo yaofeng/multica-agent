@@ -1,0 +1,504 @@
+package web
+
+import (
+	"errors"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/yaofeng/multica-agent/internal/render"
+)
+
+type syncPreparedPlan struct {
+	Snapshot   State
+	Resolved   magpieResolvedBinding
+	Entry      SyncEntryView
+	Source     SyncSourceView
+	Plan       *render.SyncPlan
+	Connection SyncConnectionBinding
+	ModelHash  string
+	Payload    syncTokenPayload
+	BadRequest string
+	Failure    *FailureInfo
+}
+
+func writeSyncFailure(w http.ResponseWriter, status int, failure *FailureInfo) {
+	if failure == nil {
+		writeJSONError(w, status, "同步工具配置不可用。")
+		return
+	}
+	writeJSON(w, status, map[string]any{"error": failure.Reason, "failure": failure})
+}
+
+func (c *RuntimeController) syncRenderConfig(resolved magpieResolvedBinding) render.Config {
+	cfg := c.cfg.withDefaults()
+	envValue := func(name string) string { return strings.TrimSpace(cfg.Env(name)) }
+	home := envValue("HOME")
+	if home == "" {
+		home = cfg.Home
+	}
+	dshHome := envValue("DSH_HOME")
+	if dshHome == "" {
+		dshHome = filepath.Join(home, ".dsh")
+	}
+	codexHome := envValue("CODEX_HOME")
+	if codexHome == "" {
+		codexHome = filepath.Join(home, ".codex")
+	}
+	codexPath, _ := cfg.LookPath("codex")
+	return render.Config{
+		BaseURL:      DisplayMagpieTarget(resolved.Target),
+		APIKey:       resolved.Key,
+		DefaultModel: "",
+		Home:         home,
+		DshHome:      dshHome,
+		CodexHome:    codexHome,
+		Stdout:       cfg.Stdout,
+		Stderr:       cfg.Stderr,
+		CodexPath:    codexPath,
+		Env:          cfg.Environ(),
+		SkipClaude:   true,
+		Context:      c.rootContext(),
+		FileRename:   c.syncFileRename,
+	}
+}
+
+func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelection, blocked *FailureInfo) syncPreparedPlan {
+	prepared := syncPreparedPlan{Snapshot: snapshot}
+	resolved, resolveFailure := c.magpieResolveBinding(snapshot)
+	prepared.Resolved = resolved
+	query, queryFailure := c.magpieCachedQuery(resolved.Binding)
+	models, modelsFailure := c.magpieCachedModels(resolved.Binding)
+	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, modelsFailure, blocked)
+	prepared.Entry = entry
+	prepared.Source = source
+	if entry.Failure != nil {
+		prepared.Failure = entry.Failure
+		return prepared
+	}
+	var planModels []render.Model
+	modelHash := ""
+	if syncSelectionHas(selection.Contents, "models") {
+		if modelsFailure != nil {
+			copied := *modelsFailure
+			copied.NextStep = "请先在 Magpie 页面刷新模型后重试。"
+			prepared.Failure = &copied
+			return prepared
+		}
+		if models == nil {
+			info := magpieFailure("尚未刷新模型", "尚未刷新模型目录，无法写入模型配置。", "请先在 Magpie 页面刷新模型。")
+			prepared.Failure = &info
+			return prepared
+		}
+		planModels = syncRenderModels(models)
+		modelHash = syncModelSnapshotHash(planModels)
+	}
+	if err := syncValidateDefaultModel(selection, planModels); err != nil {
+		prepared.BadRequest = err.Error()
+		return prepared
+	}
+	cfg := c.syncRenderConfig(resolved)
+	input := render.PlanInput{
+		Targets:       append([]string(nil), selection.Targets...),
+		Contents:      append([]string(nil), selection.Contents...),
+		Models:        planModels,
+		DefaultModel:  selection.DefaultModel,
+		ChangeDefault: selection.ChangeDefault,
+	}
+	plan, err := render.Plan(cfg, input)
+	if err != nil {
+		info := magpieFailure("地址不可用", sanitizeSyncText(err.Error(), resolved.Key), "请检查 Magpie 服务根地址后重试。")
+		prepared.Failure = &info
+		return prepared
+	}
+	sanitizeSyncPlan(plan, resolved.Key)
+	prepared.Plan = plan
+	prepared.ModelHash = modelHash
+	prepared.Connection = SyncConnectionBinding{
+		Mode:              resolved.Mode,
+		Target:            resolved.Target,
+		CredentialVersion: resolved.Binding.CredentialVersion,
+	}
+	prepared.Payload = syncTokenPayloadFor(selection, prepared.Connection, modelHash, plan.FileFingerprint())
+	return prepared
+}
+
+func (s *Server) handleSyncAPI(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.runtime.syncPageView(session.id))
+}
+
+func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	if !requireSessionCSRF(w, r, session) {
+		return
+	}
+	var req struct {
+		Targets      []string `json:"targets"`
+		Contents     []string `json:"contents"`
+		DefaultModel string   `json:"default_model"`
+		ConfirmToken string   `json:"confirm_token"`
+	}
+	if !decodeRequestJSON(w, r, &req) {
+		return
+	}
+	selection, err := parseSyncSelection(req.Targets, req.Contents, req.DefaultModel)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if blocked := s.runtime.magpieOperationBlocked(); blocked != nil {
+		writeSyncFailure(w, http.StatusConflict, syncBlockedFailure(blocked))
+		return
+	}
+	s.runtime.magpieRenderMu.Lock()
+	defer s.runtime.magpieRenderMu.Unlock()
+	blocked := s.runtime.magpieOperationBlocked()
+	if blocked != nil {
+		writeSyncFailure(w, http.StatusConflict, syncBlockedFailure(blocked))
+		return
+	}
+	snapshot, err := s.runtime.store.Snapshot()
+	if err != nil {
+		info := magpieFailure("状态存储只读", "状态存储只读，无法读取同步所需状态。", "请从备份恢复状态后重启服务。")
+		writeSyncFailure(w, http.StatusConflict, &info)
+		return
+	}
+	prepared := s.runtime.syncPreparePlan(snapshot, selection, blocked)
+	if prepared.BadRequest != "" {
+		writeJSONError(w, http.StatusBadRequest, prepared.BadRequest)
+		return
+	}
+	if prepared.Failure != nil {
+		writeSyncFailure(w, http.StatusConflict, prepared.Failure)
+		return
+	}
+	preview := syncPreviewView(selection, prepared.Plan, prepared.Source)
+	response := SyncPreviewResponse{Preview: preview}
+
+	var oldPayload *syncTokenPayload
+	if req.ConfirmToken != "" {
+		binding, result := s.confirm.Peek(req.ConfirmToken, session.id, syncConfirmAction)
+		if result != ConfirmOK {
+			if result == ConfirmStale {
+				writeJSONError(w, http.StatusConflict, "确认已过期，请重新预览。")
+				return
+			}
+			writeJSONError(w, http.StatusForbidden, "确认已失效，请重新预览。")
+			return
+		}
+		decoded, decodeErr := decodeSyncTokenPayload(binding.Payload)
+		if decodeErr != nil {
+			writeJSONError(w, http.StatusForbidden, "确认已失效，请重新预览。")
+			return
+		}
+		oldPayload = &decoded
+	}
+	if oldPayload != nil && syncTokenPayloadsEqual(*oldPayload, prepared.Payload) {
+		response.ConfirmToken = req.ConfirmToken
+		response.Unchanged = true
+		writeJSON(w, http.StatusOK, response)
+		return
+	}
+	if oldPayload != nil {
+		s.confirm.Cancel(session.id, req.ConfirmToken)
+	}
+	if preview.HasChanges {
+		encoded, encodeErr := encodeSyncTokenPayload(prepared.Payload)
+		if encodeErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		token, issueErr := s.confirm.Issue(syncConfirmBinding(session.id, encoded))
+		if issueErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		response.ConfirmToken = token
+	}
+	if oldPayload != nil {
+		response.Message = syncChangedText
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	if !requireSessionCSRF(w, r, session) {
+		return
+	}
+	var req struct {
+		ConfirmToken  string `json:"confirm_token"`
+		ClaudeConsent bool   `json:"claude_consent"`
+	}
+	if !decodeRequestJSON(w, r, &req) {
+		return
+	}
+	if req.ConfirmToken == "" {
+		writeJSONError(w, http.StatusForbidden, "确认已失效，请重新预览。")
+		return
+	}
+	if blocked := s.runtime.magpieOperationBlocked(); blocked != nil {
+		writeSyncFailure(w, http.StatusConflict, syncBlockedFailure(blocked))
+		return
+	}
+	release, err := s.runtime.beginWrite()
+	if err != nil {
+		if errors.Is(err, ErrOperationConflict) {
+			writeJSONError(w, http.StatusConflict, "另一个操作正在进行，请稍后重试。")
+			return
+		}
+		if blocked := s.runtime.magpieOperationBlocked(); blocked != nil {
+			writeSyncFailure(w, http.StatusConflict, syncBlockedFailure(blocked))
+			return
+		}
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	locksOwned := true
+	defer func() {
+		if locksOwned {
+			release()
+		}
+	}()
+	s.runtime.magpieRenderMu.Lock()
+	renderOwned := true
+	defer func() {
+		if renderOwned {
+			s.runtime.magpieRenderMu.Unlock()
+		}
+	}()
+	if blocked := s.runtime.magpieOperationBlocked(); blocked != nil {
+		writeSyncFailure(w, http.StatusConflict, syncBlockedFailure(blocked))
+		return
+	}
+	binding, result := s.confirm.Take(req.ConfirmToken, session.id, syncConfirmAction)
+	if result != ConfirmOK {
+		if result == ConfirmStale {
+			writeJSONError(w, http.StatusConflict, "来源或文件有变化，请重新预览。")
+			return
+		}
+		writeJSONError(w, http.StatusForbidden, "确认已失效，请重新预览。")
+		return
+	}
+	payload, decodeErr := decodeSyncTokenPayload(binding.Payload)
+	if decodeErr != nil {
+		writeJSONError(w, http.StatusForbidden, "确认已失效，请重新预览。")
+		return
+	}
+	selection, selectionErr := parseSyncSelection(payload.Targets, payload.Contents, payload.DefaultModel)
+	if selectionErr != nil {
+		writeJSONError(w, http.StatusConflict, "来源或文件有变化，请重新预览。")
+		return
+	}
+	snapshot, snapshotErr := s.runtime.store.Snapshot()
+	if snapshotErr != nil {
+		writeJSONError(w, http.StatusConflict, "状态存储只读，无法同步工具配置。")
+		return
+	}
+	prepared := s.runtime.syncPreparePlan(snapshot, selection, nil)
+	if prepared.BadRequest != "" || prepared.Failure != nil || !syncTokenPayloadsEqual(payload, prepared.Payload) {
+		writeJSONError(w, http.StatusConflict, "来源或文件有变化，请重新预览。")
+		return
+	}
+	skipClaude := true
+	if req.ClaudeConsent {
+		for _, target := range prepared.Plan.Targets {
+			if target.Tool == "claude" && !target.Blocked {
+				skipClaude = false
+			}
+		}
+	}
+	now := s.cfg.Now().UTC().Format(time.RFC3339Nano)
+	pending := syncPendingSummary(now, selection, prepared.Connection)
+	if err := s.runtime.store.Update(func(state *State) error {
+		state.Sync.Targets = append([]string(nil), selection.Targets...)
+		state.Sync.Contents = append([]string(nil), selection.Contents...)
+		state.Sync.ChangeDefault = selection.ChangeDefault
+		if selection.ChangeDefault {
+			state.Sync.DefaultModel = selection.DefaultModel
+		} else {
+			state.Sync.DefaultModel = ""
+		}
+		connection := prepared.Connection
+		state.Sync.Connection = &connection
+		state.Sync.ConfirmedAt = now
+		copied := copyResultSummary(*pending)
+		state.LastSync = &copied
+		return nil
+	}); err != nil {
+		writeJSONError(w, http.StatusConflict, "状态存储只读，无法同步工具配置。")
+		return
+	}
+	op, opErr := s.runtime.ops.createSyncOperation(session.id, selection.Targets)
+	if opErr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	cfg := s.runtime.syncRenderConfig(prepared.Resolved)
+	unlockRender := func() { s.runtime.magpieRenderMu.Unlock() }
+	locksOwned = false
+	renderOwned = false
+	go s.runSyncOperation(op.ID, prepared.Plan, cfg, selection, prepared.Connection, skipClaude, release, unlockRender)
+	writeJSON(w, http.StatusOK, map[string]any{"operation_id": op.ID, "operation": op})
+}
+
+func (m *OperationManager) createSyncOperation(sessionID string, targets []string) (*Operation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	op, err := m.newOperationLocked("sync", sessionID)
+	if err != nil {
+		return nil, err
+	}
+	steps := make([]OperationStep, 0, len(targets))
+	for index, tool := range targets {
+		steps = append(steps, OperationStep{
+			Step:   index + 1,
+			Tool:   tool,
+			Name:   syncToolDisplayName(tool),
+			Status: "pending",
+		})
+	}
+	op.Steps = steps
+	m.latestSync[sessionID] = op.ID
+	copied := *op
+	copied.Steps = cloneOperationSteps(op.Steps)
+	return &copied, nil
+}
+
+func (s *Server) updateSyncOperationProgress(opID string, event render.ApplyProgress) {
+	s.runtime.ops.updateOperation(opID, func(op *Operation) {
+		for index := range op.Steps {
+			if op.Steps[index].Tool != event.Tool {
+				continue
+			}
+			switch event.Phase {
+			case "writing":
+				op.Steps[index].Status = "writing"
+				op.Steps[index].Detail = ""
+			case "verifying":
+				op.Steps[index].Status = "verifying"
+				op.Steps[index].Detail = ""
+			default:
+				op.Steps[index].Status = event.Phase
+				op.Steps[index].Detail = sanitizeSyncText(event.Reason, "")
+			}
+			op.Steps[index].At = s.cfg.Now().UTC().Format(time.RFC3339Nano)
+		}
+	})
+}
+
+func syncStepFailure(item SyncItemResult) *FailureInfo {
+	if item.Reason == "" && item.Class == "" {
+		return nil
+	}
+	class := item.Class
+	if class == "" {
+		class = syncResultLabel(item.Result)
+	}
+	next := ""
+	switch item.Result {
+	case SyncResultBlocked:
+		next = "请按提示修正后重新预览。"
+	case SyncResultUnwritten, SyncResultRecovered:
+		next = "请检查目录权限、磁盘空间或文件占用情况后重试。"
+	case SyncResultRestoreFailed:
+		next = "请根据恢复失败的文件路径手动恢复原文件。"
+	}
+	return &FailureInfo{Class: class, Reason: item.Reason, NextStep: next}
+}
+
+func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render.Config, selection syncSelection, binding SyncConnectionBinding, skipClaude bool, release, unlockRender func()) {
+	defer release()
+	defer unlockRender()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			s.runtime.ops.updateOperation(opID, func(op *Operation) {
+				op.Status = "failed"
+				op.Message = "同步过程出现异常，结果待核实；请刷新结果。"
+			})
+		}
+	}()
+	applyResult := render.Apply(cfg, plan, render.ApplyOptions{
+		SkipClaude: skipClaude,
+		Progress: func(event render.ApplyProgress) {
+			s.updateSyncOperationProgress(opID, event)
+		},
+	})
+	items := syncItemsFromApplyResult(applyResult, cfg.APIKey)
+	now := s.cfg.Now().UTC().Format(time.RFC3339Nano)
+	summary := syncFinalSummary(items, now, selection, binding)
+	stateErr := s.runtime.store.Update(func(state *State) error {
+		copied := copyResultSummary(*summary)
+		state.LastSync = &copied
+		return nil
+	})
+	operationResult := &SyncOperationResult{
+		Status:  summary.Status,
+		Detail:  summary.Detail,
+		Targets: cloneSyncItemResults(items),
+	}
+	itemByTool := make(map[string]SyncItemResult, len(items))
+	for _, item := range items {
+		itemByTool[item.Tool] = item
+	}
+	s.runtime.ops.updateOperation(opID, func(op *Operation) {
+		for index := range op.Steps {
+			item, ok := itemByTool[op.Steps[index].Tool]
+			if !ok {
+				continue
+			}
+			op.Steps[index].Status = item.Result
+			op.Steps[index].Detail = item.Reason
+			op.Steps[index].Failure = syncStepFailure(item)
+			op.Steps[index].At = s.cfg.Now().UTC().Format(time.RFC3339Nano)
+		}
+		op.Result = operationResult
+		op.Status = "done"
+		op.Message = summary.Detail
+		if stateErr != nil {
+			op.Message = "同步已完成，但结果未能写入状态存储；请刷新后核实。"
+		}
+	})
+}
+
+func (s *Server) handleSyncOperationGet(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	op, ok := s.runtime.ops.snapshotOperation(r.PathValue("id"), session.id)
+	if !ok || op.Kind != "sync" {
+		writeJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, op)
+}
+
+func (s *Server) handleSyncConfirmCancel(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	if !requireSessionCSRF(w, r, session) {
+		return
+	}
+	var req struct {
+		ConfirmToken string `json:"confirm_token"`
+	}
+	if !decodeRequestJSON(w, r, &req) {
+		return
+	}
+	result := s.confirm.Cancel(session.id, req.ConfirmToken)
+	writeJSON(w, http.StatusOK, map[string]any{"cancelled": result == ConfirmCancelOK})
+}

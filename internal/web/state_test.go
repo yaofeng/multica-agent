@@ -732,3 +732,166 @@ func TestLoginHistoryKeepsRecentBoundedEntries(t *testing.T) {
 		t.Fatalf("reopened history = %+v", reopened.LoginHistory)
 	}
 }
+
+func TestSyncStateRoundTripAndLegacyLoad(t *testing.T) {
+	store, statePath, keyPath, clock := newStateTestStore(t)
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+	target := mustTarget(t, "https://sync.example")
+	connection := SyncConnectionBinding{Mode: ConnectionModeTakeover, Target: target, CredentialVersion: 12}
+	if err := store.Update(func(state *State) error {
+		state.Sync = SyncState{
+			Targets:       []string{"dsh", "claude"},
+			Contents:      []string{"models"},
+			ChangeDefault: true,
+			DefaultModel:  "demo/base",
+			Connection:    &connection,
+			ConfirmedAt:   "2026-12-23T09:01:00Z",
+		}
+		state.LastSync = &ResultSummary{
+			At:                "2026-12-23T09:02:00Z",
+			Status:            "partial",
+			Detail:            "DSH 已写入；Claude Code 恢复失败",
+			CredentialVersion: 12,
+			Targets:           []string{"dsh", "claude"},
+			Contents:          []string{"models"},
+			Items: []SyncItemResult{
+				{Tool: "dsh", Result: "written", Files: []string{"/home/.dsh/cordis.patch.yml"}, KeyStatus: "available"},
+				{Tool: "claude", Result: "restore_failed", Class: "unwritable", Reason: "写入后校验失败", RestoreFailedFiles: []string{"/home/.claude/settings.json"}, KeyStatus: "mismatch"},
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	snapshot, err := store.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snapshot.Sync.Connection == nil || snapshot.Sync.Connection.Mode != ConnectionModeTakeover ||
+		snapshot.Sync.Connection.Target != target || snapshot.Sync.Connection.CredentialVersion != 12 ||
+		snapshot.Sync.DefaultModel != "demo/base" || snapshot.Sync.ConfirmedAt != "2026-12-23T09:01:00Z" {
+		t.Fatalf("sync snapshot = %+v", snapshot.Sync)
+	}
+	if snapshot.LastSync == nil || len(snapshot.LastSync.Items) != 2 ||
+		snapshot.LastSync.Items[1].RestoreFailedFiles[0] != "/home/.claude/settings.json" ||
+		snapshot.LastSync.Items[1].Restored {
+		t.Fatalf("last sync snapshot = %+v", snapshot.LastSync)
+	}
+	// Snapshot copies must not alias store state.
+	snapshot.Sync.Targets[0] = "mutated"
+	snapshot.Sync.Connection.Target.Host = "mutated.example"
+	snapshot.LastSync.Items[0].Files[0] = "mutated"
+	snapshot.LastSync.Items[1].RestoreFailedFiles[0] = "mutated"
+	again, err := store.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Sync.Targets[0] != "dsh" || again.Sync.Connection.Target.Host != "sync.example" ||
+		again.LastSync.Items[0].Files[0] != "/home/.dsh/cordis.patch.yml" ||
+		again.LastSync.Items[1].RestoreFailedFiles[0] != "/home/.claude/settings.json" {
+		t.Fatalf("store state aliased snapshot mutation: %+v %+v", again.Sync, again.LastSync)
+	}
+	reopened := NewStore(statePath, keyPath, clock.Now)
+	reloaded, err := reopened.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot reopened: %v", err)
+	}
+	if reloaded.Sync.Connection == nil || reloaded.Sync.Connection.CredentialVersion != 12 ||
+		reloaded.Sync.DefaultModel != "demo/base" || len(reloaded.LastSync.Items) != 2 ||
+		reloaded.LastSync.Status != "partial" || reloaded.LastSync.Items[1].Result != "restore_failed" ||
+		reloaded.LastSync.Items[1].KeyStatus != "mismatch" {
+		t.Fatalf("reloaded state = sync %+v last %+v", reloaded.Sync, reloaded.LastSync)
+	}
+	if err := reopened.PutLastSync(nil); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := reopened.Snapshot()
+	if err != nil || cleared.LastSync != nil {
+		t.Fatalf("cleared last sync = %+v err=%v", cleared.LastSync, err)
+	}
+
+	// Legacy snapshots with only the original sync fields still load.
+	legacyStore, legacyPath, legacyKeyPath, legacyClock := newStateTestStore(t)
+	if err := legacyStore.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyStore.Update(func(state *State) error {
+		state.Sync = SyncState{Targets: []string{"dsh"}, Contents: []string{"mcp"}, ChangeDefault: true, ManagedFields: []string{"models"}}
+		state.LastSync = &ResultSummary{At: "2026-12-23T09:03:00Z", Status: "成功", Detail: "旧版同步结果"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustRead(t, legacyPath)
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	syncDoc, _ := doc["sync"].(map[string]any)
+	lastDoc, _ := doc["last_sync"].(map[string]any)
+	for _, key := range []string{"connection", "default_model", "confirmed_at"} {
+		delete(syncDoc, key)
+	}
+	for _, key := range []string{"pending", "targets", "contents", "items"} {
+		delete(lastDoc, key)
+	}
+	legacy, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloadedLegacy, err := NewStore(legacyPath, legacyKeyPath, legacyClock.Now).Snapshot()
+	if err != nil {
+		t.Fatalf("legacy snapshot: %v", err)
+	}
+	if reloadedLegacy.Sync.Connection != nil || reloadedLegacy.Sync.DefaultModel != "" || reloadedLegacy.Sync.ConfirmedAt != "" ||
+		len(reloadedLegacy.Sync.Targets) != 1 || reloadedLegacy.Sync.Targets[0] != "dsh" {
+		t.Fatalf("legacy sync = %+v", reloadedLegacy.Sync)
+	}
+	if reloadedLegacy.LastSync == nil || reloadedLegacy.LastSync.Status != "成功" ||
+		reloadedLegacy.LastSync.Pending || len(reloadedLegacy.LastSync.Items) != 0 {
+		t.Fatalf("legacy last sync = %+v", reloadedLegacy.LastSync)
+	}
+	if view := syncLastSyncView(reloadedLegacy.LastSync); view == nil || view.Pending || view.Label != "成功" {
+		t.Fatalf("legacy last sync view = %+v", view)
+	}
+}
+
+func TestSyncStateConnectionValidation(t *testing.T) {
+	validTarget := CredentialTarget{Scheme: "https", Host: "sync.example", Port: 443, PathPrefix: "/"}
+	cases := []struct {
+		name        string
+		connection  *SyncConnectionBinding
+		confirmedAt string
+	}{
+		{name: "invalid mode", connection: &SyncConnectionBinding{Mode: "other", Target: validTarget, CredentialVersion: 1}, confirmedAt: "2026-12-23T09:00:00Z"},
+		{name: "invalid target", connection: &SyncConnectionBinding{Mode: ConnectionModeTakeover, Target: CredentialTarget{Scheme: "https", Host: "Bad", Port: 443, PathPrefix: "/"}, CredentialVersion: 1}, confirmedAt: "2026-12-23T09:00:00Z"},
+		{name: "invalid confirmed timestamp", connection: &SyncConnectionBinding{Mode: ConnectionModeTakeover, Target: validTarget, CredentialVersion: 1}, confirmedAt: "not-a-time"},
+		{name: "takeover without version", connection: &SyncConnectionBinding{Mode: ConnectionModeTakeover, Target: validTarget}, confirmedAt: "2026-12-23T09:00:00Z"},
+		{name: "inherited with version", connection: &SyncConnectionBinding{Mode: ConnectionModeInherited, Target: validTarget, CredentialVersion: 2}, confirmedAt: "2026-12-23T09:00:00Z"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, statePath, keyPath, clock := newStateTestStore(t)
+			if err := store.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Update(func(state *State) error {
+				state.Sync.Targets = []string{"dsh"}
+				state.Sync.Contents = []string{"mcp"}
+				state.Sync.Connection = tc.connection
+				state.Sync.ConfirmedAt = tc.confirmedAt
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewStore(statePath, keyPath, clock.Now).Snapshot(); !errors.Is(err, ErrStateCorrupt) {
+				t.Fatalf("snapshot error = %v, want ErrStateCorrupt", err)
+			}
+		})
+	}
+}

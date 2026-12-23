@@ -49,6 +49,7 @@ type confirmToken struct {
 
 type expiredConfirmToken struct {
 	sessionID string
+	action    string
 	expiresAt time.Time
 }
 
@@ -100,7 +101,7 @@ func (m *ConfirmManager) pruneLocked(now time.Time) {
 	for token, record := range m.tokens {
 		if !now.Before(record.expiresAt) {
 			delete(m.tokens, token)
-			m.expired[token] = expiredConfirmToken{sessionID: record.binding.SessionID, expiresAt: record.expiresAt}
+			m.expired[token] = expiredConfirmToken{sessionID: record.binding.SessionID, action: record.binding.Action, expiresAt: record.expiresAt}
 		}
 	}
 	// Keep expired tombstones so a late cancel can still be classified as
@@ -144,6 +145,43 @@ func (m *ConfirmManager) Consume(token string, binding ConfirmBinding) ConfirmCo
 	return ConfirmOK
 }
 
+// Peek validates and returns the binding for an active token without
+// consuming it. Expired tokens report ConfirmStale; unknown tokens and
+// session/action mismatches report ConfirmInvalid.
+func (m *ConfirmManager) Peek(token, sessionID, action string) (ConfirmBinding, ConfirmConsumeResult) {
+	return m.inspect(token, sessionID, action, false)
+}
+
+// Take atomically validates and removes an active token, returning its
+// binding so the caller can re-check the bound payload against current state.
+func (m *ConfirmManager) Take(token, sessionID, action string) (ConfirmBinding, ConfirmConsumeResult) {
+	return m.inspect(token, sessionID, action, true)
+}
+
+func (m *ConfirmManager) inspect(token, sessionID, action string, consume bool) (ConfirmBinding, ConfirmConsumeResult) {
+	if token == "" || sessionID == "" || action == "" {
+		return ConfirmBinding{}, ConfirmInvalid
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneLocked(m.now())
+	if record, ok := m.tokens[token]; ok {
+		if record.binding.SessionID != sessionID || record.binding.Action != action {
+			return ConfirmBinding{}, ConfirmInvalid
+		}
+		if consume {
+			delete(m.tokens, token)
+		}
+		return record.binding, ConfirmOK
+	}
+	if expired, ok := m.expired[token]; ok {
+		if expired.sessionID == sessionID && (expired.action == "" || expired.action == action) {
+			return ConfirmBinding{}, ConfirmStale
+		}
+	}
+	return ConfirmBinding{}, ConfirmInvalid
+}
+
 func (m *ConfirmManager) Cancel(sessionID, token string) ConfirmCancelResult {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -161,7 +199,7 @@ func (m *ConfirmManager) Cancel(sessionID, token string) ConfirmCancelResult {
 	}
 	delete(m.tokens, token)
 	if !now.Before(record.expiresAt) {
-		m.expired[token] = expiredConfirmToken{sessionID: record.binding.SessionID, expiresAt: record.expiresAt}
+		m.expired[token] = expiredConfirmToken{sessionID: record.binding.SessionID, action: record.binding.Action, expiresAt: record.expiresAt}
 		return ConfirmCancelExpired
 	}
 	return ConfirmCancelOK
@@ -179,6 +217,7 @@ func (m *ConfirmManager) DeleteSession(sessionID string) {
 
 type OperationStep struct {
 	Step    int          `json:"step"`
+	Tool    string       `json:"tool,omitempty"`
 	Name    string       `json:"name"`
 	Status  string       `json:"status"`
 	Detail  string       `json:"detail,omitempty"`
@@ -187,14 +226,15 @@ type OperationStep struct {
 }
 
 type Operation struct {
-	ID        string          `json:"id"`
-	Kind      string          `json:"kind"`
-	Status    string          `json:"status"`
-	Steps     []OperationStep `json:"steps"`
-	Message   string          `json:"message,omitempty"`
-	CreatedAt string          `json:"created_at"`
-	UpdatedAt string          `json:"updated_at"`
-	SessionID string          `json:"-"`
+	ID        string               `json:"id"`
+	Kind      string               `json:"kind"`
+	Status    string               `json:"status"`
+	Steps     []OperationStep      `json:"steps"`
+	Result    *SyncOperationResult `json:"result,omitempty"`
+	Message   string               `json:"message,omitempty"`
+	CreatedAt string               `json:"created_at"`
+	UpdatedAt string               `json:"updated_at"`
+	SessionID string               `json:"-"`
 }
 
 type OperationManager struct {
@@ -204,6 +244,7 @@ type OperationManager struct {
 	operations   map[string]*Operation
 	loginRunning bool
 	latestLogin  string
+	latestSync   map[string]string
 }
 
 func NewOperationManager(controller *RuntimeController) *OperationManager {
@@ -211,6 +252,7 @@ func NewOperationManager(controller *RuntimeController) *OperationManager {
 		now:        controller.cfg.Now,
 		controller: controller,
 		operations: make(map[string]*Operation),
+		latestSync: make(map[string]string),
 	}
 }
 
@@ -232,7 +274,34 @@ func (m *OperationManager) snapshotOperation(id, sessionID string) (Operation, b
 	}
 	copied := *op
 	copied.Steps = cloneOperationSteps(op.Steps)
+	if op.Result != nil {
+		copied.Result = cloneSyncOperationResult(op.Result)
+	}
 	return copied, true
+}
+
+// LatestSyncForSession returns the most recent sync operation started by the
+// given session so a reloaded page can resume polling or inspect the result.
+func (m *OperationManager) LatestSyncForSession(sessionID string) *Operation {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if sessionID == "" {
+		return nil
+	}
+	id := m.latestSync[sessionID]
+	if id == "" {
+		return nil
+	}
+	op, ok := m.operations[id]
+	if !ok {
+		return nil
+	}
+	copied := *op
+	copied.Steps = cloneOperationSteps(op.Steps)
+	if op.Result != nil {
+		copied.Result = cloneSyncOperationResult(op.Result)
+	}
+	return &copied
 }
 
 func (m *OperationManager) updateOperation(id string, fn func(*Operation)) {

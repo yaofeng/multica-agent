@@ -265,18 +265,48 @@ func copyServiceConnection(state ServiceConnectionState) ServiceConnectionState 
 	}
 }
 
+// SyncConnectionBinding records the Magpie connection a confirmed sync scope
+// was bound to. It intentionally stores no key or key hash: a takeover target/
+// credential-version change or a mode change makes the scope stale; inherited
+// environment key changes are out of scope.
+type SyncConnectionBinding struct {
+	Mode              string           `json:"mode"`
+	Target            CredentialTarget `json:"target"`
+	CredentialVersion int64            `json:"credential_version,omitempty"`
+}
+
 type SyncState struct {
-	Targets       []string `json:"targets,omitempty"`
-	Contents      []string `json:"contents,omitempty"`
-	ChangeDefault bool     `json:"change_default_model,omitempty"`
-	ManagedFields []string `json:"managed_fields,omitempty"`
+	Targets       []string               `json:"targets,omitempty"`
+	Contents      []string               `json:"contents,omitempty"`
+	ChangeDefault bool                   `json:"change_default_model,omitempty"`
+	DefaultModel  string                 `json:"default_model,omitempty"`
+	ManagedFields []string               `json:"managed_fields,omitempty"`
+	Connection    *SyncConnectionBinding `json:"connection,omitempty"`
+	ConfirmedAt   string                 `json:"confirmed_at,omitempty"`
+}
+
+// SyncItemResult is the persisted per-tool outcome of one sync write. It never
+// contains file contents or credentials.
+type SyncItemResult struct {
+	Tool               string   `json:"tool"`
+	Result             string   `json:"result"`
+	Class              string   `json:"class,omitempty"`
+	Reason             string   `json:"reason,omitempty"`
+	Files              []string `json:"files,omitempty"`
+	Restored           bool     `json:"restored,omitempty"`
+	RestoreFailedFiles []string `json:"restore_failed_files,omitempty"`
+	KeyStatus          string   `json:"key_status,omitempty"`
 }
 
 type ResultSummary struct {
-	At                string `json:"at"`
-	Status            string `json:"status"`
-	Detail            string `json:"detail,omitempty"`
-	CredentialVersion int64  `json:"credential_version,omitempty"`
+	At                string           `json:"at"`
+	Status            string           `json:"status"`
+	Detail            string           `json:"detail,omitempty"`
+	CredentialVersion int64            `json:"credential_version,omitempty"`
+	Pending           bool             `json:"pending,omitempty"`
+	Targets           []string         `json:"targets,omitempty"`
+	Contents          []string         `json:"contents,omitempty"`
+	Items             []SyncItemResult `json:"items,omitempty"`
 }
 
 // WorkspaceSelection is a Web-confirmed default workspace bound to the
@@ -570,6 +600,9 @@ func parseState(raw []byte, key []byte) (*State, error) {
 	if err := validateWorkspaceSelection(state.Runtime.Workspace); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrStateCorrupt, err)
 	}
+	if err := validateSyncState(state.Sync); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrStateCorrupt, err)
+	}
 	if state.CredentialVersionCounter < 0 {
 		return nil, fmt.Errorf("%w: credential version counter", ErrStateCorrupt)
 	}
@@ -740,21 +773,55 @@ func copyState(state *State) State {
 	} else {
 		copied.Runtime.Workspace = nil
 	}
-	copied.Sync = SyncState{
-		Targets:       append([]string(nil), state.Sync.Targets...),
-		Contents:      append([]string(nil), state.Sync.Contents...),
-		ChangeDefault: state.Sync.ChangeDefault,
-		ManagedFields: append([]string(nil), state.Sync.ManagedFields...),
-	}
+	copied.Sync = copySyncState(state.Sync)
 	if state.LastLogin != nil {
-		lastLogin := *state.LastLogin
+		lastLogin := copyResultSummary(*state.LastLogin)
 		copied.LastLogin = &lastLogin
 	}
 	if state.LastSync != nil {
-		lastSync := *state.LastSync
+		lastSync := copyResultSummary(*state.LastSync)
 		copied.LastSync = &lastSync
 	}
-	copied.LoginHistory = append([]ResultSummary(nil), state.LoginHistory...)
+	copied.LoginHistory = make([]ResultSummary, len(state.LoginHistory))
+	for index, summary := range state.LoginHistory {
+		copied.LoginHistory[index] = copyResultSummary(summary)
+	}
+	return copied
+}
+
+func copySyncState(sync SyncState) SyncState {
+	copied := SyncState{
+		Targets:       append([]string(nil), sync.Targets...),
+		Contents:      append([]string(nil), sync.Contents...),
+		ChangeDefault: sync.ChangeDefault,
+		DefaultModel:  sync.DefaultModel,
+		ManagedFields: append([]string(nil), sync.ManagedFields...),
+		ConfirmedAt:   sync.ConfirmedAt,
+	}
+	if sync.Connection != nil {
+		connection := *sync.Connection
+		copied.Connection = &connection
+	}
+	return copied
+}
+
+func copySyncItemResult(item SyncItemResult) SyncItemResult {
+	copied := item
+	copied.Files = append([]string(nil), item.Files...)
+	copied.RestoreFailedFiles = append([]string(nil), item.RestoreFailedFiles...)
+	return copied
+}
+
+func copyResultSummary(summary ResultSummary) ResultSummary {
+	copied := summary
+	copied.Targets = append([]string(nil), summary.Targets...)
+	copied.Contents = append([]string(nil), summary.Contents...)
+	if len(summary.Items) > 0 {
+		copied.Items = make([]SyncItemResult, len(summary.Items))
+		for index, item := range summary.Items {
+			copied.Items[index] = copySyncItemResult(item)
+		}
+	}
 	return copied
 }
 
@@ -786,6 +853,9 @@ func maxStoredCredentialVersion(state *State) int64 {
 	}
 	if state.LastSync != nil {
 		bump(state.LastSync.CredentialVersion)
+	}
+	if state.Sync.Connection != nil {
+		bump(state.Sync.Connection.CredentialVersion)
 	}
 	for _, summary := range state.LoginHistory {
 		bump(summary.CredentialVersion)
@@ -912,6 +982,50 @@ func (s *Store) PutWorkspaceSelection(selection *WorkspaceSelection) error {
 		}
 		copied := *selection
 		state.Runtime.Workspace = &copied
+		return nil
+	})
+}
+
+func validateSyncState(sync SyncState) error {
+	if sync.Connection != nil {
+		switch sync.Connection.Mode {
+		case ConnectionModeInherited, ConnectionModeTakeover:
+			if err := sync.Connection.Target.Validate(); err != nil {
+				return err
+			}
+		default:
+			return errors.New("sync connection mode is invalid")
+		}
+		switch sync.Connection.Mode {
+		case ConnectionModeTakeover:
+			if sync.Connection.CredentialVersion <= 0 {
+				return errors.New("sync connection credential version")
+			}
+		case ConnectionModeInherited:
+			if sync.Connection.CredentialVersion != 0 {
+				return errors.New("sync connection credential version")
+			}
+		}
+	}
+	if sync.ConfirmedAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, sync.ConfirmedAt); err != nil {
+			return errors.New("sync confirmed timestamp")
+		}
+	}
+	return nil
+}
+
+// PutLastSync persists a sanitized sync result summary. A nil summary clears
+// the record. Pending summaries are stored before the first tool file write
+// and replaced with the real result when the operation finishes.
+func (s *Store) PutLastSync(summary *ResultSummary) error {
+	return s.Update(func(state *State) error {
+		if summary == nil {
+			state.LastSync = nil
+			return nil
+		}
+		copied := copyResultSummary(*summary)
+		state.LastSync = &copied
 		return nil
 	})
 }

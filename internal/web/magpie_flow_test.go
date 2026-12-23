@@ -479,6 +479,11 @@ func TestMagpieAPIRoutesRequireSessionAndCSRF(t *testing.T) {
 		{http.MethodPost, "/api/magpie/connection/restore"},
 		{http.MethodPost, "/api/magpie/key/query"},
 		{http.MethodPost, "/api/magpie/models/refresh"},
+		{http.MethodGet, "/api/sync"},
+		{http.MethodPost, "/api/sync/preview"},
+		{http.MethodPost, "/api/sync/apply"},
+		{http.MethodGet, "/api/sync/operations/missing"},
+		{http.MethodPost, "/api/sync/confirm/cancel"},
 	} {
 		headers := map[string]string{}
 		if route.method == http.MethodPost {
@@ -495,6 +500,7 @@ func TestMagpieAPIRoutesRequireSessionAndCSRF(t *testing.T) {
 		"/api/magpie/connection/clear/confirm", "/api/magpie/connection/clear",
 		"/api/magpie/connection/restore/confirm", "/api/magpie/connection/restore",
 		"/api/magpie/key/query", "/api/magpie/models/refresh",
+		"/api/sync/preview", "/api/sync/apply", "/api/sync/confirm/cancel",
 	} {
 		rec := performRequest(srv, http.MethodPost, path, nil, map[string]string{
 			"Origin": "https://127.0.0.1:18443", "Content-Type": "application/json", "X-CSRF-Token": "wrong",

@@ -162,6 +162,10 @@ type RuntimeController struct {
 	// magpieRestoreHook is a test seam invoked after the Magpie restore handler
 	// acquires both locks, so tests can verify panic-safe deferred release.
 	magpieRestoreHook func()
+	// syncFileRename is a test seam replacing render.Config.FileRename for
+	// tool sync apply writes so tests can pause or fail a commit at a known
+	// point; production leaves it nil.
+	syncFileRename func(oldPath, newPath string) error
 }
 
 func newRuntimeController(cfg Config, store *Store, lock *RuntimeLock, lockErr error) *RuntimeController {
