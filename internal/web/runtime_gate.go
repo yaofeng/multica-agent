@@ -372,6 +372,10 @@ const (
 	RuntimeProfileRecoveryProfileModified = "profile_modified"
 )
 
+// errRuntimeProfileRecoveryChanged means the path no longer holds the exact
+// regular file this login round created (missing, replaced, or modified).
+var errRuntimeProfileRecoveryChanged = errors.New("runtime profile recovery record changed")
+
 // RuntimeProfileRecovery is a plaintext-free record written before login
 // publishes the real profile. It is removed after the state commit or a
 // successful rollback; a crash between publish and commit/rollback, a failed
@@ -484,6 +488,31 @@ func WriteRuntimeProfileRecovery(path string, record RuntimeProfileRecovery) err
 	return nil
 }
 
+// checkOwnedRuntimeProfileRecovery verifies the path still holds the exact
+// regular, non-symlink bytes created by this login round. Missing paths,
+// replaced objects and changed bytes are reported as changed; read or stat
+// I/O failures keep their own error class.
+func checkOwnedRuntimeProfileRecovery(path string, expectedRaw []byte) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %w: recovery record missing", ErrRuntimeProfileRecovery, errRuntimeProfileRecoveryChanged)
+		}
+		return fmt.Errorf("%w: recovery: %v", ErrRuntimeProfileRecovery, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %w: recovery record is not a regular file", ErrRuntimeProfileRecovery, errRuntimeProfileRecoveryChanged)
+	}
+	current, readErr := readLimitedFile(path, maximumRuntimePendingLen)
+	if readErr != nil {
+		return fmt.Errorf("%w: recovery: %v", ErrRuntimeProfileRecovery, readErr)
+	}
+	if !bytes.Equal(current, expectedRaw) {
+		return fmt.Errorf("%w: %w: recovery record changed", ErrRuntimeProfileRecovery, errRuntimeProfileRecoveryChanged)
+	}
+	return nil
+}
+
 // UpdateRuntimeProfileRecovery rewrites only the exact recovery record created
 // by the current login round (expectedRaw). If the path was removed, replaced,
 // or changed into a non-regular object/symlink, it returns an error and leaves
@@ -494,21 +523,7 @@ func UpdateRuntimeProfileRecovery(path string, expectedRaw []byte, record Runtim
 		return err
 	}
 	check := func() error {
-		info, statErr := os.Lstat(path)
-		if statErr != nil {
-			return statErr
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return fmt.Errorf("%w: recovery record is not a regular file", ErrRuntimeProfileRecovery)
-		}
-		current, readErr := readLimitedFile(path, maximumRuntimePendingLen)
-		if readErr != nil {
-			return readErr
-		}
-		if !bytes.Equal(current, expectedRaw) {
-			return fmt.Errorf("%w: recovery record changed", ErrRuntimeProfileRecovery)
-		}
-		return nil
+		return checkOwnedRuntimeProfileRecovery(path, expectedRaw)
 	}
 	if err := check(); err != nil {
 		return err
@@ -516,8 +531,17 @@ func UpdateRuntimeProfileRecovery(path string, expectedRaw []byte, record Runtim
 	return writePrivateFileAtomicModeChecked(path, raw, 0o600, check)
 }
 
-func RemoveRuntimeProfileRecovery(path string) error {
-	return removePrivateRegular(path, ErrRuntimeProfileRecovery, "recovery")
+// RemoveRuntimeProfileRecoveryOwned deletes the recovery record only when the
+// path still holds the exact regular, non-symlink bytes created by this login
+// round. Any mismatch, replacement or read failure leaves the path untouched.
+func RemoveRuntimeProfileRecoveryOwned(path string, expectedRaw []byte) error {
+	if err := checkOwnedRuntimeProfileRecovery(path, expectedRaw); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("%w: recovery remove: %v", ErrRuntimeProfileRecovery, err)
+	}
+	return nil
 }
 
 // WriteTakeoverMarkerForService atomically writes takeover.json for one

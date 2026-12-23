@@ -344,8 +344,8 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 		return &info
 	}
 	removeRecovery := func(origin, class string) *FailureInfo {
-		if err := RemoveRuntimeProfileRecovery(recoveryPath); err != nil {
-			return c.profileRecoveryCleanupFailure(origin, class)
+		if err := RemoveRuntimeProfileRecoveryOwned(recoveryPath, recoveryRaw); err != nil {
+			return c.profileRecoveryCleanupFailure(origin, class, err)
 		}
 		return nil
 	}
@@ -530,17 +530,28 @@ func (c *RuntimeController) recordProfileRecovery(profile, reasonCode string, ex
 	return nil
 }
 
-func (c *RuntimeController) profileRecoveryCleanupFailure(origin, class string) *FailureInfo {
+func (c *RuntimeController) profileRecoveryCleanupFailure(origin, class string, cause error) *FailureInfo {
 	if class == "" {
 		class = FailureUnknown
 	}
 	c.setRecovery(ErrRuntimeProfileRecovery)
+	detail := "但 profile.recovery 恢复记录无法删除，已进入人工恢复，请核对 profile。"
+	if errors.Is(cause, errRuntimeProfileRecoveryChanged) {
+		detail = "但 profile.recovery 已被其他写者替换或移除，未删除该路径，已进入人工恢复，请核对 profile。"
+	}
 	return &FailureInfo{
 		Class:          class,
-		Reason:         origin + "，但 profile.recovery 恢复记录无法删除，已进入人工恢复，请核对 profile。",
+		Reason:         origin + "，" + detail,
 		NextStep:       "请人工核对 profile 配置，确认无误后删除 ~/.multica/web-runtime/profile.recovery 并重启服务。",
 		manualRecovery: true,
 	}
+}
+
+func profileRecoveryUpdateFailureNote(err error) string {
+	if errors.Is(err, errRuntimeProfileRecoveryChanged) {
+		return " 本轮创建的 profile.recovery 记录被换过（已被其他写者替换或移除），未覆盖该路径。"
+	}
+	return " 更新本轮创建的 profile.recovery 记录时读写失败，未覆盖该路径。"
 }
 
 func (c *RuntimeController) rollbackFailedFailure(profile, origin, class string, rollbackErr error, recoveryRaw []byte) *FailureInfo {
@@ -559,7 +570,7 @@ func (c *RuntimeController) rollbackFailedFailure(profile, origin, class string,
 	info.NextStep = "请人工核对 profile 配置，确认无误后删除 ~/.multica/web-runtime/profile.recovery 并重启服务。"
 	info.rollbackFailed = true
 	if err := c.recordProfileRecovery(profile, reasonCode, recoveryRaw); err != nil {
-		info.Reason += " 本轮创建的 profile.recovery 记录已被改变，未覆盖该路径。"
+		info.Reason += profileRecoveryUpdateFailureNote(err)
 	}
 	return info
 }

@@ -6193,6 +6193,158 @@ func TestRuntimeProfileRecoveryCreateOnlyAndOwnedUpdate(t *testing.T) {
 	}
 }
 
+func TestRemoveRuntimeProfileRecoveryOwnedRequiresExactRegularRecord(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, RuntimeProfileRecoveryName)
+	expected := []byte(`{"version":1,"service":"multica","profile":"main","reason_code":"profile_publish","recorded_at":"2026-12-23T08:30:00Z"}` + "\n")
+	external := []byte(`{"version":1,"service":"multica","profile":"main","reason_code":"profile_publish","recorded_at":"2026-12-23T09:00:00Z"}` + "\n")
+
+	if err := os.WriteFile(path, expected, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveRuntimeProfileRecoveryOwned(path, expected); err != nil {
+		t.Fatalf("owned removal failed: %v", err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("owned record still present after removal: %v", err)
+	}
+	if err := RemoveRuntimeProfileRecoveryOwned(path, expected); !errors.Is(err, errRuntimeProfileRecoveryChanged) {
+		t.Fatalf("missing record removal err=%v, want changed", err)
+	}
+
+	if err := os.WriteFile(path, external, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveRuntimeProfileRecoveryOwned(path, expected); !errors.Is(err, errRuntimeProfileRecoveryChanged) {
+		t.Fatalf("replaced record removal err=%v, want changed", err)
+	}
+	assertFileBytesEqual(t, path, external)
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	linkTarget := filepath.Join(dir, "target")
+	targetBytes := []byte("synthetic-target\n")
+	if err := os.WriteFile(linkTarget, targetBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(linkTarget, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveRuntimeProfileRecoveryOwned(path, expected); !errors.Is(err, errRuntimeProfileRecoveryChanged) {
+		t.Fatalf("symlink removal err=%v, want changed", err)
+	}
+	assertFileBytesEqual(t, linkTarget, targetBytes)
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("recovery symlink was removed or replaced: info=%v err=%v", info, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveRuntimeProfileRecoveryOwned(path, expected); !errors.Is(err, errRuntimeProfileRecoveryChanged) {
+		t.Fatalf("directory removal err=%v, want changed", err)
+	}
+	if info, err := os.Lstat(path); err != nil || !info.IsDir() {
+		t.Fatalf("recovery directory was removed or replaced: info=%v err=%v", info, err)
+	}
+}
+
+func TestProfileRecoveryUpdateFailureWordingDistinguishesReplacedAndIO(t *testing.T) {
+	replaced := profileRecoveryUpdateFailureNote(fmt.Errorf("%w: synthetic", errRuntimeProfileRecoveryChanged))
+	if !strings.Contains(replaced, "记录被换过") || strings.Contains(replaced, "读写失败") {
+		t.Fatalf("replaced wording = %q, want replaced-record note only", replaced)
+	}
+	ioFailure := profileRecoveryUpdateFailureNote(errors.New("permission denied"))
+	if !strings.Contains(ioFailure, "读写失败") || strings.Contains(ioFailure, "记录被换过") {
+		t.Fatalf("io wording = %q, want read/write failure note only", ioFailure)
+	}
+}
+
+func TestLoginRecoveryCleanupPreservesReplacedValidRecordOnCommitAndRollback(t *testing.T) {
+	external := []byte(`{"version":1,"service":"multica","profile":"main","reason_code":"profile_publish","recorded_at":"2026-12-23T09:00:00Z"}` + "\n")
+	for _, tc := range []struct {
+		name       string
+		failCommit bool
+	}{
+		{name: "commit_success"},
+		{name: "rollback_success", failCommit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, env := startBEnv(t, nil)
+			_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+			defer stop()
+			srv.Close()
+			restarted, err := New(env.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(restarted.Close)
+			pat := "pat-recovery-cleanup-" + tc.name
+			saveTestConnection(t, restarted, target.String(), pat)
+			profilePath, original := originalProfile(t, env, target)
+			stateBefore := mustReadFileBytes(t, env.cfg.StateFile)
+			paths := RuntimeContractForHome(env.cfg.Home)
+			if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			restarted.runtime.profilePublishHook = func(phase, _ string) {
+				if phase != "merge_after_publish" {
+					return
+				}
+				if writeErr := os.WriteFile(paths.Recovery, external, 0o600); writeErr != nil {
+					t.Errorf("replace recovery record: %v", writeErr)
+				}
+			}
+			if tc.failCommit {
+				restarted.runtime.store.beforeWriteState = func(*State) error {
+					return errors.New("synthetic state commit failure")
+				}
+			}
+			failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, pat, "", "main", nil)
+			restarted.runtime.store.beforeWriteState = nil
+			restarted.runtime.profilePublishHook = nil
+			if failure == nil || !failure.manualRecovery || failure.rollbackFailed {
+				t.Fatalf("login failure = %+v, want manual recovery cleanup failure", failure)
+			}
+			if !strings.Contains(failure.Reason, "profile.recovery") || !strings.Contains(failure.NextStep, "profile.recovery") {
+				t.Fatalf("cleanup failure guidance = %+v", failure)
+			}
+			assertFileBytesEqual(t, paths.Recovery, external)
+			if tc.failCommit {
+				assertFileBytesEqual(t, profilePath, original)
+				assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+				if !strings.Contains(failure.Reason, "已恢复原 profile") {
+					t.Fatalf("rollback cleanup failure reason = %q", failure.Reason)
+				}
+			} else {
+				snapshot, snapErr := restarted.runtime.store.Snapshot()
+				if snapErr != nil {
+					t.Fatal(snapErr)
+				}
+				if snapshot.LastLogin == nil || snapshot.LastLogin.Status != "成功" {
+					t.Fatalf("committed login state = %+v", snapshot.LastLogin)
+				}
+			}
+			if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+				t.Fatalf("recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
+			}
+			if release, writeErr := restarted.runtime.beginWrite(); writeErr == nil {
+				release()
+				t.Fatal("write entry allowed after cleanup failure with replaced record")
+			} else if !errors.Is(writeErr, ErrRuntimeProfileRecovery) {
+				t.Fatalf("beginWrite err = %v, want ErrRuntimeProfileRecovery", writeErr)
+			}
+			if saveErr := restarted.runtime.saveConnection(SaveConnectionInput{Target: target.String(), PAT: "pat-after-cleanup-failure"}); !errors.Is(saveErr, ErrRuntimeProfileRecovery) {
+				t.Fatalf("saveConnection after cleanup failure = %v, want ErrRuntimeProfileRecovery", saveErr)
+			}
+			assertFileBytesEqual(t, paths.Recovery, external)
+		})
+	}
+}
+
 func TestLoginRecoveryCreateOnlyPreservesExistingObjectsAndEntersManualRecovery(t *testing.T) {
 	validRecord := []byte(`{"version":1,"service":"multica","profile":"main","reason_code":"profile_publish","recorded_at":"2026-12-23T08:30:00Z"}` + "\n")
 	corruptRecord := []byte("synthetic-corrupt-recovery-bytes\n")
@@ -6348,6 +6500,12 @@ func TestLoginRollbackReasonUpdateDoesNotOverwriteChangedRecoveryRecord(t *testi
 	restarted.runtime.profilePublishHook = nil
 	if failure == nil || !failure.rollbackFailed || failure.Class != FailureWriteVerification {
 		t.Fatalf("rollback failure = %+v, want rollback failure", failure)
+	}
+	if !strings.Contains(failure.Reason, "记录被换过") {
+		t.Fatalf("rollback update failure wording = %q, want replaced-record note", failure.Reason)
+	}
+	if strings.Contains(failure.Reason, "读写失败") {
+		t.Fatalf("replaced record mislabeled as read/write failure: %q", failure.Reason)
 	}
 	assertFileBytesEqual(t, paths.Recovery, external)
 	assertFileBytesEqual(t, profilePath, otherProcess)
