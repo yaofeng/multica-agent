@@ -14,6 +14,16 @@ type processGroupIdentity struct {
 	marker string
 }
 
+// processGroupMemberIdentity is a kernel-held identity for one process-group
+// member (a pidfd on Linux). It is only ever used to signal that exact member;
+// numeric PIDs are never used as a fallback after the main process is reaped.
+type processGroupMemberIdentity struct {
+	pid    int
+	handle int
+}
+
+var errProcessGroupIdentityUnavailable = errors.New("process member identity unavailable")
+
 // createDaemonGroupIdentity creates a private file passed to the daemon as an
 // inherited descriptor. Descendants keep the descriptor open; cleanup uses it
 // to prove that a still-existing process group belongs to this generation
@@ -50,6 +60,12 @@ type processGroupOps struct {
 	probe  func(pid int) bool
 	owned  func(pid int, marker string) bool
 	signal func(pid int, sig syscall.Signal) error
+
+	listMembers    func(pid int) ([]int, error)
+	openIdentity   func(pid int) (processGroupMemberIdentity, error)
+	memberOwned    func(identity processGroupMemberIdentity, marker string) bool
+	signalIdentity func(identity processGroupMemberIdentity, sig syscall.Signal) error
+	closeIdentity  func(identity processGroupMemberIdentity)
 }
 
 func defaultProcessGroupOps() processGroupOps {
@@ -62,6 +78,11 @@ func defaultProcessGroupOps() processGroupOps {
 		signal: func(pid int, sig syscall.Signal) error {
 			return syscall.Kill(-pid, sig)
 		},
+		listMembers:    listProcessGroupMembers,
+		openIdentity:   openProcessGroupMemberIdentity,
+		memberOwned:    processGroupMemberHoldsMarker,
+		signalIdentity: signalProcessGroupMember,
+		closeIdentity:  closeProcessGroupMemberIdentity,
 	}
 }
 
@@ -76,12 +97,28 @@ func (ops processGroupOps) withDefaults() processGroupOps {
 	if ops.signal == nil {
 		ops.signal = defaults.signal
 	}
+	if ops.listMembers == nil {
+		ops.listMembers = defaults.listMembers
+	}
+	if ops.openIdentity == nil {
+		ops.openIdentity = defaults.openIdentity
+	}
+	if ops.memberOwned == nil {
+		ops.memberOwned = defaults.memberOwned
+	}
+	if ops.signalIdentity == nil {
+		ops.signalIdentity = defaults.signalIdentity
+	}
+	if ops.closeIdentity == nil {
+		ops.closeIdentity = defaults.closeIdentity
+	}
 	return ops
 }
 
-// signalOwnedProcessGroup signals -pid only when the group is proven to still
-// belong to this service generation. It returns false without signalling when
-// the group is absent, unproven, or the signal failed.
+// signalOwnedProcessGroup signals -pid only while the main process has not
+// been reaped yet, when the group is proven to still belong to this service
+// generation. It returns false without signalling when the group is absent,
+// unproven, or the signal failed.
 func signalOwnedProcessGroup(identity processGroupIdentity, sig syscall.Signal, ops processGroupOps) bool {
 	if identity.pid <= 0 {
 		return false
@@ -94,11 +131,13 @@ func signalOwnedProcessGroup(identity processGroupIdentity, sig syscall.Signal, 
 	return err == nil || errors.Is(err, syscall.ESRCH)
 }
 
-// cleanupProcessGroup verifies and cleans a daemon process group. After the
-// main process exits, -pid may have been recycled into an unrelated group, so
-// signals are sent only when ownership is proven by identity.marker. A missing
-// group is complete cleanup; a still-existing unproven group returns
-// ErrDaemonGroupUnconfirmed without sending any signal.
+// cleanupProcessGroup verifies and cleans a daemon process group after the
+// main process has been reaped. Numeric PGID signals are never sent here: each
+// member must first be pinned to a kernel-held identity, that identity must be
+// proven to hold this generation's marker open object, and only then is that
+// individual identity signalled. A missing group is complete cleanup; missing
+// identities, failed proof, or a member vanishing before its signal return
+// ErrDaemonGroupUnconfirmed without sending any numeric group signal.
 func cleanupProcessGroup(identity processGroupIdentity, deadline time.Time, ops processGroupOps) error {
 	if identity.pid <= 0 {
 		return nil
@@ -107,18 +146,62 @@ func cleanupProcessGroup(identity processGroupIdentity, deadline time.Time, ops 
 	if deadline.IsZero() {
 		deadline = time.Now().Add(500 * time.Millisecond)
 	}
-	if !ops.probe(identity.pid) {
-		return nil
-	}
-	if !ops.owned(identity.pid, identity.marker) {
-		return ErrDaemonGroupUnconfirmed
-	}
-	if err := ops.signal(identity.pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return ErrDaemonGroupUnconfirmed
-	}
 	for {
 		if !ops.probe(identity.pid) {
 			return nil
+		}
+		members, err := ops.listMembers(identity.pid)
+		if err != nil || len(members) == 0 {
+			return ErrDaemonGroupUnconfirmed
+		}
+		identities := make([]processGroupMemberIdentity, 0, len(members))
+		closeAll := func() {
+			for _, id := range identities {
+				ops.closeIdentity(id)
+			}
+		}
+		for _, member := range members {
+			if member <= 0 {
+				closeAll()
+				return ErrDaemonGroupUnconfirmed
+			}
+			id, err := ops.openIdentity(member)
+			if err != nil {
+				closeAll()
+				return ErrDaemonGroupUnconfirmed
+			}
+			identities = append(identities, id)
+		}
+		proven := true
+		for _, id := range identities {
+			if !ops.memberOwned(id, identity.marker) {
+				proven = false
+				break
+			}
+		}
+		if !proven {
+			closeAll()
+			return ErrDaemonGroupUnconfirmed
+		}
+		vanished := false
+		for _, id := range identities {
+			err := ops.signalIdentity(id, syscall.SIGKILL)
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, syscall.ESRCH) {
+				vanished = true
+				continue
+			}
+			closeAll()
+			return ErrDaemonGroupUnconfirmed
+		}
+		closeAll()
+		if !ops.probe(identity.pid) {
+			return nil
+		}
+		if vanished {
+			return ErrDaemonGroupUnconfirmed
 		}
 		if !time.Now().Before(deadline) {
 			return ErrDaemonGroupUnconfirmed

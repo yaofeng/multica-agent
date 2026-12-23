@@ -6,9 +6,10 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 func processGroupOwned(pid int, markerPath string) bool {
@@ -19,35 +20,116 @@ func processGroupOwned(pid int, markerPath string) bool {
 	if err != nil {
 		return false
 	}
-	entries, err := os.ReadDir("/proc")
+	members, err := listProcessGroupMembers(pid)
 	if err != nil {
 		return false
 	}
+	for _, member := range members {
+		if linuxProcessHoldsOpenObject(member, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func listProcessGroupMembers(pid int) ([]int, error) {
+	if pid <= 0 {
+		return nil, fmt.Errorf("%w: invalid process group %d", errProcessGroupIdentityUnavailable, pid)
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	members := make([]int, 0)
 	for _, entry := range entries {
 		member, err := strconv.Atoi(entry.Name())
 		if err != nil || member <= 0 {
 			continue
 		}
-		if linuxProcessGroup(member) != pid {
-			continue
+		if linuxProcessGroup(member) == pid {
+			members = append(members, member)
 		}
-		fdDir := fmt.Sprintf("/proc/%d/fd", member)
-		fds, err := os.ReadDir(fdDir)
-		if err != nil {
-			continue
-		}
-		for _, fd := range fds {
-			link, err := os.Readlink(fdDir + "/" + fd.Name())
-			if err != nil || filepath.Base(link) != filepath.Base(markerPath) {
-				continue
-			}
-			info, err := os.Stat(link)
-			if err == nil && os.SameFile(target, info) {
-				return true
-			}
+	}
+	return members, nil
+}
+
+func openProcessGroupMemberIdentity(pid int) (processGroupMemberIdentity, error) {
+	if pid <= 0 {
+		return processGroupMemberIdentity{}, syscall.EINVAL
+	}
+	fd, _, errno := syscall.Syscall(linuxPidfdOpenTrap(), uintptr(pid), 0, 0)
+	if errno != 0 {
+		return processGroupMemberIdentity{}, errno
+	}
+	return processGroupMemberIdentity{pid: pid, handle: int(fd)}, nil
+}
+
+func processGroupMemberHoldsMarker(identity processGroupMemberIdentity, markerPath string) bool {
+	if identity.pid <= 0 || identity.handle < 0 || markerPath == "" {
+		return false
+	}
+	target, err := os.Stat(markerPath)
+	if err != nil {
+		return false
+	}
+	return linuxProcessHoldsOpenObject(identity.pid, target)
+}
+
+// linuxProcessHoldsOpenObject checks each open descriptor's object identity
+// through stat(/proc/<pid>/fd/<n>), not the readlink path string, so replacing
+// a path with another file does not fake ownership.
+func linuxProcessHoldsOpenObject(pid int, target os.FileInfo) bool {
+	fdDir := fmt.Sprintf("/proc/%d/fd", pid)
+	fds, err := os.ReadDir(fdDir)
+	if err != nil {
+		return false
+	}
+	for _, fd := range fds {
+		info, err := os.Stat(fdDir + "/" + fd.Name())
+		if err == nil && os.SameFile(target, info) {
+			return true
 		}
 	}
 	return false
+}
+
+func signalProcessGroupMember(identity processGroupMemberIdentity, sig syscall.Signal) error {
+	if identity.handle < 0 {
+		return syscall.EBADF
+	}
+	_, _, errno := syscall.Syscall6(linuxPidfdSendSignalTrap(), uintptr(identity.handle), uintptr(sig), 0, 0, 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+func closeProcessGroupMemberIdentity(identity processGroupMemberIdentity) {
+	if identity.handle >= 0 {
+		_ = syscall.Close(identity.handle)
+	}
+}
+
+func linuxPidfdOpenTrap() uintptr {
+	switch runtime.GOARCH {
+	case "mips", "mipsle":
+		return 4434
+	case "mips64", "mips64le":
+		return 5434
+	default:
+		return 434
+	}
+}
+
+func linuxPidfdSendSignalTrap() uintptr {
+	switch runtime.GOARCH {
+	case "mips", "mipsle":
+		return 4424
+	case "mips64", "mips64le":
+		return 5424
+	default:
+		return 424
+	}
 }
 
 func linuxProcessGroup(pid int) int {

@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1743,8 +1744,24 @@ func TestDaemonStartUsesEffectiveTargetAndCleansGrandchildBeforeRestart(t *testi
 	if childPID <= 0 {
 		t.Fatal("grandchild pid not recorded")
 	}
-	if err := syscall.Kill(childPID, 0); !errors.Is(err, syscall.ESRCH) {
-		t.Fatalf("grandchild %d still alive after daemon exit was recorded", childPID)
+	if runtime.GOOS == "linux" {
+		if err := syscall.Kill(childPID, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Fatalf("grandchild %d still alive after daemon exit was recorded", childPID)
+		}
+	} else {
+		if !runner.RetainedCleanup() {
+			t.Fatal("platform without member identity did not retain unconfirmed process group")
+		}
+		if err := syscall.Kill(childPID, 0); err != nil {
+			t.Fatalf("grandchild %d was signalled despite unconfirmed identity: %v", childPID, err)
+		}
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+		waitForTestCondition(t, 2*time.Second, "grandchild exits", func() bool {
+			return errors.Is(syscall.Kill(childPID, 0), syscall.ESRCH)
+		})
+		if err := runner.Stop(time.Second); err != nil {
+			t.Fatalf("retained cleanup after grandchild exit: %v", err)
+		}
 	}
 	logged, _ := os.ReadFile(logPath)
 	if strings.TrimSpace(string(logged)) != target.String() || strings.Contains(string(logged), "leak") {
@@ -7044,6 +7061,7 @@ func TestLoginRollbackSuccessRecoveryRecordRemovalFailureEntersManualRecovery(t 
 
 func TestCleanupProcessGroupNeverSignalsUnprovenOrReusedGroup(t *testing.T) {
 	signals := 0
+	closed := 0
 	ops := processGroupOps{
 		probe: func(int) bool { return true },
 		owned: func(int, string) bool { return false },
@@ -7051,6 +7069,16 @@ func TestCleanupProcessGroupNeverSignalsUnprovenOrReusedGroup(t *testing.T) {
 			signals++
 			return nil
 		},
+		listMembers: func(int) ([]int, error) { return []int{4242}, nil },
+		openIdentity: func(pid int) (processGroupMemberIdentity, error) {
+			return processGroupMemberIdentity{pid: pid, handle: 51}, nil
+		},
+		memberOwned: func(processGroupMemberIdentity, string) bool { return false },
+		signalIdentity: func(processGroupMemberIdentity, syscall.Signal) error {
+			signals++
+			return nil
+		},
+		closeIdentity: func(processGroupMemberIdentity) { closed++ },
 	}
 	err := cleanupProcessGroup(processGroupIdentity{pid: 4242, marker: "identity"}, time.Now().Add(time.Second), ops)
 	if !errors.Is(err, ErrDaemonGroupUnconfirmed) {
@@ -7058,6 +7086,9 @@ func TestCleanupProcessGroupNeverSignalsUnprovenOrReusedGroup(t *testing.T) {
 	}
 	if signals != 0 {
 		t.Fatalf("unproven reused group received %d signals, want 0", signals)
+	}
+	if closed != 1 {
+		t.Fatalf("unproven member identity close count = %d, want 1", closed)
 	}
 	if signalOwnedProcessGroup(processGroupIdentity{pid: 4242, marker: "identity"}, syscall.SIGTERM, ops) {
 		t.Fatal("signalOwnedProcessGroup claimed an unproven group was signalled")
@@ -7096,6 +7127,102 @@ func TestCleanupProcessGroupNeverSignalsUnprovenOrReusedGroup(t *testing.T) {
 	}
 	if len(ownedSignals) != 1 || ownedSignals[0] != syscall.SIGTERM {
 		t.Fatalf("owned group signals=%v, want SIGTERM", ownedSignals)
+	}
+}
+
+func TestCleanupProcessGroupAfterReapMissingMemberIdentitySendsNoSignals(t *testing.T) {
+	groupSignals := 0
+	memberSignals := 0
+	closed := 0
+	ops := processGroupOps{
+		probe: func(int) bool { return true },
+		signal: func(int, syscall.Signal) error {
+			groupSignals++
+			return nil
+		},
+		listMembers: func(int) ([]int, error) { return []int{4101, 4102}, nil },
+		openIdentity: func(pid int) (processGroupMemberIdentity, error) {
+			if pid == 4101 {
+				return processGroupMemberIdentity{pid: pid, handle: 71}, nil
+			}
+			return processGroupMemberIdentity{}, errors.New("synthetic pidfd unavailable")
+		},
+		memberOwned: func(processGroupMemberIdentity, string) bool { return true },
+		signalIdentity: func(processGroupMemberIdentity, syscall.Signal) error {
+			memberSignals++
+			return nil
+		},
+		closeIdentity: func(processGroupMemberIdentity) { closed++ },
+	}
+	err := cleanupProcessGroup(processGroupIdentity{pid: 4100, marker: "identity"}, time.Now().Add(time.Second), ops)
+	if !errors.Is(err, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("missing member identity cleanup err=%v, want ErrDaemonGroupUnconfirmed", err)
+	}
+	if groupSignals != 0 || memberSignals != 0 {
+		t.Fatalf("missing identity sent signals: group=%d member=%d, want 0/0", groupSignals, memberSignals)
+	}
+	if closed != 1 {
+		t.Fatalf("acquired identity close count = %d, want 1", closed)
+	}
+
+	platformSignals := 0
+	platformOps := processGroupOps{
+		probe: func(int) bool { return true },
+		signal: func(int, syscall.Signal) error {
+			platformSignals++
+			return nil
+		},
+		listMembers: func(int) ([]int, error) {
+			return nil, errors.New("synthetic platform cannot obtain identity")
+		},
+	}
+	err = cleanupProcessGroup(processGroupIdentity{pid: 4100, marker: "identity"}, time.Now().Add(time.Second), platformOps)
+	if !errors.Is(err, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("platform without identity cleanup err=%v, want ErrDaemonGroupUnconfirmed", err)
+	}
+	if platformSignals != 0 {
+		t.Fatalf("platform without identity received %d group signals, want 0", platformSignals)
+	}
+}
+
+func TestCleanupProcessGroupAfterReapMemberVanishesBeforeSignalNeverSignalsGroup(t *testing.T) {
+	groupSignals := 0
+	var memberSignals []processGroupMemberIdentity
+	closed := 0
+	ops := processGroupOps{
+		probe: func(int) bool { return true },
+		signal: func(int, syscall.Signal) error {
+			groupSignals++
+			return nil
+		},
+		listMembers: func(int) ([]int, error) { return []int{4201}, nil },
+		openIdentity: func(pid int) (processGroupMemberIdentity, error) {
+			return processGroupMemberIdentity{pid: pid, handle: 91}, nil
+		},
+		memberOwned: func(identity processGroupMemberIdentity, marker string) bool {
+			return identity.pid == 4201 && identity.handle == 91 && marker == "identity"
+		},
+		signalIdentity: func(identity processGroupMemberIdentity, sig syscall.Signal) error {
+			memberSignals = append(memberSignals, identity)
+			if sig != syscall.SIGKILL {
+				t.Errorf("member signal = %v, want SIGKILL", sig)
+			}
+			return syscall.ESRCH
+		},
+		closeIdentity: func(processGroupMemberIdentity) { closed++ },
+	}
+	err := cleanupProcessGroup(processGroupIdentity{pid: 4200, marker: "identity"}, time.Now().Add(time.Second), ops)
+	if !errors.Is(err, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("vanished member cleanup err=%v, want ErrDaemonGroupUnconfirmed", err)
+	}
+	if groupSignals != 0 {
+		t.Fatalf("vanished member sent %d numeric group signals, want 0", groupSignals)
+	}
+	if len(memberSignals) != 1 || memberSignals[0].pid != 4201 || memberSignals[0].handle != 91 {
+		t.Fatalf("member identity signals = %+v, want only the proven identity", memberSignals)
+	}
+	if closed != 1 {
+		t.Fatalf("vanished member identity close count = %d, want 1", closed)
 	}
 }
 
