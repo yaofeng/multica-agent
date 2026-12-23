@@ -366,6 +366,103 @@ func RemoveRuntimeProfileCleanup(path string) error {
 	return removePrivateRegular(path, ErrRuntimeMarkerCorrupt, "cleanup")
 }
 
+const (
+	RuntimeProfileRecoveryRollbackFailed  = "rollback_failed"
+	RuntimeProfileRecoveryProfileModified = "profile_modified"
+)
+
+// RuntimeProfileRecovery is a plaintext-free record written when login could
+// not roll the real profile back to its previous bytes. It records only the
+// profile name, a fixed reason code and a timestamp; it never contains tokens,
+// PATs, URLs or other profile content. Humans verify the profile and delete the
+// file to leave manual recovery.
+type RuntimeProfileRecovery struct {
+	Version    int    `json:"version"`
+	Service    string `json:"service"`
+	Profile    string `json:"profile"`
+	ReasonCode string `json:"reason_code"`
+	RecordedAt string `json:"recorded_at"`
+}
+
+func (r RuntimeProfileRecovery) Validate() error {
+	if r.Version != 1 {
+		return fmt.Errorf("%w: recovery version", ErrRuntimeProfileRecovery)
+	}
+	if r.Service != ServiceMultica {
+		return fmt.Errorf("%w: recovery service", ErrRuntimeProfileRecovery)
+	}
+	if !validRuntimeProfile(r.Profile) {
+		return fmt.Errorf("%w: recovery profile", ErrRuntimeProfileRecovery)
+	}
+	switch r.ReasonCode {
+	case RuntimeProfileRecoveryRollbackFailed, RuntimeProfileRecoveryProfileModified:
+	default:
+		return fmt.Errorf("%w: recovery reason code", ErrRuntimeProfileRecovery)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, r.RecordedAt); err != nil {
+		return fmt.Errorf("%w: recovery timestamp", ErrRuntimeProfileRecovery)
+	}
+	return nil
+}
+
+func LoadRuntimeProfileRecovery(path string) (RuntimeProfileRecovery, bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return RuntimeProfileRecovery{}, false, nil
+		}
+		return RuntimeProfileRecovery{}, false, fmt.Errorf("%w: recovery: %v", ErrRuntimeProfileRecovery, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return RuntimeProfileRecovery{}, true, fmt.Errorf("%w: recovery record is not a regular file", ErrRuntimeProfileRecovery)
+	}
+	raw, err := readLimitedFile(path, maximumRuntimePendingLen)
+	if err != nil {
+		return RuntimeProfileRecovery{}, true, fmt.Errorf("%w: recovery: %v", ErrRuntimeProfileRecovery, err)
+	}
+	corrupt := func(format string, args ...any) error {
+		return fmt.Errorf("%w: %s", ErrRuntimeProfileRecovery, fmt.Sprintf(format, args...))
+	}
+	shapeDecoder := json.NewDecoder(bytes.NewReader(raw))
+	if err := validateJSONObjectShape(shapeDecoder, markerJSONSchema{
+		"version": nil, "service": nil, "profile": nil, "reason_code": nil, "recorded_at": nil,
+	}, "recovery", corrupt); err != nil {
+		return RuntimeProfileRecovery{}, true, err
+	}
+	if _, err := shapeDecoder.Token(); !errors.Is(err, io.EOF) {
+		return RuntimeProfileRecovery{}, true, corrupt("recovery trailing data")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	var record RuntimeProfileRecovery
+	if err := decoder.Decode(&record); err != nil {
+		return RuntimeProfileRecovery{}, true, fmt.Errorf("%w: recovery parse", ErrRuntimeProfileRecovery)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return RuntimeProfileRecovery{}, true, fmt.Errorf("%w: recovery trailing data", ErrRuntimeProfileRecovery)
+	}
+	if err := record.Validate(); err != nil {
+		return RuntimeProfileRecovery{}, true, err
+	}
+	return record, true, nil
+}
+
+func WriteRuntimeProfileRecovery(path string, record RuntimeProfileRecovery) error {
+	if err := record.Validate(); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	return writePrivateFileAtomic(path, append(raw, '\n'))
+}
+
+func RemoveRuntimeProfileRecovery(path string) error {
+	return removePrivateRegular(path, ErrRuntimeProfileRecovery, "recovery")
+}
+
 // WriteTakeoverMarkerForService atomically writes takeover.json for one
 // service while preserving the other service's existing mode. In inherited
 // Multica mode the requested profile wins and taking over establishes that

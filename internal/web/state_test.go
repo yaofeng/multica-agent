@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -639,5 +640,95 @@ func TestStoreLockIsKernelFlockAndFilePersists(t *testing.T) {
 	// Unrelated cleanup must not delete the lock file.
 	if _, err := os.Stat(lockPath); err != nil {
 		t.Fatal("lock file was removed")
+	}
+}
+
+func TestLegacyStateInitializesCredentialVersionCounterFromStoredRecords(t *testing.T) {
+	store, statePath, keyPath, clock := newStateTestStore(t)
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+	target := mustTarget(t, "https://legacy.example")
+	if err := store.PutCredential(ServiceMultica, "multica_pat", target, 4, []byte("synthetic-legacy-pat")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutLastLogin(&ResultSummary{
+		At: "2026-12-23T08:30:00Z", Status: "失败", Detail: FailureCredentialRejected, CredentialVersion: 7,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustRead(t, statePath)
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["credential_version_counter"] == nil {
+		t.Fatal("fixture did not persist credential_version_counter")
+	}
+	delete(doc, "credential_version_counter")
+	delete(doc, "login_history")
+	legacy, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := NewStore(statePath, keyPath, clock.Now)
+	snapshot, err := reloaded.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot legacy state: %v", err)
+	}
+	if snapshot.CredentialVersionCounter != 7 {
+		t.Fatalf("legacy counter = %d, want 7 from LastLogin/stored max", snapshot.CredentialVersionCounter)
+	}
+	if next := nextMulticaPATVersion(&snapshot); next != 8 {
+		t.Fatalf("next legacy PAT version = %d, want 8", next)
+	}
+	// Directly verify stored-record coverage beyond credentials and LastLogin.
+	rec := snapshot
+	rec.CredentialVersionCounter = 0
+	rec.Runtime.Workspace = &WorkspaceSelection{
+		Value: "ws-legacy", Mode: ConnectionModeTakeover, Target: target, Profile: "main",
+		CredentialVersion: 9, ConfirmedAt: "2026-12-23T08:31:00Z",
+	}
+	if max := maxStoredCredentialVersion(&rec); max != 9 {
+		t.Fatalf("maxStoredCredentialVersion workspace = %d, want 9", max)
+	}
+}
+
+func TestLoginHistoryKeepsRecentBoundedEntries(t *testing.T) {
+	store, _, _, clock := newStateTestStore(t)
+	if err := store.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 25; i++ {
+		if err := store.PutLastLogin(&ResultSummary{
+			At:     clock.Now().Add(time.Duration(i) * time.Second).UTC().Format(time.RFC3339Nano),
+			Status: "失败", Detail: fmt.Sprintf("login-%d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot, err := store.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.LoginHistory) != maximumLoginHistory {
+		t.Fatalf("history len = %d, want %d", len(snapshot.LoginHistory), maximumLoginHistory)
+	}
+	if snapshot.LoginHistory[0].Detail != "login-5" || snapshot.LoginHistory[len(snapshot.LoginHistory)-1].Detail != "login-24" {
+		t.Fatalf("history window = first %q last %q", snapshot.LoginHistory[0].Detail, snapshot.LoginHistory[len(snapshot.LoginHistory)-1].Detail)
+	}
+	if snapshot.LastLogin == nil || snapshot.LastLogin.Detail != "login-24" {
+		t.Fatalf("last login = %+v", snapshot.LastLogin)
+	}
+	reloaded := NewStore(store.path, store.keyFile, clock.Now)
+	reopened, err := reloaded.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reopened.LoginHistory) != maximumLoginHistory || reopened.LoginHistory[0].Detail != "login-5" {
+		t.Fatalf("reopened history = %+v", reopened.LoginHistory)
 	}
 }

@@ -221,6 +221,10 @@ type FailureInfo struct {
 	Class    string `json:"class"`
 	Reason   string `json:"reason"`
 	NextStep string `json:"next_step"`
+	// rollbackFailed marks a login failure where the real profile could not
+	// be restored and the controller entered manual recovery. It is internal
+	// only and never serialized.
+	rollbackFailed bool
 }
 
 func failureForClass(class string) FailureInfo {

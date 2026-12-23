@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -136,6 +137,9 @@ type RuntimeController struct {
 	// beforeWriteLock is a test seam invoked after the precheck and before
 	// opMu acquisition so tests can deterministically cross a read-only switch.
 	beforeWriteLock func()
+	// profilePublishHook is a test seam invoked at named phases around real
+	// profile publish/rollback so tests can simulate a concurrent editor.
+	profilePublishHook func(phase, path string)
 }
 
 func newRuntimeController(cfg Config, store *Store, lock *RuntimeLock, lockErr error) *RuntimeController {
@@ -159,6 +163,9 @@ func newRuntimeController(cfg Config, store *Store, lock *RuntimeLock, lockErr e
 func runtimeBlockedMessage(err error, lockErr error) string {
 	if errors.Is(lockErr, ErrRuntimeLockBusy) {
 		return "另一个入口持有运行锁"
+	}
+	if errors.Is(err, ErrRuntimeProfileRecovery) {
+		return "profile 需要人工核对"
 	}
 	if errors.Is(err, ErrRuntimeMarkerCorrupt) {
 		return "运行标记损坏"
@@ -195,6 +202,11 @@ func (c *RuntimeController) recoveryErr() error {
 // profile ownership only applies while Multica is takeover or disabled.
 func (c *RuntimeController) preflightBeforeStart() error {
 	paths := RuntimeContractForHome(c.cfg.Home)
+	if _, exists, err := LoadRuntimeProfileRecovery(paths.Recovery); err != nil {
+		return err
+	} else if exists {
+		return ErrRuntimeProfileRecovery
+	}
 	pending, exists, err := LoadRuntimeModePending(paths.Pending)
 	if err != nil {
 		return err
@@ -270,6 +282,13 @@ func (c *RuntimeController) initializeRuntime(stateErr error) {
 		return
 	}
 	paths := RuntimeContractForHome(c.cfg.Home)
+	if _, exists, err := LoadRuntimeProfileRecovery(paths.Recovery); err != nil {
+		c.setRecovery(err)
+		return
+	} else if exists {
+		c.setRecovery(ErrRuntimeProfileRecovery)
+		return
+	}
 	pending, exists, err := LoadRuntimeModePending(paths.Pending)
 	if err != nil {
 		c.setRecovery(err)
@@ -689,11 +708,9 @@ func (c *RuntimeController) saveConnectionLocked(input SaveConnectionInput) erro
 }
 
 func nextMulticaPATVersion(state *State) int64 {
-	maxVersion := int64(0)
-	for _, envelope := range state.Credentials {
-		if envelope.Field == "pat" && envelope.Service == ServiceMultica && envelope.Version > maxVersion {
-			maxVersion = envelope.Version
-		}
+	maxVersion := state.CredentialVersionCounter
+	if storedMax := maxStoredCredentialVersion(state); storedMax > maxVersion {
+		maxVersion = storedMax
 	}
 	return maxVersion + 1
 }
@@ -800,6 +817,11 @@ func (c *RuntimeController) connectionRecordMatchesProfile(record *ConnectionRec
 	return tokenMatches(profileCfg.Token, string(pat))
 }
 
+func (c *RuntimeController) profileRecoveryRecorded() bool {
+	_, exists, err := LoadRuntimeProfileRecovery(RuntimeContractForHome(c.cfg.Home).Recovery)
+	return exists || err != nil
+}
+
 // profileMatchingRecord returns the actual Web credential version represented
 // by the current profile content: the current Effective record is preferred,
 // and Saved covers a crash where the profile was written before Effective.
@@ -807,6 +829,9 @@ func (c *RuntimeController) connectionRecordMatchesProfile(record *ConnectionRec
 func (c *RuntimeController) profileMatchingRecord(snapshot State, profileCfg ProfileConfig) *ConnectionRecord {
 	if c.connectionRecordMatchesProfile(snapshot.Connections.Multica.Effective, profileCfg) {
 		return copyConnectionRecord(snapshot.Connections.Multica.Effective)
+	}
+	if c.profileRecoveryRecorded() {
+		return nil
 	}
 	if c.connectionRecordMatchesProfile(snapshot.Connections.Multica.Saved, profileCfg) {
 		return copyConnectionRecord(snapshot.Connections.Multica.Saved)
@@ -824,6 +849,12 @@ func (c *RuntimeController) effectiveRecord(snapshot State, profileCfg ProfileCo
 	}
 	if c.connectionRecordMatchesProfile(snapshot.Connections.Multica.Effective, profileCfg) {
 		return copyConnectionRecord(snapshot.Connections.Multica.Effective)
+	}
+	// A profile recovery record means a failed login could not be rolled back;
+	// restart must not auto-treat Saved as effective until a person verifies the
+	// profile and deletes the record.
+	if c.profileRecoveryRecorded() {
+		return nil
 	}
 	if c.connectionRecordMatchesProfile(snapshot.Connections.Multica.Saved, profileCfg) {
 		return copyConnectionRecord(snapshot.Connections.Multica.Saved)
@@ -914,17 +945,27 @@ func (c *RuntimeController) runProfileCleanup(record RuntimeProfileCleanup) erro
 	}
 	// Derive the cleaned bytes and publish them from the exact raw bytes that
 	// were just verified against the digest, so a concurrent edit cannot be
-	// overwritten after verification.
+	// overwritten after verification. Compare the real profile against those
+	// digest-verified bytes immediately before rename.
 	updated, err := removeProfileLoginFieldsRaw(profileCfg.RawBytes)
 	if err != nil {
 		return err
 	}
-	if err := writePrivateFileAtomicMode(profileCfg.Path, updated, profileCfg.Mode); err != nil {
+	if c.profilePublishHook != nil {
+		c.profilePublishHook("cleanup_before_publish", profileCfg.Path)
+	}
+	verified := profileFileSnapshot{exists: true, raw: profileCfg.RawBytes, mode: profileCfg.Mode}
+	if err := writePrivateFileAtomicModeChecked(profileCfg.Path, updated, profileCfg.Mode, func() error {
+		return profileMatchesSnapshot(profileCfg.Path, verified)
+	}); err != nil {
+		if errors.Is(err, errProfileModifiedDuringOperation) {
+			return fmt.Errorf("%s：%w，未删除 profile 登录。", FailureWriteVerification, errProfileModifiedDuringOperation)
+		}
 		return err
 	}
 	after, afterErr := readProfileConfig(c.cfg.Home, record.Profile)
-	if afterErr != nil || after.HasLogin() {
-		return errors.New("profile 登录清理未完成，请重试。")
+	if afterErr != nil || !after.Exists || after.HasLogin() || !bytes.Equal(after.RawBytes, updated) {
+		return fmt.Errorf("%s：profile 登录清理回读核对未完成，请重试。", FailureWriteVerification)
 	}
 	return RemoveRuntimeProfileCleanup(RuntimeContractForHome(c.cfg.Home).Cleanup)
 }
@@ -1018,7 +1059,11 @@ func (c *RuntimeController) buildPageView(probeVersion bool) MulticaPageView {
 		view.Status.Blocked = true
 		view.Status.BlockedReason = message
 		view.Status.ManualRecovery = true
-		view.Status.RecoveryAction = "请修复运行标记/状态存储，或恢复备份后重启服务。"
+		action := "请修复运行标记/状态存储，或恢复备份后重启服务。"
+		if errors.Is(err, ErrRuntimeProfileRecovery) {
+			action = fmt.Sprintf("请人工核对 ~/.multica/profiles/%s/config.json 的内容与权限，确认无误后删除 ~/.multica/web-runtime/profile.recovery 并重启服务。", profile)
+		}
+		view.Status.RecoveryAction = action
 	}
 	var snapshot State
 	var snapErr error

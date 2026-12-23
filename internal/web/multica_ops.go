@@ -421,13 +421,19 @@ func (m *OperationManager) runLogin(opID string, target CredentialTarget, pat st
 			m.failConflict(opID, 3)
 			return
 		}
-		m.recordLoginFailure(failure)
+		if !failure.rollbackFailed {
+			m.recordLoginFailure(failure)
+		}
 		m.setStep(opID, 1, "failed", failure.Reason, failure)
 		if !onlyStep1 {
 			m.setStep(opID, 2, "skipped", "等待步骤 1 成功", nil)
 			m.setStep(opID, 3, "skipped", "等待步骤 1 成功", nil)
 		}
-		m.finishLogin(opID, "failed", "登录未完成；已保留原有 profile 配置。")
+		message := "登录未完成；已保留原有 profile 配置。"
+		if failure.rollbackFailed {
+			message = "登录未完成；profile 未能恢复，已进入人工恢复，请核对 profile。"
+		}
+		m.finishLogin(opID, "failed", message)
 		return
 	}
 	m.setStep(opID, 1, "success", "登录成功，profile 已更新", nil)

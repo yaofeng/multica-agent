@@ -302,32 +302,45 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 		info.Reason = "无法读取真实 profile 配置，未写入 profile。"
 		return &info
 	}
-	// Merge only login fields from the readback into the real profile,
-	// preserving unrelated fields and the real file permissions.
-	if err := mergeLoginFields(c.cfg.Home, profile, isolatedCfg, target); err != nil {
+	// Build the merge candidate from the exact bytes read at the start so a
+	// concurrent change by another process is detected before rename instead of
+	// being silently overwritten.
+	candidate, buildErr := mergedLoginProfileCandidate(originalProfile, isolatedCfg)
+	if buildErr != nil {
 		info := failureForClass(FailureWriteVerification)
 		info.Reason = "无法安全更新真实 profile 配置，未写入 profile。"
 		return &info
 	}
-	realCfg, realErr := readProfileConfig(c.cfg.Home, profile)
-	if realErr != nil || !realCfg.HasLogin() || !tokenMatches(realCfg.Token, pat) {
-		rollbackErr := restoreProfileFile(profilePath, originalProfile)
-		info := failureForClass(FailureWriteVerification)
-		if rollbackErr == nil {
-			info.Reason = "已写入 profile 但回读校验失败，已恢复原 profile，未提交。"
-		} else {
-			info.Reason = "已写入 profile 但回读校验失败，且无法恢复原 profile，请人工核对。"
+	if err := c.publishMergedLoginProfile(profilePath, originalProfile, candidate); err != nil {
+		if errors.Is(err, errProfileModifiedDuringOperation) {
+			return profileModifiedFailure()
 		}
+		info := failureForClass(FailureWriteVerification)
+		info.Reason = "无法安全更新真实 profile 配置，未写入 profile。"
+		return &info
+	}
+	published := profileFileSnapshot{exists: true, raw: candidate, mode: originalProfile.mode, modTime: originalProfile.modTime}
+	if published.mode == 0 {
+		published.mode = 0o600
+	}
+	c.callProfileHook("merge_after_publish", profilePath)
+	realCfg, realErr := readProfileConfig(c.cfg.Home, profile)
+	if readbackErr := verifyPublishedLoginProfile(realCfg, realErr, candidate, target, pat); readbackErr != nil {
+		rollbackErr := c.rollbackPublishedProfile(profilePath, originalProfile, published)
+		if rollbackErr != nil {
+			return c.rollbackFailedFailure(profile, "已写入 profile 但回读校验失败", FailureWriteVerification, rollbackErr)
+		}
+		info := failureForClass(FailureWriteVerification)
+		info.Reason = "已写入 profile 但回读校验失败，已恢复原 profile，未提交。"
 		return &info
 	}
 	if c.shutting.Load() || ctx.Err() != nil {
-		rollbackErr := restoreProfileFile(profilePath, originalProfile)
-		info := c.shutdownFailure()
-		if rollbackErr == nil {
-			info.Reason = "管理服务正在停止，已恢复原 profile，未提交登录。"
-		} else {
-			info.Reason = "管理服务正在停止，且无法恢复原 profile，请人工核对。"
+		rollbackErr := c.rollbackPublishedProfile(profilePath, originalProfile, published)
+		if rollbackErr != nil {
+			return c.rollbackFailedFailure(profile, "管理服务正在停止", FailureUnknown, rollbackErr)
 		}
+		info := c.shutdownFailure()
+		info.Reason = "管理服务正在停止，已恢复原 profile，未提交登录。"
 		return info
 	}
 	now := c.cfg.Now().UTC().Format(time.RFC3339Nano)
@@ -344,35 +357,32 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 			effective := copyConnectionRecord(saved)
 			effective.RecordedAt = now
 			state.Connections.Multica.Effective = effective
-			state.LastLogin = &ResultSummary{
+			appendLoginSummary(state, &ResultSummary{
 				At: now, Status: "成功", Detail: fmt.Sprintf("登录成功 · profile %s 已更新", profile),
 				CredentialVersion: saved.CredentialVersion,
-			}
+			})
 			return nil
 		})
 	} else {
 		updateErr = c.store.UpdateWithKeyIfRevision(stateBefore.Revision, func(_ []byte, state *State) error {
-			state.LastLogin = &ResultSummary{At: now, Status: "成功", Detail: fmt.Sprintf("登录成功 · profile %s 已更新", profile)}
+			appendLoginSummary(state, &ResultSummary{At: now, Status: "成功", Detail: fmt.Sprintf("登录成功 · profile %s 已更新", profile)})
 			return nil
 		})
 	}
 	if updateErr != nil {
-		rollbackErr := restoreProfileFile(profilePath, originalProfile)
+		rollbackErr := c.rollbackPublishedProfile(profilePath, originalProfile, published)
 		if errors.Is(updateErr, ErrRevisionChanged) || errors.Is(updateErr, ErrConnectionChanged) {
 			info := connectionChangedFailure()
-			if rollbackErr == nil {
-				info.NextStep = "已恢复原 profile，未提交；" + info.NextStep
-			} else {
-				info.NextStep = "无法恢复原 profile，请人工核对；" + info.NextStep
+			if rollbackErr != nil {
+				return c.rollbackFailedFailure(profile, info.Reason, FailureUnknown, rollbackErr)
 			}
+			info.NextStep = "已恢复原 profile，未提交；" + info.NextStep
 			return info
 		}
-		info := FailureInfo{Class: FailureUnknown, NextStep: "请检查状态存储后重试。"}
-		if rollbackErr == nil {
-			info.Reason = "profile 已写入但状态未提交，已恢复原 profile，未提交。"
-		} else {
-			info.Reason = "profile 已写入但状态未提交，且无法恢复原 profile，请人工核对。"
+		if rollbackErr != nil {
+			return c.rollbackFailedFailure(profile, "profile 已写入但状态未提交", FailureUnknown, rollbackErr)
 		}
+		info := FailureInfo{Class: FailureUnknown, Reason: "profile 已写入但状态未提交，已恢复原 profile，未提交。", NextStep: "请检查状态存储后重试。"}
 		return &info
 	}
 	return nil
@@ -406,18 +416,104 @@ func snapshotProfileFile(path string) (profileFileSnapshot, error) {
 	return profileFileSnapshot{exists: true, raw: raw, mode: info.Mode().Perm(), modTime: info.ModTime()}, nil
 }
 
-func restoreProfileFile(path string, snapshot profileFileSnapshot) error {
-	if !snapshot.exists {
+var errProfileModifiedDuringOperation = errors.New("profile 在操作期间被其他进程修改")
+
+func profileModifiedFailure() *FailureInfo {
+	info := failureForClass(FailureWriteVerification)
+	info.Reason = "profile 在操作期间被其他进程修改，未写入 profile，未提交。"
+	info.NextStep = "请确认其他进程对 profile 的修改后重试。"
+	return &info
+}
+
+func profileMatchesSnapshot(path string, expected profileFileSnapshot) error {
+	current, err := snapshotProfileFile(path)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errProfileModifiedDuringOperation, err)
+	}
+	if current.exists != expected.exists || (expected.exists && !bytes.Equal(current.raw, expected.raw)) {
+		return errProfileModifiedDuringOperation
+	}
+	return nil
+}
+
+func (c *RuntimeController) callProfileHook(phase, path string) {
+	if c.profilePublishHook != nil {
+		c.profilePublishHook(phase, path)
+	}
+}
+
+func (c *RuntimeController) recordProfileRecovery(profile, reasonCode string) {
+	record := RuntimeProfileRecovery{
+		Version: 1, Service: ServiceMultica, Profile: NormalizeRuntimeProfile(profile),
+		ReasonCode: reasonCode, RecordedAt: c.cfg.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := WriteRuntimeProfileRecovery(RuntimeContractForHome(c.cfg.Home).Recovery, record); err != nil {
+		c.setRecovery(fmt.Errorf("%w: recovery record unavailable", ErrRuntimeProfileRecovery))
+		return
+	}
+	c.setRecovery(ErrRuntimeProfileRecovery)
+}
+
+func (c *RuntimeController) rollbackFailedFailure(profile, origin, class string, rollbackErr error) *FailureInfo {
+	info := &FailureInfo{Class: class}
+	if info.Class == "" {
+		info.Class = FailureWriteVerification
+	}
+	reasonCode := RuntimeProfileRecoveryRollbackFailed
+	if errors.Is(rollbackErr, errProfileModifiedDuringOperation) {
+		reasonCode = RuntimeProfileRecoveryProfileModified
+		info.Class = FailureWriteVerification
+		info.Reason = origin + "，且 profile 在操作期间被其他进程修改，未回滚 profile，已进入人工恢复，请核对 profile。"
+	} else {
+		info.Reason = origin + "，且无法恢复原 profile，已进入人工恢复，请核对 profile。"
+	}
+	info.NextStep = "请人工核对 profile 配置，确认无误后删除 ~/.multica/web-runtime/profile.recovery 并重启服务。"
+	info.rollbackFailed = true
+	c.recordProfileRecovery(profile, reasonCode)
+	return info
+}
+
+// publishMergedLoginProfile compares the real profile bytes read at the start
+// immediately before rename. A mismatch means another process changed the
+// profile during the operation, so nothing is written and that change is
+// preserved. POSIX has no atomic compare-and-swap rename; the residual window
+// between this check and os.Rename is documented in
+// writePrivateFileAtomicModeChecked.
+func (c *RuntimeController) publishMergedLoginProfile(path string, original profileFileSnapshot, candidate []byte) error {
+	c.callProfileHook("merge_before_publish", path)
+	mode := os.FileMode(0o600)
+	if original.exists {
+		mode = original.mode
+	}
+	return writePrivateFileAtomicModeChecked(path, candidate, mode, func() error {
+		return profileMatchesSnapshot(path, original)
+	})
+}
+
+// rollbackPublishedProfile restores the previously snapshotted bytes only when
+// the real profile still equals the exact candidate this process published.
+// When another process changed it, rollback is skipped and the scene is
+// preserved. For a newly created profile the compare is immediately before
+// remove; POSIX has no compare-and-remove, so the residual window is kept as
+// small as possible and callers enter manual recovery on failure.
+func (c *RuntimeController) rollbackPublishedProfile(path string, original, published profileFileSnapshot) error {
+	c.callProfileHook("rollback_before_publish", path)
+	if err := profileMatchesSnapshot(path, published); err != nil {
+		return err
+	}
+	if !original.exists {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
-	if err := writePrivateFileAtomicMode(path, snapshot.raw, snapshot.mode); err != nil {
+	if err := writePrivateFileAtomicModeChecked(path, original.raw, original.mode, func() error {
+		return profileMatchesSnapshot(path, published)
+	}); err != nil {
 		return err
 	}
-	if !snapshot.modTime.IsZero() {
-		if err := os.Chtimes(path, snapshot.modTime, snapshot.modTime); err != nil {
+	if !original.modTime.IsZero() {
+		if err := os.Chtimes(path, original.modTime, original.modTime); err != nil {
 			return err
 		}
 	}
@@ -460,33 +556,14 @@ func verifyReadbackFields(isolated ProfileConfig, target CredentialTarget) error
 	return nil
 }
 
-func mergeLoginFields(home, profile string, isolated ProfileConfig, target CredentialTarget) error {
-	path, err := profileConfigPath(home, profile)
-	if err != nil {
-		return err
-	}
-	if err := ensurePrivateDir(filepath.Dir(path)); err != nil {
-		return err
-	}
-	mode := os.FileMode(0o600)
+func mergedLoginProfileCandidate(original profileFileSnapshot, isolated ProfileConfig) ([]byte, error) {
 	fields := map[string]json.RawMessage{}
-	info, statErr := os.Lstat(path)
-	if statErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return errors.New("profile config is not a regular file")
-		}
-		mode = info.Mode().Perm()
-		raw, readErr := readLimitedFile(path, maximumStateBytes)
-		if readErr != nil {
-			return readErr
-		}
-		parsed, parseErr := parseJSONObject(raw)
+	if original.exists {
+		parsed, parseErr := parseJSONObject(original.raw)
 		if parseErr != nil {
-			return errors.New("profile config invalid")
+			return nil, errors.New("profile config invalid")
 		}
 		fields = parsed
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return statErr
 	}
 	// Old workspace_id must not survive a new login: the CLI auto-selects a
 	// workspace in the isolated HOME when multiple are available, and that
@@ -498,15 +575,58 @@ func mergeLoginFields(home, profile string, isolated ProfileConfig, target Crede
 			fields[field] = raw
 		}
 	}
-	_ = target
 	if _, ok := fields["token"]; !ok {
-		return errors.New("login readback missing token")
+		return nil, errors.New("login readback missing token")
 	}
-	updated, err := marshalJSONObject(fields)
+	return marshalJSONObject(fields)
+}
+
+func verifyPublishedLoginProfile(realCfg ProfileConfig, readErr error, candidate []byte, target CredentialTarget, pat string) error {
+	if readErr != nil || !realCfg.HasLogin() || !tokenMatches(realCfg.Token, pat) {
+		return errors.New("profile 回读登录字段与本次写入不一致")
+	}
+	if !bytes.Equal(realCfg.RawBytes, candidate) {
+		return errors.New("profile 回读内容与本次写入候选不一致")
+	}
+	raw, ok := realCfg.Raw["server_url"]
+	if !ok {
+		return errors.New("profile 回读缺少 server_url")
+	}
+	var serverURL string
+	if err := json.Unmarshal(raw, &serverURL); err != nil {
+		return errors.New("profile 回读服务地址无法解析")
+	}
+	parsed, err := ParseCredentialTarget(serverURL)
+	if err != nil || parsed != target {
+		return errors.New("profile 回读服务地址与规范目标不一致")
+	}
+	return nil
+}
+
+func mergeLoginFields(home, profile string, isolated ProfileConfig, target CredentialTarget) error {
+	path, err := profileConfigPath(home, profile)
 	if err != nil {
 		return err
 	}
-	return writePrivateFileAtomicMode(path, updated, mode)
+	if err := ensurePrivateDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	original, snapErr := snapshotProfileFile(path)
+	if snapErr != nil {
+		return snapErr
+	}
+	updated, err := mergedLoginProfileCandidate(original, isolated)
+	if err != nil {
+		return err
+	}
+	_ = target
+	mode := os.FileMode(0o600)
+	if original.exists {
+		mode = original.mode
+	}
+	return writePrivateFileAtomicModeChecked(path, updated, mode, func() error {
+		return profileMatchesSnapshot(path, original)
+	})
 }
 
 type WorkspaceOption struct {
@@ -1005,8 +1125,10 @@ func (c *RuntimeController) startupAuto() {
 		}
 		if !profileCfg.HasLogin() {
 			if info := c.loginExec(ConnectionModeInherited, target, token, "", profile, nil); info != nil {
-				now := c.cfg.Now().UTC().Format(time.RFC3339Nano)
-				_ = c.store.PutLastLogin(&ResultSummary{At: now, Status: "失败", Detail: info.Class})
+				if !info.rollbackFailed {
+					now := c.cfg.Now().UTC().Format(time.RFC3339Nano)
+					_ = c.store.PutLastLogin(&ResultSummary{At: now, Status: "失败", Detail: info.Class})
+				}
 				return
 			}
 		}

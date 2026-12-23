@@ -26,6 +26,7 @@ import (
 const (
 	StateVersion        = 1
 	maximumStateBytes   = 1 << 20
+	maximumLoginHistory = 20
 	sealedAlgorithm     = "AES-256-GCM"
 	keyCheckPlaintext   = "multica-web-state-key-check:v1"
 	keyCheckAADPrefix   = "multica-web:state:v1:key_check"
@@ -308,8 +309,13 @@ type State struct {
 	Connections ConnectionsState              `json:"connections"`
 	Credentials map[string]CredentialEnvelope `json:"credentials"`
 	Sync        SyncState                     `json:"sync"`
-	LastLogin   *ResultSummary                `json:"last_login,omitempty"`
-	LastSync    *ResultSummary                `json:"last_sync,omitempty"`
+	// CredentialVersionCounter is the persistent monotonic upper bound used
+	// when allocating a new Multica PAT version. Credential deletion (clear or
+	// restore to inherited) never resets it.
+	CredentialVersionCounter int64           `json:"credential_version_counter,omitempty"`
+	LastLogin                *ResultSummary  `json:"last_login,omitempty"`
+	LastSync                 *ResultSummary  `json:"last_sync,omitempty"`
+	LoginHistory             []ResultSummary `json:"login_history,omitempty"`
 }
 
 // Store owns one versioned state.json snapshot. Every read and write verifies
@@ -564,6 +570,20 @@ func parseState(raw []byte, key []byte) (*State, error) {
 	if err := validateWorkspaceSelection(state.Runtime.Workspace); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrStateCorrupt, err)
 	}
+	if state.CredentialVersionCounter < 0 {
+		return nil, fmt.Errorf("%w: credential version counter", ErrStateCorrupt)
+	}
+	for _, summary := range state.LoginHistory {
+		if summary.CredentialVersion < 0 {
+			return nil, fmt.Errorf("%w: login history credential version", ErrStateCorrupt)
+		}
+	}
+	// A legacy snapshot without the persistent counter initializes it from the
+	// highest version visible in credentials, connection records, workspace
+	// selection and login summaries so clearing credentials never reuses one.
+	if storedMax := maxStoredCredentialVersion(&state); state.CredentialVersionCounter < storedMax {
+		state.CredentialVersionCounter = storedMax
+	}
 	// Drop the legacy unbound field from the in-memory snapshot so later
 	// writes remove it and no caller can accidentally reuse it.
 	state.Runtime.DefaultWorkspace = ""
@@ -734,7 +754,59 @@ func copyState(state *State) State {
 		lastSync := *state.LastSync
 		copied.LastSync = &lastSync
 	}
+	copied.LoginHistory = append([]ResultSummary(nil), state.LoginHistory...)
 	return copied
+}
+
+// maxStoredCredentialVersion returns the highest credential version found in
+// persisted credentials and every stored record/summary that references one.
+func maxStoredCredentialVersion(state *State) int64 {
+	maxVersion := int64(0)
+	bump := func(version int64) {
+		if version > maxVersion {
+			maxVersion = version
+		}
+	}
+	for _, envelope := range state.Credentials {
+		bump(envelope.Version)
+	}
+	for _, connection := range []ServiceConnectionState{state.Connections.Multica, state.Connections.Magpie} {
+		if connection.Saved != nil {
+			bump(connection.Saved.CredentialVersion)
+		}
+		if connection.Effective != nil {
+			bump(connection.Effective.CredentialVersion)
+		}
+	}
+	if state.Runtime.Workspace != nil {
+		bump(state.Runtime.Workspace.CredentialVersion)
+	}
+	if state.LastLogin != nil {
+		bump(state.LastLogin.CredentialVersion)
+	}
+	if state.LastSync != nil {
+		bump(state.LastSync.CredentialVersion)
+	}
+	for _, summary := range state.LoginHistory {
+		bump(summary.CredentialVersion)
+	}
+	return maxVersion
+}
+
+func appendLoginSummary(state *State, summary *ResultSummary) {
+	if summary == nil {
+		state.LastLogin = nil
+		return
+	}
+	copied := *summary
+	state.LastLogin = &copied
+	state.LoginHistory = append(state.LoginHistory, copied)
+	if len(state.LoginHistory) > maximumLoginHistory {
+		state.LoginHistory = append([]ResultSummary(nil), state.LoginHistory[len(state.LoginHistory)-maximumLoginHistory:]...)
+	}
+	if copied.CredentialVersion > state.CredentialVersionCounter {
+		state.CredentialVersionCounter = copied.CredentialVersion
+	}
 }
 
 func (s *Store) Snapshot() (State, error) {
@@ -825,8 +897,7 @@ func (s *Store) PutLastLogin(summary *ResultSummary) error {
 			state.LastLogin = nil
 			return nil
 		}
-		copied := *summary
-		state.LastLogin = &copied
+		appendLoginSummary(state, summary)
 		return nil
 	})
 }
@@ -901,6 +972,9 @@ func (s *Store) PutCredential(service, field string, target CredentialTarget, ve
 			Alg:        sealed.Alg,
 			Nonce:      sealed.Nonce,
 			Ciphertext: sealed.Ciphertext,
+		}
+		if version > state.CredentialVersionCounter {
+			state.CredentialVersionCounter = version
 		}
 		state.Revision++
 		state.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)

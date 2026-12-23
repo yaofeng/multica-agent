@@ -62,6 +62,7 @@ const (
 	RuntimeLockFileName          = "runtime.lock"
 	RuntimeModePendingName       = "mode.pending"
 	RuntimeProfileCleanupName    = "profile.cleanup"
+	RuntimeProfileRecoveryName   = "profile.recovery"
 	RuntimeContractOwner         = "multica-web"
 	RuntimeTakeoverMarkerVersion = 2
 
@@ -92,6 +93,13 @@ const (
 // guessing ownership or treating the deployment as a first run.
 var ErrRuntimeMarkerCorrupt = errors.New("runtime takeover marker is corrupt; repair or restore takeover.json manually")
 
+// ErrRuntimeProfileRecovery identifies a plaintext-free profile recovery record
+// (or a corrupt record file). Login rollback failure writes profile.recovery and
+// enters manual recovery immediately; startup seeing the record also enters
+// manual recovery. A person verifies the profile and deletes the record before
+// restarting, so a restart never auto-treats Saved as effective.
+var ErrRuntimeProfileRecovery = errors.New("runtime profile requires manual verification")
+
 type RuntimeServiceMarker struct {
 	Mode string `json:"mode"`
 }
@@ -111,11 +119,12 @@ type TakeoverMarker struct {
 }
 
 type RuntimeContractPaths struct {
-	Dir     string
-	Marker  string
-	Lock    string
-	Pending string
-	Cleanup string
+	Dir      string
+	Marker   string
+	Lock     string
+	Pending  string
+	Cleanup  string
+	Recovery string
 }
 
 // RuntimeContractForHome returns the contract paths underneath the runtime
@@ -123,11 +132,12 @@ type RuntimeContractPaths struct {
 func RuntimeContractForHome(home string) RuntimeContractPaths {
 	dir := filepath.Join(home, ".multica", RuntimeContractDirName)
 	return RuntimeContractPaths{
-		Dir:     dir,
-		Marker:  filepath.Join(dir, RuntimeTakeoverMarkerName),
-		Lock:    filepath.Join(dir, RuntimeLockFileName),
-		Pending: filepath.Join(dir, RuntimeModePendingName),
-		Cleanup: filepath.Join(dir, RuntimeProfileCleanupName),
+		Dir:      dir,
+		Marker:   filepath.Join(dir, RuntimeTakeoverMarkerName),
+		Lock:     filepath.Join(dir, RuntimeLockFileName),
+		Pending:  filepath.Join(dir, RuntimeModePendingName),
+		Cleanup:  filepath.Join(dir, RuntimeProfileCleanupName),
+		Recovery: filepath.Join(dir, RuntimeProfileRecoveryName),
 	}
 }
 

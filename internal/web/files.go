@@ -55,6 +55,18 @@ func writePrivateFileAtomic(path string, data []byte) error {
 // chmod window: either the complete file is published with the requested mode
 // or the existing target is left untouched.
 func writePrivateFileAtomicMode(path string, data []byte, mode os.FileMode) error {
+	return writePrivateFileAtomicModeChecked(path, data, mode, nil)
+}
+
+// writePrivateFileAtomicModeChecked prepares the replacement with its final
+// mode and syncs it before running check immediately prior to rename. If check
+// fails, the temporary file is removed and the existing target is untouched.
+// POSIX has no compare-and-swap rename, so a residual compare-to-rename window
+// remains where another process could still replace the target between check
+// and os.Rename; the check is kept synchronous and adjacent to rename to
+// minimize that window, and callers still verify the published content by
+// readback where required.
+func writePrivateFileAtomicModeChecked(path string, data []byte, mode os.FileMode, check func() error) error {
 	if mode&^os.ModePerm != 0 {
 		return fmt.Errorf("invalid atomic file mode %v", mode)
 	}
@@ -96,6 +108,12 @@ func writePrivateFileAtomicMode(path string, data []byte, mode os.FileMode) erro
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
 		return err
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			_ = os.Remove(tmpName)
+			return err
+		}
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)

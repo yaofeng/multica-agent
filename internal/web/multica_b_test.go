@@ -4350,3 +4350,401 @@ func TestPendingProfileMismatchIsZeroWriteAndManualRecovery(t *testing.T) {
 		assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
 	})
 }
+
+func TestLoginPublishedProfileReadbackVerifiesCanonicalTargetAndCandidateBytes(t *testing.T) {
+	target, _ := ParseCredentialTarget("https://example.test")
+	candidate := []byte(`{"server_url":"https://example.test","theme":"dark","token":"pat-one"}` + "\n")
+	fields, _ := parseJSONObject(candidate)
+	valid := ProfileConfig{
+		Path: "/synthetic/profile/config.json", Exists: true, Token: "pat-one",
+		ServerURL: target.String(), Raw: fields, RawBytes: candidate,
+	}
+	if err := verifyPublishedLoginProfile(valid, nil, candidate, target, "pat-one"); err != nil {
+		t.Fatalf("valid published profile rejected: %v", err)
+	}
+	wrongBytes := append([]byte(nil), candidate...)
+	wrongBytes = append(wrongBytes, ' ')
+	if err := verifyPublishedLoginProfile(valid, nil, wrongBytes, target, "pat-one"); err == nil {
+		t.Fatal("readback accepted bytes different from candidate")
+	}
+	otherTarget, _ := ParseCredentialTarget("https://other.test")
+	otherCandidate := []byte(`{"server_url":"https://other.test","token":"pat-one"}` + "\n")
+	otherFields, _ := parseJSONObject(otherCandidate)
+	other := ProfileConfig{
+		Exists: true, Token: "pat-one", ServerURL: otherTarget.String(),
+		Raw: otherFields, RawBytes: otherCandidate,
+	}
+	if err := verifyPublishedLoginProfile(other, nil, otherCandidate, target, "pat-one"); err == nil {
+		t.Fatal("readback accepted a server_url that does not equal canonical target")
+	}
+	badToken := valid
+	badToken.Token = "pat-other"
+	if err := verifyPublishedLoginProfile(badToken, nil, candidate, target, "pat-one"); err == nil {
+		t.Fatal("readback accepted wrong token")
+	}
+	missingURL := []byte(`{"token":"pat-one"}` + "\n")
+	missingFields, _ := parseJSONObject(missingURL)
+	if err := verifyPublishedLoginProfile(ProfileConfig{Exists: true, Token: "pat-one", Raw: missingFields, RawBytes: missingURL}, nil, missingURL, target, "pat-one"); err == nil {
+		t.Fatal("readback accepted profile without server_url")
+	}
+}
+
+func TestLoginFirstCreationRollsBackAbsentProfileOnStateCommitFailure(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+	defer stop()
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	saveTestConnection(t, restarted, target.String(), "pat-first")
+	profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+	if _, statErr := os.Stat(profilePath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("profile exists before first creation: %v", statErr)
+	}
+	store := restarted.runtime.store
+	store.beforeWriteState = func(*State) error { return errors.New("synthetic state commit failure") }
+	failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-first", "", "main", nil)
+	store.beforeWriteState = nil
+	if failure == nil || failure.Class != FailureUnknown || !strings.Contains(failure.Reason, "已恢复原 profile") {
+		t.Fatalf("login failure = %+v", failure)
+	}
+	if _, statErr := os.Stat(profilePath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("first-created profile survived rollback: %v", statErr)
+	}
+	paths := RuntimeContractForHome(env.cfg.Home)
+	if _, exists, loadErr := LoadRuntimeProfileRecovery(paths.Recovery); loadErr != nil || exists {
+		t.Fatalf("successful rollback wrote recovery record exists=%v err=%v", exists, loadErr)
+	}
+	if restarted.runtime.recoveryErr() != nil {
+		t.Fatalf("successful rollback entered recovery: %v", restarted.runtime.recoveryErr())
+	}
+}
+
+func TestLoginRollbackFailureEntersManualRecoveryAndRestartRejectsSavedFallback(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+	defer stop()
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveTestConnection(t, restarted, target.String(), "pat-saved")
+	profilePath, _ := originalProfile(t, env, target)
+	otherProcess := []byte(fmt.Sprintf(`{"token":"pat-saved","server_url":%q,"theme":"other-process"}`, target.String()))
+	store := restarted.runtime.store
+	store.beforeWriteState = func(*State) error { return errors.New("synthetic state commit failure") }
+	restarted.runtime.profilePublishHook = func(phase, path string) {
+		if phase == "rollback_before_publish" {
+			if writeErr := os.WriteFile(path, otherProcess, 0o640); writeErr != nil {
+				t.Errorf("write concurrent profile change: %v", writeErr)
+			}
+		}
+	}
+	failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-saved", "", "main", nil)
+	store.beforeWriteState = nil
+	restarted.runtime.profilePublishHook = nil
+	if failure == nil || failure.Class != FailureWriteVerification || !strings.Contains(failure.Reason, "其他进程修改") {
+		t.Fatalf("rollback failure = %+v", failure)
+	}
+	if !failure.rollbackFailed {
+		t.Fatal("rollback failure was not marked as rollback failure")
+	}
+	assertFileBytesEqual(t, profilePath, otherProcess)
+	if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+		t.Fatalf("recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
+	}
+	paths := RuntimeContractForHome(env.cfg.Home)
+	record, exists, loadErr := LoadRuntimeProfileRecovery(paths.Recovery)
+	if loadErr != nil || !exists {
+		t.Fatalf("recovery record missing exists=%v err=%v", exists, loadErr)
+	}
+	if record.Profile != "main" || record.ReasonCode != RuntimeProfileRecoveryProfileModified {
+		t.Fatalf("recovery record = %+v", record)
+	}
+	if _, timeErr := time.Parse(time.RFC3339Nano, record.RecordedAt); timeErr != nil {
+		t.Fatalf("recovery record timestamp = %q: %v", record.RecordedAt, timeErr)
+	}
+	recordRaw, _ := os.ReadFile(paths.Recovery)
+	if strings.Contains(string(recordRaw), "pat-saved") || strings.Contains(string(recordRaw), target.String()) || strings.Contains(string(recordRaw), "server_url") {
+		t.Fatalf("recovery record leaked profile content: %s", recordRaw)
+	}
+	stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+	restarted.Close()
+	again, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(again.Close)
+	if !errors.Is(again.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+		t.Fatalf("restart recovery err = %v, want ErrRuntimeProfileRecovery", again.runtime.recoveryErr())
+	}
+	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	assertFileBytesEqual(t, profilePath, otherProcess)
+	view := again.runtime.pageView()
+	if view.Status.State != MulticaStateRecovery || !view.Status.ManualRecovery || !strings.Contains(view.Status.RecoveryAction, "profile.recovery") {
+		t.Fatalf("restart recovery view = %+v", view.Status)
+	}
+	again.runtime.startupAuto()
+	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	snapshot, _ := again.runtime.store.Snapshot()
+	profileCfg, _ := readProfileConfig(env.cfg.Home, "main")
+	if again.runtime.effectiveRecord(snapshot, profileCfg) != nil {
+		t.Fatal("restart treated Saved as effective while recovery record exists")
+	}
+	if view.Effective.Active {
+		t.Fatalf("page showed effective login during profile recovery: %+v", view.Effective)
+	}
+}
+
+func TestLoginRunFailureMessageDiffersWhenRollbackFails(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+	defer stop()
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	saveTestConnection(t, restarted, target.String(), "pat-run")
+	profilePath, _ := originalProfile(t, env, target)
+	otherProcess := []byte(fmt.Sprintf(`{"token":"pat-run","server_url":%q,"theme":"other-process"}`, target.String()))
+	restarted.runtime.store.beforeWriteState = func(*State) error { return errors.New("synthetic state commit failure") }
+	restarted.runtime.profilePublishHook = func(phase, path string) {
+		if phase == "rollback_before_publish" {
+			_ = os.WriteFile(path, otherProcess, 0o640)
+		}
+	}
+	release, err := restarted.runtime.beginWrite()
+	if err != nil {
+		restarted.runtime.store.beforeWriteState = nil
+		t.Fatal(err)
+	}
+	if _, err := restarted.runtime.ops.StartLoginOwned("session-rollback", false, true, release); err != nil {
+		release()
+		restarted.runtime.store.beforeWriteState = nil
+		t.Fatalf("StartLoginOwned: %v", err)
+	}
+	waitForTestCondition(t, 3*time.Second, "rollback failure login finish", func() bool {
+		op := restarted.runtime.ops.LatestLogin()
+		return op != nil && op.Status != "running"
+	})
+	op := restarted.runtime.ops.LatestLogin()
+	restarted.runtime.store.beforeWriteState = nil
+	restarted.runtime.profilePublishHook = nil
+	if op == nil || op.Status != "failed" {
+		t.Fatalf("login operation = %+v", op)
+	}
+	if strings.Contains(op.Message, "已保留原有 profile 配置") {
+		t.Fatalf("rollback failure message still claims profile preserved: %q", op.Message)
+	}
+	if !strings.Contains(op.Message, "人工恢复") {
+		t.Fatalf("rollback failure message missing manual recovery guidance: %q", op.Message)
+	}
+	assertFileBytesEqual(t, profilePath, otherProcess)
+	if _, exists, loadErr := LoadRuntimeProfileRecovery(RuntimeContractForHome(env.cfg.Home).Recovery); loadErr != nil || !exists {
+		t.Fatalf("recovery record missing exists=%v err=%v", exists, loadErr)
+	}
+	waitForTestCondition(t, 2*time.Second, "login operation release write lock", func() bool {
+		select {
+		case restarted.runtime.opMu <- struct{}{}:
+			<-restarted.runtime.opMu
+			return true
+		default:
+			return false
+		}
+	})
+}
+
+func TestProfileMergePublishRejectsConcurrentChangeAndPreservesScene(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+	defer stop()
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	saveTestConnection(t, restarted, target.String(), "pat-merge")
+	profilePath, _ := originalProfile(t, env, target)
+	otherProcess := []byte(fmt.Sprintf(`{"token":"pat-merge","server_url":%q,"theme":"other-process","user":"bob"}`, target.String()))
+	stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+	beforeSnapshot, _ := restarted.runtime.store.Snapshot()
+	restarted.runtime.profilePublishHook = func(phase, path string) {
+		if phase == "merge_before_publish" {
+			_ = os.WriteFile(path, otherProcess, 0o640)
+		}
+	}
+	failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-merge", "", "main", nil)
+	if failure == nil || failure.Class != FailureWriteVerification || !strings.Contains(failure.Reason, "其他进程修改") {
+		t.Fatalf("concurrent merge failure = %+v", failure)
+	}
+	assertFileBytesEqual(t, profilePath, otherProcess)
+	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	afterSnapshot, _ := restarted.runtime.store.Snapshot()
+	if afterSnapshot.Revision != beforeSnapshot.Revision || afterSnapshot.Connections.Multica.Effective != nil {
+		t.Fatalf("concurrent merge wrote state: before=%d after=%+v", beforeSnapshot.Revision, afterSnapshot.Connections.Multica)
+	}
+	if _, exists, loadErr := LoadRuntimeProfileRecovery(RuntimeContractForHome(env.cfg.Home).Recovery); loadErr != nil || exists {
+		t.Fatalf("pre-publish mismatch wrote recovery record exists=%v err=%v", exists, loadErr)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(profilePath))
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".tmp.") {
+			t.Fatalf("pre-publish mismatch left temporary file %s", entry.Name())
+		}
+	}
+}
+
+func TestProfileCleanupPublishRejectsConcurrentChange(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	saveTestConnection(t, srv, "https://example.test", "pat-cleanup-race")
+	profile := NormalizeRuntimeProfile(env.cfg.Profile)
+	profilePath, _ := profileConfigPath(env.cfg.Home, profile)
+	if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initial := []byte(`{"token":"pat-cleanup-race","server_url":"https://example.test","theme":"dark"}`)
+	if err := os.WriteFile(profilePath, initial, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _ := srv.runtime.store.Snapshot()
+	digest := profileCleanupDigest("pat-cleanup-race", snapshot.Connections.Multica.Saved.Target)
+	paths := RuntimeContractForHome(env.cfg.Home)
+	if err := WriteRuntimeProfileCleanup(paths.Cleanup, RuntimeProfileCleanup{
+		Version: 1, Service: ServiceMultica, Profile: profile, TokenDigest: digest,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.runtime.store.Update(func(state *State) error {
+		state.Connections.Multica = ServiceConnectionState{Mode: ConnectionModeDisabled}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+	cleanupBefore, _ := os.ReadFile(paths.Cleanup)
+	changed := []byte(`{"token":"pat-cleanup-race","server_url":"https://example.test","theme":"light"}`)
+	srv.runtime.profilePublishHook = func(phase, path string) {
+		if phase == "cleanup_before_publish" {
+			_ = os.WriteFile(path, changed, 0o600)
+		}
+	}
+	err := srv.runtime.retryProfileCleanup()
+	if err == nil || !strings.Contains(err.Error(), FailureWriteVerification) || !strings.Contains(err.Error(), "其他进程修改") {
+		t.Fatalf("cleanup concurrent change err = %v", err)
+	}
+	assertFileBytesEqual(t, profilePath, changed)
+	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	assertFileBytesEqual(t, paths.Cleanup, cleanupBefore)
+	if _, exists, loadErr := LoadRuntimeProfileCleanup(paths.Cleanup); loadErr != nil || !exists {
+		t.Fatalf("cleanup record disappeared exists=%v err=%v", exists, loadErr)
+	}
+}
+
+func TestCredentialVersionCounterPersistsAcrossClearRestoreAndLoginHistoryRetained(t *testing.T) {
+	srv, _ := startBEnv(t, nil)
+	saveTestConnection(t, srv, "https://example.test", "pat-v1")
+	failureSummary := &ResultSummary{
+		At: "2026-12-23T08:30:00Z", Status: "失败", Detail: FailureCredentialRejected, CredentialVersion: 1,
+	}
+	if err := srv.runtime.store.PutLastLogin(failureSummary); err != nil {
+		t.Fatal(err)
+	}
+	if currentLastLoginFailure(srv.runtime.pageView()) == nil {
+		t.Fatal("current version failure was not visible before clear")
+	}
+	if err := srv.runtime.clearCredentials(false); err != nil {
+		t.Fatalf("clearCredentials: %v", err)
+	}
+	snapshot, _ := srv.runtime.store.Snapshot()
+	if countMulticaPATCredentials(snapshot) != 0 {
+		t.Fatalf("clear kept credentials: %d", countMulticaPATCredentials(snapshot))
+	}
+	if snapshot.CredentialVersionCounter != 1 || len(snapshot.LoginHistory) != 1 {
+		t.Fatalf("after clear counter=%d history=%+v", snapshot.CredentialVersionCounter, snapshot.LoginHistory)
+	}
+	saveTestConnection(t, srv, "https://example.test", "pat-v2")
+	snapshot, _ = srv.runtime.store.Snapshot()
+	if snapshot.Connections.Multica.Saved == nil || snapshot.Connections.Multica.Saved.CredentialVersion != 2 {
+		t.Fatalf("save after clear version = %+v, want 2", snapshot.Connections.Multica.Saved)
+	}
+	if snapshot.CredentialVersionCounter != 2 || len(snapshot.LoginHistory) != 1 {
+		t.Fatalf("after second save counter=%d history=%+v", snapshot.CredentialVersionCounter, snapshot.LoginHistory)
+	}
+	view := srv.runtime.pageView()
+	if currentLastLoginFailure(view) != nil {
+		t.Fatalf("old version failure still matched new saved version: %+v", currentLastLoginFailure(view))
+	}
+	if notice := overviewNoticeFor(view); notice == nil || notice.Priority != "待登录" {
+		t.Fatalf("overview notice after save = %+v, want 待登录", notice)
+	}
+	if err := srv.runtime.restoreExternal(); err != nil {
+		t.Fatalf("restoreExternal: %v", err)
+	}
+	snapshot, _ = srv.runtime.store.Snapshot()
+	if snapshot.CredentialVersionCounter != 2 || len(snapshot.LoginHistory) != 1 || countMulticaPATCredentials(snapshot) != 0 {
+		t.Fatalf("after restore counter=%d history=%+v creds=%d", snapshot.CredentialVersionCounter, snapshot.LoginHistory, countMulticaPATCredentials(snapshot))
+	}
+	saveTestConnection(t, srv, "https://example.test", "pat-v3")
+	snapshot, _ = srv.runtime.store.Snapshot()
+	if snapshot.Connections.Multica.Saved == nil || snapshot.Connections.Multica.Saved.CredentialVersion != 3 {
+		t.Fatalf("save after restore version = %+v, want 3", snapshot.Connections.Multica.Saved)
+	}
+	if snapshot.CredentialVersionCounter != 3 || len(snapshot.LoginHistory) != 1 {
+		t.Fatalf("after third save counter=%d history=%+v", snapshot.CredentialVersionCounter, snapshot.LoginHistory)
+	}
+	if snapshot.LoginHistory[0].Detail != FailureCredentialRejected || snapshot.LoginHistory[0].CredentialVersion != 1 {
+		t.Fatalf("login history lost failure entry: %+v", snapshot.LoginHistory)
+	}
+	view = srv.runtime.pageView()
+	if currentLastLoginFailure(view) != nil {
+		t.Fatalf("old failure matched after restore/save: %+v", currentLastLoginFailure(view))
+	}
+	if err := srv.runtime.store.PutLastLogin(&ResultSummary{
+		At: "2026-12-23T09:00:00Z", Status: "失败", Detail: FailureTimeout, CredentialVersion: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _ = srv.runtime.store.Snapshot()
+	if len(snapshot.LoginHistory) != 2 || snapshot.LoginHistory[1].Detail != FailureTimeout {
+		t.Fatalf("login history after current failure = %+v", snapshot.LoginHistory)
+	}
+	view = srv.runtime.pageView()
+	if failure := currentLastLoginFailure(view); failure == nil || failure.Detail != FailureTimeout || failure.CredentialVersion != 3 {
+		t.Fatalf("current version failure = %+v", failure)
+	}
+}
+
+func TestCorruptProfileRecoveryRecordEntersManualRecoveryWithoutStateWrite(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	saveTestConnection(t, srv, "https://example.test", "pat-corrupt-record")
+	paths := RuntimeContractForHome(env.cfg.Home)
+	if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := []byte(`{"version":1,"version":1,"service":"multica","profile":"main","reason_code":"rollback_failed","recorded_at":"2026-12-23T08:30:00Z"}`)
+	if err := os.WriteFile(paths.Recovery, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+		t.Fatalf("corrupt recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
+	}
+	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	view := restarted.runtime.pageView()
+	if view.Status.State != MulticaStateRecovery || !view.Status.ManualRecovery {
+		t.Fatalf("corrupt recovery status = %+v", view.Status)
+	}
+}
