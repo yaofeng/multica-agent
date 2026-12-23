@@ -155,6 +155,9 @@ type Renderer struct {
 	dshRefusedFiles map[string]bool
 	fileRename      func(oldPath, newPath string) error
 	warnings        []string
+	// stepApplied is reset before each tool step and set at the step's
+	// successful completion path (including an already-matching no-op pass).
+	stepApplied bool
 }
 
 func NewRenderer(cfg Config) *Renderer {

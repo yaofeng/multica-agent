@@ -1846,36 +1846,64 @@
     assert(card.getAttribute("data-magpie-state") === "inherited", "overview card state attribute not updated");
   });
 
-  scenario("overview startup retry timeout message is not overwritten by connection failure", async function () {
+  scenario("overview startup retry timeout switches to polling and trusts server state", async function () {
     var env = createEnv({});
     env.el("magpie-card", "ARTICLE");
-    env.el("overview-magpie-startup", "DIV");
+    var box = env.el("overview-magpie-startup", "DIV");
     env.respond = function (req) {
       if (req.path === "/api/magpie/startup-render/retry" && req.method === "POST") {
         return { hang: true };
+      }
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: { status: "success", detail: "已按环境变量自动配置工具，Claude 的密钥未写入。" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "success" } },
+            status_html: "",
+            card_html: "<small>Magpie</small><strong>使用环境配置</strong><div id=\"overview-magpie-startup\">SERVER_ACTUAL_SUCCESS</div>"
+          }
+        };
       }
       return { status: 404, data: {} };
     };
     env.load();
     var card = env.el("magpie-card");
-    var box = env.el("overview-magpie-startup");
     var button = env.document.createElement("button");
     button.setAttribute("data-overview-magpie-retry", "startup");
     box.appendChild(button);
     card.dispatchEvent({ type: "click", target: button });
     await env.flush();
+    assert(env.requestsTo("/api/magpie/startup-render/retry").length === 1, "overview retry request missing");
     await env.advance(20000);
-    assertContains(box.textContent, "启动自动配置重试超时，请重试。", "overview retry timeout message missing");
+    assertNotContains(box.textContent, "启动自动配置重试超时", "overview retry timeout still shown as failure");
     assertNotContains(box.textContent, "无法连接管理服务", "overview retry timeout was overwritten by connection failure");
-    var retry = box.children[0].children[1];
-    assert(retry && retry.getAttribute("data-overview-magpie-retry") === "startup", "overview timeout retry button missing");
+    assert(env.requestsTo("/api/magpie/startup-render").length === 0, "overview poll started before timeout");
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "overview poll after retry timeout missing");
+    assertContains(card.innerHTML, "SERVER_ACTUAL_SUCCESS", "overview poll did not apply actual server state");
+    await env.advance(10000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "overview polling continued after server success");
   });
 
-  scenario("magpie startup retry timeout message is not overwritten by connection failure", async function () {
+  scenario("magpie startup retry timeout switches to polling and trusts server state", async function () {
     var env = createEnv({ magpie: true });
     env.respond = function (req) {
       if (req.path === "/api/magpie/startup-render/retry" && req.method === "POST") {
         return { hang: true };
+      }
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: { status: "success", detail: "已按环境变量自动配置工具，Claude 的密钥未写入。" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "success" } },
+            status_html: "<p>SERVER_ACTUAL_SUCCESS</p>",
+            card_html: ""
+          }
+        };
       }
       return { status: 404, data: {} };
     };
@@ -1885,11 +1913,16 @@
     button.setAttribute("data-magpie-retry", "startup");
     env.el("magpie-page").dispatchEvent({ type: "click", target: button });
     await env.flush();
+    assert(env.requestsTo("/api/magpie/startup-render/retry").length === 1, "magpie retry request missing");
     await env.advance(20000);
-    assertContains(body.textContent, "启动自动配置重试超时，请重试。", "magpie retry timeout message missing");
+    assertNotContains(body.textContent, "启动自动配置重试超时", "magpie retry timeout still shown as failure");
     assertNotContains(body.textContent, "无法连接管理服务", "magpie retry timeout was overwritten by connection failure");
-    var retry = body.children[0].children[1];
-    assert(retry && retry.getAttribute("data-magpie-retry") === "startup", "magpie timeout retry button missing");
+    assert(env.requestsTo("/api/magpie/startup-render").length === 0, "magpie poll started before timeout");
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "magpie poll after retry timeout missing");
+    assertContains(body.innerHTML, "SERVER_ACTUAL_SUCCESS", "magpie poll did not apply actual server state");
+    await env.advance(10000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "magpie polling continued after server success");
   });
 
   var partialSummary = "DSH、Codex 已配置；模型列表没有取到，可用模型清单没有更新。";
@@ -1906,12 +1939,12 @@
     };
   }
   function partialMagpieHTML() {
-    return "<div class=\"error\" data-magpie-startup=\"partial\"><p><b>部分完成</b>：" + partialSummary +
+    return "<div class=\"warn\" role=\"status\" data-magpie-startup=\"partial\"><p><b>部分完成</b>：" + partialSummary +
       "</p><p>下一步：" + partialNextStep + "</p><button data-magpie-retry=\"startup\">重试</button></div>";
   }
   function partialCardHTML() {
     return "<small>Magpie</small><strong>使用环境配置</strong><div id=\"overview-magpie-startup\" data-overview-magpie-startup=\"partial\">" +
-      "<div class=\"error\"><p><b>部分完成</b>：" + partialSummary + "</p><p>下一步：" + partialNextStep +
+      "<div class=\"warn\" role=\"status\"><p><b>部分完成</b>：" + partialSummary + "</p><p>下一步：" + partialNextStep +
       "</p><button data-overview-magpie-retry=\"startup\">重试</button></div></div>";
   }
 
@@ -1954,6 +1987,8 @@
     assertContains(body.innerHTML, partialSummary, "magpie partial summary missing");
     assertContains(body.innerHTML, partialNextStep, "magpie partial next step missing");
     assertContains(body.innerHTML, "data-magpie-retry=\"startup\"", "magpie partial retry missing");
+    assertContains(body.innerHTML, "class=\"warn\"", "magpie partial warning class missing");
+    assertContains(body.innerHTML, "role=\"status\"", "magpie partial status role missing");
     var retry = env.document.createElement("button");
     retry.setAttribute("data-magpie-retry", "startup");
     env.el("magpie-page").dispatchEvent({ type: "click", target: retry });
@@ -2005,6 +2040,8 @@
     assertContains(card.innerHTML, partialSummary, "overview partial summary missing");
     assertContains(card.innerHTML, partialNextStep, "overview partial next step missing");
     assertContains(card.innerHTML, "data-overview-magpie-retry=\"startup\"", "overview partial retry missing");
+    assertContains(card.innerHTML, "class=\"warn\"", "overview partial warning class missing");
+    assertContains(card.innerHTML, "role=\"status\"", "overview partial status role missing");
     var retry = env.document.createElement("button");
     retry.setAttribute("data-overview-magpie-retry", "startup");
     card.dispatchEvent({ type: "click", target: retry });
@@ -2056,7 +2093,7 @@
     assert(env.requestsTo("/api/magpie/startup-render").length === 2, "overview polling did not stop after non-running status");
   });
 
-  scenario("magpie running startup polls every 2s, ignores failures, and caps at 60s", async function () {
+  scenario("magpie running startup polls every 2s, ignores failures, and stops on completion", async function () {
     var env = createEnv({ magpie: true });
     var body = env.el("magpie-status-body");
     body.setAttribute("data-startup-render-status", "running");
@@ -2095,20 +2132,140 @@
     assert(env.requestsTo("/api/magpie/startup-render").length === 2, "magpie polling did not stop after non-running status");
   });
 
-  scenario("magpie running startup polling stops at 60 seconds", async function () {
+  var pollCapMessage = "仍在配置中，页面已停止自动刷新，请稍后刷新页面。";
+  var pollAuthMessage = "登录已失效，已停止自动刷新；请重新登录后查看结果。";
+
+  function runningMagpiePollResponse() {
+    return {
+      status: 200,
+      data: {
+        ok: true,
+        startup_render: { status: "running", detail: "配置中：正在按环境变量自动配置工具…" },
+        view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "running" } },
+        status_html: "<p data-magpie-startup=\"running\">配置中：正在按环境变量自动配置工具…</p>",
+        card_html: ""
+      }
+    };
+  }
+
+  function runningOverviewPollResponse() {
+    return {
+      status: 200,
+      data: {
+        ok: true,
+        startup_render: { status: "running", detail: "配置中：正在按环境变量自动配置工具…" },
+        view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "running" } },
+        status_html: "",
+        card_html: "<small>Magpie</small><strong>使用环境配置</strong><div id=\"overview-magpie-startup\" data-overview-magpie-startup=\"running\">配置中</div>"
+      }
+    };
+  }
+
+  scenario("magpie running startup polling caps at 150 attempts (300s) and shows stop notice", async function () {
     var env = createEnv({ magpie: true });
     var body = env.el("magpie-status-body");
     body.setAttribute("data-startup-render-status", "running");
     body.textContent = "配置中：正在按环境变量自动配置工具…";
     env.respond = function (req) {
       if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        return runningMagpiePollResponse();
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await env.advance(300000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 150, "magpie polling did not run 150 times in 300 seconds: " + env.requestsTo("/api/magpie/startup-render").length);
+    assertContains(body.textContent, pollCapMessage, "magpie polling cap notice missing");
+    await env.advance(10000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 150, "magpie polling continued after 300 seconds");
+  });
+
+  scenario("overview running startup polling caps at 150 attempts (300s) and shows stop notice", async function () {
+    var env = createEnv({});
+    env.el("magpie-card", "ARTICLE");
+    var box = env.el("overview-magpie-startup", "DIV");
+    box.setAttribute("data-overview-magpie-startup", "running");
+    box.textContent = "配置中：正在按环境变量自动配置工具…";
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        return runningOverviewPollResponse();
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await env.advance(300000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 150, "overview polling did not run 150 times in 300 seconds: " + env.requestsTo("/api/magpie/startup-render").length);
+    assertContains(box.textContent, pollCapMessage, "overview polling cap notice missing");
+    await env.advance(10000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 150, "overview polling continued after 300 seconds");
+  });
+
+  scenario("magpie running startup polling stops on 401 and shows exact login notice", async function () {
+    var env = createEnv({ magpie: true });
+    var body = env.el("magpie-status-body");
+    body.setAttribute("data-startup-render-status", "running");
+    body.textContent = "配置中：正在按环境变量自动配置工具…";
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        return { status: 401, data: { error: "unauthorized" } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "magpie first poll missing");
+    assertContains(body.textContent, pollAuthMessage, "magpie 401 notice missing");
+    var notice = body.children[0];
+    assert(notice && notice.className === "error", "magpie 401 notice not error styled");
+    assert(notice && notice.getAttribute("role") === "alert", "magpie 401 notice not alert");
+    assert(env.assigns.length === 0, "magpie poll 401 redirected unexpectedly");
+    await env.advance(20000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "magpie polling continued after 401");
+  });
+
+  scenario("overview running startup polling stops on 401 and shows exact login notice", async function () {
+    var env = createEnv({});
+    env.el("magpie-card", "ARTICLE");
+    var box = env.el("overview-magpie-startup", "DIV");
+    box.setAttribute("data-overview-magpie-startup", "running");
+    box.textContent = "配置中：正在按环境变量自动配置工具…";
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        return { status: 401, data: { error: "unauthorized" } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "overview first poll missing");
+    assertContains(box.textContent, pollAuthMessage, "overview 401 notice missing");
+    var notice = box.children[0];
+    assert(notice && notice.className === "error", "overview 401 notice not error styled");
+    assert(notice && notice.getAttribute("role") === "alert", "overview 401 notice not alert");
+    assert(env.assigns.length === 0, "overview poll 401 redirected unexpectedly");
+    await env.advance(20000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "overview polling continued after 401");
+  });
+
+  scenario("magpie startup polling stops on pagehide and resumes on persisted pageshow", async function () {
+    var env = createEnv({ magpie: true });
+    var body = env.el("magpie-status-body");
+    body.setAttribute("data-startup-render-status", "running");
+    body.textContent = "配置中：正在按环境变量自动配置工具…";
+    var polls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        polls++;
+        if (polls === 1) {
+          return runningMagpiePollResponse();
+        }
         return {
           status: 200,
           data: {
             ok: true,
-            startup_render: { status: "running", detail: "配置中：正在按环境变量自动配置工具…" },
-            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "running" } },
-            status_html: "<p data-magpie-startup=\"running\">配置中：正在按环境变量自动配置工具…</p>",
+            startup_render: { status: "success", detail: "已按环境变量自动配置工具，Claude 的密钥未写入。" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "success" } },
+            status_html: "<p>RESUMED_SUCCESS</p>",
             card_html: ""
           }
         };
@@ -2116,10 +2273,140 @@
       return { status: 404, data: {} };
     };
     env.load();
-    await env.advance(60000);
-    assert(env.requestsTo("/api/magpie/startup-render").length === 30, "magpie polling did not run 30 times in 60 seconds: " + env.requestsTo("/api/magpie/startup-render").length);
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "magpie first poll missing");
+    env.window.dispatchEvent({ type: "pagehide", persisted: true });
     await env.advance(10000);
-    assert(env.requestsTo("/api/magpie/startup-render").length === 30, "magpie polling continued after 60 seconds");
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "magpie polling continued after pagehide");
+    env.window.dispatchEvent({ type: "pageshow", persisted: false });
+    await env.advance(10000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "magpie polling restarted on non-persisted pageshow");
+    env.window.dispatchEvent({ type: "pageshow", persisted: true });
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 2, "magpie polling did not resume on persisted pageshow");
+    assertContains(body.innerHTML, "RESUMED_SUCCESS", "magpie resumed poll did not apply result");
+  });
+
+  scenario("overview startup polling stops on pagehide and resumes on persisted pageshow", async function () {
+    var env = createEnv({});
+    env.el("magpie-card", "ARTICLE");
+    var box = env.el("overview-magpie-startup", "DIV");
+    box.setAttribute("data-overview-magpie-startup", "running");
+    box.textContent = "配置中：正在按环境变量自动配置工具…";
+    var polls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        polls++;
+        if (polls === 1) {
+          return runningOverviewPollResponse();
+        }
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: { status: "success", detail: "已按环境变量自动配置工具，Claude 的密钥未写入。" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "success" } },
+            status_html: "",
+            card_html: "<small>Magpie</small><strong>使用环境配置</strong><div id=\"overview-magpie-startup\">RESUMED_SUCCESS</div>"
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var card = env.el("magpie-card");
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "overview first poll missing");
+    env.window.dispatchEvent({ type: "pagehide", persisted: true });
+    await env.advance(10000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "overview polling continued after pagehide");
+    env.window.dispatchEvent({ type: "pageshow", persisted: false });
+    await env.advance(10000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "overview polling restarted on non-persisted pageshow");
+    env.window.dispatchEvent({ type: "pageshow", persisted: true });
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 2, "overview polling did not resume on persisted pageshow");
+    assertContains(card.innerHTML, "RESUMED_SUCCESS", "overview resumed poll did not apply result");
+  });
+
+  scenario("magpie startup poll timeout counts as one failure and continues", async function () {
+    var env = createEnv({ magpie: true });
+    var body = env.el("magpie-status-body");
+    body.setAttribute("data-startup-render-status", "running");
+    body.textContent = "配置中：正在按环境变量自动配置工具…";
+    var polls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        polls++;
+        if (polls === 1) {
+          return { hang: true };
+        }
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: { status: "success", detail: "已按环境变量自动配置工具，Claude 的密钥未写入。" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "success" } },
+            status_html: "<p>TIMEOUT_RECOVERED</p>",
+            card_html: ""
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "magpie timed poll missing");
+    await env.advance(9999);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "magpie poll timed out before 10 seconds");
+    assertNotContains(body.textContent, "无法连接管理服务", "magpie poll timeout popped an error");
+    await env.advance(1);
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 2, "magpie polling did not continue after timed poll");
+    assertContains(body.innerHTML, "TIMEOUT_RECOVERED", "magpie polling did not apply result after timeout");
+    await env.advance(10000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 2, "magpie polling continued after completion");
+  });
+
+  scenario("overview startup poll timeout counts as one failure and continues", async function () {
+    var env = createEnv({});
+    env.el("magpie-card", "ARTICLE");
+    var box = env.el("overview-magpie-startup", "DIV");
+    box.setAttribute("data-overview-magpie-startup", "running");
+    box.textContent = "配置中：正在按环境变量自动配置工具…";
+    var polls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        polls++;
+        if (polls === 1) {
+          return { hang: true };
+        }
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: { status: "success", detail: "已按环境变量自动配置工具，Claude 的密钥未写入。" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "success" } },
+            status_html: "",
+            card_html: "<small>Magpie</small><strong>使用环境配置</strong><div id=\"overview-magpie-startup\">TIMEOUT_RECOVERED</div>"
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var card = env.el("magpie-card");
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "overview timed poll missing");
+    await env.advance(9999);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 1, "overview poll timed out before 10 seconds");
+    assertNotContains(box.textContent, "无法连接管理服务", "overview poll timeout popped an error");
+    await env.advance(1);
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 2, "overview polling did not continue after timed poll");
+    assertContains(card.innerHTML, "TIMEOUT_RECOVERED", "overview polling did not apply result after timeout");
+    await env.advance(10000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 2, "overview polling continued after completion");
   });
 
   async function main() {

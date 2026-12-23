@@ -301,28 +301,32 @@ func (s *Server) handleMagpieRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.runtime.magpieRenderMu.Lock()
-	snapshot, err := s.runtime.store.Snapshot()
-	if err != nil {
-		s.runtime.magpieRenderMu.Unlock()
-		release()
-		writeJSONError(w, http.StatusConflict, "状态存储只读，无法恢复 Magpie 继承配置。")
+	committed := false
+	func() {
+		defer s.runtime.magpieRenderMu.Unlock()
+		defer release()
+		if hook := s.runtime.magpieRestoreHook; hook != nil {
+			hook()
+		}
+		snapshot, err := s.runtime.store.Snapshot()
+		if err != nil {
+			writeJSONError(w, http.StatusConflict, "状态存储只读，无法恢复 Magpie 继承配置。")
+			return
+		}
+		binding := magpieConfirmBinding(session.id, "magpie_restore", "", snapshot)
+		if result := s.confirm.Consume(req.ConfirmToken, binding); result != ConfirmOK {
+			writeMagpieConfirmFailure(w, result)
+			return
+		}
+		if err := s.runtime.restoreMagpieLocked(); err != nil {
+			s.writeRuntimeMutationError(w, err)
+			return
+		}
+		committed = true
+	}()
+	if !committed {
 		return
 	}
-	binding := magpieConfirmBinding(session.id, "magpie_restore", "", snapshot)
-	if result := s.confirm.Consume(req.ConfirmToken, binding); result != ConfirmOK {
-		s.runtime.magpieRenderMu.Unlock()
-		release()
-		writeMagpieConfirmFailure(w, result)
-		return
-	}
-	if err := s.runtime.restoreMagpieLocked(); err != nil {
-		s.runtime.magpieRenderMu.Unlock()
-		release()
-		s.writeRuntimeMutationError(w, err)
-		return
-	}
-	s.runtime.magpieRenderMu.Unlock()
-	release()
 	// The restore transaction has committed and both locks are released; run
 	// the same startup auto-config asynchronously without blocking this reply.
 	s.runtime.startRestoreMagpieStartupRender()
@@ -424,7 +428,7 @@ func (s *Server) handleMagpieStartupRetry(w http.ResponseWriter, r *http.Request
 		return
 	}
 	view := s.runtime.magpiePageView()
-	overview := s.collectOverview(false)
+	card := overviewMagpieFor(view)
 	okResult := failure == nil && view.StartupRender != nil && view.StartupRender.Status == magpieStartupStatusSuccess
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             okResult,
@@ -432,7 +436,7 @@ func (s *Server) handleMagpieStartupRetry(w http.ResponseWriter, r *http.Request
 		"startup_render": view.StartupRender,
 		"view":           view,
 		"status_html":    s.renderMagpieFragment("magpie-status-body", view),
-		"card_html":      s.renderOverviewMagpieCard(overview.Magpie),
+		"card_html":      s.renderOverviewMagpieCard(card),
 	})
 }
 
@@ -441,12 +445,12 @@ func (s *Server) handleMagpieStartupRenderStatus(w http.ResponseWriter, r *http.
 		return
 	}
 	view := s.runtime.magpiePageView()
-	overview := s.collectOverview(false)
+	card := overviewMagpieFor(view)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
 		"startup_render": view.StartupRender,
 		"view":           view,
 		"status_html":    s.renderMagpieFragment("magpie-status-body", view),
-		"card_html":      s.renderOverviewMagpieCard(overview.Magpie),
+		"card_html":      s.renderOverviewMagpieCard(card),
 	})
 }

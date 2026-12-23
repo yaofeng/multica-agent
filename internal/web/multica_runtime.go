@@ -159,6 +159,9 @@ type RuntimeController struct {
 	// magpieRenderHook is a test seam replacing render.RunDetailed so the Web
 	// startup path can exercise its outer panic guard; production leaves it nil.
 	magpieRenderHook func(render.Config) render.RunResult
+	// magpieRestoreHook is a test seam invoked after the Magpie restore handler
+	// acquires both locks, so tests can verify panic-safe deferred release.
+	magpieRestoreHook func()
 }
 
 func newRuntimeController(cfg Config, store *Store, lock *RuntimeLock, lockErr error) *RuntimeController {

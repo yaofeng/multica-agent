@@ -1478,6 +1478,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 		locations[cleanPath] = pickDSHWriteLocation(locations[cleanPath], file.location)
 	}
 	if len(final) == 0 {
+		r.stepApplied = true
 		return false, nil
 	}
 	paths := make([]string, 0, len(final))
@@ -1532,6 +1533,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 		}
 		return false, nil
 	}
+	r.stepApplied = true
 	return written, nil
 }
 

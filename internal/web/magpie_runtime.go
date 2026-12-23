@@ -722,9 +722,8 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 				view.TargetInput = display
 				view.Effective = MagpieEffectiveView{Active: keyConfigured, Source: "环境变量", Target: display, KeyConfigured: keyConfigured}
 				if policyErr := validateCredentialTargetForMode(cfg, ConnectionModeInherited, target); policyErr != nil {
-					fail := failureForClass(FailureTargetNotApproved)
-					view.Status.Reason = fail.Reason
-					view.Status.NextStep = "请部署者修改 MAGPIE_BASE_URL，改用可经代理访问的地址（不能是回环或未指定地址）。"
+					view.Status.Reason = "MAGPIE_BASE_URL 是回环或未指定地址，页面不能代为查询密钥和刷新模型，工具配置不受影响。"
+					view.Status.NextStep = "需要页面查询时，请部署者修改 MAGPIE_BASE_URL，改用可经代理访问的地址。"
 				}
 			} else {
 				view.Target = raw

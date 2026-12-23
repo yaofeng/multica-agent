@@ -141,7 +141,7 @@ func TestParseMagpieTargetEdgeCases(t *testing.T) {
 		t.Fatalf("mapped host = %q, want 127.0.0.1", mapped.Host)
 	}
 	_, policyErr := validateMagpieSaveTarget(Config{}, "https://[::ffff:127.0.0.1]")
-	if policyErr == nil || !strings.Contains(policyErr.Error(), "回环目标") {
+	if policyErr == nil || policyErr.Error() != "回环或未指定地址（127.0.0.1、::1、0.0.0.0、::、localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者改用可经代理访问的地址。" {
 		t.Fatalf("mapped loopback policy error = %v", policyErr)
 	}
 }
@@ -180,7 +180,7 @@ func TestMagpieTargetPolicyUsesSharedMulticaRules(t *testing.T) {
 	}
 
 	loopbackCfg := Config{AllowedTargets: []string{"https://127.0.0.1:8443", "https://[::ffff:127.0.0.1]:8443", "https://localhost:8443", "https://0.0.0.0:8443", "https://[::]:8443"}}
-	loopbackWant := "回环目标（127.0.0.1/::1/0.0.0.0/localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者使用可经代理访问的非回环地址。"
+	loopbackWant := "回环或未指定地址（127.0.0.1、::1、0.0.0.0、::、localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者改用可经代理访问的地址。"
 	for _, raw := range []string{"https://127.0.0.1:8443", "https://[::ffff:127.0.0.1]:8443", "https://localhost:8443", "https://0.0.0.0:8443", "https://[::]:8443"} {
 		_, err := validateMagpieSaveTarget(loopbackCfg, raw)
 		if err == nil || err.Error() != loopbackWant {
@@ -269,6 +269,27 @@ func TestTargetAddressCategoriesSharedByModes(t *testing.T) {
 				}
 				if wantReject && class != FailureTargetNotApproved {
 					t.Errorf("resolve %s %s class=%q, want %q", mode, raw, class, FailureTargetNotApproved)
+				}
+			}
+		})
+	}
+}
+
+func TestDomainResolvingToUnspecifiedRejectedInBothModes(t *testing.T) {
+	for _, ip := range []string{"0.0.0.0", "::"} {
+		ip := ip
+		t.Run(ip, func(t *testing.T) {
+			target, _, err := ParseMagpieTarget("https://resolved.example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := Config{ResolveHostIP: func(string) ([]string, error) { return []string{ip}, nil }}
+			for _, mode := range []string{ConnectionModeTakeover, ConnectionModeInherited} {
+				if addrs, class, resolveErr := resolveMulticaTargetForMode(cfg, mode, target); resolveErr == nil || class != FailureTargetNotApproved || addrs != nil {
+					t.Fatalf("resolve %s domain -> %s = addrs %v class %q err %v, want %s", mode, ip, addrs, class, resolveErr, FailureTargetNotApproved)
+				}
+				if failure := checkTargetBeforeLogin(cfg, mode, target); failure == nil || failure.Class != FailureTargetNotApproved {
+					t.Fatalf("check before login %s domain -> %s = %+v, want %s", mode, ip, failure, FailureTargetNotApproved)
 				}
 			}
 		})

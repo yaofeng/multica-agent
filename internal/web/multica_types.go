@@ -171,15 +171,21 @@ func defaultResolveHost(host string) ([]string, error) {
 	return out, nil
 }
 
+// loopbackTargetRejectedMessage is the shared rejection copy for loopback and
+// unspecified target hosts (literal or resolved), used by page target
+// validation and the pre-login check.
+const loopbackTargetRejectedMessage = "回环或未指定地址（127.0.0.1、::1、0.0.0.0、::、localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者改用可经代理访问的地址。"
+
 // validateCredentialTargetForMode applies the shared HTTPS target policy to a
-// parsed canonical target. Loopback is always rejected (even when allowlisted
-// or inherited). Takeover targets default to public addresses; non-public
-// targets are allowed only when verbatim/canonically allowlisted. An inherited
-// deployer-configured target is pre-approved but still must be non-loopback.
+// parsed canonical target. Loopback or unspecified hosts are always rejected
+// (even when allowlisted or inherited). Takeover targets default to public
+// addresses; non-public targets are allowed only when verbatim/canonically
+// allowlisted. An inherited deployer-configured target is pre-approved but
+// still must be a non-loopback, non-unspecified address.
 func validateCredentialTargetForMode(cfg Config, mode string, target CredentialTarget) error {
 	cfg = cfg.withDefaults()
 	if isLoopbackTargetHost(target.Host) {
-		return errors.New("回环目标（127.0.0.1/::1/0.0.0.0/localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者使用可经代理访问的非回环地址。")
+		return errors.New(loopbackTargetRejectedMessage)
 	}
 	if mode == ConnectionModeInherited {
 		return nil
@@ -639,8 +645,8 @@ func inheritedToken(cfg Config, profileCfg ProfileConfig) (token, source string,
 
 // ValidateInheritedServerURL accepts the deployer-configured
 // MULTICA_SERVER_URL as approved without requiring the Web allowlist, while
-// still requiring a valid HTTPS root and rejecting loopback literals because
-// the login egress proxy cannot constrain loopback destinations.
+// still requiring a valid HTTPS root and rejecting loopback or unspecified
+// literals because the login egress proxy cannot constrain those destinations.
 func ValidateInheritedServerURL(raw string) (CredentialTarget, error) {
 	target, err := ParseCredentialTarget(raw)
 	if err != nil {
@@ -662,8 +668,9 @@ func resolveMulticaTarget(cfg Config, target CredentialTarget) ([]string, string
 
 // resolveMulticaTargetForMode applies the mode-specific target policy. In
 // inherited mode the deployer-configured MULTICA_SERVER_URL is pre-approved
-// (no Web allowlist needed), but loopback literals and loopback resolution
-// results are still rejected because the egress proxy cannot constrain them.
+// (no Web allowlist needed), but loopback or unspecified literals and
+// resolution results are still rejected because the egress proxy cannot
+// constrain them.
 func resolveMulticaTargetForMode(cfg Config, mode string, target CredentialTarget) ([]string, string, error) {
 	cfg = cfg.withDefaults()
 	if isLoopbackTargetHost(target.Host) {
@@ -702,8 +709,10 @@ func resolveMulticaTargetForMode(cfg Config, mode string, target CredentialTarge
 
 // checkTargetBeforeLogin re-resolves the target immediately before starting
 // the login CLI. Resolution failure is rejected locally so the PAT is never
-// handed to a CLI that cannot prove where it connects; in takeover mode a
-// private result that is not allowlisted is rejected as 目标未获核准.
+// handed to a CLI that cannot prove where it connects; loopback or unspecified
+// literals and resolution results are rejected as 目标未获核准 in both modes,
+// and in takeover mode a private result that is not allowlisted is also
+// rejected as 目标未获核准.
 func checkTargetBeforeLogin(cfg Config, mode string, target CredentialTarget) *FailureInfo {
 	_, class, err := resolveMulticaTargetForMode(cfg, mode, target)
 	if err == nil {

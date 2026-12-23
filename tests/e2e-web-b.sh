@@ -963,7 +963,7 @@ assert unapproved.get("target_valid") is False, unapproved
 assert unapproved.get("error") == "目标不受信任：默认只允许公网 HTTPS 地址；如确需此目标，请部署者在核准名单中逐字列出。", unapproved
 loopback = preview(client, "https://127.0.0.1")
 assert loopback.get("target_valid") is False, loopback
-assert loopback.get("error") == "回环目标（127.0.0.1/::1/0.0.0.0/localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者使用可经代理访问的非回环地址。", loopback
+assert loopback.get("error") == "回环或未指定地址（127.0.0.1、::1、0.0.0.0、::、localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者改用可经代理访问的地址。", loopback
 assert gateway_lines() == []
 
 bad = target + "/me"
@@ -1578,15 +1578,17 @@ assert "SYNTHETIC_GATEWAY_RAW" not in json.dumps(page), page
 INLINE_CLAUDE = CLAUDE_PREFIX + '<a href="/sync">工具同步</a>' + CLAUDE_SUFFIX
 code, html = client.request("GET", "/magpie")
 assert code == 200
-for needle in [INLINE_CLAUDE, "部分完成", PARTIAL_SUMMARY, PARTIAL_NEXT, "详情：", 'data-magpie-retry="startup"', "重试"]:
+for needle in [INLINE_CLAUDE, "部分完成", PARTIAL_SUMMARY, PARTIAL_NEXT, "详情：", 'data-magpie-retry="startup"', "重试", '<div class="warn" role="status" data-magpie-startup="partial">']:
     assert needle in html, (needle, html[:2000])
+assert '<div class="error" role="alert" data-magpie-startup="partial">' not in html, html[:2000]
 assert CLAUDE_SKIP not in html, "Magpie page embedded the full skip sentence outside its inline link"
 assert "SYNTHETIC_GATEWAY_RAW" not in html and key not in html
 
 code, overview = client.request("GET", "/")
 assert code == 200
-for needle in ['data-magpie-card', 'data-magpie-state="inherited"', "使用环境配置", "部分完成", PARTIAL_SUMMARY, 'data-overview-magpie-retry="startup"', "重试"]:
+for needle in ['data-magpie-card', 'data-magpie-state="inherited"', "使用环境配置", "部分完成", PARTIAL_SUMMARY, 'data-overview-magpie-retry="startup"', "重试", '<div class="warn" role="status" data-overview-magpie-startup-panel="partial">']:
     assert needle in overview, (needle, overview[:2000])
+assert '<div class="error" role="alert" data-overview-magpie-startup-panel="partial">' not in overview, overview[:2000]
 assert "SYNTHETIC_GATEWAY_RAW" not in overview and key not in overview
 assert open("/tmp/e2e/home/.claude/settings.json", "rb").read() == settings_before
 assert open("/tmp/e2e/home/.claude.json", "rb").read() == user_before

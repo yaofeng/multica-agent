@@ -25,11 +25,13 @@ const (
 	magpieStartupClassInvalidAddress = "地址无效"
 	magpieStartupClassModelList      = "模型列表没有取到"
 	magpieStartupClassToolWrite      = "某个工具写入失败"
+	magpieStartupClassToolIncomplete = "某个工具配置不完整"
 	magpieStartupClassInternal       = "内部错误"
 
-	magpieStartupPartialNextStep  = "工具已可使用。请检查 Magpie 网关的地址、密钥与模型列表接口后重试，重试不会重复写入。"
-	magpieStartupFailedNextStep   = "请检查工具配置目录与 Magpie 网关，确认环境变量后重试。"
-	magpieStartupRetryBusyMessage = "另一个操作正在进行，请稍后重试。"
+	magpieStartupPartialNextStep        = "工具已可使用。请检查 Magpie 网关的地址、密钥与模型列表接口后重试，重试不会重复写入。"
+	magpieStartupToolIncompleteNextStep = "已写入的工具可以使用。请按「详情」检查没有完成的工具的配置目录；模型列表也没有取到时，再检查 Magpie 网关的地址、密钥与模型列表接口。处理后重试，重试不会重复写入。"
+	magpieStartupFailedNextStep         = "请检查工具配置目录与 Magpie 网关，确认环境变量后重试。"
+	magpieStartupRetryBusyMessage       = "另一个操作正在进行，请稍后重试。"
 )
 
 func copyMagpieStartupView(view *MagpieStartupRenderView) *MagpieStartupRenderView {
@@ -228,10 +230,12 @@ func magpieStartupReasonWithDetails(summary string, warnings []string) string {
 	return summary + "\n详情：" + detail
 }
 
-// magpieRenderOutcome maps a renderer RunResult to the Web startup view. All
-// tools configured and the model list fetched is success; at least one tool
-// configured with a model-list or another tool failure is partial; anything
-// that configured no tools is failed.
+// magpieRenderOutcome maps a renderer RunResult to the Web startup view. Each
+// tool step has three outcomes: configured (Success), written but incomplete
+// (warnings on a completed pass), and not configured. All tools configured and
+// the model list fetched is success; at least one usable tool (configured or
+// written-incomplete) with an incomplete item is partial; anything that
+// configured no usable tool is failed.
 func magpieRenderOutcome(result render.RunResult) (status string, failure FailureInfo, detail string) {
 	if !result.Ran {
 		summary := "MAGPIE 地址无效，未修改工具配置。"
@@ -241,32 +245,49 @@ func magpieRenderOutcome(result render.RunResult) (status string, failure Failur
 			"请检查 MAGPIE_BASE_URL 是否为有效的 http 或 https 服务根地址后重试。",
 		), magpieStartupFailureDetail
 	}
-	var configured, failed []string
+	var configured, writtenIncomplete, failed []string
 	for _, step := range result.Steps {
 		name := magpieToolDisplayName(step.Name)
-		if step.Success {
+		switch {
+		case step.Success:
 			configured = append(configured, name)
-		} else {
+		case step.Written:
+			writtenIncomplete = append(writtenIncomplete, name)
+		default:
 			failed = append(failed, name)
 		}
 	}
-	incomplete := make([]string, 0, 2)
+	incomplete := make([]string, 0, 3)
+	if len(writtenIncomplete) > 0 {
+		incomplete = append(incomplete, strings.Join(writtenIncomplete, "、")+" 已写入配置，但有内容没有完成")
+	}
 	if len(failed) > 0 {
 		incomplete = append(incomplete, strings.Join(failed, "、")+" 没有配置完成")
 	}
 	if !result.ModelsFetched {
 		incomplete = append(incomplete, "模型列表没有取到，可用模型清单没有更新")
 	}
-	if len(configured) > 0 && len(incomplete) > 0 {
-		summary := strings.Join(configured, "、") + " 已配置；" + strings.Join(incomplete, "；") + "。"
+	usable := len(configured) + len(writtenIncomplete)
+	if usable > 0 && len(incomplete) > 0 {
+		summaryParts := make([]string, 0, 1+len(incomplete))
+		if len(configured) > 0 {
+			summaryParts = append(summaryParts, strings.Join(configured, "、")+" 已配置")
+		}
+		summaryParts = append(summaryParts, incomplete...)
+		summary := strings.Join(summaryParts, "；") + "。"
 		class := magpieStartupClassModelList
+		next := magpieStartupPartialNextStep
 		if len(failed) > 0 {
 			class = magpieStartupClassToolWrite
+			next = magpieStartupToolIncompleteNextStep
+		} else if len(writtenIncomplete) > 0 {
+			class = magpieStartupClassToolIncomplete
+			next = magpieStartupToolIncompleteNextStep
 		}
 		return magpieStartupStatusPartial, magpieFailure(
 			class,
 			magpieStartupReasonWithDetails(summary, result.Warnings),
-			magpieStartupPartialNextStep,
+			next,
 		), summary
 	}
 	if len(incomplete) > 0 {

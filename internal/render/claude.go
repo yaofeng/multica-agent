@@ -147,5 +147,6 @@ func (r *Renderer) renderClaude() (bool, error) {
 		r.warnf("%v", err)
 		return false, nil
 	}
+	r.stepApplied = true
 	return changed, nil
 }

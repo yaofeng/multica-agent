@@ -1704,6 +1704,79 @@
   }
 
 
+  function startupPollFetch() {
+    var timeoutMs = 10000;
+    return new Promise(function (resolve, reject) {
+      if (typeof fetch !== "function") {
+        reject(new Error("fetch unavailable"));
+        return;
+      }
+      var AbortCtor = (window && window.AbortController) || (typeof AbortController !== "undefined" ? AbortController : null);
+      var controller = AbortCtor ? new AbortCtor() : null;
+      var settled = false;
+      var timer = window.setTimeout(function () {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        var timeoutError = new Error("startup poll timed out");
+        timeoutError.startupPollTimedOut = true;
+        if (controller) {
+          try {
+            controller.abort();
+          } catch (e) {}
+        }
+        reject(timeoutError);
+      }, timeoutMs);
+      function finish(callback) {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        window.clearTimeout(timer);
+        callback();
+      }
+      var options = {
+        method: "GET",
+        credentials: "same-origin",
+        headers: { "Accept": "application/json" }
+      };
+      if (controller) {
+        options.signal = controller.signal;
+      }
+      fetch("/api/magpie/startup-render", options).then(function (response) {
+        if (settled) {
+          return;
+        }
+        if (response && response.status === 401) {
+          finish(function () {
+            resolve({ status: 401, ok: false, data: null });
+          });
+          return;
+        }
+        if (!response || !response.ok) {
+          finish(function () {
+            resolve({ status: response ? response.status : 0, ok: false, data: null });
+          });
+          return;
+        }
+        response.json().then(function (data) {
+          finish(function () {
+            resolve({ status: response.status, ok: true, data: data || {} });
+          });
+        }, function () {
+          finish(function () {
+            reject(new Error("response body unreadable"));
+          });
+        });
+      }, function (err) {
+        finish(function () {
+          reject(err || new Error("request failed"));
+        });
+      });
+    });
+  }
+
   function initOverviewMagpie() {
     var card = document.getElementById("magpie-card");
     if (!card) {
@@ -1750,6 +1823,24 @@
       }
     }
 
+    function showStartupPollNotice(message, authExpired) {
+      var box = startupBox();
+      if (!box) {
+        return;
+      }
+      box.textContent = "";
+      if (authExpired) {
+        box.setAttribute("data-overview-magpie-startup", "failed");
+      }
+      var wrap = document.createElement("div");
+      wrap.className = authExpired ? "error" : "warn";
+      wrap.setAttribute("role", authExpired ? "alert" : "status");
+      var line = document.createElement("p");
+      line.textContent = message;
+      wrap.appendChild(line);
+      box.appendChild(wrap);
+    }
+
     function startStartupPolling() {
       stopStartupPolling();
       var generation = pollGeneration;
@@ -1759,7 +1850,11 @@
         return status || "";
       }
       function schedule() {
-        if (generation !== pollGeneration || attempts >= 30) {
+        if (generation !== pollGeneration) {
+          return;
+        }
+        if (attempts >= 150) {
+          showStartupPollNotice("仍在配置中，页面已停止自动刷新，请稍后刷新页面。", false);
           return;
         }
         pollTimer = window.setTimeout(tick, 2000);
@@ -1770,35 +1865,26 @@
           return;
         }
         attempts += 1;
-        if (typeof fetch !== "function") {
-          return;
-        }
-        var options = {
-          method: "GET",
-          credentials: "same-origin",
-          headers: { "Accept": "application/json" }
-        };
-        fetch("/api/magpie/startup-render", options).then(function (response) {
+        startupPollFetch().then(function (result) {
           if (generation !== pollGeneration) {
-            return null;
+            return;
           }
-          if (!response || !response.ok) {
-            schedule();
-            return null;
+          if (!result || result.status === 401) {
+            stopStartupPolling();
+            showStartupPollNotice("登录已失效，已停止自动刷新；请重新登录后查看结果。", true);
+            return;
           }
-          return response.json().then(function (data) {
-            if (generation !== pollGeneration) {
-              return;
-            }
-            applyCardData(data || {});
-            var status = startupStatus(data) || currentStatus();
-            if (status && status !== "running") {
-              return;
-            }
+          if (!result.ok) {
             schedule();
-          }, function () {
-            schedule();
-          });
+            return;
+          }
+          var data = result.data || {};
+          applyCardData(data);
+          var status = startupStatus(data) || currentStatus();
+          if (status && status !== "running") {
+            return;
+          }
+          schedule();
         }).catch(function () {
           if (generation === pollGeneration) {
             schedule();
@@ -1858,13 +1944,13 @@
           return;
         }
         timedOut = true;
-        showLocalFailure("启动自动配置重试超时，请重试。", true);
         if (controller) {
           try {
             controller.abort();
           } catch (e) {}
         }
         pending = false;
+        startStartupPolling();
       }, 20000);
       var options = {
         method: "POST",
@@ -1943,6 +2029,15 @@
     });
     window.addEventListener("pagehide", function () {
       stopStartupPolling();
+    });
+    window.addEventListener("pageshow", function (event) {
+      if (!event || !event.persisted) {
+        return;
+      }
+      var box = startupBox();
+      if (box && box.getAttribute("data-overview-magpie-startup") === "running") {
+        startStartupPolling();
+      }
     });
     var initialBox = startupBox();
     if (initialBox && initialBox.getAttribute("data-overview-magpie-startup") === "running") {
@@ -2214,12 +2309,33 @@
       }
     }
 
+    function showStartupPollNotice(message, authExpired) {
+      if (!statusBody) {
+        return;
+      }
+      if (authExpired) {
+        statusBody.setAttribute("data-startup-render-status", "failed");
+      }
+      statusBody.textContent = "";
+      var wrap = document.createElement("div");
+      wrap.className = authExpired ? "error" : "warn";
+      wrap.setAttribute("role", authExpired ? "alert" : "status");
+      var line = document.createElement("p");
+      line.textContent = message;
+      wrap.appendChild(line);
+      statusBody.appendChild(wrap);
+    }
+
     function startStartupPolling() {
       stopStartupPolling();
       var generation = startupPollGeneration;
       var attempts = 0;
       function schedule() {
-        if (generation !== startupPollGeneration || attempts >= 30) {
+        if (generation !== startupPollGeneration) {
+          return;
+        }
+        if (attempts >= 150) {
+          showStartupPollNotice("仍在配置中，页面已停止自动刷新，请稍后刷新页面。", false);
           return;
         }
         startupPollTimer = window.setTimeout(tick, 2000);
@@ -2230,37 +2346,28 @@
           return;
         }
         attempts += 1;
-        if (typeof fetch !== "function") {
-          return;
-        }
-        var options = {
-          method: "GET",
-          credentials: "same-origin",
-          headers: { "Accept": "application/json" }
-        };
-        fetch("/api/magpie/startup-render", options).then(function (response) {
+        startupPollFetch().then(function (result) {
           if (generation !== startupPollGeneration) {
-            return null;
+            return;
           }
-          if (!response || !response.ok) {
-            schedule();
-            return null;
+          if (!result || result.status === 401) {
+            stopStartupPolling();
+            showStartupPollNotice("登录已失效，已停止自动刷新；请重新登录后查看结果。", true);
+            return;
           }
-          return response.json().then(function (data) {
-            if (generation !== startupPollGeneration) {
-              return;
-            }
-            if (data && typeof data.status_html === "string") {
-              applyResult(data);
-            }
-            var status = startupStatus(data);
-            if (status && status !== "running") {
-              return;
-            }
+          if (!result.ok) {
             schedule();
-          }, function () {
-            schedule();
-          });
+            return;
+          }
+          var data = result.data || {};
+          if (typeof data.status_html === "string") {
+            applyResult(data);
+          }
+          var status = startupStatus(data);
+          if (status && status !== "running") {
+            return;
+          }
+          schedule();
         }).catch(function () {
           if (generation === startupPollGeneration) {
             schedule();
@@ -2384,7 +2491,11 @@
           startStartupPolling();
         }
       }).catch(function (err) {
-        localResultError(statusBody, err && err.requestTimedOut ? "启动自动配置重试超时，请重试。" : "无法连接管理服务，请重试。", "startup");
+        if (err && err.requestTimedOut) {
+          startStartupPolling();
+          return;
+        }
+        localResultError(statusBody, "无法连接管理服务，请重试。", "startup");
       }).then(function () {
         startupPending = false;
         if (button) {
@@ -2563,6 +2674,14 @@
     });
     window.addEventListener("pagehide", function () {
       stopStartupPolling();
+    });
+    window.addEventListener("pageshow", function (event) {
+      if (!event || !event.persisted) {
+        return;
+      }
+      if (statusBody && statusBody.getAttribute("data-startup-render-status") === "running") {
+        startStartupPolling();
+      }
     });
     if (statusBody && statusBody.getAttribute("data-startup-render-status") === "running") {
       startStartupPolling();

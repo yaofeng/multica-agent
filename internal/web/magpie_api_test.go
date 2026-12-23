@@ -678,7 +678,9 @@ func TestMagpieRestoreFromDisabledReturnsToEnvironmentConfig(t *testing.T) {
 }
 
 func TestMagpieInheritedRejectedEnvAddressNextStepNamesEnvVar(t *testing.T) {
-	for _, raw := range []string{"https://127.0.0.1:8443", "https://localhost:8443", "https://0.0.0.0:8443", "https://[::]:8443"} {
+	const wantReason = "MAGPIE_BASE_URL 是回环或未指定地址，页面不能代为查询密钥和刷新模型，工具配置不受影响。"
+	const wantNext = "需要页面查询时，请部署者修改 MAGPIE_BASE_URL，改用可经代理访问的地址。"
+	for _, raw := range []string{"https://127.0.0.1:8443", "https://[::1]:8443", "https://localhost:8443", "https://0.0.0.0:8443", "https://[::]:8443"} {
 		raw := raw
 		t.Run(raw, func(t *testing.T) {
 			srv, _ := startMagpieBEnv(t, nil, func(env *testEnv) {
@@ -696,13 +698,16 @@ func TestMagpieInheritedRejectedEnvAddressNextStepNamesEnvVar(t *testing.T) {
 			if view.Status.State != MagpieStateInherited {
 				t.Fatalf("inherited env state = %+v", view.Status)
 			}
-			if !strings.Contains(view.Status.NextStep, "MAGPIE_BASE_URL") || strings.Contains(view.Status.NextStep, "核准名单") {
-				t.Fatalf("inherited env rejection next step = %q", view.Status.NextStep)
+			if view.Status.Reason != wantReason {
+				t.Fatalf("inherited env rejection reason = %q, want %q", view.Status.Reason, wantReason)
+			}
+			if view.Status.NextStep != wantNext {
+				t.Fatalf("inherited env rejection next step = %q, want %q", view.Status.NextStep, wantNext)
 			}
 			session, _ := newBAPISession(t, srv)
 			html := pageHTML(t, srv, session)
-			if !strings.Contains(html, "MAGPIE_BASE_URL") || strings.Contains(html, "核准名单") {
-				t.Fatalf("inherited env page next step missing env var or mentioned allowlist:\n%s", html)
+			if !strings.Contains(html, wantReason) || !strings.Contains(html, wantNext) || strings.Contains(html, "核准名单") {
+				t.Fatalf("inherited env page missing exact reason/next step or mentioned allowlist:\n%s", html)
 			}
 		})
 	}

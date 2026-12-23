@@ -752,9 +752,23 @@ func TestMagpieStartupFailureIsNonBlockingAndOverviewRetryRecovers(t *testing.T)
 		}
 	}
 	page := pageHTML(t, srv, session)
-	for _, want := range []string{`data-magpie-retry="startup"`, "重试", "部分完成", wantSummary, "详情："} {
+	for _, want := range []string{`data-magpie-retry="startup"`, "重试", "部分完成", wantSummary, "详情：", `class="warn" role="status" data-magpie-startup="partial"`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("Magpie partial missing %q", want)
+		}
+	}
+	if !strings.Contains(overviewHTML, `class="warn" role="status" data-overview-magpie-startup-panel="partial"`) {
+		t.Fatalf("overview partial missing warning class and status role")
+	}
+	for _, html := range []string{page, overviewHTML} {
+		for _, forbidden := range []string{
+			`class="error" role="alert" data-magpie-startup="partial"`,
+			`class="error" data-magpie-startup="partial" role="alert"`,
+			`class="error" role="alert" data-overview-magpie-startup-panel="partial"`,
+		} {
+			if strings.Contains(html, forbidden) {
+				t.Fatalf("partial startup rendered with error styling: %q", forbidden)
+			}
 		}
 	}
 	requestsBefore := len(rg.requestSnapshot())
@@ -797,6 +811,8 @@ func TestMagpieStartupFailureIsNonBlockingAndOverviewRetryRecovers(t *testing.T)
 	}
 }
 
+const magpieToolIncompleteNextStep = "已写入的工具可以使用。请按「详情」检查没有完成的工具的配置目录；模型列表也没有取到时，再检查 Magpie 网关的地址、密钥与模型列表接口。处理后重试，重试不会重复写入。"
+
 func TestMagpieStartupToolFailureIsPartial(t *testing.T) {
 	rg := newMagpieHTTPTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
@@ -828,7 +844,7 @@ func TestMagpieStartupToolFailureIsPartial(t *testing.T) {
 	if !strings.HasPrefix(view.StartupRender.Failure.Reason, wantSummary+"\n详情：") {
 		t.Fatalf("tool failure reason = %q", view.StartupRender.Failure.Reason)
 	}
-	if view.StartupRender.Failure.NextStep != "工具已可使用。请检查 Magpie 网关的地址、密钥与模型列表接口后重试，重试不会重复写入。" {
+	if view.StartupRender.Failure.NextStep != magpieToolIncompleteNextStep {
 		t.Fatalf("tool failure next step = %q", view.StartupRender.Failure.NextStep)
 	}
 	if _, err := os.Stat(filepath.Join(env.cfg.Home, ".dsh", "cordis.patch.yml")); err != nil {
@@ -844,7 +860,7 @@ func TestMagpieStartupToolFailureIsPartial(t *testing.T) {
 		name string
 		body string
 	}{{"overview", overviewHTML}, {"magpie", page}} {
-		for _, want := range []string{"部分完成", wantSummary, "详情：", "工具已可使用。请检查 Magpie 网关的地址、密钥与模型列表接口后重试，重试不会重复写入。", "重试"} {
+		for _, want := range []string{"部分完成", wantSummary, "详情：", magpieToolIncompleteNextStep, "重试"} {
 			if !strings.Contains(html.body, want) {
 				t.Errorf("%s partial missing %q", html.name, want)
 			}
@@ -852,6 +868,120 @@ func TestMagpieStartupToolFailureIsPartial(t *testing.T) {
 		if strings.Contains(html.body, key) {
 			t.Errorf("%s partial leaked key", html.name)
 		}
+	}
+}
+
+func TestMagpieStartupWrittenIncompleteStaysPartialAcrossRetry(t *testing.T) {
+	rg := newMagpieHTTPTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		magpieWriteJSON(w, http.StatusOK, magpieTestModelsBody)
+	})
+	fakeCodex := filepath.Join(t.TempDir(), "fake-codex")
+	if err := os.WriteFile(fakeCodex, []byte("#!/bin/sh\necho 'synthetic codex template unavailable' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key := "sk-synthetic-startup-written-incomplete-key"
+	srv, env := startMagpieBEnv(t, nil, func(env *testEnv) {
+		env.cfg.AllowedTargets = nil
+		env.cfg.Env = startupEnvFor(rg.target, key, "group/deepseek-v4.1-flash")
+		env.cfg.LookPath = func(name string) (string, error) {
+			if name == "codex" {
+				return fakeCodex, nil
+			}
+			return "/usr/local/bin/" + name, nil
+		}
+	})
+	if err := os.Remove(filepath.Join(env.cfg.Home, ".codex", "models.json")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+
+	srv.runtime.startupMagpieRender()
+
+	view := srv.runtime.magpiePageView()
+	if view.StartupRender == nil || view.StartupRender.Status != "partial" || view.StartupRender.Failure == nil {
+		t.Fatalf("written-incomplete startup view = %+v", view.StartupRender)
+	}
+	if view.StartupRender.Failure.Class == "某个工具写入失败" || view.StartupRender.Failure.Class != "某个工具配置不完整" {
+		t.Fatalf("written-incomplete class = %q", view.StartupRender.Failure.Class)
+	}
+	wantSummary := "DSH 已配置；Codex 已写入配置，但有内容没有完成。"
+	if !strings.HasPrefix(view.StartupRender.Failure.Reason, wantSummary+"\n详情：") {
+		t.Fatalf("written-incomplete reason = %q", view.StartupRender.Failure.Reason)
+	}
+	if view.StartupRender.Failure.NextStep != magpieToolIncompleteNextStep {
+		t.Fatalf("written-incomplete next step = %q", view.StartupRender.Failure.NextStep)
+	}
+	codexConfig := filepath.Join(env.cfg.Home, ".codex", "config.toml")
+	beforeInfo, err := os.Stat(codexConfig)
+	if err != nil {
+		t.Fatalf("written-incomplete did not write Codex config: %v", err)
+	}
+	beforeBytes, err := os.ReadFile(codexConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(beforeBytes), rg.target) {
+		t.Fatalf("Codex config missing target:\n%s", beforeBytes)
+	}
+	if _, err := os.Stat(filepath.Join(env.cfg.Home, ".codex", "models.json")); !os.IsNotExist(err) {
+		t.Fatalf("Codex catalog unexpectedly created: %v", err)
+	}
+	session, csrf := newBAPISession(t, srv)
+	overviewHTML := performRequest(srv, http.MethodGet, "/", nil, nil, session).Body.String()
+	page := pageHTML(t, srv, session)
+	for _, html := range []struct {
+		name string
+		body string
+	}{{"overview", overviewHTML}, {"magpie", page}} {
+		for _, want := range []string{"部分完成", wantSummary, "详情：", magpieToolIncompleteNextStep, "重试"} {
+			if !strings.Contains(html.body, want) {
+				t.Errorf("%s written-incomplete missing %q", html.name, want)
+			}
+		}
+		if strings.Contains(html.body, "某个工具写入失败") {
+			t.Errorf("%s written-incomplete still shows tool write failure", html.name)
+		}
+		if strings.Contains(html.body, key) {
+			t.Errorf("%s written-incomplete leaked key", html.name)
+		}
+	}
+
+	code, retryPayload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/startup-render/retry", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("written-incomplete retry code=%d payload=%v", code, retryPayload)
+	}
+	retryView := decodeMagpieView(t, map[string]any{"startup_render": retryPayload["startup_render"], "status": map[string]any{"state": "inherited"}})
+	if retryView.StartupRender == nil || retryView.StartupRender.Status != "partial" || retryView.StartupRender.Failure == nil {
+		t.Fatalf("written-incomplete retry view = %+v", retryView.StartupRender)
+	}
+	if retryView.StartupRender.Failure.Class != view.StartupRender.Failure.Class ||
+		retryView.StartupRender.Failure.Reason != view.StartupRender.Failure.Reason ||
+		retryView.StartupRender.Failure.NextStep != view.StartupRender.Failure.NextStep {
+		t.Fatalf("retry failure changed:\nfirst  = %+v\nsecond = %+v", view.StartupRender.Failure, retryView.StartupRender.Failure)
+	}
+	cardHTML, _ := retryPayload["card_html"].(string)
+	statusHTML, _ := retryPayload["status_html"].(string)
+	for _, html := range []string{cardHTML, statusHTML} {
+		if !strings.Contains(html, wantSummary) || !strings.Contains(html, magpieToolIncompleteNextStep) {
+			t.Fatalf("retry HTML lost written-incomplete display: %q", html)
+		}
+		if strings.Contains(html, "某个工具写入失败") {
+			t.Fatalf("retry HTML shows tool write failure: %q", html)
+		}
+	}
+	afterInfo, err := os.Stat(codexConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterBytes, err := os.ReadFile(codexConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBytes) != string(beforeBytes) || !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+		t.Fatal("retry rewrote an already-matching Codex config")
 	}
 }
 
@@ -1038,6 +1168,106 @@ func TestMagpieRestoreStartsStartupAutoConfigWithoutBlockingResponse(t *testing.
 	if !strings.Contains(string(codexConfig), rg.target) {
 		t.Fatalf("restore startup Codex config did not use environment target:\n%s", codexConfig)
 	}
+}
+
+func TestMagpieStartupPollingEndpointsDoNotQueryDaemonStatus(t *testing.T) {
+	rg := newMagpieHTTPTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		magpieWriteJSON(w, http.StatusOK, magpieTestModelsBody)
+	})
+	key := "sk-synthetic-startup-poll-daemon-key"
+	statusCalls := filepath.Join(t.TempDir(), "daemon-status-calls")
+	script := filepath.Join(t.TempDir(), "fake-multica")
+	quoted := "'" + strings.ReplaceAll(statusCalls, "'", `'\''`) + "'"
+	writeFakeMultica(t, script, fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "status" ]; then
+  printf 'called\n' >> %s
+  echo '{"status":"running"}'
+  exit 0
+fi
+if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then exec sleep 30; fi
+exit 0`, quoted))
+	srv, _ := startMagpieBEnv(t, nil, func(env *testEnv) {
+		env.cfg.AllowedTargets = nil
+		env.cfg.Env = startupEnvFor(rg.target, key, "group/deepseek-v4.1-flash")
+		env.cfg.MulticaCLI = script
+		seedStartupCodexCatalog(t, env.cfg.Home)
+	})
+	if err := srv.runtime.daemon.Start(ConnectionModeInherited, CredentialTarget{}, "synthetic-fingerprint"); err != nil {
+		t.Fatalf("start fake daemon: %v", err)
+	}
+	srv.runtime.startupMagpieRender()
+	if view := srv.runtime.magpiePageView(); view.StartupRender == nil || view.StartupRender.Status != "success" {
+		t.Fatalf("precondition startup render = %+v", view.StartupRender)
+	}
+	session, csrf := newBAPISession(t, srv)
+	baselineCalls := 0
+	if raw, err := os.ReadFile(statusCalls); err == nil {
+		baselineCalls = len(strings.Fields(string(raw)))
+	}
+
+	statusPayload := apiJSONCallGet(t, srv, session, "/api/magpie/startup-render")
+	if statusPayload["ok"] != true {
+		t.Fatalf("status payload = %v", statusPayload)
+	}
+	if cardHTML, _ := statusPayload["card_html"].(string); !strings.Contains(cardHTML, "Magpie") {
+		t.Fatalf("status card_html missing Magpie card: %q", cardHTML)
+	}
+	code, retryPayload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/startup-render/retry", map[string]any{})
+	if code != http.StatusOK || retryPayload["ok"] != true {
+		t.Fatalf("retry code=%d payload=%v", code, retryPayload)
+	}
+	if cardHTML, _ := retryPayload["card_html"].(string); !strings.Contains(cardHTML, "Magpie") {
+		t.Fatalf("retry card_html missing Magpie card: %q", cardHTML)
+	}
+	afterEndpoints := baselineCalls
+	if raw, err := os.ReadFile(statusCalls); err == nil {
+		afterEndpoints = len(strings.Fields(string(raw)))
+	}
+	if afterEndpoints != baselineCalls {
+		t.Fatalf("magpie polling endpoints ran daemon status: %d -> %d calls", baselineCalls, afterEndpoints)
+	}
+
+	// Prove the fake CLI records a status probe when one is actually issued.
+	_ = srv.runtime.daemon.StatusView()
+	if raw, err := os.ReadFile(statusCalls); err == nil {
+		if got := len(strings.Fields(string(raw))); got <= afterEndpoints {
+			t.Fatalf("daemon status probe did not record calls: %d -> %d", afterEndpoints, got)
+		}
+	} else {
+		t.Fatalf("daemon status probe did not record calls: %v", err)
+	}
+}
+
+func TestMagpieRestorePanicReleasesWriteAndRenderLocks(t *testing.T) {
+	g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
+	srv, _ := startMagpieBEnv(t, g, nil)
+	session, csrf := newBAPISession(t, srv)
+	srv.runtime.magpieRestoreHook = func() {
+		panic("synthetic restore lock panic")
+	}
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_, _ = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/restore", map[string]any{"confirm_token": "unused"})
+	}()
+	srv.runtime.magpieRestoreHook = nil
+	if !panicked {
+		t.Fatal("restore hook did not panic")
+	}
+	if srv.runtime.writeOperationInProgress() {
+		t.Fatal("restore panic kept the write lock held")
+	}
+	if !srv.runtime.magpieRenderMu.TryLock() {
+		t.Fatal("restore panic kept magpieRenderMu held")
+	}
+	srv.runtime.magpieRenderMu.Unlock()
 }
 
 func TestMagpieStartupRetryBusyAndStalePendingConflict(t *testing.T) {

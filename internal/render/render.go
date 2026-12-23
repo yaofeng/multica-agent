@@ -7,10 +7,14 @@ import (
 
 // StepResult reports the outcome of one tool render step. Success is false when
 // the step panicked, returned an error, or emitted a warning; Error carries the
-// step's error or warning text for diagnostics.
+// step's error or warning text for diagnostics. Written is true when the step
+// completed its configuration pass and the tool's files are in the rendered
+// state (including when they already matched on a retry), even if warnings were
+// emitted for content that could not be completed.
 type StepResult struct {
 	Name    string
 	Success bool
+	Written bool
 	Error   string
 }
 
@@ -76,9 +80,10 @@ func RunDetailed(cfg Config) (result RunResult) {
 	failures := 0
 	for _, current := range steps {
 		warningsBefore := len(renderer.warnings)
+		renderer.stepApplied = false
 		changed, err := runRendererSafely(current.render)
 		stepWarnings := append([]string(nil), renderer.warnings[warningsBefore:]...)
-		step := StepResult{Name: current.name}
+		step := StepResult{Name: current.name, Written: err == nil && renderer.stepApplied}
 		if err != nil {
 			renderer.warnf("%s rendering failed: %v", current.name, err)
 			failures++

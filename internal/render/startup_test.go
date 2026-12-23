@@ -118,3 +118,84 @@ func TestRunDetailedStopsWhenContextCancelled(t *testing.T) {
 		t.Fatalf("warnings = %q", result.Warnings)
 	}
 }
+
+func TestRunDetailedMarksWrittenIncompleteWhenStepWarnsButCompletes(t *testing.T) {
+	home := setupTest(t)
+	catalogPath := filepath.Join(home, ".codex", "models.json")
+	if err := os.Remove(catalogPath); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	cfg := LoadConfig()
+	cfg.BaseURL = testServer.URL
+	cfg.SkipClaude = true
+	cfg.CodexPath = ""
+	cfg.Env = buildTestEnv(map[string]string{"PATH": t.TempDir()})
+	var stdout, stderr bytes.Buffer
+	cfg.Stdout = &stdout
+	cfg.Stderr = &stderr
+
+	first := RunDetailed(cfg)
+	if len(first.Steps) != 2 {
+		t.Fatalf("steps = %+v", first.Steps)
+	}
+	dsh, codex := first.Steps[0], first.Steps[1]
+	if !dsh.Success || !dsh.Written {
+		t.Fatalf("DSH step = %+v, want success and written", dsh)
+	}
+	if codex.Success || !codex.Written {
+		t.Fatalf("Codex step = %+v, want not success but written", codex)
+	}
+	if !strings.Contains(codex.Error, "cannot update the Codex model catalog") {
+		t.Fatalf("Codex step error = %q", codex.Error)
+	}
+	configPath := filepath.Join(home, ".codex", "config.toml")
+	beforeInfo, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeConfig := readFile(t, configPath)
+
+	second := RunDetailed(cfg)
+	if second.Failed() != true || len(second.Steps) != 2 || second.Steps[1].Success || !second.Steps[1].Written {
+		t.Fatalf("retry result = %+v", second)
+	}
+	if second.Steps[1].Error != codex.Error {
+		t.Fatalf("retry Codex error = %q, want %q", second.Steps[1].Error, codex.Error)
+	}
+	if after := readFile(t, configPath); after != beforeConfig {
+		t.Fatalf("retry rewrote config.toml:\n%s", after)
+	}
+	afterInfo, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+		t.Fatal("retry changed config.toml mtime")
+	}
+}
+
+func TestRunDetailedLeavesWrittenFalseForFailedStep(t *testing.T) {
+	home := setupTest(t)
+	configPath := filepath.Join(home, ".codex", "config.toml")
+	if err := os.Remove(configPath); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(configPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := LoadConfig()
+	cfg.BaseURL = testServer.URL
+	cfg.SkipClaude = true
+	var stdout, stderr bytes.Buffer
+	cfg.Stdout = &stdout
+	cfg.Stderr = &stderr
+
+	result := RunDetailed(cfg)
+	if len(result.Steps) != 2 {
+		t.Fatalf("steps = %+v", result.Steps)
+	}
+	codex := result.Steps[1]
+	if codex.Success || codex.Written {
+		t.Fatalf("Codex step = %+v, want failure without written", codex)
+	}
+}

@@ -1492,6 +1492,40 @@ done
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS multica-download-unexecutable-require: require rejects unexecutable download on any host and preserves old files"
 
+# 6b-10f. MULTICA_EXEC_CHECK is case-sensitive; any unknown value fails
+#         immediately before touching the cached binary or downloading.
+for invalid_exec_check in AUTO bogus; do
+    repo="$WORK/multica-exec-check-invalid-$invalid_exec_check"
+    make_repo "$repo"
+    old_binary_sha="$(SHA256 "$repo/offline/bin/multica")"
+    mkdir -p "$repo/.tmp"
+    log="$WORK/multica-exec-check-invalid-$invalid_exec_check.log"
+    if run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+        MULTICA_EXEC_CHECK="$invalid_exec_check" \
+        FAKE_CURL_LOG="$WORK/multica-exec-check-invalid-$invalid_exec_check.curl.log" \
+        FAKE_CURL_FAIL_ALL=1; then
+        cat "$log" >&2
+        echo "FAIL multica-exec-check-invalid: prepare accepted MULTICA_EXEC_CHECK=$invalid_exec_check" >&2
+        exit 1
+    fi
+    grep -Fq "Invalid MULTICA_EXEC_CHECK=${invalid_exec_check}; expected auto, require, or skip" "$log" || {
+        cat "$log" >&2
+        echo "FAIL multica-exec-check-invalid: error missing for MULTICA_EXEC_CHECK=$invalid_exec_check" >&2
+        exit 1
+    }
+    [ ! -e "$WORK/multica-exec-check-invalid-$invalid_exec_check.curl.log" ] || {
+        cat "$WORK/multica-exec-check-invalid-$invalid_exec_check.curl.log" >&2
+        echo "FAIL multica-exec-check-invalid: invalid value still invoked download" >&2
+        exit 1
+    }
+    [ "$(SHA256 "$repo/offline/bin/multica")" = "$old_binary_sha" ] || {
+        echo "FAIL multica-exec-check-invalid: cached binary changed for $invalid_exec_check" >&2
+        exit 1
+    }
+    assert_no_asset_leftovers "$repo" || exit 1
+done
+echo "PASS multica-exec-check-invalid: case-sensitive values reject invalid input before work"
+
 # 6c. Node archive download retries transient failures, then verifies and replaces.
 #     The trusted digest is locked locally, so no SHA256SUMS request is made.
 repo="$WORK/node-retry"

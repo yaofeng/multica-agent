@@ -582,5 +582,6 @@ func (r *Renderer) renderCodex() (bool, error) {
 		r.warnf("%v", err)
 		return false, nil
 	}
+	r.stepApplied = true
 	return changed, nil
 }
