@@ -331,6 +331,57 @@ func TestRuntimeGatePTYHelper(t *testing.T) {
 	os.Exit(code)
 }
 
+func TestTerminalIOCTLRetriesAreBounded(t *testing.T) {
+	original := terminalIOCTLCall
+	t.Cleanup(func() { terminalIOCTLCall = original })
+
+	calls := 0
+	terminalIOCTLCall = func(int, uintptr, *int32) syscall.Errno {
+		calls++
+		return syscall.EINTR
+	}
+	if _, ok := terminalForegroundPgrp(0); ok {
+		t.Fatal("TIOCGPGRP should fail after bounded EINTR retries")
+	}
+	if calls != maxTerminalIOCTLAttempts {
+		t.Fatalf("TIOCGPGRP attempts = %d, want %d", calls, maxTerminalIOCTLAttempts)
+	}
+
+	calls = 0
+	if err := setTerminalForegroundPgrp(0, 7); !errors.Is(err, syscall.EINTR) {
+		t.Fatalf("TIOCSPGRP err = %v, want EINTR after bounded attempts", err)
+	}
+	if calls != maxTerminalIOCTLAttempts {
+		t.Fatalf("TIOCSPGRP attempts = %d, want %d", calls, maxTerminalIOCTLAttempts)
+	}
+
+	calls = 0
+	terminalIOCTLCall = func(_ int, request uintptr, value *int32) syscall.Errno {
+		calls++
+		if calls == 1 {
+			return syscall.EINTR
+		}
+		if request == uintptr(syscall.TIOCGPGRP) {
+			*value = 42
+		}
+		return 0
+	}
+	if pgrp, ok := terminalForegroundPgrp(0); !ok || pgrp != 42 || calls != 2 {
+		t.Fatalf("TIOCGPGRP retry result = (%d, %v), calls=%d; want (42, true), 2", pgrp, ok, calls)
+	}
+	calls = 0
+	terminalIOCTLCall = func(_ int, _ uintptr, _ *int32) syscall.Errno {
+		calls++
+		if calls == 1 {
+			return syscall.EINTR
+		}
+		return 0
+	}
+	if err := setTerminalForegroundPgrp(0, 7); err != nil || calls != 2 {
+		t.Fatalf("TIOCSPGRP retry err=%v calls=%d, want nil and 2", err, calls)
+	}
+}
+
 func TestRuntimeGateKeepsTTYForegroundForChildInputAndInteractiveExit(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 unavailable for pty test; real TTY coverage runs in the image")

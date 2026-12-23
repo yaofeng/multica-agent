@@ -577,10 +577,18 @@ func runtimeGateChildEnv(lockFD int) []string {
 	return append(env, fmt.Sprintf("%s=%d", RuntimeGateLockFDEnv, lockFD))
 }
 
+const maxTerminalIOCTLAttempts = 3
+
+// terminalIOCTLCall is a test seam for forcing bounded EINTR handling.
+var terminalIOCTLCall = func(fd int, request uintptr, value *int32) syscall.Errno {
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), request, uintptr(unsafe.Pointer(value)))
+	return errno
+}
+
 func terminalForegroundPgrp(fd int) (int32, bool) {
 	var pgrp int32
-	for {
-		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(syscall.TIOCGPGRP), uintptr(unsafe.Pointer(&pgrp)))
+	for attempt := 0; attempt < maxTerminalIOCTLAttempts; attempt++ {
+		errno := terminalIOCTLCall(fd, uintptr(syscall.TIOCGPGRP), &pgrp)
 		if errno == syscall.EINTR {
 			continue
 		}
@@ -589,17 +597,27 @@ func terminalForegroundPgrp(fd int) (int32, bool) {
 		}
 		return pgrp, true
 	}
+	return 0, false
 }
 
-func setTerminalForegroundPgrp(fd int, pgrp int32) {
+func setTerminalForegroundPgrp(fd int, pgrp int32) error {
 	value := pgrp
-	for {
-		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(syscall.TIOCSPGRP), uintptr(unsafe.Pointer(&value)))
+	var lastErr syscall.Errno
+	for attempt := 0; attempt < maxTerminalIOCTLAttempts; attempt++ {
+		errno := terminalIOCTLCall(fd, uintptr(syscall.TIOCSPGRP), &value)
+		if errno == 0 {
+			return nil
+		}
 		if errno == syscall.EINTR {
+			lastErr = errno
 			continue
 		}
-		return
+		return errno
 	}
+	if lastErr == 0 {
+		lastErr = syscall.EINTR
+	}
+	return fmt.Errorf("TIOCSPGRP failed after %d attempts: %w", maxTerminalIOCTLAttempts, lastErr)
 }
 
 func (l *RuntimeLock) Release() error {
@@ -820,12 +838,9 @@ func RunRuntimeGate(options RuntimeGateOptions) int {
 	close(doneForward)
 	forwardWG.Wait()
 	if foregroundFD >= 0 {
-		// The gate is now in the background process group; catch SIGTTOU while
-		// giving the terminal back to the caller's process group.
-		ttou := make(chan os.Signal, 1)
-		signal.Notify(ttou, syscall.SIGTTOU)
-		setTerminalForegroundPgrp(foregroundFD, oldForegroundPgrp)
-		signal.Stop(ttou)
+		if err := restoreTerminalForeground(foregroundFD, oldForegroundPgrp); err != nil {
+			fmt.Fprintln(options.Stderr, "multica-runtime: 无法归还终端前台进程组；继续退出并释放运行锁。")
+		}
 	}
 	if waitErr == nil {
 		return 0
