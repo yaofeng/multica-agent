@@ -106,13 +106,16 @@ func (m *ConfirmManager) Consume(token string, binding ConfirmBinding) ConfirmCo
 	return ConfirmOK
 }
 
-func (m *ConfirmManager) Cancel(sessionID, token string) {
+func (m *ConfirmManager) Cancel(sessionID, token string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.pruneLocked(m.now())
 	record, ok := m.tokens[token]
 	if ok && record.binding.SessionID == sessionID {
 		delete(m.tokens, token)
+		return true
 	}
+	return false
 }
 
 func (m *ConfirmManager) DeleteSession(sessionID string) {

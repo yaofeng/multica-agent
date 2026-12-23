@@ -445,8 +445,8 @@ func (s *Server) handleConfirmCancel(w http.ResponseWriter, r *http.Request) {
 	if !decodeRequestJSON(w, r, &req) {
 		return
 	}
-	s.confirm.Cancel(session.id, req.ConfirmToken)
-	writeJSON(w, http.StatusOK, map[string]bool{"cancelled": true})
+	cancelled := s.confirm.Cancel(session.id, req.ConfirmToken)
+	writeJSON(w, http.StatusOK, map[string]bool{"cancelled": cancelled})
 }
 
 func (s *Server) handleOperationGet(w http.ResponseWriter, r *http.Request) {

@@ -1034,6 +1034,23 @@ func TestConfirmTokensBindSessionActionPayloadModeRevisionAndDaemonInstance(t *t
 		t.Fatalf("cancelled token consume = %v", got)
 	}
 	token, _ = mgr.Issue(base)
+	if mgr.Cancel("other-session", token) {
+		t.Fatal("cross-session cancel reported success")
+	}
+	if got := mgr.Consume(token, base); got != ConfirmOK {
+		t.Fatalf("cross-session cancel consumed token: %v", got)
+	}
+	token, _ = mgr.Issue(base)
+	if !mgr.Cancel("sess-1", token) {
+		t.Fatal("valid cancel did not report success")
+	}
+	clock.Advance(confirmTokenTTL + time.Second)
+	token, _ = mgr.Issue(base)
+	clock.Advance(confirmTokenTTL + time.Second)
+	if mgr.Cancel("sess-1", token) {
+		t.Fatal("expired cancel reported success")
+	}
+	token, _ = mgr.Issue(base)
 	clock.Advance(confirmTokenTTL + time.Second)
 	if got := mgr.Consume(token, base); got != ConfirmInvalid {
 		t.Fatalf("expired token consume = %v", got)
