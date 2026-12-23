@@ -1284,6 +1284,9 @@ func (c *RuntimeController) buildPageView(probeVersion bool) MulticaPageView {
 		c.daemon.SetContext(mode, daemonTarget)
 		view.Daemon = c.daemon.StatusView()
 		view.Status.DaemonRunning = view.Daemon.Running
+		if mode == ConnectionModeInherited && view.Daemon.Running && !view.Effective.Active {
+			view.InheritedNote += "现有 daemon 未切换到继承配置。"
+		}
 		ws := c.workspaceView()
 		currentWorkspace := view.DefaultWorkspace
 		workspaceSource := "默认工作区"

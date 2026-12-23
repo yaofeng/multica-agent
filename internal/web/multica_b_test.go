@@ -3773,6 +3773,73 @@ exit 3`)
 	}
 }
 
+func TestInheritedNoteReportsRunningDaemonWhenCredentialsUnrecognized(t *testing.T) {
+	const daemonScript = `if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then exec sleep 30; fi
+if [ "$3" = "daemon" ] && [ "$4" = "status" ]; then echo '{"status":"running"}'; exit 0; fi
+exit 0`
+	const baseNote = "已恢复/处于继承外部配置模式：旧入口需等 Web 管理服务停止并释放运行锁后才会自动恢复使用。"
+	const unrecognizedNote = baseNote + "现有 daemon 未切换到继承配置。"
+	const token = "pat-inherited-synthetic"
+	startInherited := func(t *testing.T, environToken string, startDaemon bool) *Server {
+		t.Helper()
+		srv, _ := startBEnv(t, func(env *testEnv) {
+			env.cfg.DaemonStartGrace = 50 * time.Millisecond
+			env.cfg.PATSecretFile = filepath.Join(env.dir, "missing-pat")
+			if environToken != "" {
+				env.cfg.Env = func(name string) string {
+					if name == "MULTICA_TOKEN" {
+						return environToken
+					}
+					return ""
+				}
+				env.cfg.Environ = func() []string {
+					return []string{"PATH=/usr/bin:/bin", "MULTICA_TOKEN=" + environToken}
+				}
+			}
+			writeFakeMultica(t, env.cfg.MulticaCLI, daemonScript)
+		})
+		if startDaemon {
+			if err := srv.runtime.daemon.Start(ConnectionModeInherited, CredentialTarget{}, "synthetic-old-fingerprint"); err != nil {
+				t.Fatalf("start fake daemon: %v", err)
+			}
+		}
+		return srv
+	}
+	t.Run("unrecognized credentials with running daemon", func(t *testing.T) {
+		srv := startInherited(t, "", true)
+		view := srv.runtime.pageView()
+		if !view.Daemon.Running || view.Effective.Active {
+			t.Fatalf("daemon/effective = %+v / %+v, want running daemon and inactive effective", view.Daemon, view.Effective)
+		}
+		if view.InheritedNote != unrecognizedNote {
+			t.Fatalf("inherited note = %q, want %q", view.InheritedNote, unrecognizedNote)
+		}
+	})
+	t.Run("recognized inherited credentials with running daemon", func(t *testing.T) {
+		srv := startInherited(t, token, true)
+		view := srv.runtime.pageView()
+		if !view.Daemon.Running || !view.Effective.Active {
+			t.Fatalf("daemon/effective = %+v / %+v, want running daemon and active effective", view.Daemon, view.Effective)
+		}
+		if view.InheritedNote != baseNote {
+			t.Fatalf("inherited note = %q, want %q", view.InheritedNote, baseNote)
+		}
+		if strings.Contains(view.InheritedNote, "现有 daemon 未切换到继承配置") {
+			t.Fatalf("recognized inherited credentials note = %q, must not claim daemon did not switch", view.InheritedNote)
+		}
+	})
+	t.Run("unrecognized credentials without running daemon", func(t *testing.T) {
+		srv := startInherited(t, "", false)
+		view := srv.runtime.pageView()
+		if view.Daemon.Running || view.Effective.Active {
+			t.Fatalf("daemon/effective = %+v / %+v, want stopped daemon and inactive effective", view.Daemon, view.Effective)
+		}
+		if view.InheritedNote != baseNote {
+			t.Fatalf("inherited note = %q, want %q", view.InheritedNote, baseNote)
+		}
+	})
+}
+
 func TestPageJSONNeverExposesStartedForOrCredentialMarkersInInheritedAndTakeover(t *testing.T) {
 	const daemonScript = `if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then exec sleep 30; fi
 if [ "$3" = "daemon" ] && [ "$4" = "status" ]; then echo '{"status":"running"}'; exit 0; fi
