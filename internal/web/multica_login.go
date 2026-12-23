@@ -311,9 +311,31 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 		info.Reason = "无法安全更新真实 profile 配置，未写入 profile。"
 		return &info
 	}
+	// Persist the plaintext-free recovery record before publishing the real
+	// profile. If it cannot be written, do not publish anything; if the process
+	// stops between publish and commit/rollback, restart enters manual recovery.
+	recoveryPath := RuntimeContractForHome(c.cfg.Home).Recovery
+	if err := c.writeProfileRecoveryRecord(profile, RuntimeProfileRecoveryProfilePublish); err != nil {
+		info := failureForClass(FailureWriteVerification)
+		info.Reason = "无法写入 profile 恢复记录，未写入 profile。"
+		info.NextStep = "请检查 ~/.multica/web-runtime 目录权限与磁盘状态后重试。"
+		return &info
+	}
+	removeRecovery := func(origin, class string) *FailureInfo {
+		if err := RemoveRuntimeProfileRecovery(recoveryPath); err != nil {
+			return c.profileRecoveryCleanupFailure(origin, class)
+		}
+		return nil
+	}
 	if err := c.publishMergedLoginProfile(profilePath, originalProfile, candidate); err != nil {
 		if errors.Is(err, errProfileModifiedDuringOperation) {
+			if cleanupFailure := removeRecovery("profile 在操作期间被其他进程修改，未写入 profile，未提交", FailureWriteVerification); cleanupFailure != nil {
+				return cleanupFailure
+			}
 			return profileModifiedFailure()
+		}
+		if cleanupFailure := removeRecovery("无法安全更新真实 profile 配置，未写入 profile", FailureWriteVerification); cleanupFailure != nil {
+			return cleanupFailure
 		}
 		info := failureForClass(FailureWriteVerification)
 		info.Reason = "无法安全更新真实 profile 配置，未写入 profile。"
@@ -330,6 +352,9 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 		if rollbackErr != nil {
 			return c.rollbackFailedFailure(profile, "已写入 profile 但回读校验失败", FailureWriteVerification, rollbackErr)
 		}
+		if cleanupFailure := removeRecovery("已写入 profile 但回读校验失败，已恢复原 profile，未提交", FailureWriteVerification); cleanupFailure != nil {
+			return cleanupFailure
+		}
 		info := failureForClass(FailureWriteVerification)
 		info.Reason = "已写入 profile 但回读校验失败，已恢复原 profile，未提交。"
 		return &info
@@ -338,6 +363,9 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 		rollbackErr := c.rollbackPublishedProfile(profilePath, originalProfile, published)
 		if rollbackErr != nil {
 			return c.rollbackFailedFailure(profile, "管理服务正在停止", FailureUnknown, rollbackErr)
+		}
+		if cleanupFailure := removeRecovery("管理服务正在停止，已恢复原 profile，未提交登录", FailureUnknown); cleanupFailure != nil {
+			return cleanupFailure
 		}
 		info := c.shutdownFailure()
 		info.Reason = "管理服务正在停止，已恢复原 profile，未提交登录。"
@@ -376,14 +404,23 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 			if rollbackErr != nil {
 				return c.rollbackFailedFailure(profile, info.Reason, FailureUnknown, rollbackErr)
 			}
+			if cleanupFailure := removeRecovery("连接已变更，需重新确认，已恢复原 profile，未提交", FailureUnknown); cleanupFailure != nil {
+				return cleanupFailure
+			}
 			info.NextStep = "已恢复原 profile，未提交；" + info.NextStep
 			return info
 		}
 		if rollbackErr != nil {
 			return c.rollbackFailedFailure(profile, "profile 已写入但状态未提交", FailureUnknown, rollbackErr)
 		}
+		if cleanupFailure := removeRecovery("profile 已写入但状态未提交，已恢复原 profile，未提交", FailureUnknown); cleanupFailure != nil {
+			return cleanupFailure
+		}
 		info := FailureInfo{Class: FailureUnknown, Reason: "profile 已写入但状态未提交，已恢复原 profile，未提交。", NextStep: "请检查状态存储后重试。"}
 		return &info
+	}
+	if cleanupFailure := removeRecovery("登录已提交，profile 已更新", FailureUnknown); cleanupFailure != nil {
+		return cleanupFailure
 	}
 	return nil
 }
@@ -442,16 +479,33 @@ func (c *RuntimeController) callProfileHook(phase, path string) {
 	}
 }
 
-func (c *RuntimeController) recordProfileRecovery(profile, reasonCode string) {
+func (c *RuntimeController) writeProfileRecoveryRecord(profile, reasonCode string) error {
 	record := RuntimeProfileRecovery{
 		Version: 1, Service: ServiceMultica, Profile: NormalizeRuntimeProfile(profile),
 		ReasonCode: reasonCode, RecordedAt: c.cfg.Now().UTC().Format(time.RFC3339Nano),
 	}
-	if err := WriteRuntimeProfileRecovery(RuntimeContractForHome(c.cfg.Home).Recovery, record); err != nil {
+	return WriteRuntimeProfileRecovery(RuntimeContractForHome(c.cfg.Home).Recovery, record)
+}
+
+func (c *RuntimeController) recordProfileRecovery(profile, reasonCode string) {
+	if err := c.writeProfileRecoveryRecord(profile, reasonCode); err != nil {
 		c.setRecovery(fmt.Errorf("%w: recovery record unavailable", ErrRuntimeProfileRecovery))
 		return
 	}
 	c.setRecovery(ErrRuntimeProfileRecovery)
+}
+
+func (c *RuntimeController) profileRecoveryCleanupFailure(origin, class string) *FailureInfo {
+	if class == "" {
+		class = FailureUnknown
+	}
+	c.setRecovery(ErrRuntimeProfileRecovery)
+	return &FailureInfo{
+		Class:          class,
+		Reason:         origin + "，但 profile.recovery 恢复记录无法删除，已进入人工恢复，请核对 profile。",
+		NextStep:       "请人工核对 profile 配置，确认无误后删除 ~/.multica/web-runtime/profile.recovery 并重启服务。",
+		manualRecovery: true,
+	}
 }
 
 func (c *RuntimeController) rollbackFailedFailure(profile, origin, class string, rollbackErr error) *FailureInfo {
@@ -1125,7 +1179,7 @@ func (c *RuntimeController) startupAuto() {
 		}
 		if !profileCfg.HasLogin() {
 			if info := c.loginExec(ConnectionModeInherited, target, token, "", profile, nil); info != nil {
-				if !info.rollbackFailed {
+				if !info.rollbackFailed && !info.manualRecovery {
 					now := c.cfg.Now().UTC().Format(time.RFC3339Nano)
 					_ = c.store.PutLastLogin(&ResultSummary{At: now, Status: "失败", Detail: info.Class})
 				}

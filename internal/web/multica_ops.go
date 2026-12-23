@@ -421,7 +421,7 @@ func (m *OperationManager) runLogin(opID string, target CredentialTarget, pat st
 			m.failConflict(opID, 3)
 			return
 		}
-		if !failure.rollbackFailed {
+		if !failure.rollbackFailed && !failure.manualRecovery {
 			m.recordLoginFailure(failure)
 		}
 		m.setStep(opID, 1, "failed", failure.Reason, failure)
@@ -432,6 +432,8 @@ func (m *OperationManager) runLogin(opID string, target CredentialTarget, pat st
 		message := "登录未完成；已保留原有 profile 配置。"
 		if failure.rollbackFailed {
 			message = "登录未完成；profile 未能恢复，已进入人工恢复，请核对 profile。"
+		} else if failure.manualRecovery {
+			message = "登录未能完成收尾；profile.recovery 恢复记录无法删除，已进入人工恢复，请核对 profile。"
 		}
 		m.finishLogin(opID, "failed", message)
 		return

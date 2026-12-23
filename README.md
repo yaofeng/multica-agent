@@ -196,7 +196,9 @@ cp .env.example .env
 后决定；被拦截时 `daemon` 以 0 退出、`login`/`shell`/无参数 `bash` 以 1 退出，并说明
 「已接管」或「已停用」。旧入口收到 `MULTICA_RUNTIME_GATED_FD` 后先无条件清除该环境
 变量，仅当数字描述符仍打开且指向 `runtime.lock` 时才关闭该描述符并按持锁重入处理；
-无效标记不会传给自定义命令或后续子进程。Magpie 渲染在锁内且只在 Magpie 模式为继承时、
+无效标记不会传给自定义命令或后续子进程。`--service multica` 的 gate 在渲染之后读取
+`~/.multica/web-runtime/profile.recovery`，记录存在或损坏都阻止旧入口命令并提示人工
+核对 profile 后删除 `profile.recovery`；Magpie 的 gate 不读取也不受该记录影响。Magpie 渲染在锁内且只在 Magpie 模式为继承时、
 先于 Multica 判定执行（Multica 接管/停用且锁空闲时仍先渲染 Magpie 再阻止 Multica）；
 锁被占用时不渲染并告警；自定义命令（包括带参数的 `bash`）通过 render-only 路径在锁忙
 时跳过渲染、告警后仍照常执行。所有运行写操作共享同一写互斥锁，一次只允许一个。
@@ -323,7 +325,8 @@ cp .env.example .env
   `MULTICA_SERVER_URL` 与 `MULTICA_WORKSPACE_ID`，并强制 `MULTICA_SERVER_URL` 为
   生效目标；生效记录从实际 profile 的 token 与 server_url 对照已存版本推导（优先
   Effective，崩溃后匹配 Saved 也识别为生效；存在 profile 恢复记录时禁止把 Saved 回落
-  识别为生效）。登录写回真实 profile 前先保存状态快照与原始 profile 字节/权限/时间：
+  识别为生效，人工核对 profile 并删除记录后才恢复该回落识别）。登录写回真实 profile
+  前先保存状态快照与原始 profile 字节/权限/时间：
   合并候选基于开始时读到的原始字节生成，发布（重命名）前再次读取真实 profile 与开始时
   字节比较，不一致则不写入、保留其他进程的修改并归「写入核对未通过」、原因说明 profile
   在操作期间被其他进程修改；清理发布同样在重命名前与摘要核对过的字节比较，回滚前则先
@@ -331,11 +334,16 @@ cp .env.example .env
   比较到重命名的残余窗口已在发布辅助函数注释中说明并尽量缩小。写入后真实回读同时核对
   `server_url` 等于规范目标且文件内容与本次候选逐字节一致。读回或准备阶段失败保证原
   profile 未写入；profile 已写入但状态提交失败时按上述候选比较恢复原 profile（含权限
-  与修改时间），并明确区分「未写入」与「已写入但状态未提交」。回滚失败（含候选比较
-  不一致或恢复写入失败）时当前进程立即进入需人工恢复，并在
-  `~/.multica/web-runtime/profile.recovery` 写入不含明文的恢复记录（仅 profile、固定
-  原因代码与时间，绝不包含 PAT、token、服务地址或 profile 内容）；启动时发现该记录
-  （或记录损坏）不推进修订号直接进入需人工恢复，人核对 profile 后删除该文件再重启。
+  与修改时间），并明确区分「未写入」与「已写入但状态未提交」。
+  发布 profile 之前先写 `~/.multica/web-runtime/profile.recovery` 不含明文的恢复记录
+  （固定字段：profile、固定原因代码与时间，绝不包含 PAT、token、服务地址或 profile
+  内容），原因代码为 `profile_publish`；记录写不出来就不发布，profile 零写入。状态提交
+  成功或回滚成功后删除该记录；删除失败也立即进入需人工恢复，启动自动流程不再继续查询
+  工作区或启动 daemon。回滚失败（含候选比较不一致或恢复写入失败）时把记录原因改写为
+  `rollback_failed` 或 `profile_modified`（改写失败无妨，原记录仍在）并进入需人工恢复。
+  启动与写入口对任何原因代码的记录一视同仁（记录损坏同样如此），不推进修订号直接进入
+  需人工恢复；崩溃落在「发布到提交或回滚」之间时重启也进入需人工恢复。人核对 profile
+  后删除该文件再重启。
   登录失败文案按回滚结果区分，回滚失败时不得声称「已保留原有 profile 配置」。概览的
   最近登录失败提示仅适用于当前已保存凭据版本，旧版本失败不会遮蔽新保存后的`待登录`。daemon 状态查询只接受白名单字段并归一化状态/版本/设备名，
   只接受退出码 0，或退出码 1 且状态词为 `unknown_profile`；其他退出码、超时、非 JSON

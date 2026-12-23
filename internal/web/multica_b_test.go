@@ -1264,6 +1264,9 @@ func TestLoginExecTunnelsOnlyThroughProxyAndNeverLeaksPAT(t *testing.T) {
 	if snapshot.Connections.Multica.Effective == nil || snapshot.LastLogin == nil || snapshot.LastLogin.Status != "成功" {
 		t.Fatalf("state not updated after login: effective=%v last=%v", snapshot.Connections.Multica.Effective, snapshot.LastLogin)
 	}
+	if _, exists, loadErr := LoadRuntimeProfileRecovery(RuntimeContractForHome(env.cfg.Home).Recovery); loadErr != nil || exists {
+		t.Fatalf("successful login left recovery record exists=%v err=%v", exists, loadErr)
+	}
 }
 
 func TestLoginExecInheritedPrivateDeployerTargetThroughProxyWithoutAllowlist(t *testing.T) {
@@ -5239,5 +5242,309 @@ func TestCorruptProfileRecoveryRecordEntersManualRecoveryWithoutStateWrite(t *te
 	view := restarted.runtime.pageView()
 	if view.Status.State != MulticaStateRecovery || !view.Status.ManualRecovery {
 		t.Fatalf("corrupt recovery status = %+v", view.Status)
+	}
+}
+
+func TestLoginProfileRecoveryRecordWriteFailureLeavesProfileUnpublished(t *testing.T) {
+	for _, existingProfile := range []bool{false, true} {
+		name := "absent_profile"
+		if existingProfile {
+			name = "existing_profile"
+		}
+		t.Run(name, func(t *testing.T) {
+			srv, env := startBEnv(t, nil)
+			_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+			defer stop()
+			srv.Close()
+			restarted, err := New(env.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(restarted.Close)
+			saveTestConnection(t, restarted, target.String(), "pat-recovery-write")
+			profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+			var original []byte
+			if existingProfile {
+				profilePath, original = originalProfile(t, env, target)
+			}
+			stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+			paths := RuntimeContractForHome(env.cfg.Home)
+			if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(paths.Recovery, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-recovery-write", "", "main", nil)
+			if failure == nil || failure.Class != FailureWriteVerification || !strings.Contains(failure.Reason, "恢复记录") {
+				t.Fatalf("recovery record write failure = %+v", failure)
+			}
+			if existingProfile {
+				assertFileBytesEqual(t, profilePath, original)
+			} else if _, statErr := os.Stat(profilePath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("profile was published despite recovery record write failure: %v", statErr)
+			}
+			assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+			if restarted.runtime.recoveryErr() != nil {
+				t.Fatalf("unpublished login entered recovery: %v", restarted.runtime.recoveryErr())
+			}
+		})
+	}
+}
+
+func TestRuntimeGateBlocksMulticaForAnyRecoveryReasonButNotMagpie(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+		raw    []byte
+	}{
+		{name: "profile_publish", reason: RuntimeProfileRecoveryProfilePublish},
+		{name: "rollback_failed", reason: RuntimeProfileRecoveryRollbackFailed},
+		{name: "profile_modified", reason: RuntimeProfileRecoveryProfileModified},
+		{name: "corrupt", raw: []byte(`{"version":1,"version":1,"service":"multica","profile":"main","reason_code":"profile_publish","recorded_at":"2026-12-23T08:30:00Z"}`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			paths := RuntimeContractForHome(home)
+			if tc.raw != nil {
+				if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(paths.Recovery, tc.raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := WriteRuntimeProfileRecovery(paths.Recovery, RuntimeProfileRecovery{
+				Version: 1, Service: ServiceMultica, Profile: "main",
+				ReasonCode: tc.reason, RecordedAt: "2026-12-23T08:30:00Z",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := WriteTakeoverMarkerForService(paths.Marker, TakeoverMarker{}, false, "main", ServiceMultica, RuntimeModeInherited); err != nil {
+				t.Fatal(err)
+			}
+			renderLog := filepath.Join(home, "render.log")
+			render := filepath.Join(home, "render.sh")
+			if err := os.WriteFile(render, []byte("#!/bin/sh\necho rendered >> "+renderLog+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ran := filepath.Join(home, "ran")
+			var stdout, stderr bytes.Buffer
+			code := RunRuntimeGate(RuntimeGateOptions{
+				Home: home, Service: ServiceMultica, Profile: "main",
+				RenderCommand: render, Argv: []string{"/bin/sh", "-c", "touch " + ran},
+				Stdout: &stdout, Stderr: &stderr,
+			})
+			if code == 0 {
+				t.Fatalf("multica old entry allowed with recovery record; stderr=%s", stderr.String())
+			}
+			if _, err := os.Stat(ran); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("multica old entry command ran despite recovery record")
+			}
+			if raw, err := os.ReadFile(renderLog); err != nil || strings.TrimSpace(string(raw)) != "rendered" {
+				t.Fatalf("Magpie was not rendered before Multica recovery block: %v %q", err, raw)
+			}
+			if !strings.Contains(stderr.String(), "profile.recovery") {
+				t.Fatalf("blocked message does not point to profile.recovery: %s", stderr.String())
+			}
+
+			magpieRan := filepath.Join(home, "magpie-ran")
+			var magpieOut, magpieErr bytes.Buffer
+			magpieCode := RunRuntimeGate(RuntimeGateOptions{
+				Home: home, Service: ServiceMagpie, Profile: "main",
+				Argv:   []string{"/bin/sh", "-c", "touch " + magpieRan},
+				Stdout: &magpieOut, Stderr: &magpieErr,
+			})
+			if magpieCode != 0 {
+				t.Fatalf("Magpie gate blocked by profile recovery record: code=%d stderr=%s", magpieCode, magpieErr.String())
+			}
+			if _, err := os.Stat(magpieRan); err != nil {
+				t.Fatalf("Magpie old entry command did not run: %v", err)
+			}
+
+			renderOnlyLog := filepath.Join(home, "render-only.log")
+			renderOnly := filepath.Join(home, "render-only.sh")
+			if err := os.WriteFile(renderOnly, []byte("#!/bin/sh\necho rendered >> "+renderOnlyLog+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var roOut, roErr bytes.Buffer
+			roCode := RunRuntimeGate(RuntimeGateOptions{
+				Home: home, Service: ServiceMagpie, Profile: "main", RenderOnly: true,
+				RenderCommand: renderOnly, Stdout: &roOut, Stderr: &roErr,
+			})
+			if roCode != 0 {
+				t.Fatalf("Magpie render-only gate blocked by profile recovery record: code=%d stderr=%s", roCode, roErr.String())
+			}
+			if raw, err := os.ReadFile(renderOnlyLog); err != nil || strings.TrimSpace(string(raw)) != "rendered" {
+				t.Fatalf("Magpie render-only did not render despite recovery record: %v %q", err, raw)
+			}
+		})
+	}
+}
+
+func TestProfilePublishRecoveryRecordBlocksStartupAndWrites(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	saveTestConnection(t, srv, "https://example.test", "pat-publish-record")
+	paths := RuntimeContractForHome(env.cfg.Home)
+	if err := WriteRuntimeProfileRecovery(paths.Recovery, RuntimeProfileRecovery{
+		Version: 1, Service: ServiceMultica, Profile: "main",
+		ReasonCode: RuntimeProfileRecoveryProfilePublish, RecordedAt: "2026-12-23T08:30:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+		t.Fatalf("profile_publish recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
+	}
+	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	release, writeErr := restarted.runtime.beginWrite()
+	if writeErr == nil {
+		release()
+		t.Fatal("write entry allowed while profile_publish recovery record exists")
+	}
+	if !errors.Is(writeErr, ErrRuntimeProfileRecovery) {
+		t.Fatalf("beginWrite err = %v, want ErrRuntimeProfileRecovery", writeErr)
+	}
+	if err := restarted.runtime.saveConnection(SaveConnectionInput{Target: "https://example.test", PAT: "pat-next"}); !errors.Is(err, ErrRuntimeProfileRecovery) {
+		t.Fatalf("saveConnection err = %v, want ErrRuntimeProfileRecovery", err)
+	}
+	restarted.runtime.startupAuto()
+	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	view := restarted.runtime.pageView()
+	if view.Status.State != MulticaStateRecovery || !view.Status.ManualRecovery {
+		t.Fatalf("profile_publish recovery status = %+v", view.Status)
+	}
+}
+
+func TestLoginRecoveryRecordRemovalFailureEntersManualRecoveryAndStopsStartupAuto(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+	defer stop()
+	srv.Close()
+	callsLog := filepath.Join(env.dir, "all-calls.log")
+	scriptPath := env.cfg.MulticaCLI
+	scriptRaw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.TrimPrefix(string(scriptRaw), "#!/bin/sh\n")
+	wrapped := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_CALL_LOG\"\n" + body
+	if err := os.WriteFile(scriptPath, []byte(wrapped), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseEnviron := env.cfg.Environ
+	env.cfg.Environ = func() []string {
+		return append(append([]string(nil), baseEnviron()...), "FAKE_CALL_LOG="+callsLog)
+	}
+	env.cfg.Env = func(key string) string {
+		if key == "MULTICA_TOKEN" {
+			return "inherited-secret"
+		}
+		return ""
+	}
+	env.cfg.ServerURL = target.String()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+	paths := RuntimeContractForHome(env.cfg.Home)
+	restarted.runtime.profilePublishHook = func(phase, _ string) {
+		if phase != "merge_after_publish" {
+			return
+		}
+		record, exists, loadErr := LoadRuntimeProfileRecovery(paths.Recovery)
+		if loadErr != nil || !exists || record.ReasonCode != RuntimeProfileRecoveryProfilePublish {
+			t.Errorf("pre-publish recovery record = (%+v, %v, %v)", record, exists, loadErr)
+		}
+		if removeErr := os.Remove(paths.Recovery); removeErr != nil {
+			t.Errorf("remove pre-publish recovery record: %v", removeErr)
+		}
+		if mkdirErr := os.Mkdir(paths.Recovery, 0o700); mkdirErr != nil {
+			t.Errorf("replace recovery record with directory: %v", mkdirErr)
+		}
+	}
+	restarted.runtime.startupAuto()
+	restarted.runtime.profilePublishHook = nil
+	if !strings.Contains(string(mustReadFileBytes(t, callsLog)), "login") {
+		t.Fatal("startup auto did not perform inherited login")
+	}
+	calls := string(mustReadFileBytes(t, callsLog))
+	if strings.Contains(calls, "workspace") || strings.Contains(calls, "daemon") {
+		t.Fatalf("startup auto continued after recovery record removal failure: %s", calls)
+	}
+	profileCfg, profileErr := readProfileConfig(env.cfg.Home, NormalizeRuntimeProfile(env.cfg.Profile))
+	if profileErr != nil || !profileCfg.HasLogin() || !tokenMatches(profileCfg.Token, "inherited-secret") {
+		t.Fatalf("login profile not published before removal failure: cfg=%+v err=%v", profileCfg, profileErr)
+	}
+	if _, statErr := os.Stat(profilePath); statErr != nil {
+		t.Fatalf("profile missing after published login: %v", statErr)
+	}
+	snapshot, _ := restarted.runtime.store.Snapshot()
+	if snapshot.LastLogin == nil || snapshot.LastLogin.Status != "成功" {
+		t.Fatalf("state commit not preserved after removal failure: %+v", snapshot.LastLogin)
+	}
+	if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+		t.Fatalf("removal failure recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
+	}
+	view := restarted.runtime.pageView()
+	if view.Status.State != MulticaStateRecovery || !view.Status.ManualRecovery || !strings.Contains(view.Status.RecoveryAction, "profile.recovery") {
+		t.Fatalf("removal failure status = %+v", view.Status)
+	}
+	if _, statErr := os.Stat(callsLog); statErr != nil {
+		t.Fatal(statErr)
+	}
+}
+
+func TestLoginRollbackSuccessRecoveryRecordRemovalFailureEntersManualRecovery(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+	defer stop()
+	srv.Close()
+	restarted, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	saveTestConnection(t, restarted, target.String(), "pat-rollback-remove")
+	profilePath, original := originalProfile(t, env, target)
+	stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+	paths := RuntimeContractForHome(env.cfg.Home)
+	restarted.runtime.profilePublishHook = func(phase, _ string) {
+		if phase != "merge_after_publish" {
+			return
+		}
+		record, exists, loadErr := LoadRuntimeProfileRecovery(paths.Recovery)
+		if loadErr != nil || !exists || record.ReasonCode != RuntimeProfileRecoveryProfilePublish {
+			t.Errorf("pre-publish recovery record = (%+v, %v, %v)", record, exists, loadErr)
+		}
+		if removeErr := os.Remove(paths.Recovery); removeErr != nil {
+			t.Errorf("remove pre-publish recovery record: %v", removeErr)
+		}
+		if mkdirErr := os.Mkdir(paths.Recovery, 0o700); mkdirErr != nil {
+			t.Errorf("replace recovery record with directory: %v", mkdirErr)
+		}
+	}
+	restarted.runtime.store.beforeWriteState = func(*State) error { return errors.New("synthetic state commit failure") }
+	failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-rollback-remove", "", "main", nil)
+	restarted.runtime.store.beforeWriteState = nil
+	restarted.runtime.profilePublishHook = nil
+	if failure == nil || !failure.manualRecovery || failure.rollbackFailed {
+		t.Fatalf("rollback recovery removal failure = %+v", failure)
+	}
+	if !strings.Contains(failure.Reason, "已恢复原 profile") || !strings.Contains(failure.Reason, "profile.recovery") {
+		t.Fatalf("rollback recovery removal failure reason = %q", failure.Reason)
+	}
+	assertFileBytesEqual(t, profilePath, original)
+	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+		t.Fatalf("rollback removal failure recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
 	}
 }

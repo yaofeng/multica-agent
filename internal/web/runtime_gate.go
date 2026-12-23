@@ -367,15 +367,18 @@ func RemoveRuntimeProfileCleanup(path string) error {
 }
 
 const (
+	RuntimeProfileRecoveryProfilePublish  = "profile_publish"
 	RuntimeProfileRecoveryRollbackFailed  = "rollback_failed"
 	RuntimeProfileRecoveryProfileModified = "profile_modified"
 )
 
-// RuntimeProfileRecovery is a plaintext-free record written when login could
-// not roll the real profile back to its previous bytes. It records only the
-// profile name, a fixed reason code and a timestamp; it never contains tokens,
-// PATs, URLs or other profile content. Humans verify the profile and delete the
-// file to leave manual recovery.
+// RuntimeProfileRecovery is a plaintext-free record written before login
+// publishes the real profile. It is removed after the state commit or a
+// successful rollback; a crash between publish and commit/rollback, a failed
+// rollback or a failed removal leaves it in place for manual recovery. It
+// records only the profile name, a fixed reason code and a timestamp; it never
+// contains tokens, PATs, URLs or other profile content. Humans verify the
+// profile and delete the file to leave manual recovery.
 type RuntimeProfileRecovery struct {
 	Version    int    `json:"version"`
 	Service    string `json:"service"`
@@ -395,7 +398,7 @@ func (r RuntimeProfileRecovery) Validate() error {
 		return fmt.Errorf("%w: recovery profile", ErrRuntimeProfileRecovery)
 	}
 	switch r.ReasonCode {
-	case RuntimeProfileRecoveryRollbackFailed, RuntimeProfileRecoveryProfileModified:
+	case RuntimeProfileRecoveryProfilePublish, RuntimeProfileRecoveryRollbackFailed, RuntimeProfileRecoveryProfileModified:
 	default:
 		return fmt.Errorf("%w: recovery reason code", ErrRuntimeProfileRecovery)
 	}
@@ -638,6 +641,8 @@ func gateBlockedMessage(options RuntimeGateOptions, reason error, decision Runti
 		return "另一个入口持有运行锁，已阻止登录和 daemon 启动；请停止另一个入口后重试。", "stop the other entry, then retry."
 	case errors.Is(reason, ErrRuntimeTransitionPending):
 		return "模式切换尚未完成，已阻止登录和 daemon 启动；请回 Web 管理台刷新恢复。", "open the Web admin console and refresh to finish recovery."
+	case errors.Is(reason, ErrRuntimeProfileRecovery):
+		return "profile 恢复记录存在或损坏，已阻止登录和 daemon 启动；请人工核对 profile 后删除 ~/.multica/web-runtime/profile.recovery 并重启服务。", "verify the profile, delete ~/.multica/web-runtime/profile.recovery, then retry."
 	case errors.Is(reason, ErrRuntimeMarkerCorrupt):
 		return "运行标记损坏，已阻止登录和 daemon 启动；请修复或恢复 takeover.json。", "repair or restore takeover.json, then retry."
 	}
@@ -739,6 +744,13 @@ func RunRuntimeGate(options RuntimeGateOptions) int {
 		return blockedCode
 	}
 	runGateRender(options, marker, markerExists, pending, pendingExists, options.Stderr)
+	if options.Service == ServiceMultica {
+		if _, recoveryExists, recoveryErr := LoadRuntimeProfileRecovery(paths.Recovery); recoveryErr != nil || recoveryExists {
+			message, _ := gateBlockedMessage(options, ErrRuntimeProfileRecovery, RuntimeStartupDecision{Service: options.Service, RequestedProfile: profile})
+			fmt.Fprintln(options.Stderr, "multica-runtime: "+message)
+			return blockedCode
+		}
+	}
 	if options.RenderOnly {
 		return 0
 	}

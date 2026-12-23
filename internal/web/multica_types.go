@@ -225,6 +225,10 @@ type FailureInfo struct {
 	// be restored and the controller entered manual recovery. It is internal
 	// only and never serialized.
 	rollbackFailed bool
+	// manualRecovery marks a login failure that entered manual recovery for a
+	// reason other than rollback failure, such as an undeletable
+	// profile.recovery record. It is internal only and never serialized.
+	manualRecovery bool
 }
 
 func failureForClass(class string) FailureInfo {

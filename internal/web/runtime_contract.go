@@ -94,10 +94,12 @@ const (
 var ErrRuntimeMarkerCorrupt = errors.New("runtime takeover marker is corrupt; repair or restore takeover.json manually")
 
 // ErrRuntimeProfileRecovery identifies a plaintext-free profile recovery record
-// (or a corrupt record file). Login rollback failure writes profile.recovery and
-// enters manual recovery immediately; startup seeing the record also enters
-// manual recovery. A person verifies the profile and deletes the record before
-// restarting, so a restart never auto-treats Saved as effective.
+// (or a corrupt record file). Login writes profile.recovery before publishing
+// the real profile and removes it after commit or a successful rollback; a
+// crash in between, a failed rollback or a failed removal enters manual
+// recovery, and startup or the old entry seeing the record also enters manual
+// recovery for any reason code. A person verifies the profile and deletes the
+// record before restarting, so a restart never auto-treats Saved as effective.
 var ErrRuntimeProfileRecovery = errors.New("runtime profile requires manual verification")
 
 type RuntimeServiceMarker struct {

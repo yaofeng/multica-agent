@@ -915,9 +915,11 @@ func (c *RuntimeController) profileRecoveryRecorded() bool {
 }
 
 // profileMatchingRecord returns the actual Web credential version represented
-// by the current profile content: the current Effective record is preferred,
-// and Saved covers a crash where the profile was written before Effective.
-// Cleanup may therefore proceed for a profile matching either current version.
+// by the current profile content: the current Effective record is preferred.
+// The Saved fallback covers a crash where the profile was written before
+// Effective, but it is only used after a person has verified the profile and
+// deleted any profile.recovery record; while a record exists (including an
+// in-flight publish or crash), Saved is not treated as matching.
 func (c *RuntimeController) profileMatchingRecord(snapshot State, profileCfg ProfileConfig) *ConnectionRecord {
 	if c.connectionRecordMatchesProfile(snapshot.Connections.Multica.Effective, profileCfg) {
 		return copyConnectionRecord(snapshot.Connections.Multica.Effective)
@@ -934,7 +936,8 @@ func (c *RuntimeController) profileMatchingRecord(snapshot State, profileCfg Pro
 // effectiveRecord derives the effective login from the actual profile content,
 // checked in memory against stored immutable credential versions and targets.
 // The explicit Effective record is preferred; if a crash wrote the profile but
-// not Effective, a profile matching Saved is recognized as already effective.
+// not Effective, a profile matching Saved is recognized as already effective
+// after a person has verified the profile and deleted profile.recovery.
 func (c *RuntimeController) effectiveRecord(snapshot State, profileCfg ProfileConfig) *ConnectionRecord {
 	if snapshot.Connections.Multica.Mode != ConnectionModeTakeover {
 		return nil
@@ -942,8 +945,8 @@ func (c *RuntimeController) effectiveRecord(snapshot State, profileCfg ProfileCo
 	if c.connectionRecordMatchesProfile(snapshot.Connections.Multica.Effective, profileCfg) {
 		return copyConnectionRecord(snapshot.Connections.Multica.Effective)
 	}
-	// A profile recovery record means a failed login could not be rolled back;
-	// restart must not auto-treat Saved as effective until a person verifies the
+	// Any profile.recovery record (pre-publish, rollback failure or an
+	// undeleted residue) blocks the Saved fallback until a person verifies the
 	// profile and deletes the record.
 	if c.profileRecoveryRecorded() {
 		return nil
