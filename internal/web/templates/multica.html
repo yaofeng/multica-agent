@@ -69,9 +69,9 @@
 <h3>本次编辑</h3>
 <form id="connection-form" autocomplete="off" data-dirty="false">
 <label for="multica-target">服务根地址（仅 HTTPS 根地址）</label>
-<input class="field-input" id="multica-target" name="target" type="url" value="{{.View.Saved.Target}}" placeholder="https://multica.ai" autocomplete="off">
+<input class="field-input" id="multica-target" type="url" value="{{.View.Saved.Target}}" placeholder="https://multica.ai" autocomplete="off">
 <label for="multica-pat">PAT</label>
-<input class="field-input" id="multica-pat" name="pat" type="password" value="" autocomplete="new-password" placeholder="{{if .View.Saved.Configured}}留空表示不修改{{else}}请输入 PAT{{end}}">
+<input class="field-input" id="multica-pat" type="password" value="" autocomplete="new-password" placeholder="{{if .View.Saved.Configured}}留空表示不修改{{else}}请输入 PAT{{end}}">
 <p class="muted">PAT 输入框始终为空；留空表示不修改。页面和接口只显示已配置 / 未配置。</p>
 <div id="connection-preview" class="notice" hidden></div>
 <div id="connection-error" class="error" role="alert" hidden></div>

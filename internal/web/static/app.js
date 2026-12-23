@@ -230,9 +230,6 @@
 
   initLogin();
   initOverview();
-})();
-(function () {
-  "use strict";
 
   function initMultica() {
     var page = document.getElementById("multica-page");
@@ -351,6 +348,8 @@
           text += " · 需要 PAT";
         }
         showBox(previewBox, text);
+      }).catch(function () {
+        showBox(previewBox, "无法连接管理服务，请重试。");
       });
     }
 
@@ -464,16 +463,29 @@
     }
 
     function finishConfirm(value) {
+      var resolve = confirmResolve;
+      confirmResolve = null;
       if (confirmDialog.close) {
         try { confirmDialog.close(); } catch (e) { /* ignore */ }
       } else {
         confirmDialog.removeAttribute("open");
       }
-      var resolve = confirmResolve;
-      confirmResolve = null;
       if (resolve) {
         resolve(value);
       }
+    }
+    if (confirmDialog) {
+      confirmDialog.addEventListener("cancel", function (event) {
+        event.preventDefault();
+        finishConfirm({ ok: false, checked: false });
+      });
+      confirmDialog.addEventListener("close", function () {
+        if (confirmResolve) {
+          var resolve = confirmResolve;
+          confirmResolve = null;
+          resolve({ ok: false, checked: false });
+        }
+      });
     }
     if (confirmCancel) {
       confirmCancel.addEventListener("click", function () {
@@ -562,7 +574,7 @@
       if (!token) {
         return;
       }
-      postJSON("/api/multica/confirm/cancel", { confirm_token: token });
+      postJSON("/api/multica/confirm/cancel", { confirm_token: token }).catch(function () {});
     }
 
     function showLoginConfirm(preview, token, interrupt, onlyStep1) {
@@ -621,6 +633,7 @@
     }
 
     function startLoginWithToken(token, interrupt, onlyStep1) {
+      showBox(actionError, "");
       postJSON("/api/multica/login", {
         confirm_token: token,
         interrupt_daemon: !!interrupt,
@@ -638,6 +651,8 @@
           renderOperation(op);
         }
         pollOperation(startRes.data.operation_id, false);
+      }).catch(function () {
+        showBox(actionError, "无法连接管理服务，请重试。");
       });
     }
 
@@ -669,6 +684,8 @@
           return;
         }
         window.location.reload();
+      }).catch(function () {
+        showBox(actionError, "无法连接管理服务，请重试。");
       });
     }
 
@@ -737,7 +754,7 @@
             return;
           }
           var token = confirmRes.data.confirm_token;
-          openConfirm({
+          return openConfirm({
             title: "确认恢复外部配置",
             lines: [confirmRes.data.message || "恢复后 Multica 回到继承模式，旧入口重新可用；Web 保存的连接记录将被移除。"],
             warning: "此操作需要再次确认。"
@@ -796,7 +813,7 @@
           }
           var preview = res.data;
           var token = preview.confirm_token;
-          openConfirm({
+          return openConfirm({
             title: "确认更改默认工作区",
             lines: ["原工作区：" + (preview.old || "未设置"), "新工作区：" + (preview.new || value), "确认后生效。"],
             warning: preview.changed ? "默认工作区将发生变化。" : ""
@@ -813,6 +830,8 @@
               window.location.reload();
             });
           });
+        }).catch(function () {
+          showBox(workspaceError, "无法连接管理服务，请重试。");
         });
       });
     }
@@ -820,6 +839,7 @@
     var retry2 = document.getElementById("retry-step-2");
     if (retry2) {
       retry2.addEventListener("click", function () {
+        showBox(actionError, "");
         postJSON("/api/multica/workspaces/query", {}).then(function (res) {
           if (!res.ok) {
             showBox(actionError, res.data.error || "工作区查询失败。");
@@ -829,6 +849,8 @@
             showBox(actionError, (res.data.failure.class || "") + "：" + (res.data.failure.reason || "") + " " + (res.data.failure.next_step || ""));
           }
           window.setTimeout(function () { window.location.reload(); }, 500);
+        }).catch(function () {
+          showBox(actionError, "无法连接管理服务，请重试。");
         });
       });
     }
@@ -859,7 +881,7 @@
             return;
           }
           var token = prep.data.confirm_token;
-          openConfirm({
+          return openConfirm({
             title: "确认 daemon 操作",
             lines: [prep.data.impact || ""],
             warning: "默认取消；需要一次性确认令牌才能执行。"
@@ -917,6 +939,8 @@
             return;
           }
           window.location.reload();
+        }).catch(function () {
+          showBox(actionError, "无法连接管理服务，请重试。");
         });
       });
     }

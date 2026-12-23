@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -785,6 +786,103 @@ func TestResponseDoesNotCachePlaceholderPages(t *testing.T) {
 	cross := performRequest(srv, http.MethodGet, "/api/overview", nil, map[string]string{"Origin": "https://evil.example"}, session)
 	if cross.Code != http.StatusForbidden {
 		t.Fatalf("cross-origin API GET status = %d", cross.Code)
+	}
+}
+
+func TestMulticaAppScriptUsesSingleTopLevelIIFE(t *testing.T) {
+	srv, _ := newTestServer(t)
+	rec := performRequest(srv, http.MethodGet, "/static/app.js", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET app.js status = %d", rec.Code)
+	}
+	script := rec.Body.String()
+	if count := countTopLevelIIFEs(script); count != 1 {
+		t.Fatalf("app.js has %d top-level IIFEs, want 1", count)
+	}
+	trimmed := strings.TrimSpace(script)
+	if !strings.HasPrefix(trimmed, "(function () {") || !strings.HasSuffix(trimmed, "})();") {
+		t.Fatal("app.js is not wrapped in one top-level IIFE")
+	}
+}
+
+// countTopLevelIIFEs counts top-level parenthesized function expressions while
+// skipping strings and comments. Nested function expressions are inside the
+// enclosing IIFE's braces, so they are not counted.
+func countTopLevelIIFEs(script string) int {
+	depth := 0
+	count := 0
+	for i := 0; i < len(script); i++ {
+		switch script[i] {
+		case '"', '\'', '`':
+			quote := script[i]
+			for i++; i < len(script); i++ {
+				if script[i] == '\\' {
+					i++
+					continue
+				}
+				if script[i] == quote {
+					break
+				}
+			}
+		case '/':
+			if i+1 < len(script) && script[i+1] == '/' {
+				for i < len(script) && script[i] != '\n' {
+					i++
+				}
+			} else if i+1 < len(script) && script[i+1] == '*' {
+				i++
+				for i+1 < len(script) && !(script[i] == '*' && script[i+1] == '/') {
+					i++
+				}
+				i++
+			}
+		case '(', '[', '{':
+			if script[i] == '(' && depth == 0 {
+				rest := strings.TrimLeft(script[i+1:], " \t\r\n")
+				if strings.HasPrefix(rest, "function") {
+					count++
+				}
+			}
+			depth++
+		case ')', ']', '}':
+			depth--
+		}
+	}
+	return count
+}
+
+func TestMulticaConnectionFormHasNoNamedControls(t *testing.T) {
+	srv, _ := newTestServer(t)
+	session, _ := loginSession(t, srv)
+	rec := performRequest(srv, http.MethodGet, "/multica", nil, nil, session)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /multica status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	start := strings.Index(body, `<form id="connection-form"`)
+	if start < 0 {
+		t.Fatal("/multica missing connection form")
+	}
+	end := strings.Index(body[start:], "</form>")
+	if end < 0 {
+		t.Fatal("/multica connection form is not closed")
+	}
+	form := body[start : start+end]
+	for _, want := range []string{`id="multica-target"`, `id="multica-pat"`, `id="connection-save"`} {
+		if !strings.Contains(form, want) {
+			t.Fatalf("connection form missing expected control %q", want)
+		}
+	}
+	tagRE := regexp.MustCompile(`(?is)<(?:input|select|textarea|button)\b[^>]*>`)
+	nameRE := regexp.MustCompile(`(?i)\sname\s*=`)
+	tags := tagRE.FindAllString(form, -1)
+	if len(tags) < 3 {
+		t.Fatalf("connection form has %d controls, want at least 3", len(tags))
+	}
+	for _, tag := range tags {
+		if nameRE.MatchString(tag) {
+			t.Errorf("connection form control must not have a name attribute (native GET fallback would leak PAT): %s", tag)
+		}
 	}
 }
 
