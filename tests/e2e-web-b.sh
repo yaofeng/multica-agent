@@ -214,6 +214,52 @@ STUB
         || fail "self-test docker stub is not first on PATH"
 }
 
+# startupAuto holds the process write mutex during daemon.Start's start grace
+# window, after the daemon marker appears. Probe with a retry limited to the
+# exact busy wording (10 seconds is only this busy-state retry window, not a
+# bound on the whole wait: login and each request have their own timeout) until
+# a harmless daemon/start call returns 409 daemon 已在运行。 A 200 means the
+# probe itself started the daemon and changed the scene, so it must fail, as
+# must any other response. Never rely on a fixed sleep.
+wait_startup_write_lock() {
+    docker exec -i -u ubuntu "$NAME" env WEB_PORT="$WEB_PORT" python3 - <<'PY'
+import os
+import sys
+import time
+
+sys.path.insert(0, os.environ.get("E2E_API_DIR", "/tmp/e2e"))
+import api_lib
+
+BUSY = "另一个运行写操作正在进行；请稍后重试。"
+RUNNING = "daemon 已在运行。"
+client = api_lib.login_client()
+deadline = time.monotonic() + 10
+last = None
+while True:
+    code, payload, _ = client.api("POST", "/api/multica/daemon/start", None)
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if code == 409 and error == RUNNING:
+        sys.exit(0)
+    if code == 200:
+        print(
+            f"startup write lock probe changed the scene by starting the daemon: status={code} payload={payload}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if code != 409 or error != BUSY:
+        print(
+            f"startup write lock probe changed the scene or received an unexpected response: status={code} payload={payload}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    last = error
+    if time.monotonic() >= deadline:
+        print(f"timed out waiting for startupAuto write lock: {last}", file=sys.stderr)
+        sys.exit(1)
+    time.sleep(0.05)
+PY
+}
+
 run_self_test() {
     pass "[self-test] temporary root created and isolated Docker stub prepared"
     prepare_self_test_docker_stub
@@ -290,6 +336,46 @@ run_self_test() {
             ;;
     esac
     rm -rf "$residual_dir" 2>/dev/null || true
+
+    local probe_api="$TMP/self-test-probe-api"
+    mkdir -p "$probe_api" || fail "self-test could not create probe fixture"
+    cat >"$probe_api/api_lib.py" <<'PY'
+import os
+
+
+class _Client:
+    def api(self, method, path, body):
+        status = int(os.environ.get("PROBE_STATUS", "409"))
+        if status == 200:
+            return 200, {"daemon": {"running": True}}, ""
+        return status, {"error": os.environ.get("PROBE_ERROR", "")}, ""
+
+
+def login_client():
+    return _Client()
+PY
+    rc=0 out=""
+    out="$(
+        (
+            export E2E_API_DIR="$probe_api" PROBE_STATUS=200 PROBE_ERROR=""
+            docker() {
+                python3 - "$@"
+            }
+            wait_startup_write_lock
+        ) 2>&1
+    )" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        fail "self-test startup write lock probe accepted status 200"
+    fi
+    case "$out" in
+        *"probe changed the scene"*)
+            pass "[self-test] startup write lock probe fails when it gets 200 and starts daemon itself"
+            ;;
+        *)
+            fail "self-test startup write lock probe 200 diagnostic missing: $out"
+            ;;
+    esac
+    rm -rf "$probe_api" 2>/dev/null || true
 
     local missing_tmpdir="$TMP/nonexistent-tmpdir"
     local tmpdir_log="$TMP/tmpdir-failure.log"
@@ -522,38 +608,6 @@ wait_takeover_daemon() {
     done
     [ "$done" = 1 ] || fail "takeover startup did not auto-start daemon"
     wait_startup_write_lock
-}
-
-# startupAuto holds the process write mutex during daemon.Start's start grace
-# window, after the daemon marker appears. Probe with a bounded retry on the
-# exact busy wording until a harmless daemon/start call succeeds or reports the
-# daemon is already running; never rely on a fixed sleep.
-wait_startup_write_lock() {
-    docker exec -i -u ubuntu "$NAME" env WEB_PORT="$WEB_PORT" python3 - <<'PY'
-import sys
-import time
-
-sys.path.insert(0, "/tmp/e2e")
-import api_lib
-
-BUSY = "另一个运行写操作正在进行；请稍后重试。"
-client = api_lib.login_client()
-deadline = time.monotonic() + 10
-last = None
-while True:
-    code, payload, _ = client.api("POST", "/api/multica/daemon/start", None)
-    error = payload.get("error") if isinstance(payload, dict) else None
-    if code == 200 or (code == 409 and error == "daemon 已在运行。"):
-        sys.exit(0)
-    if code != 409 or error != BUSY:
-        print(f"startup write lock probe failed: status={code} payload={payload}", file=sys.stderr)
-        sys.exit(1)
-    last = error
-    if time.monotonic() >= deadline:
-        print(f"timed out waiting for startupAuto write lock: {last}", file=sys.stderr)
-        sys.exit(1)
-    time.sleep(0.05)
-PY
 }
 
 assert_no_container() {
