@@ -11,7 +11,7 @@ VERSIONS="$ROOT/scripts/versions.env"
 [ -f "$VERSIONS" ] || fail "scripts/versions.env is missing"
 # shellcheck disable=SC1090
 . "$VERSIONS"
-for lock_var in NODE_VERSION NODE_ARCH NODE_SHA256 GO_VERSION GO_ARCH GO_SHA256 GH_VERSION GH_ARCH GH_SHA256; do
+for lock_var in NODE_VERSION NODE_ARCH NODE_SHA256 GO_VERSION GO_ARCH GO_SHA256 GH_VERSION GH_ARCH GH_SHA256 MULTICA_VERSION; do
     eval "lock_val=\${$lock_var:-}"
     [ -n "$lock_val" ] || fail "$lock_var not locked in scripts/versions.env"
 done
@@ -29,6 +29,10 @@ START="$ROOT/start.sh"
 VERIFY="$ROOT/tests/verify-image.sh"
 
 grep -q 'scripts/versions.env' "$PREPARE" || fail "prepare.sh does not load scripts/versions.env"
+grep -q 'MULTICA_VERSION' "$PREPARE" || fail "prepare.sh does not use the pinned MULTICA_VERSION"
+if grep -q 'releases/latest' "$PREPARE"; then
+    fail "prepare.sh must not implicitly resolve releases/latest; MULTICA_VERSION defaults to scripts/versions.env"
+fi
 if grep -Eq '(GO_VERSION|GO_SHA256|GO_ARCH|NODE_VERSION|NODE_SHA256|NODE_ARCH):-.*' "$PREPARE"; then
     fail "prepare.sh still allows environment overrides for locked toolchain versions"
 fi
@@ -229,7 +233,31 @@ if grep -Eq '^[[:space:]]*(COPY|ADD)[[:space:]].*(tests/|fake-multica)' "$ROOT/D
     fail "Dockerfile must not copy tests or fake-multica into the image"
 fi
 grep -Fq 'MULTICA_CLI_VERSION' "$VERIFY" || fail "verify-image.sh must report/check the image Multica CLI version"
-grep -Fq '0.17.1' "$VERIFY" || fail "verify-image.sh must lock the verified Multica CLI version list"
+[ "$MULTICA_VERSION" = "0.17.1" ] || fail "MULTICA_VERSION default must stay pinned to 0.17.1"
+VERIFY_MULTICA_VERSIONS="$(sed -n 's/^MULTICA_VERIFIED_VERSIONS="\([^"]*\)"$/\1/p' "$VERIFY")"
+[ -n "$VERIFY_MULTICA_VERSIONS" ] || fail "verify-image.sh must lock the verified Multica CLI version list"
+case " $VERIFY_MULTICA_VERSIONS " in
+    *" ${MULTICA_VERSION} "*) ;;
+    *) fail "verify-image.sh verified list must include default MULTICA_VERSION ${MULTICA_VERSION}" ;;
+esac
+if python3 - "$ROOT/internal/web/multica_types.go" "$MULTICA_VERSION" <<'PY'
+import re
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+match = re.search(r"var\s+VerifiedMulticaCLIVersions\s*=\s*\[\]string\s*\{([^}]*)\}", text, re.S)
+if not match:
+    print("VerifiedMulticaCLIVersions declaration not found", file=sys.stderr)
+    sys.exit(1)
+versions = re.findall(r'"([^"]+)"', match.group(1))
+if sys.argv[2] not in versions:
+    print(f"default MULTICA_VERSION {sys.argv[2]} missing from VerifiedMulticaCLIVersions {versions}", file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    :
+else
+    fail "multica_types.go VerifiedMulticaCLIVersions must include default MULTICA_VERSION ${MULTICA_VERSION}"
+fi
 grep -Fq 'MULTICA_TOKEN_FILE' "$README" || fail "README must document MULTICA_TOKEN_FILE override"
 grep -Fq 'MULTICA_WORKSPACE_ID' "$README" || fail "README must document takeover environment stripping"
 grep -Fq 'MULTICA_DEBUG=1' "$README" || fail "README must document CLI debug marker environment"

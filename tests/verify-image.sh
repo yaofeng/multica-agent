@@ -29,6 +29,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck disable=SC1091
 . "$ROOT/scripts/versions.env"
 GO_TARBALL="$ROOT/offline/go/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
+# Keep in sync with internal/web/multica_types.go VerifiedMulticaCLIVersions
+# and the default MULTICA_VERSION in scripts/versions.env.
+MULTICA_VERIFIED_VERSIONS="0.17.1"
 IMAGE="${IMAGE:-multica-runtime:latest}"
 NO_BUILD="${NO_BUILD:-0}"
 REFRESH_MODELS="${REFRESH_MODELS:-0}"
@@ -168,11 +171,11 @@ fi
 echo "==> Checking the image Multica CLI version"
 MULTICA_CLI_VERSION_OUT="$(docker exec -u ubuntu "$NAME" multica --version 2>/dev/null | head -n 1 || true)"
 MULTICA_CLI_VERSION="$(printf '%s\n' "$MULTICA_CLI_VERSION_OUT" | awk '{print $2}')"
-case " 0.17.1 " in
+case " ${MULTICA_VERIFIED_VERSIONS} " in
     *" ${MULTICA_CLI_VERSION:-missing} "*) ;;
-    *) fail "image Multica CLI version '${MULTICA_CLI_VERSION:-missing}' is not in the verified list (0.17.1)" ;;
+    *) fail "image Multica CLI version '${MULTICA_CLI_VERSION:-missing}' is not in the verified list (${MULTICA_VERIFIED_VERSIONS})" ;;
 esac
-echo "PASS: image Multica CLI version ${MULTICA_CLI_VERSION} is in the verified list (0.17.1)"
+echo "PASS: image Multica CLI version ${MULTICA_CLI_VERSION} is in the verified list (${MULTICA_VERIFIED_VERSIONS})"
 
 docker exec -u ubuntu "$NAME" sh -c \
     'rm -rf /tmp/multica-web-verify && mkdir -p \
