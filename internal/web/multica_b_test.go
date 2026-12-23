@@ -4419,8 +4419,9 @@ exit 0
 	}
 	added := strings.TrimPrefix(env.stderr.String(), stderrBefore)
 	lines := strings.Split(strings.TrimSpace(added), "\n")
-	if len(lines) != 1 || strings.TrimSpace(lines[0]) == "" {
-		t.Fatalf("shutdown incomplete stderr lines = %q, want one line", added)
+	const wantStderr = "[web] shutdown incomplete: daemon stop unconfirmed; runtime lock retained until process exit"
+	if len(lines) != 1 || lines[0] != wantStderr {
+		t.Fatalf("shutdown incomplete stderr = %q, want exactly one %q line", added, wantStderr)
 	}
 	if strings.Contains(added, "synthetic") {
 		t.Fatalf("shutdown stderr leaked cleanup error: %q", added)
