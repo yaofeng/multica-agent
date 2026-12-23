@@ -4588,8 +4588,12 @@ exit 0
 	started := time.Now()
 	err = runner.StopUntil(time.Now().Add(-time.Millisecond))
 	elapsed := time.Since(started)
-	if !errors.Is(err, ErrDaemonStopTimeout) {
-		t.Fatalf("stop past deadline err=%v, want ErrDaemonStopTimeout", err)
+	// On Linux the pidfd exit notification can win the lifecycle lock right
+	// after SIGKILL, legitimately turning the timeout sentinel into the
+	// unconfirmed-cleanup sentinel. Keep both valid while still requiring the
+	// immediate return and the process group's disappearance below.
+	if !errors.Is(err, ErrDaemonStopTimeout) && !errors.Is(err, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("stop past deadline err=%v, want ErrDaemonStopTimeout or ErrDaemonGroupUnconfirmed", err)
 	}
 	if elapsed > 200*time.Millisecond {
 		t.Fatalf("stop past deadline waited instead of killing immediately: %v", elapsed)
