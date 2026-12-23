@@ -1704,6 +1704,20 @@
   }
 
 
+  function startupPollNow() {
+    if (window && window.Date && typeof window.Date.now === "function") {
+      return window.Date.now();
+    }
+    if (typeof Date !== "undefined" && typeof Date.now === "function") {
+      return Date.now();
+    }
+    return 0;
+  }
+
+  var startupPollMaxAttempts = 150;
+  var startupPollMaxDurationMs = 300000;
+  var startupPollMaxConsecutiveFailures = 3;
+
   function startupPollFetch() {
     var timeoutMs = 10000;
     return new Promise(function (resolve, reject) {
@@ -1845,23 +1859,48 @@
       stopStartupPolling();
       var generation = pollGeneration;
       var attempts = 0;
+      var consecutiveFailures = 0;
+      var startedAt = startupPollNow();
       function currentStatus() {
         var status = startupBox() ? startupBox().getAttribute("data-overview-magpie-startup") : "";
         return status || "";
+      }
+      function limitReached() {
+        return attempts >= startupPollMaxAttempts || startupPollNow() - startedAt >= startupPollMaxDurationMs;
+      }
+      function showCapNotice() {
+        stopStartupPolling();
+        showStartupPollNotice("仍在配置中，页面已停止自动刷新，请稍后刷新页面。", false);
       }
       function schedule() {
         if (generation !== pollGeneration) {
           return;
         }
-        if (attempts >= 150) {
-          showStartupPollNotice("仍在配置中，页面已停止自动刷新，请稍后刷新页面。", false);
+        if (limitReached()) {
+          showCapNotice();
           return;
         }
         pollTimer = window.setTimeout(tick, 2000);
       }
+      function pollFailed() {
+        if (generation !== pollGeneration) {
+          return;
+        }
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= startupPollMaxConsecutiveFailures) {
+          stopStartupPolling();
+          showLocalFailure("无法连接管理服务，请重试。", true);
+          return;
+        }
+        schedule();
+      }
       function tick() {
         pollTimer = null;
         if (generation !== pollGeneration) {
+          return;
+        }
+        if (attempts >= startupPollMaxAttempts || startupPollNow() - startedAt > startupPollMaxDurationMs) {
+          showCapNotice();
           return;
         }
         attempts += 1;
@@ -1875,9 +1914,10 @@
             return;
           }
           if (!result.ok) {
-            schedule();
+            pollFailed();
             return;
           }
+          consecutiveFailures = 0;
           var data = result.data || {};
           applyCardData(data);
           var status = startupStatus(data) || currentStatus();
@@ -1886,9 +1926,7 @@
           }
           schedule();
         }).catch(function () {
-          if (generation === pollGeneration) {
-            schedule();
-          }
+          pollFailed();
         });
       }
       schedule();
@@ -2330,19 +2368,47 @@
       stopStartupPolling();
       var generation = startupPollGeneration;
       var attempts = 0;
+      var consecutiveFailures = 0;
+      var startedAt = startupPollNow();
+      function limitReached() {
+        return attempts >= startupPollMaxAttempts || startupPollNow() - startedAt >= startupPollMaxDurationMs;
+      }
+      function showCapNotice() {
+        stopStartupPolling();
+        showStartupPollNotice("仍在配置中，页面已停止自动刷新，请稍后刷新页面。", false);
+      }
       function schedule() {
         if (generation !== startupPollGeneration) {
           return;
         }
-        if (attempts >= 150) {
-          showStartupPollNotice("仍在配置中，页面已停止自动刷新，请稍后刷新页面。", false);
+        if (limitReached()) {
+          showCapNotice();
           return;
         }
         startupPollTimer = window.setTimeout(tick, 2000);
       }
+      function pollFailed() {
+        if (generation !== startupPollGeneration) {
+          return;
+        }
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= startupPollMaxConsecutiveFailures) {
+          stopStartupPolling();
+          if (statusBody) {
+            statusBody.setAttribute("data-startup-render-status", "failed");
+          }
+          localResultError(statusBody, "无法连接管理服务，请重试。", "startup");
+          return;
+        }
+        schedule();
+      }
       function tick() {
         startupPollTimer = null;
         if (generation !== startupPollGeneration) {
+          return;
+        }
+        if (attempts >= startupPollMaxAttempts || startupPollNow() - startedAt > startupPollMaxDurationMs) {
+          showCapNotice();
           return;
         }
         attempts += 1;
@@ -2356,9 +2422,10 @@
             return;
           }
           if (!result.ok) {
-            schedule();
+            pollFailed();
             return;
           }
+          consecutiveFailures = 0;
           var data = result.data || {};
           if (typeof data.status_html === "string") {
             applyResult(data);
@@ -2369,9 +2436,7 @@
           }
           schedule();
         }).catch(function () {
-          if (generation === startupPollGeneration) {
-            schedule();
-          }
+          pollFailed();
         });
       }
       schedule();

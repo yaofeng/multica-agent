@@ -64,6 +64,16 @@ case "$MULTICA_VERSION_DEFAULT" in ''|*[!0-9A-Za-z._-]*)
 ;; esac
 case "$MULTICA_VERSION" in ''|*[!0-9A-Za-z._-]*) die "Invalid MULTICA_VERSION '${MULTICA_VERSION}'" ;; esac
 
+# Validate MULTICA_EXEC_CHECK early so a typo fails before any download or
+# build work. Values are case-sensitive: auto, require, or skip.
+MULTICA_EXEC_CHECK="${MULTICA_EXEC_CHECK:-auto}"
+case "$MULTICA_EXEC_CHECK" in
+    auto|require|skip) ;;
+    *)
+        die "Invalid MULTICA_EXEC_CHECK=${MULTICA_EXEC_CHECK}; expected auto, require, or skip"
+        ;;
+esac
+
 GH_EXPLICIT_SHA256=""
 if [ -n "$GH_SHA256_ENV" ]; then
     GH_EXPLICIT_SHA256="$(normalize_sha256 "$GH_SHA256_ENV")"
@@ -735,13 +745,6 @@ fi
 # ---------------------------------------------------------------------------
 MULTICA_BIN="$OFFLINE/bin/multica"
 MULTICA_VERSION_STAMP="$OFFLINE/bin/multica.version"
-MULTICA_EXEC_CHECK="${MULTICA_EXEC_CHECK:-auto}"
-case "$MULTICA_EXEC_CHECK" in
-    auto|require|skip) ;;
-    *)
-        die "Invalid MULTICA_EXEC_CHECK=${MULTICA_EXEC_CHECK}; expected auto, require, or skip"
-        ;;
-esac
 multica_exec_check_required() {
     case "$MULTICA_EXEC_CHECK" in
         require) return 0 ;;

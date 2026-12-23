@@ -335,6 +335,7 @@
     };
 
     env.window = {};
+    env.window.Date = { now: function () { return env.now; } };
     env.window.setTimeout = env.setTimeout;
     env.window.clearTimeout = env.clearTimeout;
     env.window.addEventListener = function (type, fn) {
@@ -2327,6 +2328,151 @@
     await env.advance(2000);
     assert(env.requestsTo("/api/magpie/startup-render").length === 2, "overview polling did not resume on persisted pageshow");
     assertContains(card.innerHTML, "RESUMED_SUCCESS", "overview resumed poll did not apply result");
+  });
+
+  function fakeRetryButton(el, attr, value) {
+    if (!el) {
+      return false;
+    }
+    if (el.getAttribute && el.getAttribute(attr) === value) {
+      return true;
+    }
+    for (var i = 0; i < (el.children || []).length; i++) {
+      if (fakeRetryButton(el.children[i], attr, value)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function delayedRunningPoll(env, payload) {
+    return {
+      promise: new Promise(function (resolve) {
+        env.setTimeout(function () {
+          resolve(responseFor(200, payload));
+        }, 9000);
+      })
+    };
+  }
+
+  scenario("magpie startup polling stops after three consecutive failures and offers retry", async function () {
+    var env = createEnv({ magpie: true });
+    var body = env.el("magpie-status-body");
+    body.setAttribute("data-startup-render-status", "running");
+    body.textContent = "配置中：正在按环境变量自动配置工具…";
+    var polls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        polls++;
+        if (polls === 1) {
+          return { status: 500, data: { error: "server error" } };
+        }
+        if (polls === 2) {
+          return { reject: new Error("network down") };
+        }
+        if (polls === 3) {
+          return runningMagpiePollResponse();
+        }
+        if (polls === 4) {
+          return { status: 503, data: {} };
+        }
+        if (polls === 5) {
+          return { reject: new Error("network down again") };
+        }
+        return { hang: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await env.advance(60000);
+    assert(polls === 6, "magpie polls before three consecutive failures = " + polls);
+    assertContains(body.textContent, "无法连接管理服务，请重试。", "magpie consecutive failure message missing");
+    assertContains(body.textContent, "重试", "magpie consecutive failure retry missing");
+    assert(fakeRetryButton(body, "data-magpie-retry", "startup"), "magpie consecutive failure retry hook missing");
+    assert(body.getAttribute("data-startup-render-status") === "failed", "magpie consecutive failure did not set failed state");
+    await env.advance(20000);
+    assert(polls === 6, "magpie polling continued after three consecutive failures");
+  });
+
+  scenario("overview startup polling stops after three consecutive failures and offers retry", async function () {
+    var env = createEnv({});
+    env.el("magpie-card", "ARTICLE");
+    var box = env.el("overview-magpie-startup", "DIV");
+    box.setAttribute("data-overview-magpie-startup", "running");
+    box.textContent = "配置中：正在按环境变量自动配置工具…";
+    var polls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        polls++;
+        if (polls === 1) {
+          return { status: 500, data: { error: "server error" } };
+        }
+        if (polls === 2) {
+          return { reject: new Error("network down") };
+        }
+        if (polls === 3) {
+          return runningOverviewPollResponse();
+        }
+        if (polls === 4) {
+          return { status: 503, data: {} };
+        }
+        if (polls === 5) {
+          return { reject: new Error("network down again") };
+        }
+        return { hang: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await env.advance(60000);
+    assert(polls === 6, "overview polls before three consecutive failures = " + polls);
+    assertContains(box.textContent, "无法连接管理服务，请重试。", "overview consecutive failure message missing");
+    assertContains(box.textContent, "重试", "overview consecutive failure retry missing");
+    assert(fakeRetryButton(box, "data-overview-magpie-retry", "startup"), "overview consecutive failure retry hook missing");
+    assert(box.getAttribute("data-overview-magpie-startup") === "failed", "overview consecutive failure did not set failed state");
+    await env.advance(20000);
+    assert(polls === 6, "overview polling continued after three consecutive failures");
+  });
+
+  scenario("magpie startup polling stops at 300 seconds before 150 attempts", async function () {
+    var env = createEnv({ magpie: true });
+    var body = env.el("magpie-status-body");
+    body.setAttribute("data-startup-render-status", "running");
+    body.textContent = "配置中：正在按环境变量自动配置工具…";
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        return delayedRunningPoll(env, runningMagpiePollResponse().data);
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await env.advance(330000);
+    var polls = env.requestsTo("/api/magpie/startup-render").length;
+    assert(polls > 0 && polls < 150, "magpie time cap stopped at unexpected attempts: " + polls);
+    assertContains(body.textContent, pollCapMessage, "magpie time cap notice missing");
+    await env.advance(20000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === polls, "magpie polling continued after time cap");
+  });
+
+  scenario("overview startup polling stops at 300 seconds before 150 attempts", async function () {
+    var env = createEnv({});
+    env.el("magpie-card", "ARTICLE");
+    var box = env.el("overview-magpie-startup", "DIV");
+    box.setAttribute("data-overview-magpie-startup", "running");
+    box.textContent = "配置中：正在按环境变量自动配置工具…";
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        return delayedRunningPoll(env, runningOverviewPollResponse().data);
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await env.advance(330000);
+    var polls = env.requestsTo("/api/magpie/startup-render").length;
+    assert(polls > 0 && polls < 150, "overview time cap stopped at unexpected attempts: " + polls);
+    assertContains(box.textContent, pollCapMessage, "overview time cap notice missing");
+    await env.advance(20000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === polls, "overview polling continued after time cap");
   });
 
   scenario("magpie startup poll timeout counts as one failure and continues", async function () {
