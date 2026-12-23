@@ -632,3 +632,32 @@ func TestApplyRenameFailureBeforeReplaceReportsUnwritten(t *testing.T) {
 		t.Fatalf("codex status = %q result=%+v", got, result)
 	}
 }
+
+func TestPlanFingerprintTracksRefusedFileContent(t *testing.T) {
+	home := setupTest(t)
+	codexConfig := filepath.Join(home, ".codex", "config.toml")
+	if err := os.WriteFile(codexConfig, []byte("model = [\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := syncPlanConfig(t, home)
+	input := syncInput([]string{"codex"}, []string{"models"}, true)
+	input.Models = syncModels(t)
+	first, err := Plan(cfg, input)
+	if err != nil {
+		t.Fatalf("Plan first: %v", err)
+	}
+	codex := planTarget(first, "codex")
+	if !codex.Blocked || codex.BlockedClass != string(RefusalParse) {
+		t.Fatalf("codex = %+v", codex)
+	}
+	if err := os.WriteFile(codexConfig, []byte("model = [changed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second, err := Plan(cfg, input)
+	if err != nil {
+		t.Fatalf("Plan second: %v", err)
+	}
+	if first.FileFingerprint() == second.FileFingerprint() {
+		t.Fatal("refused file content change did not change file fingerprint")
+	}
+}

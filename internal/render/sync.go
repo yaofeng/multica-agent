@@ -319,6 +319,9 @@ func (p *SyncPlan) computeFingerprint() {
 		fmt.Fprintf(hash, "refusals:%d;", len(data.refusals))
 		for _, refusal := range data.refusals {
 			fmt.Fprintf(hash, "r:%s:%s;", refusal.Class, refusal.Path)
+			if refusal.Path != "" && !data.hasOrder(refusal.Path) {
+				fmt.Fprintf(hash, "rf:%s:%s;", refusal.Path, p.refusalFileFingerprint(target.Tool, refusal.Path))
+			}
 		}
 		for _, path := range data.order {
 			existed := data.existed[path]
@@ -335,6 +338,59 @@ func (p *SyncPlan) computeFingerprint() {
 		}
 	}
 	p.fileFingerprint = hex.EncodeToString(hash.Sum(nil))
+}
+
+// refusalFileFingerprint describes a refused regular target file without
+// following symlinks, so a content change between preview and apply is still
+// detected when the file itself is blocked from writing.
+func (p *SyncPlan) refusalFileFingerprint(tool, path string) string {
+	root := p.cfg.Home
+	switch tool {
+	case "dsh":
+		root = p.cfg.DshHome
+	case "codex":
+		root = p.cfg.CodexHome
+	}
+	if strings.TrimSpace(root) == "" {
+		return "unknown"
+	}
+	exists, err := checkSafePath(root, path, controlledPathFile)
+	if err != nil {
+		info, lerr := os.Lstat(path)
+		if lerr != nil {
+			return "unsafe:absent"
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, rerr := os.Readlink(path)
+			if rerr != nil {
+				return "unsafe:symlink:unreadable"
+			}
+			sum := sha256.Sum256([]byte(target))
+			return "unsafe:symlink:" + hex.EncodeToString(sum[:])
+		}
+		return "unsafe:other"
+	}
+	if !exists {
+		info, lerr := os.Lstat(path)
+		if os.IsNotExist(lerr) {
+			return "absent"
+		}
+		if lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			target, rerr := os.Readlink(path)
+			if rerr != nil {
+				return "absent"
+			}
+			sum := sha256.Sum256([]byte(target))
+			return "symlink:" + hex.EncodeToString(sum[:])
+		}
+		return "missing"
+	}
+	raw, rerr := os.ReadFile(path)
+	if rerr != nil {
+		return "unreadable"
+	}
+	sum := sha256.Sum256(raw)
+	return "file:" + hex.EncodeToString(sum[:])
 }
 
 // NewProcessKeyStatus reports whether a newly started DSH/Codex process would
