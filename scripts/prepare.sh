@@ -154,6 +154,18 @@ multica_bin_version() {
     printf '%s\n' "$version"
 }
 
+# Print the version recorded in the staged Multica CLI version stamp, or return
+# non-zero when the stamp is missing, unreadable or empty. The stamp is the
+# fallback used when this host cannot execute the staged linux-amd64 binary.
+multica_stamp_version() {
+    local stamp="$1" raw version
+    [ -f "$stamp" ] && [ ! -L "$stamp" ] || return 1
+    raw="$(head -n 1 "$stamp" 2>/dev/null)" || return 1
+    version="$(printf '%s' "$raw" | tr -d '\r')"
+    [ -n "$version" ] || return 1
+    printf '%s\n' "$version"
+}
+
 # Refuse a symlinked cache root or symlinked cache parent before any cleanup or
 # replacement. Every temporary path lives under the exclusive staging root
 # inside offline/, which is checked here as well. Only the documented macOS
@@ -687,18 +699,36 @@ fi
 # verified list in tests/verify-image.sh. An explicit MULTICA_VERSION=<version>
 # overrides the default; there is no implicit latest-release lookup.
 # A cached binary is reused only when its reported version matches the
-# requested version; a mismatch or unreadable version re-downloads it.
+# requested version. When this host cannot execute the staged linux-amd64
+# binary, the version stamp written alongside it is compared instead; a
+# mismatch or missing stamp re-downloads it. Installing writes the stamp.
 # ---------------------------------------------------------------------------
 MULTICA_BIN="$OFFLINE/bin/multica"
+MULTICA_VERSION_STAMP="$OFFLINE/bin/multica.version"
 assert_file_target "$MULTICA_BIN"
+assert_file_target "$MULTICA_VERSION_STAMP"
 cached_multica_version=""
-if [ -x "$MULTICA_BIN" ]; then
-    cached_multica_version="$(multica_bin_version "$MULTICA_BIN" || true)"
-fi
-if [ "$FORCE" = 1 ] || [ ! -x "$MULTICA_BIN" ] || [ "$cached_multica_version" != "$MULTICA_VERSION" ]; then
-    if [ "$FORCE" = 0 ] && [ -x "$MULTICA_BIN" ]; then
+cached_multica_version_source=""
+if [ -f "$MULTICA_BIN" ]; then
+    if [ -x "$MULTICA_BIN" ]; then
+        cached_multica_version="$(multica_bin_version "$MULTICA_BIN" || true)"
         if [ -n "$cached_multica_version" ]; then
-            info "Cached Multica CLI version ${cached_multica_version} differs from requested ${MULTICA_VERSION}; re-downloading"
+            cached_multica_version_source="binary"
+        fi
+    fi
+    if [ -z "$cached_multica_version" ]; then
+        cached_multica_version="$(multica_stamp_version "$MULTICA_VERSION_STAMP" || true)"
+        if [ -n "$cached_multica_version" ]; then
+            cached_multica_version_source="stamp"
+        fi
+    fi
+fi
+if [ "$FORCE" = 1 ] || [ ! -f "$MULTICA_BIN" ] || [ "$cached_multica_version" != "$MULTICA_VERSION" ]; then
+    if [ "$FORCE" = 0 ] && [ -f "$MULTICA_BIN" ]; then
+        if [ -n "$cached_multica_version" ]; then
+            info "Cached Multica CLI version ${cached_multica_version} (from ${cached_multica_version_source}) differs from requested ${MULTICA_VERSION}; re-downloading"
+        elif [ ! -x "$MULTICA_BIN" ]; then
+            warn "Cached Multica CLI is not executable and has no matching version stamp; re-downloading ${MULTICA_VERSION}"
         else
             warn "Could not read cached Multica CLI version from ${MULTICA_BIN}; re-downloading ${MULTICA_VERSION}"
         fi
@@ -720,6 +750,12 @@ if [ "$FORCE" = 1 ] || [ ! -x "$MULTICA_BIN" ] || [ "$cached_multica_version" !=
     fi
     if ! mv -f "$MULTICA_STAGE/multica.install" "$MULTICA_BIN"; then
         die "Could not install Multica CLI ${MULTICA_VERSION} to ${MULTICA_BIN}"
+    fi
+    if ! printf '%s\n' "$MULTICA_VERSION" > "$MULTICA_STAGE/multica.version"; then
+        die "Could not write the Multica CLI version stamp at ${MULTICA_VERSION_STAMP}"
+    fi
+    if ! mv -f "$MULTICA_STAGE/multica.version" "$MULTICA_VERSION_STAMP"; then
+        die "Could not install the Multica CLI version stamp at ${MULTICA_VERSION_STAMP}"
     fi
     ok "Multica CLI $( "$MULTICA_BIN" version | head -n 1 | awk '{print $2}' )"
 else

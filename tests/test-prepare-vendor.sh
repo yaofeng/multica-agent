@@ -917,10 +917,7 @@ node_good_sha="$(printf 'new-node-tarball\n' | sha256sum | awk '{print $1}')"
 #     and retries transient download failures before installing.
 default_multica_url="https://github.com/multica-ai/multica/releases/download/v${MULTICA_VERSION}/multica-cli-${MULTICA_VERSION}-linux-amd64.tar.gz"
 mkdir -p "$WORK/multica-src"
-cat > "$WORK/multica-src/multica" <<'MULTICA'
-#!/bin/sh
-echo "multica 9.9.9"
-MULTICA
+printf '#!/bin/sh\necho "multica %s"\n' "$MULTICA_VERSION" > "$WORK/multica-src/multica"
 chmod +x "$WORK/multica-src/multica"
 tar -czf "$WORK/multica-test.tar.gz" -C "$WORK/multica-src" multica
 repo="$WORK/pinned-retry"
@@ -954,7 +951,8 @@ if grep -Eq 'curl ([^ ]*I|.*--head)' "$WORK/pinned-retry.curl.log"; then
     echo "FAIL pinned-retry: default path issued a HEAD request" >&2
     exit 1
 fi
-[ "$("$repo/offline/bin/multica" version)" = "multica 9.9.9" ] || { cat "$log" >&2; echo "FAIL pinned-retry: pinned binary not installed" >&2; exit 1; }
+[ "$("$repo/offline/bin/multica" version)" = "multica ${MULTICA_VERSION}" ] || { cat "$log" >&2; echo "FAIL pinned-retry: pinned binary not installed" >&2; exit 1; }
+[ -f "$repo/offline/bin/multica.version" ] && [ "$(cat "$repo/offline/bin/multica.version")" = "$MULTICA_VERSION" ] || { cat "$log" >&2; echo "FAIL pinned-retry: version stamp not written" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS pinned-retry: default download used pinned URL and retried without releases/latest"
 
@@ -1142,6 +1140,71 @@ fi
 [ "$("$repo/offline/bin/multica" version)" = "multica ${pinned_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-cache-unreadable: requested binary not installed" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS multica-cache-unreadable: unreadable cached version re-downloaded"
+
+# 6b-7. A non-executable cached binary is reused without downloading when its
+#       version stamp matches the requested version (and the stamp is untouched).
+repo="$WORK/multica-stamp-match-nonexec"
+make_repo "$repo"
+chmod 0644 "$repo/offline/bin/multica"
+printf '%s\n' "$MULTICA_VERSION" > "$repo/offline/bin/multica.version"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-stamp-match-nonexec.log"
+run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_CURL_LOG="$WORK/multica-stamp-match-nonexec.curl.log" FAKE_CURL_FAIL_ALL=1 || {
+    cat "$log" >&2
+    echo "FAIL multica-stamp-match-nonexec: prepare failed with matching stamp" >&2
+    exit 1
+}
+[ ! -e "$WORK/multica-stamp-match-nonexec.curl.log" ] || { cat "$WORK/multica-stamp-match-nonexec.curl.log" >&2; echo "FAIL multica-stamp-match-nonexec: matching stamp invoked download" >&2; exit 1; }
+grep -Fq "Multica CLI already present (${MULTICA_VERSION})" "$log" || { cat "$log" >&2; echo "FAIL multica-stamp-match-nonexec: reuse message missing" >&2; exit 1; }
+[ ! -x "$repo/offline/bin/multica" ] || { echo "FAIL multica-stamp-match-nonexec: cached binary changed" >&2; exit 1; }
+[ "$(cat "$repo/offline/bin/multica.version")" = "$MULTICA_VERSION" ] || { echo "FAIL multica-stamp-match-nonexec: stamp changed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-stamp-match-nonexec: non-executable cache reused via matching stamp"
+
+# 6b-8. An executable cached binary that fails to run also falls back to the stamp.
+repo="$WORK/multica-stamp-match-unrunnable"
+make_repo "$repo"
+printf '#!/bin/sh\nexit 1\n' > "$repo/offline/bin/multica"
+chmod +x "$repo/offline/bin/multica"
+printf '%s\n' "$MULTICA_VERSION" > "$repo/offline/bin/multica.version"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-stamp-match-unrunnable.log"
+run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_CURL_LOG="$WORK/multica-stamp-match-unrunnable.curl.log" FAKE_CURL_FAIL_ALL=1 || {
+    cat "$log" >&2
+    echo "FAIL multica-stamp-match-unrunnable: prepare failed with matching stamp" >&2
+    exit 1
+}
+[ ! -e "$WORK/multica-stamp-match-unrunnable.curl.log" ] || { cat "$WORK/multica-stamp-match-unrunnable.curl.log" >&2; echo "FAIL multica-stamp-match-unrunnable: matching stamp invoked download" >&2; exit 1; }
+grep -Fq "Multica CLI already present (${MULTICA_VERSION})" "$log" || { cat "$log" >&2; echo "FAIL multica-stamp-match-unrunnable: reuse message missing" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-stamp-match-unrunnable: unrunnable cache reused via matching stamp"
+
+# 6b-9. A non-executable cache with a mismatched or missing stamp re-downloads
+#       and writes the installed version stamp.
+for stamp_mode in mismatch missing; do
+    repo="$WORK/multica-stamp-redownload-$stamp_mode"
+    make_repo "$repo"
+    chmod 0644 "$repo/offline/bin/multica"
+    if [ "$stamp_mode" = mismatch ]; then
+        printf '0.0.0\n' > "$repo/offline/bin/multica.version"
+    fi
+    mkdir -p "$repo/.tmp"
+    log="$WORK/multica-stamp-redownload-$stamp_mode.log"
+    run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+        FAKE_CURL_LOG="$WORK/multica-stamp-redownload-$stamp_mode.curl.log" \
+        FAKE_MULTICA_TARBALL="$WORK/multica-test.tar.gz" || {
+        cat "$log" >&2
+        echo "FAIL multica-stamp-redownload-$stamp_mode: prepare failed" >&2
+        exit 1
+    }
+    grep -Fq "$default_multica_url" "$WORK/multica-stamp-redownload-$stamp_mode.curl.log" || { cat "$log" >&2; echo "FAIL multica-stamp-redownload-$stamp_mode: download not requested" >&2; exit 1; }
+    [ "$("$repo/offline/bin/multica" version)" = "multica ${MULTICA_VERSION}" ] || { cat "$log" >&2; echo "FAIL multica-stamp-redownload-$stamp_mode: requested binary not installed" >&2; exit 1; }
+    [ "$(cat "$repo/offline/bin/multica.version")" = "$MULTICA_VERSION" ] || { cat "$log" >&2; echo "FAIL multica-stamp-redownload-$stamp_mode: stamp not updated" >&2; exit 1; }
+    assert_no_asset_leftovers "$repo" || exit 1
+done
+echo "PASS multica-stamp-redownload: mismatched or missing stamp re-downloads and updates stamp"
 
 # 6c. Node archive download retries transient failures, then verifies and replaces.
 #     The trusted digest is locked locally, so no SHA256SUMS request is made.
