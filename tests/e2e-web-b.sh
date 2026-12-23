@@ -569,7 +569,6 @@ WRAPPER
 docker exec -i -u ubuntu "$NAME" sh -c '
 cat > /tmp/e2e/api_lib.py && chmod 644 /tmp/e2e/api_lib.py
 ' <<'PY'
-import base64
 import json
 import os
 import re
@@ -629,7 +628,8 @@ def login_client():
     code, page = client.request("GET", "/")
     assert code == 200, code
     raw = open("/tmp/e2e/host/admin-password.txt", "rb").read().strip()
-    password = base64.urlsafe_b64decode(raw + b"=" * (-len(raw) % 4)).decode()
+    assert raw, "admin password is empty"
+    password = raw.decode("utf-8")
     match = re.search(r'name="csrf_token" value="([^"]+)"', page)
     assert match, "login csrf missing"
     code, body = client.request("POST", "/login", form={"csrf_token": match.group(1), "password": password})
