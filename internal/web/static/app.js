@@ -2657,7 +2657,7 @@
         titleLine.innerHTML = nodeContent(statusTitleSource);
       }
       if (gatewayVersion) {
-        gatewayVersion.textContent = "尚未查询";
+        gatewayVersion.textContent = "查询失败";
       }
       if (topModels) {
         topModels.innerHTML = '<p class="muted">近 30 天暂无模型使用记录。</p>';

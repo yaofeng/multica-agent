@@ -98,7 +98,7 @@ func (c *RuntimeController) magpieStartupPlan() magpieStartupPlan {
 	}
 	if c.lockErr != nil {
 		if errors.Is(c.lockErr, ErrRuntimeLockBusy) {
-			return blocked("运行锁占用", "另一个入口持有运行锁，跳过启动自动渲染。", "请等待另一个入口结束或停止后重试。")
+			return blocked("运行锁占用", "另一个入口持有运行锁，跳过启动自动渲染。", "请等待另一个入口结束后重启服务。")
 		}
 		return blocked("需人工恢复", fmt.Sprintf("运行锁不可用（%v），跳过启动自动渲染。", c.lockErr), "请检查运行目录与权限后重启服务。")
 	}

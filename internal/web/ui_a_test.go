@@ -59,7 +59,7 @@ func TestPlanAConsoleTemplatesAndStaticAssets(t *testing.T) {
 		`id="magpie-edit-scrim"`, `id="magpie-edit-cancel"`, `id="magpie-model-search"`,
 		`id="magpie-model-search-empty"`, `id="magpie-top-models-content"`, `id="unsaved-dialog"`,
 		`aria-modal="true"`, `aria-label="修改 Magpie 连接"`, `id="magpie-confirm-cancel" autofocus`,
-		`请先点「修改连接」填写服务根地址和密钥`,
+		`配置密钥后才能查询用量与额度。`, `配置密钥后才能显示模型目录。`,
 	} {
 		if !strings.Contains(magpie, want) {
 			t.Errorf("magpie.html missing Plan A marker %q", want)

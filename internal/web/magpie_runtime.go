@@ -97,21 +97,12 @@ func (v MagpiePageView) StatusBannerTitle() string {
 // existing wording but drops the duplicated leading title phrase.
 func (v MagpiePageView) StatusBannerBody() string {
 	if v.Status.ManualRecovery {
-		reason := strings.TrimSpace(v.Status.BlockedReason)
-		if reason == "" {
-			reason = "运行状态需要人工恢复"
-		}
-		action := strings.TrimSpace(v.Status.RecoveryAction)
-		body := sentenceWithPeriod(reason)
-		if action != "" {
-			body += action
-		}
-		return body
+		return recoveryBannerBody(v.Status.BlockedReason, v.Status.RecoveryAction)
 	}
 	if v.Status.LockHeld {
 		message := strings.TrimSpace(v.Status.LockMessage)
 		if message == "" {
-			return "当前页面只读，不会修改 Magpie 连接。"
+			return "当前页面只读，不会修改 Magpie 连接。请等待另一个入口结束后重启服务。"
 		}
 		if trimmed := strings.TrimSpace(strings.TrimPrefix(message, "另一个入口持有运行锁；")); trimmed != "" {
 			return trimmed
@@ -130,6 +121,46 @@ func sentenceWithPeriod(value string) string {
 		return value
 	}
 	return value + "。"
+}
+
+// recoveryBannerBody composes a manual-recovery banner from its reason and
+// action, normalizing sentence punctuation so neither a duplicate period nor a
+// missing one is rendered.
+func recoveryBannerBody(reason, action string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "运行状态需要人工恢复"
+	}
+	action = strings.TrimSpace(action)
+	body := sentenceWithPeriod(reason)
+	if action != "" {
+		body += sentenceWithPeriod(action)
+	}
+	return body
+}
+
+func joinStatusSentences(parts ...string) string {
+	var builder strings.Builder
+	written := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = sentenceWithPeriod(part)
+		if part == "" {
+			continue
+		}
+		duplicate := false
+		for _, existing := range written {
+			if existing == part || strings.Contains(existing, part) || strings.Contains(part, existing) {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			continue
+		}
+		written = append(written, part)
+		builder.WriteString(part)
+	}
+	return builder.String()
 }
 
 func (v MagpiePageView) statusLineDuplicatesBanner(line string) bool {
@@ -167,14 +198,41 @@ func (v MagpiePageView) ShowStartupRender() bool {
 	}
 }
 
+func (v MagpiePageView) ShowStartupFailedBox() bool {
+	return v.ShowStartupRender() && v.StartupRender != nil && v.StartupRender.Status == magpieStartupStatusFailed
+}
+
+func (v MagpiePageView) ShowStartupPartialBox() bool {
+	return v.ShowStartupRender() && v.StartupRender != nil && v.StartupRender.Status == magpieStartupStatusPartial
+}
+
 func (v MagpiePageView) ShowStatusReason() bool {
 	line := strings.TrimSpace(v.Status.Reason)
-	return line != "" && !v.statusLineDuplicatesBanner(line)
+	if line == "" || v.statusLineDuplicatesBanner(line) {
+		return false
+	}
+	return !v.ShowStartupFailedBox() && !v.ShowStartupPartialBox()
 }
 
 func (v MagpiePageView) ShowStatusNextStep() bool {
 	line := strings.TrimSpace(v.Status.NextStep)
-	return line != "" && !v.statusLineDuplicatesBanner(line)
+	if line == "" || v.statusLineDuplicatesBanner(line) {
+		return false
+	}
+	return !v.ShowStartupPartialBox()
+}
+
+// MergedStatusLine combines the status reason and next step into one gray line
+// below a partial startup panel; the panel already carries its own next step.
+func (v MagpiePageView) MergedStatusLine() string {
+	if !v.ShowStartupPartialBox() {
+		return ""
+	}
+	return joinStatusSentences(v.Status.Reason, v.Status.NextStep)
+}
+
+func (v MagpiePageView) ShowMergedStatusLine() bool {
+	return v.MergedStatusLine() != ""
 }
 
 // HasStatusContent reports whether the status body has anything to show; the
@@ -185,6 +243,7 @@ func (v MagpiePageView) HasStatusContent() bool {
 		v.ShowStatusReason() ||
 		strings.TrimSpace(v.NoSyncScopeText) != "" ||
 		v.ShowStatusNextStep() ||
+		v.ShowMergedStatusLine() ||
 		v.ClaudeStartupSkipped ||
 		strings.TrimSpace(v.ReadOnlyTag) != ""
 }
@@ -563,7 +622,7 @@ func (c *RuntimeController) magpieResolveBinding(snapshot State) (magpieResolved
 func (c *RuntimeController) magpieOperationBlocked() *FailureInfo {
 	if c.lockErr != nil {
 		if errors.Is(c.lockErr, ErrRuntimeLockBusy) {
-			f := magpieFailure("运行锁占用", "另一个入口持有运行锁，当前不能发起 Magpie 查询或刷新。", "请等待另一个入口结束或停止后重试。")
+			f := magpieFailure("运行锁占用", "另一个入口持有运行锁，当前不能发起 Magpie 查询或刷新。", "请等待另一个入口结束后重启服务。")
 			return &f
 		}
 		f := magpieFailure("需人工恢复", "运行锁不可用，当前不能发起 Magpie 查询或刷新。", "请检查运行目录与权限后重启服务。")
@@ -701,7 +760,7 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 		if errors.Is(c.lockErr, ErrRuntimeLockBusy) {
 			lockBusy = true
 			view.Status.LockHeld = true
-			view.Status.LockMessage = "另一个入口持有运行锁；当前页面只读，不会修改 Magpie 连接。"
+			view.Status.LockMessage = "另一个入口持有运行锁；当前页面只读，不会修改 Magpie 连接。请等待另一个入口结束后重启服务。"
 			view.Status.Blocked = true
 			view.Status.BlockedReason = "另一个入口持有运行锁"
 		} else {

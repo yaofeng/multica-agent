@@ -146,8 +146,9 @@ func TestMagpieInheritedEnvPageQueryAndModelRefreshMemoryOnly(t *testing.T) {
 	html = payload["query_html"].(string)
 	for _, want := range []string{
 		"2026-12-23 16:32 UTC+8 查询成功", "示***", "v1.0", "2 次", "37 tokens", "US$0.0012",
-		"<thead><tr><th>周期</th><th class=\"num\">输入</th><th class=\"num\">输出</th><th class=\"num\">缓存读取</th><th class=\"num\">缓存写入</th><th class=\"num\">错误</th></tr></thead>",
-		"<tr data-magpie-period=\"today\"><td><b>今天</b></td><td class=\"num\">10</td><td class=\"num\">20</td><td class=\"num\">3</td><td class=\"num\">4</td><td class=\"num\">1</td></tr>",
+		"<thead><tr><th>构成</th><th class=\"num\" data-magpie-period=\"today\">今天</th><th class=\"num\" data-magpie-period=\"7d\">近 7 天</th><th class=\"num\" data-magpie-period=\"30d\">近 30 天</th></tr></thead>",
+		"<tr data-magpie-metric=\"input\"><th scope=\"row\">输入</th><td class=\"num\">10</td><td class=\"num\">64</td><td class=\"num\">90</td></tr>",
+		"<tr data-magpie-metric=\"errors\"><th scope=\"row\">错误</th><td class=\"num\">1</td><td class=\"num\">0</td><td class=\"num\">2</td></tr>",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("query html missing %q", want)
@@ -242,10 +243,13 @@ func TestMagpieUnconfiguredAndInvalidEnvStates(t *testing.T) {
 			t.Fatalf("unconfigured view = %+v", view)
 		}
 		html := pageHTML(t, srv, session)
-		for _, want := range []string{"未配置 Magpie", "配置", "保存连接", "还没有配置 Magpie 密钥"} {
+		for _, want := range []string{"未配置 Magpie", "配置", "保存连接", "配置密钥后才能查询用量与额度。", "配置密钥后才能显示模型目录。"} {
 			if !strings.Contains(html, want) {
 				t.Errorf("unconfigured page missing %q", want)
 			}
+		}
+		if strings.Contains(html, "还没有配置 Magpie 密钥") {
+			t.Errorf("unconfigured page still repeats the no-key how-to copy")
 		}
 		code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/key/query", map[string]any{})
 		if code != http.StatusOK || payload["ok"] != false {
@@ -303,8 +307,13 @@ func TestMagpieUnconfiguredAndInvalidEnvStates(t *testing.T) {
 			t.Fatalf("no-key inherited view = %+v", view)
 		}
 		html := pageHTML(t, srv, session)
-		if !strings.Contains(html, "还没有配置 Magpie 密钥") {
-			t.Errorf("no-key page missing guide")
+		for _, want := range []string{"配置密钥后才能查询用量与额度。", "配置密钥后才能显示模型目录。"} {
+			if !strings.Contains(html, want) {
+				t.Errorf("no-key page missing %q", want)
+			}
+		}
+		if strings.Contains(html, "还没有配置 Magpie 密钥") {
+			t.Errorf("no-key page still repeats the no-key how-to copy")
 		}
 		_, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/key/query", map[string]any{})
 		result := decodeMagpieResultView(t, payload)

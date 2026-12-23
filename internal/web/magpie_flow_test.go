@@ -444,7 +444,7 @@ func TestMagpieManualRecoveryStatesAndBlockedOperations(t *testing.T) {
 		})
 		session, csrf := newBAPISession(t, srv)
 		view := decodeMagpieView(t, apiJSONCallGet(t, srv, session, "/api/magpie"))
-		if !view.Status.LockHeld || !strings.Contains(view.Status.LockMessage, "运行锁") {
+		if !view.Status.LockHeld || view.Status.LockMessage != "另一个入口持有运行锁；当前页面只读，不会修改 Magpie 连接。请等待另一个入口结束后重启服务。" {
 			t.Fatalf("lock busy view = %+v", view.Status)
 		}
 		if view.Status.State == MagpieStateRecovery {
@@ -452,7 +452,7 @@ func TestMagpieManualRecoveryStatesAndBlockedOperations(t *testing.T) {
 		}
 		_, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/key/query", map[string]any{})
 		result := decodeMagpieResultView(t, payload)
-		if result.QueryFailure == nil || result.QueryFailure.Class != "运行锁占用" {
+		if result.QueryFailure == nil || result.QueryFailure.Class != "运行锁占用" || result.QueryFailure.NextStep != "请等待另一个入口结束后重启服务。" {
 			t.Fatalf("lock busy query failure = %+v", result.QueryFailure)
 		}
 		code, _ := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/save", map[string]any{

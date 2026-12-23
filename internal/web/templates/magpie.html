@@ -56,7 +56,7 @@
 <dl class="kv cols3">
 <div><dt>服务根地址</dt><dd>{{if .View.Target}}<code>{{.View.Target}}</code>{{else}}未设置{{end}}</dd></div>
 <div><dt>密钥</dt><dd><b id="magpie-key-state">{{if .View.KeyConfigured}}已配置{{else}}未配置{{end}}</b>{{if .View.KeyConfigured}} <span class="muted">（{{.View.KeySource}}）</span>{{end}}</dd></div>
-<div><dt>网关版本</dt><dd><b id="magpie-gateway-version">{{if .View.Query}}{{text .View.Query.Version}}{{else}}尚未查询{{end}}</b></dd></div>
+<div><dt>网关版本</dt><dd><b id="magpie-gateway-version">{{if .View.QueryFailure}}查询失败{{else if .View.Query}}{{text .View.Query.Version}}{{else}}尚未查询{{end}}</b></dd></div>
 </dl>
 <div id="magpie-status-body" data-status-state="{{.View.Status.State}}" data-startup-render-status="{{if .View.StartupRender}}{{.View.StartupRender.Status}}{{end}}"{{if not .View.HasStatusContent}} hidden{{end}}>{{template "magpie-status-body" .View}}</div>
 <details class="more"><summary>技术详情</summary>
@@ -153,7 +153,7 @@
 
 {{define "magpie-title-status"}}<i class="led {{if eq .State "takeover"}}ok{{else if or (eq .State "manual_recovery") (eq .State "disabled")}}warn{{end}}"></i>{{.Label}}{{end}}
 
-{{define "magpie-title-row"}}{{if .Query}}<i class="led ok"></i>密钥「{{.Query.Name}}」 · {{text .Query.At}} {{.Query.Status}}{{if .Query.ReadOnly}} <span class="tag">只读</span>{{end}}{{else}}{{template "magpie-title-status" .Status}}{{end}}{{end}}
+{{define "magpie-title-row"}}{{if .Query}}<i class="led ok"></i>密钥「{{.Query.Name}}」 · {{text .Query.At}} {{.Query.Status}}{{else}}{{template "magpie-title-status" .Status}}{{end}}{{end}}
 
 {{define "magpie-status-body"}}{{if .HasStatusContent}}
 {{if .StatusBannerTitle}}
@@ -176,13 +176,20 @@
 <button type="button" class="btn sm" data-magpie-retry="startup">重试</button>
 </div>
 {{else}}
+{{if and (ne .StartupRender.Status "success") (ne .StartupRender.Status "running")}}
+<div class="siderow">
 <p class="muted" data-magpie-startup="{{.StartupRender.Status}}">{{.StartupRender.Detail}}{{if .StartupRender.At}} · {{text .StartupRender.At}}{{end}}</p>
-{{if and (ne .StartupRender.Status "success") (ne .StartupRender.Status "running")}}<button type="button" class="btn sm" data-magpie-retry="startup">重试</button>{{end}}
+<button type="button" class="btn sm" data-magpie-retry="startup">重试</button>
+</div>
+{{else}}
+<p class="muted" data-magpie-startup="{{.StartupRender.Status}}">{{.StartupRender.Detail}}{{if .StartupRender.At}} · {{text .StartupRender.At}}{{end}}</p>
+{{end}}
 {{end}}
 {{end}}
 {{if .ShowStatusReason}}<p class="muted">{{.Status.Reason}}</p>{{end}}
 {{if .NoSyncScopeText}}<p class="muted">{{.NoSyncScopeText}}</p>{{end}}
-{{if .ShowStatusNextStep}}<p class="muted">下一步：{{.Status.NextStep}}</p>{{end}}
+{{if .ShowStatusNextStep}}<p class="muted">{{if .ShowStartupFailedBox}}{{.Status.NextStep}}{{else}}下一步：{{.Status.NextStep}}{{end}}</p>{{end}}
+{{if .ShowMergedStatusLine}}<p class="muted">{{.MergedStatusLine}}</p>{{end}}
 {{if .ClaudeStartupSkipped}}<div class="warn">{{if .ClaudeStartupPrefix}}{{.ClaudeStartupPrefix}}<a href="/sync">工具同步</a>{{.ClaudeStartupSuffix}}{{else}}{{.ClaudeStartupText}} <a href="/sync">工具同步</a>{{end}}</div>{{end}}
 {{if .ReadOnlyTag}}<p><span class="tag">{{.ReadOnlyTag}}</span></p>{{end}}
 {{end}}{{end}}
@@ -204,7 +211,7 @@
 
 {{define "magpie-query-result"}}
 <div class="magpie-title-src" hidden>{{template "magpie-title-row" .}}</div>
-<div class="magpie-gateway-version-src" hidden>{{if .Query}}{{text .Query.Version}}{{else}}尚未查询{{end}}</div>
+<div class="magpie-gateway-version-src" hidden>{{if .QueryFailure}}查询失败{{else if .Query}}{{text .Query.Version}}{{else}}尚未查询{{end}}</div>
 {{if .QueryFailure}}
 <div class="error card" role="alert">
 <p><b>{{.QueryFailure.Class}}</b>：{{.QueryFailure.Reason}}</p>
@@ -217,24 +224,26 @@
 <article class="card magpie-usage">
 <header class="chead"><h2>网关用量</h2><span class="cmute">请求 · tokens · 估算费用</span></header>
 {{if .Query.ReadOnly}}<p class="muted">只读密钥只能查看信息和用量，不能用于同步</p>{{end}}
-<table class="tbl">
+<div class="table-wrap"><table class="tbl">
 <thead><tr><th>周期</th><th class="num">请求</th><th class="num">tokens</th><th class="num">估算费用</th></tr></thead>
 <tbody>
 {{range .Query.Usage}}
 <tr data-magpie-period="{{.Key}}"><td><b>{{.Label}}</b></td><td class="num">{{.Calls}} 次</td><td class="num">{{.Total}} tokens</td><td class="num">{{.Cost}}</td></tr>
 {{end}}
 </tbody>
-</table>
+</table></div>
 <div class="usage-details">
 <p class="mini">用量构成</p>
-<table class="tbl magpie-usage-breakdown">
-<thead><tr><th>周期</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th><th class="num">缓存写入</th><th class="num">错误</th></tr></thead>
+<div class="table-wrap"><table class="tbl magpie-usage-breakdown">
+<thead><tr><th>构成</th>{{range .Query.Usage}}<th class="num" data-magpie-period="{{.Key}}">{{.Label}}</th>{{end}}</tr></thead>
 <tbody>
-{{range .Query.Usage}}
-<tr data-magpie-period="{{.Key}}"><td><b>{{.Label}}</b></td><td class="num">{{.Input}}</td><td class="num">{{.Output}}</td><td class="num">{{.CacheRead}}</td><td class="num">{{.CacheWrite}}</td><td class="num">{{.Errors}}</td></tr>
-{{end}}
+<tr data-magpie-metric="input"><th scope="row">输入</th>{{range .Query.Usage}}<td class="num">{{.Input}}</td>{{end}}</tr>
+<tr data-magpie-metric="output"><th scope="row">输出</th>{{range .Query.Usage}}<td class="num">{{.Output}}</td>{{end}}</tr>
+<tr data-magpie-metric="cache_read"><th scope="row">缓存读取</th>{{range .Query.Usage}}<td class="num">{{.CacheRead}}</td>{{end}}</tr>
+<tr data-magpie-metric="cache_write"><th scope="row">缓存写入</th>{{range .Query.Usage}}<td class="num">{{.CacheWrite}}</td>{{end}}</tr>
+<tr data-magpie-metric="errors"><th scope="row">错误</th>{{range .Query.Usage}}<td class="num">{{.Errors}}</td>{{end}}</tr>
 </tbody>
-</table>
+</table></div>
 </div>
 </article>
 <article class="card magpie-limits">
@@ -271,7 +280,7 @@
 {{else if .KeyConfigured}}
 <div class="card"><p class="muted">已配置密钥，尚未查询。点击「查询密钥」查看名称、用量与额度。</p></div>
 {{else}}
-<div class="card"><p class="muted">还没有配置 Magpie 密钥。请先点「修改连接」填写服务根地址和密钥，并保存连接。</p></div>
+<div class="card"><p class="muted">配置密钥后才能查询用量与额度。</p></div>
 {{end}}
 {{end}}
 
@@ -299,6 +308,6 @@
 {{else if .KeyConfigured}}
 <p class="muted">已配置密钥，尚未刷新模型目录。点击「刷新模型」查看可用模型、上下文窗口与输出上限。</p>
 {{else}}
-<p class="muted">还没有配置 Magpie 密钥。保存连接后即可刷新模型目录。</p>
+<p class="muted">配置密钥后才能显示模型目录。</p>
 {{end}}
 {{end}}

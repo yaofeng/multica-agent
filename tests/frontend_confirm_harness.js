@@ -3471,7 +3471,7 @@
         return null;
       }
       if (selector === ".magpie-title-src") {
-        return { innerHTML: '<i class="led ok"></i>密钥「新密钥」 · 2026-12-23 08:30 UTC 查询成功 <span class="tag">只读</span>' };
+        return { innerHTML: '<i class="led ok"></i>密钥「新密钥」 · 2026-12-23 08:30 UTC 查询成功' };
       }
       if (selector === ".magpie-gateway-version-src") {
         return { textContent: "v2.0" };
@@ -3484,16 +3484,99 @@
     env.el("magpie-query-button").click();
     await env.flush();
     assertContains(titleLine.innerHTML, "密钥「新密钥」", "query success did not update title line");
-    assertContains(titleLine.innerHTML, "只读", "query title readonly marker missing");
+    assertNotContains(titleLine.innerHTML, "只读", "query title repeated readonly marker in title row");
     assert(version.textContent === "v2.0", "query success did not update gateway version: " + version.textContent);
     assert(!panel.hidden, "query success did not show top models panel");
     assert(content.innerHTML === "<div>TOP_NEW</div>", "query success did not sync top models content");
     env.el("magpie-query-button").click();
     await env.flush();
     assert(titleLine.innerHTML === env.el("magpie-status-title-src").innerHTML, "query failure did not restore title line from status");
-    assert(version.textContent === "尚未查询", "query failure did not reset gateway version");
+    assert(version.textContent === "查询失败", "query failure did not set gateway version to failure: " + version.textContent);
     assert(panel.hidden, "query failure did not hide top models panel");
     assertContains(content.innerHTML, "近 30 天暂无模型使用记录。", "query failure did not reset top models content");
+  });
+
+  scenario("magpie query server failure sets gateway version to 查询失败", async function () {
+    var env = createEnv({ magpie: true });
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/key/query" && req.method === "POST") {
+        return { status: 500, data: { error: "服务端错误：合成查询失败" } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var queryResult = env.el("magpie-query-result");
+    var titleLine = env.el("magpie-title-line");
+    var version = env.el("magpie-gateway-version");
+    var panel = env.el("magpie-top-models");
+    var content = env.el("magpie-top-models-content");
+    assert(version.textContent === "尚未查询", "initial gateway version was not 尚未查询: " + version.textContent);
+    titleLine.innerHTML = "STALE_TITLE";
+    panel.hidden = false;
+    content.innerHTML = "STALE_TOP";
+    env.el("magpie-query-button").click();
+    await env.flush();
+    assert(version.textContent === "查询失败", "server failure did not set gateway version to 查询失败: " + version.textContent);
+    assert(titleLine.innerHTML === env.el("magpie-status-title-src").innerHTML, "server failure did not restore title line from status");
+    assert(panel.hidden, "server failure did not hide top models panel");
+    assertContains(content.innerHTML, "近 30 天暂无模型使用记录。", "server failure did not reset top models content");
+    var errorBox = queryResult.children[0];
+    assert(errorBox && errorBox.className === "error", "server failure did not render local error box");
+    assertContains(queryResult.textContent, "服务端错误：合成查询失败", "server failure message missing");
+    assertNotContains(queryResult.textContent, "STALE_TOP", "server failure kept stale content");
+    var retry = errorBox ? errorBox.children[1] : null;
+    assert(retry && retry.getAttribute("data-magpie-retry") === "query", "server failure retry button missing");
+    assert(retry.textContent === "重试", "server failure retry copy wrong: " + retry.textContent);
+    assert(env.el("magpie-query-button").disabled === false, "query button stayed disabled after server failure");
+  });
+
+  scenario("magpie query network failure sets gateway version to 查询失败", async function () {
+    var env = createEnv({ magpie: true });
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/key/query" && req.method === "POST") {
+        return { reject: new Error("synthetic network down") };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var queryResult = env.el("magpie-query-result");
+    var titleLine = env.el("magpie-title-line");
+    var version = env.el("magpie-gateway-version");
+    var panel = env.el("magpie-top-models");
+    var content = env.el("magpie-top-models-content");
+    assert(version.textContent === "尚未查询", "initial gateway version was not 尚未查询: " + version.textContent);
+    titleLine.innerHTML = "STALE_TITLE";
+    panel.hidden = false;
+    content.innerHTML = "STALE_TOP";
+    env.el("magpie-query-button").click();
+    await env.flush();
+    assert(version.textContent === "查询失败", "network failure did not set gateway version to 查询失败: " + version.textContent);
+    assert(titleLine.innerHTML === env.el("magpie-status-title-src").innerHTML, "network failure did not restore title line from status");
+    assert(panel.hidden, "network failure did not hide top models panel");
+    assertContains(content.innerHTML, "近 30 天暂无模型使用记录。", "network failure did not reset top models content");
+    var errorBox = queryResult.children[0];
+    assert(errorBox && errorBox.className === "error", "network failure did not render local error box");
+    assertContains(queryResult.textContent, "无法连接管理服务，请重试。", "network failure message missing");
+    assertNotContains(queryResult.textContent, "STALE_TOP", "network failure kept stale content");
+    var retry = errorBox ? errorBox.children[1] : null;
+    assert(retry && retry.getAttribute("data-magpie-retry") === "query", "network failure retry button missing");
+    assert(retry.textContent === "重试", "network failure retry copy wrong: " + retry.textContent);
+    assert(env.el("magpie-query-button").disabled === false, "query button stayed disabled after network failure");
+  });
+
+  scenario("Tab outside drawers and dialogs is left to browser default", async function () {
+    var env = createEnv({ magpie: true });
+    env.load();
+    assert(env.el("multica-edit-drawer").hidden && env.el("magpie-edit-drawer").hidden, "drawers did not start hidden");
+    assert(!env.unsavedDialog.open && !env.magpieDialog.open && !env.dialog.open, "dialogs did not start closed");
+    var target = env.el("magpie-query-button");
+    target.focus();
+    var tab = windowKeydown(env, "Tab", { target: target });
+    assert(!tab.defaultPrevented, "Tab with no drawer/dialog open was handled");
+    assert(env.focusedId === "magpie-query-button" && env.document.activeElement === target, "Tab with no drawer/dialog open moved focus programmatically");
+    var shiftTab = windowKeydown(env, "Tab", { target: target, shiftKey: true });
+    assert(!shiftTab.defaultPrevented, "Shift+Tab with no drawer/dialog open was handled");
+    assert(env.focusedId === "magpie-query-button" && env.document.activeElement === target, "Shift+Tab with no drawer/dialog open moved focus programmatically");
   });
 
   async function main() {

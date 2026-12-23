@@ -1220,7 +1220,7 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 	if err := c.lockErr; err != nil {
 		if errors.Is(err, ErrRuntimeLockBusy) {
 			view.Status.LockHeld = true
-			view.Status.LockMessage = "另一个入口持有运行锁；当前页面只读，不会登录、不会启动 daemon。"
+			view.Status.LockMessage = "另一个入口持有运行锁；当前页面只读，不会登录、不会启动 daemon。请等待另一个入口结束后重启服务。"
 			view.Status.Blocked = true
 			view.Status.BlockedReason = "另一个入口持有运行锁"
 		} else {
@@ -1366,12 +1366,19 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 	return view
 }
 
+// RecoveryBannerBody returns the description used below the manual-recovery
+// banner, ensuring the reason and recovery action are separated by exactly one
+// sentence-ending period.
+func (v MulticaPageView) RecoveryBannerBody() string {
+	return recoveryBannerBody(v.Status.BlockedReason, v.Status.RecoveryAction)
+}
+
 // LockBannerBody returns the description used below the single action-needed
 // "另一个入口持有运行锁" banner. The lock-held state keeps the established copy;
 // other lock messages drop a duplicated leading title if present.
 func (v MulticaPageView) LockBannerBody() string {
 	if v.Status.LockHeld {
-		return "当前不会登录、不会启动 daemon、不会修改凭据。"
+		return "当前不会登录、不会启动 daemon、不会修改凭据。请等待另一个入口结束后重启服务。"
 	}
 	message := strings.TrimSpace(v.Status.LockMessage)
 	if trimmed := strings.TrimSpace(strings.TrimPrefix(message, "另一个入口持有运行锁；")); trimmed != "" {

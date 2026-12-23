@@ -145,17 +145,17 @@
 <div class="error" role="alert" data-overview-magpie-startup-panel="failed">
 <p class="failure-reason"><b>{{if .StartupRender.Failure}}{{.StartupRender.Failure.Class}}{{else}}渲染失败{{end}}</b>：{{if .StartupRender.Failure}}{{.StartupRender.Failure.Reason}}{{else}}启动自动配置失败。{{end}}</p>
 {{if .StartupRender.Failure}}{{if .StartupRender.Failure.NextStep}}<p class="muted">下一步：{{.StartupRender.Failure.NextStep}}</p>{{end}}{{end}}
-<button type="button" class="btn sm" data-overview-magpie-retry="startup">重试</button>
+{{if not .LockHeld}}<button type="button" class="btn sm" data-overview-magpie-retry="startup">重试</button>{{end}}
 </div>
 {{else if eq .StartupRender.Status "partial"}}
 <div class="warn" role="status" data-overview-magpie-startup-panel="partial">
 <p class="failure-reason"><b>部分完成</b>：{{if .StartupRender.Failure}}{{.StartupRender.Failure.Reason}}{{else}}部分工具已配置，但还有内容没有完成。{{end}}</p>
 {{if .StartupRender.Failure}}{{if .StartupRender.Failure.NextStep}}<p class="muted">下一步：{{.StartupRender.Failure.NextStep}}</p>{{end}}{{end}}
-<button type="button" class="btn sm" data-overview-magpie-retry="startup">重试</button>
+{{if not .LockHeld}}<button type="button" class="btn sm" data-overview-magpie-retry="startup">重试</button>{{end}}
 </div>
 {{else}}
 <p class="muted">{{.StartupRender.Detail}}{{if .StartupRender.At}} · {{text .StartupRender.At}}{{end}}</p>
-{{if and (ne .StartupRender.Status "success") (ne .StartupRender.Status "running")}}<button type="button" class="btn sm" data-overview-magpie-retry="startup">重试</button>{{end}}
+{{if and (not .LockHeld) (ne .StartupRender.Status "success") (ne .StartupRender.Status "running")}}<button type="button" class="btn sm" data-overview-magpie-retry="startup">重试</button>{{end}}
 {{end}}
 </div>
 {{end}}

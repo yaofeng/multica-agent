@@ -537,12 +537,18 @@ func TestMagpieStartupModeAndRecoveryDecisions(t *testing.T) {
 		if view.StartupRender == nil || view.StartupRender.Status != "failed" || view.StartupRender.Failure == nil {
 			t.Fatalf("lock busy startup view = %+v", view.StartupRender)
 		}
-		if view.StartupRender.Failure.Class != "运行锁占用" || !strings.Contains(view.StartupRender.Failure.Reason, "另一个入口持有运行锁") || view.StartupRender.Failure.NextStep == "" {
+		if view.StartupRender.Failure.Class != "运行锁占用" || !strings.Contains(view.StartupRender.Failure.Reason, "另一个入口持有运行锁") || view.StartupRender.Failure.NextStep != "请等待另一个入口结束后重启服务。" {
 			t.Fatalf("lock busy failure = %+v", view.StartupRender.Failure)
+		}
+		if view.Status.LockMessage != "另一个入口持有运行锁；当前页面只读，不会修改 Magpie 连接。请等待另一个入口结束后重启服务。" {
+			t.Fatalf("lock busy lock message = %q", view.Status.LockMessage)
 		}
 		session, _ := newBAPISession(t, srv)
 		page := pageHTML(t, srv, session)
-		for _, want := range []string{"另一个入口持有运行锁", "当前页面只读，不会修改 Magpie 连接。"} {
+		for _, want := range []string{
+			"另一个入口持有运行锁",
+			"<strong>另一个入口持有运行锁</strong><span>当前页面只读，不会修改 Magpie 连接。请等待另一个入口结束后重启服务。</span>",
+		} {
 			if !strings.Contains(page, want) {
 				t.Errorf("magpie page lock busy missing %q", want)
 			}
@@ -551,6 +557,10 @@ func TestMagpieStartupModeAndRecoveryDecisions(t *testing.T) {
 			if strings.Contains(page, unwanted) {
 				t.Errorf("magpie page lock busy repeated startup details %q", unwanted)
 			}
+		}
+		overview := performRequest(srv, http.MethodGet, "/", nil, nil, session).Body.String()
+		if strings.Contains(overview, `data-overview-magpie-retry="startup"`) {
+			t.Error("overview lock busy startup result still rendered retry button")
 		}
 	})
 

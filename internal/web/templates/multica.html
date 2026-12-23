@@ -57,7 +57,7 @@
 {{if .View.Status.ManualRecovery}}
 <div class="hero banner" data-status-state="{{.View.Status.State}}" role="alert">
 <span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
-<div class="htext"><strong>需人工恢复</strong><span>{{.View.Status.BlockedReason}}。{{.View.Status.RecoveryAction}}</span></div>
+<div class="htext"><strong>需人工恢复</strong><span>{{.View.RecoveryBannerBody}}</span></div>
 </div>
 {{else if or .View.Status.LockHeld .View.Status.LockMessage}}
 <div class="hero banner" data-status-state="{{.View.Status.State}}" role="alert">

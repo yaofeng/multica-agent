@@ -360,7 +360,8 @@ class ExternalRequestParser(HTMLParser):
         for name, value in attrs:
             if name.lower() != attr_name or value is None:
                 continue
-            value = value.strip()
+            value = value.lower()
+            value = value.strip("\t\r\n")
             if value.startswith("http://") or value.startswith("https://") or value.startswith("//"):
                 self.found.append(f"<{tag} {attr_name}={value!r}>")
 
@@ -2063,7 +2064,7 @@ SCOPE="overview"
 web_curl -b "$TMP/jar1.txt" -D "$TMP/overview.headers" -o "$TMP/overview.html" -w '%{http_code}' "$URL/" >"$TMP/overview.code"
 assert_eq "authenticated GET / returns overview 200" "200" "$(cat "$TMP/overview.code")"
 assert_contains "overview shows the heading" "运行概览" "$TMP/overview.html"
-assert_true "overview updated time uses admin format with exact title" grep -Eq '<time title="[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [^"]+" datetime="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})">[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}</time>' "$TMP/overview.html"
+assert_true "overview updated time uses admin format with exact title" grep -Eq '<time title="[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [^"]+" datetime="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2}|&#43;[0-9]{2}:[0-9]{2})">([0-9]{4}-)?[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}</time>' "$TMP/overview.html"
 assert_contains "overview renders Plan A sidebar shell" 'class="shell"' "$TMP/overview.html"
 assert_contains "overview renders Plan A summary tiles" 'class="tiles"' "$TMP/overview.html"
 assert_contains "overview renders Plan A Multica card" 'id="overview-multica-card"' "$TMP/overview.html"

@@ -33,7 +33,7 @@ func TestCollectOverviewFieldsAndOrder(t *testing.T) {
 	if overview.Uptime != "1 小时 5 分" {
 		t.Fatalf("uptime = %q", overview.Uptime)
 	}
-	if overview.UpdatedLabel != "12-23 09:35" {
+	if overview.UpdatedLabel != "09:35 UTC" {
 		t.Fatalf("updated label = %q", overview.UpdatedLabel)
 	}
 	if _, err := time.Parse(time.RFC3339Nano, overview.GeneratedAt); err != nil {

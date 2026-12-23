@@ -135,9 +135,14 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	for _, want := range []string{
 		"2026-12-23 14:32 UTC+8 查询成功", "示***", "1.2.3", "只读", "只读密钥只能查看信息和用量，不能用于同步",
 		"今天", "2 次", "37 tokens", "US$0.0012", "近 7 天", "近 30 天", "example/model", "示例模型", "claude-opus-x", "已耗尽",
-		"<table class=\"tbl magpie-usage-breakdown\">",
-		"<thead><tr><th>周期</th><th class=\"num\">输入</th><th class=\"num\">输出</th><th class=\"num\">缓存读取</th><th class=\"num\">缓存写入</th><th class=\"num\">错误</th></tr></thead>",
-		"<tr data-magpie-period=\"today\"><td><b>今天</b></td><td class=\"num\">10</td><td class=\"num\">20</td><td class=\"num\">3</td><td class=\"num\">4</td><td class=\"num\">1</td></tr>",
+		"<div class=\"table-wrap\"><table class=\"tbl\">",
+		"<div class=\"table-wrap\"><table class=\"tbl magpie-usage-breakdown\">",
+		"<thead><tr><th>构成</th><th class=\"num\" data-magpie-period=\"today\">今天</th><th class=\"num\" data-magpie-period=\"7d\">近 7 天</th><th class=\"num\" data-magpie-period=\"30d\">近 30 天</th></tr></thead>",
+		"<tr data-magpie-metric=\"input\"><th scope=\"row\">输入</th><td class=\"num\">10</td><td class=\"num\">0</td><td class=\"num\">未知</td></tr>",
+		"<tr data-magpie-metric=\"output\"><th scope=\"row\">输出</th><td class=\"num\">20</td><td class=\"num\">0</td><td class=\"num\">未知</td></tr>",
+		"<tr data-magpie-metric=\"cache_read\"><th scope=\"row\">缓存读取</th><td class=\"num\">3</td><td class=\"num\">0</td><td class=\"num\">未知</td></tr>",
+		"<tr data-magpie-metric=\"cache_write\"><th scope=\"row\">缓存写入</th><td class=\"num\">4</td><td class=\"num\">0</td><td class=\"num\">未知</td></tr>",
+		"<tr data-magpie-metric=\"errors\"><th scope=\"row\">错误</th><td class=\"num\">1</td><td class=\"num\">0</td><td class=\"num\">未知</td></tr>",
 		"<b>总额</b> · 未耗尽", "<b>近 7 天</b> · m2 · 未知",
 		"账户已用 12.5%", "停止线 90%", "重置时间 2026-12-24 00:00:00 UTC+8",
 	} {
@@ -392,10 +397,13 @@ func TestMagpieTemplateEscapesGatewayContentAndHasExactCopy(t *testing.T) {
 	page := buffer.String()
 	for _, want := range []string{
 		`id="magpie-page"`, `确认 Magpie 操作`, `id="magpie-confirm-cancel" autofocus`,
-		`还没有配置 Magpie 密钥`, `查询密钥`, `刷新模型`, `/sync`,
+		`配置密钥后才能查询用量与额度。`, `配置密钥后才能显示模型目录。`, `查询密钥`, `刷新模型`, `/sync`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("page HTML missing %q", want)
 		}
+	}
+	if strings.Contains(page, "还没有配置 Magpie 密钥") {
+		t.Errorf("page HTML still repeats the no-key how-to copy:\n%s", page)
 	}
 }

@@ -133,6 +133,7 @@ type OverviewMagpie struct {
 	Href            string                   `json:"href"`
 	RecoveryAction  string                   `json:"recovery_action,omitempty"`
 	NoSyncScopeText string                   `json:"no_sync_scope_text,omitempty"`
+	LockHeld        bool                     `json:"lock_held,omitempty"`
 	StartupRender   *MagpieStartupRenderView `json:"startup_render,omitempty"`
 }
 
@@ -144,6 +145,7 @@ func overviewMagpieFor(view MagpiePageView) *OverviewMagpie {
 		Target:        view.Target,
 		KeyConfigured: view.KeyConfigured,
 		Href:          "/magpie",
+		LockHeld:      view.Status.LockHeld,
 	}
 	keyLabel := ""
 	if view.KeyConfigured {
@@ -687,7 +689,7 @@ func collectOverviewBase(cfg Config, stateErr error) Overview {
 	overview := Overview{
 		State:            classifyStateOverview(stateErr),
 		GeneratedAt:      generatedAt,
-		UpdatedLabel:     formatAdminTime(generatedAt, now).Display,
+		UpdatedLabel:     now.Format("15:04 MST"),
 		Arch:             runtime.GOARCH,
 		Uptime:           formatUptime(now.Sub(cfg.StartedAt)),
 		Device:           cfg.DeviceName,

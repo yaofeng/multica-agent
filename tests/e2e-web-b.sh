@@ -955,6 +955,11 @@ assert page["status"]["label"] == "未配置 Magpie", page["status"]
 assert page.get("target") in ("", None) and page.get("key_configured") is False, page
 html = page_html(client)
 assert "未配置 Magpie" in html and "查询密钥" in html and "尚未开放" not in html
+assert "配置密钥后才能查询用量与额度。" in html
+assert "配置密钥后才能显示模型目录。" in html
+assert "还没有配置 Magpie 密钥" not in html
+assert '<div class="side" id="magpie-top-models" hidden>' in html
+assert '<b id="magpie-gateway-version">尚未查询</b>' in html
 for needle in ['class="shell"', 'id="open-magpie-edit"', 'id="magpie-edit-drawer"', 'id="magpie-model-search"', 'id="magpie-confirm-cancel" autofocus']:
     assert needle in html, needle
 assert "去同步" not in html
@@ -980,6 +985,9 @@ assert code == 400 and err.get("error") == "请改填服务根地址。" and err
 assert gateway_lines() == []
 
 page = save_target(client, target + "/v1/", key, target)
+html_before_query = page_html(client)
+assert '<div class="side" id="magpie-top-models" hidden>' in html_before_query
+assert '<b id="magpie-gateway-version">尚未查询</b>' in html_before_query
 marker = read_json(marker_path)
 assert marker["services"]["magpie"]["mode"] == "takeover", marker
 assert marker["services"]["multica"]["mode"] == "inherited", marker
@@ -1001,17 +1009,28 @@ assert q["usage"][0]["calls"] == "2" and q["usage"][0]["errors"] == "1", q["usag
 assert q["usage"][0]["total"] == "37" and q["usage"][1]["total"] == "160" and q["usage"][2]["total"] == "260", q["usage"]
 for needle in [
     "查询成功", "测***", "v1.0-e2e", "2 次", "37 tokens", "US$0.0012",
-    '<table class="tbl magpie-usage-breakdown">',
-    '<thead><tr><th>周期</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th><th class="num">缓存写入</th><th class="num">错误</th></tr></thead>',
-    '<tr data-magpie-period="today"><td><b>今天</b></td><td class="num">10</td><td class="num">20</td><td class="num">3</td><td class="num">4</td><td class="num">1</td></tr>',
+    '<div class="table-wrap"><table class="tbl magpie-usage-breakdown">',
+    '<thead><tr><th>构成</th><th class="num" data-magpie-period="today">今天</th><th class="num" data-magpie-period="7d">近 7 天</th><th class="num" data-magpie-period="30d">近 30 天</th></tr></thead>',
+    '<tr data-magpie-metric="input"><th scope="row">输入</th><td class="num">10</td><td class="num">64</td><td class="num">90</td></tr>',
+    '<tr data-magpie-metric="output"><th scope="row">输出</th><td class="num">20</td><td class="num">76</td><td class="num">130</td></tr>',
+    '<tr data-magpie-metric="cache_read"><th scope="row">缓存读取</th><td class="num">3</td><td class="num">8</td><td class="num">20</td></tr>',
+    '<tr data-magpie-metric="cache_write"><th scope="row">缓存写入</th><td class="num">4</td><td class="num">12</td><td class="num">20</td></tr>',
+    '<tr data-magpie-metric="errors"><th scope="row">错误</th><td class="num">1</td><td class="num">0</td><td class="num">2</td></tr>',
+    '<tr data-magpie-period="today"><td><b>今天</b></td><td class="num">2 次</td><td class="num">37 tokens</td><td class="num">US$0.0012</td></tr>',
     "近 7 天", "160 tokens", "近 30 天", "260 tokens",
     "demo/base", "demo/pro", "账户已用 12.5%", "停止线 80%",
 ]:
     assert needle in result["query_html"], (needle, result["query_html"])
+for period in ("today", "7d", "30d"):
+    assert result["query_html"].count('data-magpie-period="%s"' % period) == 2, (period, result["query_html"])
 assert "近 30 天常用" not in result["query_html"], result["query_html"]
 assert "unpriced" not in result["query_html"], result["query_html"]
 assert open(state_path, "rb").read() == before_state, "query changed state.json"
 assert gateway_lines() == ["GET /v1/magpie/me"], gateway_lines()
+html_after_query = page_html(client)
+assert '<div class="side" id="magpie-top-models">' in html_after_query
+assert '<div class="side" id="magpie-top-models" hidden>' not in html_after_query
+assert '<b id="magpie-gateway-version">v1.0-e2e</b>' in html_after_query
 
 code, result, text = client.api("POST", "/api/magpie/models/refresh", {})
 assert code == 200 and result.get("ok") is True, result
@@ -1033,6 +1052,8 @@ assert page["query"]["status"] == "查询成功" and page["models"]["status"] ==
 html = page_html(client)
 assert "查询成功" in html and "刷新成功" in html and "上下文 1,048,576" in html
 assert "近 30 天常用" in html
+assert '<div class="side" id="magpie-top-models">' in html
+assert '<div class="side" id="magpie-top-models" hidden>' not in html
 assert key not in html and key2 not in html
 
 readonly = target + "/readonly"
@@ -1124,11 +1145,15 @@ def check_query_failure(raw_target, api_key, expected_class, reason_part):
     assert not view.get("query") and not view.get("models"), view
     assert view["query_failure"]["class"] == expected_class, view
     assert "重试" in result["query_html"], result["query_html"]
+    assert '<div class="magpie-gateway-version-src" hidden>查询失败</div>' in result["query_html"], result["query_html"]
     assert "SYNTHETIC_GATEWAY_RAW" not in text
     page = get_magpie(client)
     assert not page.get("query") and page["query_failure"]["class"] == expected_class, page
     html = page_html(client)
     assert expected_class in html and "重试" in html
+    assert '<b id="magpie-gateway-version">查询失败</b>' in html
+    assert '<div class="magpie-gateway-version-src" hidden>查询失败</div>' in html
+    assert "尚未查询" not in html
     return result
 
 
@@ -1210,7 +1235,7 @@ target = os.environ["TARGET"]
 pat = os.environ["FAKE_PAT"]
 pat2 = os.environ["FAKE_PAT2"]
 profile_path = "/tmp/e2e/home/.multica/profiles/main/config.json"
-ADMIN_TIME = r'<time title="\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [^"]+" datetime="[^"]+">\d{2}-\d{2} \d{2}:\d{2}</time>'
+ADMIN_TIME = r'<time title="\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [^"]+" datetime="\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2}|&#43;\d{2}:\d{2})">(?:[0-9]{4}-)?[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}</time>'
 
 client = api_lib.login_client()
 page = api_lib.get_page(client)

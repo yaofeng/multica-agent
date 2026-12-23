@@ -651,8 +651,11 @@ func TestWebRuntimeLockBusyIsReadOnlyForAllWrites(t *testing.T) {
 	session, _ := loginSession(t, srv)
 	csrf := overviewCSRF(t, srv, session)
 	view := srv.runtime.pageView()
-	if !view.Status.LockHeld || view.Status.LockMessage == "" {
+	if !view.Status.LockHeld || view.Status.LockMessage != "另一个入口持有运行锁；当前页面只读，不会登录、不会启动 daemon。请等待另一个入口结束后重启服务。" {
 		t.Fatalf("page does not report lock held: %+v", view.Status)
+	}
+	if got := view.LockBannerBody(); got != "当前不会登录、不会启动 daemon、不会修改凭据。请等待另一个入口结束后重启服务。" {
+		t.Fatalf("lock banner body = %q", got)
 	}
 	calls := []struct {
 		path string

@@ -267,6 +267,8 @@ progress.pbar.err::-moz-progress-bar{background:var(--er)}
 .magpie-usage-period,.magpie-limit{border-top:1px solid var(--ln);padding-top:8px;margin-top:8px}
 .magpie-usage .usage-details{margin-top:4px}
 .magpie-usage-breakdown th,.magpie-usage-breakdown td{padding-top:5px;padding-bottom:5px}
+.magpie-usage .tbl th,.magpie-usage .tbl td{white-space:nowrap}
+.error.card > .btn{align-self:flex-start}
 .nowrap{white-space:nowrap}
 #magpie-status-body{display:flex;flex-direction:column;gap:10px}
 .limit-title{font-size:13px;font-weight:500}
