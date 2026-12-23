@@ -186,7 +186,7 @@ fi
 # it, close it immediately, and drop the variable so later children cannot
 # inherit a re-entry marker.
 runtime_gate_reentry_fd() {
-    local fd="${MULTICA_RUNTIME_GATED_FD:-}" lock_file fd_path fd_stat lock_stat
+    local fd="${1:-}" lock_file fd_path fd_stat lock_stat
     case "$fd" in
         ''|*[!0-9]*) return 1 ;;
     esac
@@ -213,10 +213,14 @@ runtime_gate_reentry_fd() {
     printf '%s' "$fd"
 }
 
+# Capture the re-entry marker and unconditionally remove it from the
+# environment before any validation or child process can observe it. Only a
+# descriptor that verifies as runtime.lock is closed and trusted.
+inherited_gate_fd="${MULTICA_RUNTIME_GATED_FD:-}"
+unset MULTICA_RUNTIME_GATED_FD
 gated=0
-if gate_fd="$(runtime_gate_reentry_fd)"; then
+if gate_fd="$(runtime_gate_reentry_fd "$inherited_gate_fd")"; then
     gated=1
-    unset MULTICA_RUNTIME_GATED_FD
     eval "exec ${gate_fd}<&-"
 fi
 

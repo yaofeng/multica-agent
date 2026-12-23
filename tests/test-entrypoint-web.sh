@@ -139,6 +139,11 @@ printf '\n' >>"$CLI_LOG"
 if [ "${1:-}" = "--version" ]; then echo "multica version 0.0.0-stub"; fi
 case " $* " in
     *" daemon start "*)
+        if [ "${MULTICA_RUNTIME_GATED_FD+x}" = x ]; then
+            printf 'present\n' >>"${GATE_ENV_LOG:-/dev/null}"
+        else
+            printf 'absent\n' >>"${GATE_ENV_LOG:-/dev/null}"
+        fi
         if [ -n "${NESTED_ENTRYPOINT:-}" ]; then
             "$NESTED_ENTRYPOINT" sh -c 'echo nested-second-entry'
         fi
@@ -165,9 +170,11 @@ new_case() {
     ENV_DUMP_LOG="$TMP/$name.env.log"
     GH_LOG="$TMP/$name.gh.log"
     CLI_LOG="$TMP/$name.cli.log"
+    GATE_ENV_LOG="$TMP/$name.gate-env.log"
     : >"$ENTRY_LOG"
     : >"$GH_LOG"
     : >"$CLI_LOG"
+    : >"$GATE_ENV_LOG"
     rm -f "${GH_LOG}.setup-git"
 }
 
@@ -190,7 +197,7 @@ run_entrypoint() { # run_entrypoint <output-file> [ENV=VALUE ...] -- [args...]
         MULTICA_WORKSPACE=test-workspace \
         MULTICA_WORKSPACES_ROOT="$CASE_HOME/workspaces" \
         ENTRY_LOG="$ENTRY_LOG" ENV_DUMP_LOG="$ENV_DUMP_LOG" \
-        GH_LOG="$GH_LOG" CLI_LOG="$CLI_LOG" \
+        GH_LOG="$GH_LOG" CLI_LOG="$CLI_LOG" GATE_ENV_LOG="$GATE_ENV_LOG" \
         GH_EXPECTED_TOKEN="$GH_TOKEN_FIXTURE" \
         NESTED_ENTRYPOINT="${NESTED_ENTRYPOINT:-}" \
         ${extra[@]+"${extra[@]}"} \
@@ -273,6 +280,7 @@ check "nested second entry exits 0" [ "$rc" -eq 0 ]
 check "nested second entry runs as a fresh command" grep -qx 'nested-second-entry' "$TMP/second-entry.log"
 check "reentry marker is not inherited by later children" [ "$(grep -c '^runtime-manager render-config$' "$ENTRY_LOG")" -eq 2 ]
 check "nested entry goes through render-only gate again" [ "$(grep -cF 'runtime-gate --render-only --service magpie --profile main' "$ENTRY_LOG")" -eq 1 ]
+check "gate reentry validates descriptor and clears marker before child" grep -qx 'absent' "$GATE_ENV_LOG"
 
 new_case custom-off
 rc=0
@@ -292,6 +300,44 @@ check "entrypoint logs original render-only gate call" grep -Fq "runtime-manager
 check "render-only gate invokes render-config" grep -qx 'runtime-manager render-config' "$ENTRY_LOG"
 check "no missing -- command error on custom command path" log_lacks 'missing -- command' "$TMP/custom-render.log"
 check "custom command with render-only gate does not call tini" log_lacks 'tini' "$ENTRY_LOG"
+
+echo
+echo "==> Reentry marker is cleared even when invalid"
+new_case fake-missing-fd
+rc=0
+run_entrypoint "$TMP/fake-missing-fd.log" MULTICA_WEB_MODE=0 \
+    MULTICA_RUNTIME_GATED_FD=987 \
+    -- sh -c 'if [ "${MULTICA_RUNTIME_GATED_FD+x}" = x ]; then echo fd-env=present; else echo fd-env=absent; fi' || rc=$?
+check "custom command with missing-fd marker exits 0" [ "$rc" -eq 0 ]
+check "custom command with missing-fd marker has no marker variable" grep -qx 'fd-env=absent' "$TMP/fake-missing-fd.log"
+check "custom command with missing-fd marker does not call tini" log_lacks 'tini' "$ENTRY_LOG"
+
+new_case fake-other-file
+: >"$TMP/other-runtime-lock"
+rc=0
+9<>"$TMP/other-runtime-lock" run_entrypoint "$TMP/fake-other-file.log" MULTICA_WEB_MODE=0 \
+    MULTICA_RUNTIME_GATED_FD=9 \
+    -- sh -c 'if [ "${MULTICA_RUNTIME_GATED_FD+x}" = x ]; then echo fd-env=present; else echo fd-env=absent; fi' || rc=$?
+check "custom command with other-file marker exits 0" [ "$rc" -eq 0 ]
+check "custom command with other-file marker has no marker variable" grep -qx 'fd-env=absent' "$TMP/fake-other-file.log"
+check "custom command with other-file marker does not call tini" log_lacks 'tini' "$ENTRY_LOG"
+
+new_case fake-nonnumeric
+rc=0
+run_entrypoint "$TMP/fake-nonnumeric.log" MULTICA_WEB_MODE=0 \
+    MULTICA_RUNTIME_GATED_FD=not-a-fd \
+    -- sh -c 'if [ "${MULTICA_RUNTIME_GATED_FD+x}" = x ]; then echo fd-env=present; else echo fd-env=absent; fi' || rc=$?
+check "custom command with non-numeric marker exits 0" [ "$rc" -eq 0 ]
+check "custom command with non-numeric marker has no marker variable" grep -qx 'fd-env=absent' "$TMP/fake-nonnumeric.log"
+check "custom command with non-numeric marker does not call tini" log_lacks 'tini' "$ENTRY_LOG"
+
+new_case invalid-marker-nested
+rc=0
+run_entrypoint "$TMP/invalid-marker-nested.log" MULTICA_WEB_MODE=0 \
+    MULTICA_RUNTIME_GATED_FD=not-a-fd ENTRYPOINT_PATH="$ENTRYPOINT" \
+    -- sh -c '"$ENTRYPOINT_PATH" login' || rc=$?
+check "nested entry under invalid marker exits 0" [ "$rc" -eq 0 ]
+check "nested entry under invalid marker still goes through runtime-gate" grep -qF 'tini -- runtime-manager runtime-gate --blocked-exit-code 1 --service multica --profile main --' "$ENTRY_LOG"
 
 echo
 echo "==> Web mode without GH_TOKEN"

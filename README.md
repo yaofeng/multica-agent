@@ -194,10 +194,12 @@ cp .env.example .env
 `daemon`/`login`/`shell`/无参数 `bash` 通过 `tini -- runtime-manager runtime-gate ...`
 运行：gate 同样先抢同一把锁，再在锁内读取 `mode.pending`、`takeover.json` 与 profile
 后决定；被拦截时 `daemon` 以 0 退出、`login`/`shell`/无参数 `bash` 以 1 退出，并说明
-「已接管」或「已停用」。Magpie 渲染在锁内且只在 Magpie 模式为继承时、先于 Multica
-判定执行（Multica 接管/停用且锁空闲时仍先渲染 Magpie 再阻止 Multica）；锁被占用时
-不渲染并告警；自定义命令（包括带参数的 `bash`）通过 render-only 路径在锁忙时跳过
-渲染、告警后仍照常执行。所有运行写操作共享同一写互斥锁，一次只允许一个。
+「已接管」或「已停用」。旧入口收到 `MULTICA_RUNTIME_GATED_FD` 后先无条件清除该环境
+变量，仅当数字描述符仍打开且指向 `runtime.lock` 时才关闭该描述符并按持锁重入处理；
+无效标记不会传给自定义命令或后续子进程。Magpie 渲染在锁内且只在 Magpie 模式为继承时、
+先于 Multica 判定执行（Multica 接管/停用且锁空闲时仍先渲染 Magpie 再阻止 Multica）；
+锁被占用时不渲染并告警；自定义命令（包括带参数的 `bash`）通过 render-only 路径在锁忙
+时跳过渲染、告警后仍照常执行。所有运行写操作共享同一写互斥锁，一次只允许一个。
 
 - 六种入口状态：`待登录`、`运行中`、`待重启`（登录已更新而 daemon 仍在使用旧登录
   运行）、`daemon 异常`（登录与生效记录相符或外部登录可用，但 daemon 未运行/启动
