@@ -4925,6 +4925,31 @@ func TestFrontendConfirmTokensAreRequestedAtDisplayAndReconfirmed(t *testing.T) 
 	}
 }
 
+func TestFrontendWorkspaceQueryFailureDoesNotAutoReload(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("static", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(raw)
+	for _, marker := range []string{
+		`showBox(workspaceError, (res.data.failure.class || "") + "：" + (res.data.failure.reason || "") + " " + (res.data.failure.next_step || ""));`,
+		`showBox(actionError, (res.data.failure.class || "") + "：" + (res.data.failure.reason || "") + " " + (res.data.failure.next_step || ""));`,
+	} {
+		idx := strings.Index(script, marker)
+		if idx < 0 {
+			t.Fatalf("app.js missing failure display marker %q", marker)
+		}
+		rest := script[idx+len(marker):]
+		reload := strings.Index(rest, "window.location.reload()")
+		if reload < 0 {
+			t.Fatalf("app.js missing success reload after %q", marker)
+		}
+		if ret := strings.Index(rest[:reload], "return;"); ret < 0 {
+			t.Fatalf("app.js auto-reloads workspace failure after %q", marker)
+		}
+	}
+}
+
 func TestBeginWriteRechecksWritabilityAfterAcquiringOpMu(t *testing.T) {
 	t.Run("concurrent recovery switch", func(t *testing.T) {
 		srv, _ := startBEnv(t, nil)

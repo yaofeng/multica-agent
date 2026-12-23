@@ -963,6 +963,7 @@
           }
           if (res.data.failure) {
             showBox(workspaceError, (res.data.failure.class || "") + "：" + (res.data.failure.reason || "") + " " + (res.data.failure.next_step || ""));
+            return;
           }
           window.setTimeout(function () { window.location.reload(); }, 300);
         }).catch(function () {
@@ -1035,6 +1036,7 @@
           }
           if (res.data.failure) {
             showBox(actionError, (res.data.failure.class || "") + "：" + (res.data.failure.reason || "") + " " + (res.data.failure.next_step || ""));
+            return;
           }
           window.setTimeout(function () { window.location.reload(); }, 500);
         }).catch(function () {
