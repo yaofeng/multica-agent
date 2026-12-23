@@ -1007,26 +1007,33 @@ func diffValues(oldValue, newValue any, path []string, prefix string, acc *diffA
 	oldKeys, oldMap, oldIsMap := diffMapEntries(oldValue)
 	newKeys, newMap, newIsMap := diffMapEntries(newValue)
 	if oldIsMap && newIsMap {
-		seen := make(map[string]bool)
-		keys := append([]string(nil), newKeys...)
+		seen := make(map[string]bool, len(newKeys)+len(oldKeys))
+		keys := make([]string, 0, len(newKeys)+len(oldKeys))
+		for _, key := range newKeys {
+			seen[key] = true
+			keys = append(keys, key)
+		}
 		for _, key := range oldKeys {
 			if !seen[key] {
 				keys = append(keys, key)
 			}
-		}
-		for _, key := range newKeys {
-			seen[key] = true
 		}
 		for _, key := range keys {
 			oldItem, hasOld := oldMap[key]
 			newItem, hasNew := newMap[key]
 			childPath := append(append([]string(nil), path...), key)
 			childPrefix := prefix
-			if prefix == "" && (key == "providers" || key == Provider || key == "config" || key == "env" || key == "mcp_servers" || key == "mcpServers" || key == "headers") {
+			if len(path) > 0 && (path[len(path)-1] == "mcp_servers" || path[len(path)-1] == "mcpServers") {
+				childPrefix = "MCP " + key
+			} else if prefix == "" && (key == "providers" || key == Provider || key == "config" || key == "env" || key == "mcp_servers" || key == "mcpServers" || key == "headers") {
 				childPrefix = ""
 			}
 			switch {
 			case !hasOld && hasNew:
+				if len(path) > 0 && (path[len(path)-1] == "mcp_servers" || path[len(path)-1] == "mcpServers") {
+					diffNewSubtree(newItem, childPath, childPrefix, acc, key)
+					continue
+				}
 				if label, ok := diffKindForNewEntry(childPath, newItem); ok {
 					acc.addRow(DiffRow{Kind: "add", Label: label})
 					continue
@@ -1089,15 +1096,19 @@ func diffValues(oldValue, newValue any, path []string, prefix string, acc *diffA
 		diffNewSubtree(newValue, path, prefix, acc, "")
 		return
 	}
+	leafKey := ""
+	if len(path) > 0 {
+		leafKey = path[len(path)-1]
+	}
 	if (oldIsMap || oldIsSlice) && !newIsMap && !newIsSlice {
-		acc.modRow(oldValue, nil, path, prefix, "", true)
+		acc.modRow(oldValue, nil, path, prefix, leafKey, true)
 		return
 	}
 	if diffScalarsEqual(oldValue, newValue) {
 		acc.retained++
 		return
 	}
-	acc.modRow(oldValue, newValue, path, prefix, "", false)
+	acc.modRow(oldValue, newValue, path, prefix, leafKey, false)
 }
 
 func hasIdentifiedItems(items []any) bool {
@@ -1110,6 +1121,9 @@ func hasIdentifiedItems(items []any) bool {
 }
 
 func diffNewSubtree(newItem any, path []string, prefix string, acc *diffAcc, key string) {
+	if key == "" && len(path) > 0 {
+		key = path[len(path)-1]
+	}
 	if _, values, ok := diffMapEntries(newItem); ok {
 		if len(values) == 0 {
 			acc.addRow(DiffRow{Kind: "add", Label: diffLabel(path, prefix, key)})

@@ -661,3 +661,50 @@ func TestPlanFingerprintTracksRefusedFileContent(t *testing.T) {
 		t.Fatal("refused file content change did not change file fingerprint")
 	}
 }
+
+func TestPlanDiffRowsLabelsGatewayAndSecrets(t *testing.T) {
+	home := setupTest(t)
+	cfg := syncPlanConfig(t, home)
+	input := syncInput([]string{"dsh", "codex", "claude"}, []string{"models", "mcp"}, true)
+	input.Models = syncModels(t)
+	plan, err := Plan(cfg, input)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	foundGateway := false
+	foundSecret := false
+	for _, target := range plan.Targets {
+		for _, file := range target.Files {
+			seenRows := make(map[string]bool)
+			for _, row := range file.Rows {
+				rowKey := fmt.Sprintf("%s|%s|%s|%s|%t|%s", row.Kind, row.Label, row.Old, row.New, row.Secret, row.EnvRef)
+				if seenRows[rowKey] {
+					t.Fatalf("%s has duplicate row %+v rows=%+v", file.Path, row, file.Rows)
+				}
+				seenRows[rowKey] = true
+				if strings.Contains(row.Label, "网关地址") {
+					if row.Old == "https://old.example" && row.New != "" {
+						foundGateway = true
+					}
+				} else if row.Old != "" || row.New != "" {
+					t.Fatalf("non-gateway row carried values: %+v", row)
+				}
+				if row.Secret {
+					foundSecret = true
+					if row.Old != "" || row.New != "" {
+						t.Fatalf("secret row leaked values: %+v", row)
+					}
+					if row.EnvRef != "" && row.EnvRef != APIKeyEnv {
+						t.Fatalf("secret row env ref = %+v", row)
+					}
+				}
+			}
+		}
+	}
+	if !foundGateway {
+		t.Fatal("preview rows did not show gateway address old/new")
+	}
+	if !foundSecret {
+		t.Fatal("preview rows did not mark secrets")
+	}
+}
