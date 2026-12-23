@@ -261,6 +261,7 @@
     var confirmFlowBusy = false;
     var pageLeaving = false;
     var POST_TIMEOUT_MS = 10000;
+    var GET_TIMEOUT_MS = 10000;
 
     function setText(id, text) {
       var el = document.getElementById(id);
@@ -372,22 +373,73 @@
       });
     }
 
-    function getJSON(path) {
-      return fetch(path, {
-        credentials: "same-origin",
-        headers: { "Accept": "application/json" }
-      }).then(function (response) {
-        if (response.status === 401) {
-          window.location.assign("/");
-          return { ok: false, status: 401, data: {} };
-        }
-        return responseBody(response).then(function (data) {
-          return { ok: response.ok, status: response.status, data: data || {} };
-        }, function () {
-          if (response.ok) {
-            throw responseUnreadableError();
+    function getJSON(path, timeoutMs) {
+      var limit = typeof timeoutMs === "number" ? timeoutMs : GET_TIMEOUT_MS;
+      return new Promise(function (resolve, reject) {
+        var settled = false;
+        var AbortCtor = (window && window.AbortController) || (typeof AbortController !== "undefined" ? AbortController : null);
+        var controller = AbortCtor ? new AbortCtor() : null;
+        var timer = window.setTimeout(function () {
+          if (settled) {
+            return;
           }
-          return { ok: false, status: response.status, data: {} };
+          settled = true;
+          if (controller) {
+            try {
+              controller.abort();
+            } catch (e) {}
+          }
+          var timeoutError = new Error("request timed out");
+          timeoutError.requestTimedOut = true;
+          reject(timeoutError);
+        }, limit);
+        function finishResolve(result) {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          window.clearTimeout(timer);
+          resolve(result);
+        }
+        function finishReject(err) {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          window.clearTimeout(timer);
+          reject(err || new Error("request failed"));
+        }
+        var options = {
+          credentials: "same-origin",
+          headers: { "Accept": "application/json" }
+        };
+        if (controller) {
+          options.signal = controller.signal;
+        }
+        var request;
+        try {
+          request = fetch(path, options);
+        } catch (e) {
+          finishReject(e);
+          return;
+        }
+        Promise.resolve(request).then(function (response) {
+          if (response.status === 401) {
+            finishResolve({ ok: false, status: 401, data: {} });
+            window.location.assign("/");
+            return;
+          }
+          return responseBody(response).then(function (data) {
+            finishResolve({ ok: response.ok, status: response.status, data: data || {} });
+          }, function () {
+            if (response.ok) {
+              finishReject(responseUnreadableError());
+              return;
+            }
+            finishResolve({ ok: false, status: response.status, data: {} });
+          });
+        }).catch(function (err) {
+          finishReject(err);
         });
       });
     }

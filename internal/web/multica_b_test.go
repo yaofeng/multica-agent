@@ -5384,6 +5384,40 @@ func TestFrontendOperationPollingValidatesPayloadBeforeRendering(t *testing.T) {
 	}
 }
 
+func TestFrontendGetJSONHasPerRequestTimeout(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("static", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(raw)
+	for _, want := range []string{
+		"var GET_TIMEOUT_MS = 10000;",
+		"function getJSON(path, timeoutMs) {",
+		"timeoutError.requestTimedOut = true;",
+		"controller.abort();",
+		"window.clearTimeout(timer);",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("app.js missing getJSON per-request timeout behavior %q", want)
+		}
+	}
+	start := strings.Index(script, "function getJSON(")
+	end := strings.Index(script[start:], "\n    }")
+	body := script[start:]
+	if end > 0 {
+		body = script[start : start+end]
+	}
+	timer := strings.Index(body, "window.setTimeout(function () {")
+	abort := strings.Index(body, "controller.abort();")
+	clear := strings.Index(body, "window.clearTimeout(timer);")
+	if timer < 0 || abort < 0 || clear < 0 || timer > abort {
+		t.Errorf("getJSON must arm a timeout that aborts and settles the request")
+	}
+	if fetchCall := strings.Index(body, "fetch(path, options)"); fetchCall < 0 || abort > fetchCall {
+		t.Errorf("getJSON must configure the request before starting fetch")
+	}
+}
+
 func TestFrontendConnectionPreviewTracksCurrentInput(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("static", "app.js"))
 	if err != nil {

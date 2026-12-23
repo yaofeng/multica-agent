@@ -1066,6 +1066,73 @@
     });
   });
 
+  scenario("operation poll hung request times out per request and reaches retry limit", async function () {
+    var env = createEnv();
+    var opId = "op-poll-hung";
+    var pollCount = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm") {
+        return loginConfirmResponse("hung-token");
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/multica/login") {
+        return { status: 202, data: { operation_id: opId, operation: { steps: [] } } };
+      }
+      if (req.path === "/api/multica/operations/" + opId) {
+        pollCount++;
+        if (pollCount === 1) {
+          return {
+            status: 200,
+            data: {
+              id: opId,
+              kind: "login",
+              status: "running",
+              steps: [{ step: 1, name: "登录并写入 profile", status: "running" }],
+              message: "正在执行登录"
+            }
+          };
+        }
+        return { hang: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await openLoginRound(env);
+    env.el("confirm-ok").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/operations/" + opId).length === 1, "initial operation poll missing");
+    assert(env.el("step-list").children.length === 1, "initial operation step not rendered");
+    assertContains(env.el("action-status").textContent, "正在执行登录", "initial operation message missing");
+    await env.advance(600);
+    assert(env.requestsTo("/api/multica/operations/" + opId).length === 2, "hung operation poll request missing");
+    await env.advance(10000);
+    var hung = env.requestsTo("/api/multica/operations/" + opId);
+    assert(hung.length === 2, "timed out operation request did not wait for the retry backoff: " + hung.length);
+    assert(hung[1].signal && hung[1].signal.aborted, "hung operation request was not aborted by the per-request time budget");
+    assert(env.el("step-list").children.length === 1, "request timeout erased displayed operation steps");
+    assertContains(env.el("step-list").children[0].textContent, "1. 登录并写入 profile：running", "request timeout changed displayed step");
+    assertContains(env.el("action-status").textContent, "正在执行登录", "request timeout changed displayed message");
+    await env.advance(13300000);
+    var all = env.requestsTo("/api/multica/operations/" + opId);
+    assert(all.length === 1200, "hung operation poll did not stop at the retry limit: " + all.length);
+    for (var i = 1; i < all.length; i++) {
+      assert(all[i].signal && all[i].signal.aborted, "hung operation request " + (i + 1) + " was not aborted by the per-request time budget");
+    }
+    assertContains(env.el("action-error").textContent, "已达到重试上限", "retry limit wording missing after hung requests");
+    assertContains(env.el("action-error").textContent, "已保留当前显示的结果", "retained-result wording missing after hung requests");
+    assert(env.el("step-list").children.length === 1, "retry limit erased displayed operation steps");
+    assertContains(env.el("step-list").children[0].textContent, "1. 登录并写入 profile：running", "retry limit changed displayed step");
+    assertContains(env.el("action-status").textContent, "正在执行登录", "retry limit changed displayed message");
+    assert(env.historyCalls.length === 1 && env.historyCalls[0] === "/multica?op=" + opId,
+      "unexpected operation history after hung poll: " + JSON.stringify(env.historyCalls));
+    for (var j = 0; j < env.historyCalls.length; j++) {
+      assertNotContains(env.historyCalls[j], "done=1", "hung poll marked operation done");
+    }
+    assert(env.reloads === 0, "hung poll reloaded the page");
+  });
+
   scenario("daemon error without classification is shown verbatim", async function () {
     var env = createEnv();
     env.respond = function (req) {
