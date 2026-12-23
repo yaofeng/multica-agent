@@ -214,6 +214,15 @@ func NewOperationManager(controller *RuntimeController) *OperationManager {
 	}
 }
 
+func cloneOperationSteps(steps []OperationStep) []OperationStep {
+	if len(steps) == 0 {
+		return []OperationStep{}
+	}
+	copied := make([]OperationStep, len(steps))
+	copy(copied, steps)
+	return copied
+}
+
 func (m *OperationManager) snapshotOperation(id, sessionID string) (Operation, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -222,7 +231,7 @@ func (m *OperationManager) snapshotOperation(id, sessionID string) (Operation, b
 		return Operation{}, false
 	}
 	copied := *op
-	copied.Steps = append([]OperationStep(nil), op.Steps...)
+	copied.Steps = cloneOperationSteps(op.Steps)
 	return copied, true
 }
 
@@ -246,7 +255,7 @@ func (m *OperationManager) LatestLogin() *Operation {
 		return nil
 	}
 	copied := *op
-	copied.Steps = append([]OperationStep(nil), op.Steps...)
+	copied.Steps = cloneOperationSteps(op.Steps)
 	return &copied
 }
 
@@ -369,7 +378,7 @@ func (m *OperationManager) StartLoginOwned(sessionID string, interruptDaemon, on
 		return nil, err
 	}
 	copied := *op
-	copied.Steps = append([]OperationStep(nil), op.Steps...)
+	copied.Steps = cloneOperationSteps(op.Steps)
 	go m.runLogin(op.ID, saved.Target, string(pat), interruptDaemon, onlyStep1, snapshot.Revision, mode, release)
 	return &copied, nil
 }
