@@ -215,21 +215,43 @@ func (m *OperationManager) newOperationLocked(kind, sessionID string) (*Operatio
 	return op, nil
 }
 
-func (c *RuntimeController) beginWrite() (func(), error) {
+// writeBlockedError reports why this controller cannot start a write: a held
+// or failed runtime lock, manual recovery, shutdown, or an existing pending
+// journal. It never writes or mutates state.
+func (c *RuntimeController) writeBlockedError() error {
 	if err := c.canOperate(); err != nil {
-		return nil, err
+		return err
 	}
 	if c.shutting.Load() {
-		return nil, errServiceShuttingDown
+		return errServiceShuttingDown
+	}
+	paths := RuntimeContractForHome(c.cfg.Home)
+	if _, exists, err := LoadRuntimeModePending(paths.Pending); err != nil {
+		return err
+	} else if exists {
+		return ErrRuntimeTransitionPending
+	}
+	return nil
+}
+
+func (c *RuntimeController) beginWrite() (func(), error) {
+	if err := c.writeBlockedError(); err != nil {
+		return nil, err
+	}
+	if hook := c.beforeWriteLock; hook != nil {
+		hook()
 	}
 	select {
 	case c.opMu <- struct{}{}:
 	default:
 		return nil, ErrOperationConflict
 	}
-	if c.shutting.Load() {
+	// Recheck after acquiring the write mutex: a concurrent switch to
+	// read-only/recovery or a new pending journal must not slip past the
+	// precheck. On failure release the mutex and return the same error.
+	if err := c.writeBlockedError(); err != nil {
 		<-c.opMu
-		return nil, errServiceShuttingDown
+		return nil, err
 	}
 	return func() { <-c.opMu }, nil
 }

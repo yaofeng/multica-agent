@@ -729,28 +729,36 @@ func TestProfileCleanupRetryStaysWhenProfileChanged(t *testing.T) {
 }
 
 func TestPendingStrictValidationRejectsUnknownFieldsAndBadRevisions(t *testing.T) {
-	valid := `{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"}}`
+	saved := `"saved":{"target":{"scheme":"https","host":"example.test","port":443,"path_prefix":"/"},"profile":"main","credential_field":"pat","credential_version":1}`
+	effective := `"effective":{"target":{"scheme":"https","host":"example.test","port":443,"path_prefix":"/"},"profile":"main","credential_field":"pat","credential_version":1}`
+	takeoverPrefix := `{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover",` + saved
+	valid := takeoverPrefix + `}}`
 	if _, err := ParseRuntimeModePending([]byte(valid)); err != nil {
 		t.Fatalf("valid v2 pending rejected: %v", err)
 	}
 	validCleanup := `"cleanup":{"profile":"main","token_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
 	for _, raw := range []string{
-		`{"version":1,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"}}`,
-		`{"version":2,"service":"multica","baseline_revision":2,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"}}`,
-		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"},"extra":1}`,
+		`{"version":1,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover",` + saved + `}}`,
+		`{"version":2,"service":"multica","baseline_revision":2,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover",` + saved + `}}`,
+		takeoverPrefix + `,"extra":1}}`,
 		`{"version":2,"service":"sync","baseline_revision":1,"target_revision":2,"mode":"disabled","snapshot":{"mode":"disabled"}}`,
 		// Duplicate keys and case aliases at top and nested levels.
-		`{"version":2,"service":"multica","service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"}}`,
-		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover","mode":"takeover"}}`,
-		`{"Version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"}}`,
-		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"Mode":"takeover"}}`,
+		`{"version":2,"service":"multica","service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover",` + saved + `}}`,
+		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover","mode":"takeover",` + saved + `}}`,
+		`{"Version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover",` + saved + `}}`,
+		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"Mode":"takeover",` + saved + `}}`,
 		// Impossible combinations: takeover cannot delete credentials, cleanup requires disabled + delete, Magpie has no credentials.
-		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"},"delete_credentials":true}`,
-		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"},` + validCleanup + `}`,
+		takeoverPrefix + `,"delete_credentials":true}}`,
+		takeoverPrefix + `,` + validCleanup + `}}`,
 		`{"version":2,"service":"magpie","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"},"delete_credentials":true}`,
 		`{"version":2,"service":"magpie","baseline_revision":1,"target_revision":2,"mode":"disabled","snapshot":{"mode":"disabled"},"delete_credentials":true,` + validCleanup + `}`,
-		`{"version":2,"service":"magpie","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover","saved":{"target":{"scheme":"https","host":"example.test","port":443,"path_prefix":"/"},"profile":"main","credential_field":"pat","credential_version":1}}}`,
+		`{"version":2,"service":"magpie","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover",` + saved + `}}`,
 		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"disabled","snapshot":{"mode":"disabled","saved":{"target":{"scheme":"https","host":"example.test","port":443,"path_prefix":"/"},"profile":"other","credential_field":"pat","credential_version":1}},"delete_credentials":true,` + validCleanup + `}`,
+		// Multica shape rules: takeover needs Saved; disabled/inherited carry no records.
+		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover"}}`,
+		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"takeover","snapshot":{"mode":"takeover",` + effective + `}}`,
+		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"disabled","snapshot":{"mode":"disabled",` + saved + `},"delete_credentials":true}`,
+		`{"version":2,"service":"multica","baseline_revision":1,"target_revision":2,"mode":"inherited","snapshot":{"mode":"inherited",` + effective + `},"delete_credentials":true}`,
 	} {
 		if _, err := ParseRuntimeModePending([]byte(raw)); err == nil {
 			t.Errorf("pending accepted invalid shape: %s", raw)
@@ -2614,9 +2622,17 @@ func TestStartupPreflightPendingCasesDoNotAdvanceSnapshot(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(paths.Pending), 0o700); err != nil {
 			t.Fatal(err)
 		}
+		target, _ := ParseCredentialTarget("https://example.test")
 		pending := RuntimeModePending{
 			Version: 2, Service: ServiceMultica, BaselineRevision: 1, TargetRevision: 2,
-			Mode: ConnectionModeTakeover, Snapshot: ServiceConnectionState{Mode: ConnectionModeTakeover},
+			Mode: ConnectionModeTakeover,
+			Snapshot: ServiceConnectionState{
+				Mode: ConnectionModeTakeover,
+				Saved: &ConnectionRecord{
+					Target: target, Profile: "main",
+					CredentialField: "pat", CredentialVersion: 1,
+				},
+			},
 		}
 		if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
 			t.Fatal(err)
@@ -3863,4 +3879,474 @@ func TestFrontendConfirmTokensAreRequestedAtDisplayAndReconfirmed(t *testing.T) 
 			t.Errorf("app.js still executes a token without re-displaying confirmation %q", forbidden)
 		}
 	}
+}
+
+func TestBeginWriteRechecksWritabilityAfterAcquiringOpMu(t *testing.T) {
+	t.Run("concurrent recovery switch", func(t *testing.T) {
+		srv, _ := startBEnv(t, nil)
+		srv.runtime.beforeWriteLock = func() {
+			srv.runtime.setRecovery(ErrRuntimeStateMismatch)
+		}
+		if _, err := srv.runtime.beginWrite(); !errors.Is(err, ErrRuntimeStateMismatch) {
+			t.Fatalf("beginWrite crossing recovery err=%v, want ErrRuntimeStateMismatch", err)
+		}
+		srv.runtime.beforeWriteLock = nil
+		srv.runtime.setRecovery(nil)
+		release, err := srv.runtime.beginWrite()
+		if err != nil {
+			t.Fatalf("write lock was not released after failed recheck: %v", err)
+		}
+		release()
+	})
+	t.Run("pending journal appears after precheck", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		paths := RuntimeContractForHome(env.cfg.Home)
+		srv.runtime.beforeWriteLock = func() {
+			pending := RuntimeModePending{
+				Version: RuntimeModePendingVersion, Service: ServiceMultica,
+				BaselineRevision: 1, TargetRevision: 2,
+				Mode: ConnectionModeDisabled, Snapshot: ServiceConnectionState{Mode: ConnectionModeDisabled},
+				DeleteCredentials: true,
+			}
+			if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+				t.Errorf("write pending hook: %v", err)
+			}
+		}
+		if _, err := srv.runtime.beginWrite(); !errors.Is(err, ErrRuntimeTransitionPending) {
+			t.Fatalf("beginWrite crossing pending err=%v, want ErrRuntimeTransitionPending", err)
+		}
+		srv.runtime.beforeWriteLock = nil
+		if err := os.Remove(paths.Pending); err != nil {
+			t.Fatal(err)
+		}
+		release, err := srv.runtime.beginWrite()
+		if err != nil {
+			t.Fatalf("write lock was not released after pending recheck: %v", err)
+		}
+		release()
+	})
+}
+
+func TestPendingJournalBlocksAllWriteEntryPointsWithoutWrites(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	saveTestConnection(t, srv, "https://example.test", "pat-blocked")
+	paths := RuntimeContractForHome(env.cfg.Home)
+	profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+	_ = os.MkdirAll(filepath.Dir(profilePath), 0o700)
+	profileBefore := []byte(`{"token":"pat-blocked","server_url":"https://example.test"}`)
+	if err := os.WriteFile(profilePath, profileBefore, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _ := srv.runtime.store.Snapshot()
+	pending := RuntimeModePending{
+		Version: RuntimeModePendingVersion, Service: ServiceMultica,
+		BaselineRevision: snapshot.Revision, TargetRevision: snapshot.Revision + 1,
+		Mode: ConnectionModeDisabled, Snapshot: ServiceConnectionState{Mode: ConnectionModeDisabled},
+		DeleteCredentials: true,
+	}
+	if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+		t.Fatal(err)
+	}
+	stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+	pendingBefore, _ := os.ReadFile(paths.Pending)
+	session, csrf := newBAPISession(t, srv)
+	calls := []struct {
+		path string
+		body any
+	}{
+		{"/api/multica/connection/save", map[string]any{"target": "https://other.example", "pat": "pat-new"}},
+		{"/api/multica/workspaces/query", map[string]any{}},
+		{"/api/multica/workspaces/change", map[string]any{"workspace": "alpha"}},
+		{"/api/multica/connection/clear", map[string]any{"confirm_token": "x"}},
+		{"/api/multica/connection/restore", map[string]any{"confirm_token": "x"}},
+		{"/api/multica/connection/cleanup/retry", map[string]any{}},
+		{"/api/multica/login", map[string]any{"confirm_token": "x"}},
+		{"/api/multica/daemon/start", map[string]any{}},
+		{"/api/multica/daemon/stop", map[string]any{"confirm_token": "x"}},
+		{"/api/multica/daemon/restart", map[string]any{"confirm_token": "x"}},
+	}
+	for _, call := range calls {
+		code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, call.path, call.body)
+		if code != http.StatusConflict {
+			t.Errorf("%s status=%d body=%v, want 409", call.path, code, payload)
+			continue
+		}
+		if msg, _ := payload["error"].(string); !strings.Contains(msg, "模式切换尚未完成") {
+			t.Errorf("%s error=%q, want pending transition reason", call.path, msg)
+		}
+	}
+	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	assertFileBytesEqual(t, paths.Pending, pendingBefore)
+	assertFileBytesEqual(t, profilePath, profileBefore)
+}
+
+func TestSaveConnectionWithPendingOrReadOnlyIsZeroWrite(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	target, _ := ParseCredentialTarget("https://example.test")
+	saveTestConnection(t, srv, target.String(), "pat-old")
+	paths := RuntimeContractForHome(env.cfg.Home)
+	digest := strings.Repeat("b", 64)
+	cleanup := RuntimeProfileCleanup{
+		Version: 1, Service: ServiceMultica, Profile: "main",
+		TokenDigest: digest, RequestedAt: "2026-12-23T08:30:00Z",
+	}
+	if err := WriteRuntimeProfileCleanup(paths.Cleanup, cleanup); err != nil {
+		t.Fatal(err)
+	}
+	cleanupBefore, _ := os.ReadFile(paths.Cleanup)
+	snapshot, _ := srv.runtime.store.Snapshot()
+	stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+	pending := RuntimeModePending{
+		Version: RuntimeModePendingVersion, Service: ServiceMultica,
+		BaselineRevision: snapshot.Revision, TargetRevision: snapshot.Revision + 1,
+		Mode: ConnectionModeDisabled, Snapshot: ServiceConnectionState{Mode: ConnectionModeDisabled},
+		DeleteCredentials: true,
+		Cleanup: &RuntimePendingCleanup{
+			Profile: "main", TokenDigest: digest, RequestedAt: "2026-12-23T08:30:00Z",
+		},
+	}
+	if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+		t.Fatal(err)
+	}
+	pendingBefore, _ := os.ReadFile(paths.Pending)
+	if err := srv.runtime.saveConnection(SaveConnectionInput{Target: target.String(), PAT: "pat-sealed-while-pending"}); !errors.Is(err, ErrRuntimeTransitionPending) {
+		t.Fatalf("save while pending err=%v, want ErrRuntimeTransitionPending", err)
+	}
+	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	assertFileBytesEqual(t, paths.Cleanup, cleanupBefore)
+	assertFileBytesEqual(t, paths.Pending, pendingBefore)
+	after, _ := srv.runtime.store.Snapshot()
+	if count := countMulticaPATCredentials(after); count != 1 {
+		t.Fatalf("pending-blocked save sealed credentials: count=%d", count)
+	}
+	if err := os.Remove(paths.Pending); err != nil {
+		t.Fatal(err)
+	}
+	srv.runtime.setRecovery(ErrRuntimeStateMismatch)
+	if err := srv.runtime.saveConnection(SaveConnectionInput{Target: target.String(), PAT: "pat-sealed-readonly"}); !errors.Is(err, ErrRuntimeStateMismatch) {
+		t.Fatalf("save while read-only err=%v, want ErrRuntimeStateMismatch", err)
+	}
+	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	assertFileBytesEqual(t, paths.Cleanup, cleanupBefore)
+	after, _ = srv.runtime.store.Snapshot()
+	if count := countMulticaPATCredentials(after); count != 1 {
+		t.Fatalf("read-only save sealed credentials: count=%d", count)
+	}
+}
+
+func TestRecoverySameModeMarkerNotRewritten(t *testing.T) {
+	t.Run("baseline forward-fill with matching marker", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		target, _ := ParseCredentialTarget("https://example.test")
+		saveTestConnection(t, srv, target.String(), "pat-same")
+		profile := NormalizeRuntimeProfile(env.cfg.Profile)
+		profilePath, _ := profileConfigPath(env.cfg.Home, profile)
+		_ = os.MkdirAll(filepath.Dir(profilePath), 0o700)
+		profileRaw := []byte(`{"token":"pat-same","server_url":` + `"` + target.String() + `","theme":"dark"}`)
+		if err := os.WriteFile(profilePath, profileRaw, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, _ := srv.runtime.store.Snapshot()
+		paths := RuntimeContractForHome(env.cfg.Home)
+		if _, err := WriteTakeoverMarkerForService(paths.Marker, TakeoverMarker{}, false, profile, ServiceMultica, ConnectionModeDisabled); err != nil {
+			t.Fatal(err)
+		}
+		pending := RuntimeModePending{
+			Version: RuntimeModePendingVersion, Service: ServiceMultica,
+			BaselineRevision: snapshot.Revision, TargetRevision: snapshot.Revision + 1,
+			Mode: ConnectionModeDisabled, Snapshot: ServiceConnectionState{Mode: ConnectionModeDisabled},
+			DeleteCredentials: true,
+			Cleanup: &RuntimePendingCleanup{
+				Profile: profile, TokenDigest: profileCleanupDigest("pat-same", target),
+			},
+		}
+		if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Unix(1700000000, 0)
+		if err := os.Chtimes(paths.Marker, old, old); err != nil {
+			t.Fatal(err)
+		}
+		markerBefore, _ := os.ReadFile(paths.Marker)
+		srv.Close()
+		restarted, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer restarted.Close()
+		if restarted.runtime.recoveryErr() != nil {
+			t.Fatalf("recovery: %v", restarted.runtime.recoveryErr())
+		}
+		assertFileBytesEqual(t, paths.Marker, markerBefore)
+		info, err := os.Stat(paths.Marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.ModTime().Equal(old) {
+			t.Fatalf("marker rewritten: mtime=%v want=%v", info.ModTime(), old)
+		}
+		if _, exists, loadErr := LoadRuntimeModePending(paths.Pending); loadErr != nil || exists {
+			t.Fatalf("pending remained exists=%v err=%v", exists, loadErr)
+		}
+		after, _ := restarted.runtime.store.Snapshot()
+		if after.Connections.Multica.Mode != ConnectionModeDisabled {
+			t.Fatalf("mode=%q want disabled", after.Connections.Multica.Mode)
+		}
+		cleaned, _ := os.ReadFile(profilePath)
+		if strings.Contains(string(cleaned), "pat-same") || strings.Contains(string(cleaned), "server_url") || !strings.Contains(string(cleaned), "theme") {
+			t.Fatalf("profile cleanup = %s", cleaned)
+		}
+	})
+	t.Run("target revision with matching marker", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		target, _ := ParseCredentialTarget("https://example.test")
+		saveTestConnection(t, srv, target.String(), "pat-committed")
+		snapshot, _ := srv.runtime.store.Snapshot()
+		saved := snapshot.Connections.Multica.Saved
+		paths := RuntimeContractForHome(env.cfg.Home)
+		pending := RuntimeModePending{
+			Version: RuntimeModePendingVersion, Service: ServiceMultica,
+			BaselineRevision: snapshot.Revision - 1, TargetRevision: snapshot.Revision,
+			Mode: ConnectionModeTakeover,
+			Snapshot: ServiceConnectionState{
+				Mode: ConnectionModeTakeover, Saved: copyConnectionRecord(saved),
+			},
+		}
+		if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Unix(1700000000, 0)
+		if err := os.Chtimes(paths.Marker, old, old); err != nil {
+			t.Fatal(err)
+		}
+		markerBefore, _ := os.ReadFile(paths.Marker)
+		stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+		srv.Close()
+		restarted, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer restarted.Close()
+		if restarted.runtime.recoveryErr() != nil {
+			t.Fatalf("recovery: %v", restarted.runtime.recoveryErr())
+		}
+		assertFileBytesEqual(t, paths.Marker, markerBefore)
+		info, err := os.Stat(paths.Marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.ModTime().Equal(old) {
+			t.Fatalf("target marker rewritten: mtime=%v want=%v", info.ModTime(), old)
+		}
+		if _, exists, loadErr := LoadRuntimeModePending(paths.Pending); loadErr != nil || exists {
+			t.Fatalf("pending remained exists=%v err=%v", exists, loadErr)
+		}
+		if strings.Contains(string(stateBefore), "pat-committed") {
+			t.Fatal("fixture unexpectedly stored plaintext PAT")
+		}
+	})
+}
+
+func TestPendingRevisionConflictIsZeroWriteAndManualRecovery(t *testing.T) {
+	t.Run("startup recovery", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		target, _ := ParseCredentialTarget("https://example.test")
+		saveTestConnection(t, srv, target.String(), "pat-conflict")
+		snapshot, _ := srv.runtime.store.Snapshot()
+		saved := snapshot.Connections.Multica.Saved
+		profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+		_ = os.MkdirAll(filepath.Dir(profilePath), 0o700)
+		profileRaw := []byte(`{"token":"pat-conflict","server_url":"https://example.test"}`)
+		if err := os.WriteFile(profilePath, profileRaw, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		paths := RuntimeContractForHome(env.cfg.Home)
+		pending := RuntimeModePending{
+			Version: RuntimeModePendingVersion, Service: ServiceMultica,
+			BaselineRevision: snapshot.Revision + 10, TargetRevision: snapshot.Revision + 11,
+			Mode: ConnectionModeTakeover,
+			Snapshot: ServiceConnectionState{
+				Mode: ConnectionModeTakeover, Saved: copyConnectionRecord(saved),
+			},
+		}
+		if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+			t.Fatal(err)
+		}
+		stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+		markerBefore, _ := os.ReadFile(paths.Marker)
+		pendingBefore, _ := os.ReadFile(paths.Pending)
+		old := time.Unix(1700000000, 0)
+		_ = os.Chtimes(paths.Marker, old, old)
+		srv.Close()
+		restarted, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer restarted.Close()
+		if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeStateMismatch) {
+			t.Fatalf("recovery=%v want ErrRuntimeStateMismatch", restarted.runtime.recoveryErr())
+		}
+		if view := restarted.runtime.pageView(); view.Status.State != MulticaStateRecovery || view.Status.Label != "需人工恢复" {
+			t.Fatalf("status=%+v", view.Status)
+		}
+		assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+		assertFileBytesEqual(t, paths.Marker, markerBefore)
+		assertFileBytesEqual(t, paths.Pending, pendingBefore)
+		assertFileBytesEqual(t, profilePath, profileRaw)
+		info, _ := os.Stat(paths.Marker)
+		if !info.ModTime().Equal(old) {
+			t.Fatalf("conflict rewrote marker mtime=%v", info.ModTime())
+		}
+	})
+	t.Run("online forward and commit", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		target, _ := ParseCredentialTarget("https://example.test")
+		saveTestConnection(t, srv, target.String(), "pat-online")
+		snapshot, _ := srv.runtime.store.Snapshot()
+		saved := snapshot.Connections.Multica.Saved
+		pending := RuntimeModePending{
+			Version: RuntimeModePendingVersion, Service: ServiceMultica,
+			BaselineRevision: snapshot.Revision + 10, TargetRevision: snapshot.Revision + 11,
+			Mode: ConnectionModeTakeover,
+			Snapshot: ServiceConnectionState{
+				Mode: ConnectionModeTakeover, Saved: copyConnectionRecord(saved),
+			},
+		}
+		paths := RuntimeContractForHome(env.cfg.Home)
+		stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+		markerBefore, _ := os.ReadFile(paths.Marker)
+		if err := srv.runtime.forwardCommitPendingLocked(pending); !errors.Is(err, ErrRuntimeStateMismatch) {
+			t.Fatalf("online forward conflict err=%v, want ErrRuntimeStateMismatch", err)
+		}
+		assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+		assertFileBytesEqual(t, paths.Marker, markerBefore)
+		if _, exists, loadErr := LoadRuntimeModePending(paths.Pending); loadErr != nil || exists {
+			t.Fatalf("online forward wrote pending exists=%v err=%v", exists, loadErr)
+		}
+		if err := srv.runtime.commitPendingLocked(pending); !errors.Is(err, ErrRuntimeStateMismatch) {
+			t.Fatalf("online commit conflict err=%v, want ErrRuntimeStateMismatch", err)
+		}
+		if !errors.Is(srv.runtime.recoveryErr(), ErrRuntimeStateMismatch) {
+			t.Fatalf("online commit recovery=%v", srv.runtime.recoveryErr())
+		}
+		assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+		assertFileBytesEqual(t, paths.Marker, markerBefore)
+		if _, exists, loadErr := LoadRuntimeModePending(paths.Pending); loadErr != nil || exists {
+			t.Fatalf("online commit wrote pending exists=%v err=%v", exists, loadErr)
+		}
+		after, _ := srv.runtime.store.Snapshot()
+		if after.Revision != snapshot.Revision {
+			t.Fatalf("online conflict advanced revision %d -> %d", snapshot.Revision, after.Revision)
+		}
+	})
+}
+
+func TestPendingProfileMismatchIsZeroWriteAndManualRecovery(t *testing.T) {
+	t.Run("restart after profile change with pending before marker", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		target, _ := ParseCredentialTarget("https://example.test")
+		if err := srv.runtime.store.PutCredential(ServiceMultica, "pat", target, 1, []byte("pat-profile")); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, _ := srv.runtime.store.Snapshot()
+		paths := RuntimeContractForHome(env.cfg.Home)
+		if _, statErr := os.Stat(paths.Marker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("fixture marker exists: %v", statErr)
+		}
+		profileRaw := []byte(`{"token":"pat-profile","server_url":"https://example.test","theme":"dark"}`)
+		workProfile, _ := profileConfigPath(env.cfg.Home, "work")
+		_ = os.MkdirAll(filepath.Dir(workProfile), 0o700)
+		if err := os.WriteFile(workProfile, profileRaw, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		pending := RuntimeModePending{
+			Version: RuntimeModePendingVersion, Service: ServiceMultica,
+			BaselineRevision: snapshot.Revision, TargetRevision: snapshot.Revision + 1,
+			Mode: ConnectionModeTakeover,
+			Snapshot: ServiceConnectionState{
+				Mode: ConnectionModeTakeover,
+				Saved: &ConnectionRecord{
+					Target: target, Profile: "main",
+					CredentialField: "pat", CredentialVersion: 1,
+				},
+			},
+		}
+		if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+			t.Fatal(err)
+		}
+		stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+		pendingBefore, _ := os.ReadFile(paths.Pending)
+		srv.Close()
+		env.cfg.Profile = "work"
+		restarted, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer restarted.Close()
+		if restarted.runtime.recoveryErr() == nil {
+			t.Fatal("profile mismatch did not enter manual recovery")
+		}
+		if view := restarted.runtime.pageView(); view.Status.State != MulticaStateRecovery || view.Status.Label != "需人工恢复" {
+			t.Fatalf("status=%+v", view.Status)
+		}
+		assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+		assertFileBytesEqual(t, paths.Pending, pendingBefore)
+		assertFileBytesEqual(t, workProfile, profileRaw)
+		if _, statErr := os.Stat(paths.Marker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("profile mismatch wrote marker: %v", statErr)
+		}
+	})
+	t.Run("online forward and commit saved profile mismatch", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		target, _ := ParseCredentialTarget("https://example.test")
+		saveTestConnection(t, srv, target.String(), "pat-online-profile")
+		snapshot, _ := srv.runtime.store.Snapshot()
+		record := copyConnectionRecord(snapshot.Connections.Multica.Saved)
+		record.Profile = "other"
+		pending := RuntimeModePending{
+			Version: RuntimeModePendingVersion, Service: ServiceMultica,
+			BaselineRevision: snapshot.Revision, TargetRevision: snapshot.Revision + 1,
+			Mode:     ConnectionModeTakeover,
+			Snapshot: ServiceConnectionState{Mode: ConnectionModeTakeover, Saved: record},
+		}
+		paths := RuntimeContractForHome(env.cfg.Home)
+		stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+		markerBefore, _ := os.ReadFile(paths.Marker)
+		if err := srv.runtime.forwardCommitPendingLocked(pending); !errors.Is(err, ErrRuntimeMarkerCorrupt) {
+			t.Fatalf("online forward profile mismatch err=%v, want ErrRuntimeMarkerCorrupt", err)
+		}
+		assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+		assertFileBytesEqual(t, paths.Marker, markerBefore)
+		if err := srv.runtime.commitPendingLocked(pending); !errors.Is(err, ErrRuntimeMarkerCorrupt) {
+			t.Fatalf("online commit profile mismatch err=%v, want ErrRuntimeMarkerCorrupt", err)
+		}
+		if !errors.Is(srv.runtime.recoveryErr(), ErrRuntimeMarkerCorrupt) {
+			t.Fatalf("online profile mismatch recovery=%v", srv.runtime.recoveryErr())
+		}
+		assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+		assertFileBytesEqual(t, paths.Marker, markerBefore)
+		if _, exists, loadErr := LoadRuntimeModePending(paths.Pending); loadErr != nil || exists {
+			t.Fatalf("profile mismatch wrote pending exists=%v err=%v", exists, loadErr)
+		}
+	})
+	t.Run("online forward and commit effective profile mismatch", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		target, _ := ParseCredentialTarget("https://example.test")
+		saveTestConnection(t, srv, target.String(), "pat-effective-profile")
+		snapshot, _ := srv.runtime.store.Snapshot()
+		saved := copyConnectionRecord(snapshot.Connections.Multica.Saved)
+		effective := copyConnectionRecord(saved)
+		effective.Profile = "other"
+		pending := RuntimeModePending{
+			Version: RuntimeModePendingVersion, Service: ServiceMultica,
+			BaselineRevision: snapshot.Revision, TargetRevision: snapshot.Revision + 1,
+			Mode:     ConnectionModeTakeover,
+			Snapshot: ServiceConnectionState{Mode: ConnectionModeTakeover, Saved: saved, Effective: effective},
+		}
+		stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+		if err := srv.runtime.forwardCommitPendingLocked(pending); !errors.Is(err, ErrRuntimeMarkerCorrupt) {
+			t.Fatalf("online forward effective mismatch err=%v, want ErrRuntimeMarkerCorrupt", err)
+		}
+		assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+	})
 }

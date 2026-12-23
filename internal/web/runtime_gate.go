@@ -186,6 +186,15 @@ func (p RuntimeModePending) Validate() error {
 	if p.DeleteCredentials && (p.Service != ServiceMultica || p.Mode == ConnectionModeTakeover) {
 		return fmt.Errorf("%w: delete credentials is only valid for disabling or restoring inherited multica", ErrRuntimeMarkerCorrupt)
 	}
+	if p.Service == ServiceMultica {
+		if p.Mode == ConnectionModeTakeover {
+			if p.Snapshot.Saved == nil {
+				return fmt.Errorf("%w: pending multica takeover requires a saved record", ErrRuntimeMarkerCorrupt)
+			}
+		} else if p.Snapshot.Saved != nil || p.Snapshot.Effective != nil {
+			return fmt.Errorf("%w: pending multica %s cannot contain connection records", ErrRuntimeMarkerCorrupt, p.Mode)
+		}
+	}
 	if p.Cleanup != nil {
 		if err := p.Cleanup.Validate(); err != nil {
 			return err
