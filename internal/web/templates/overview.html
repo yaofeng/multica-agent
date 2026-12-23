@@ -64,9 +64,9 @@
 </div>
 {{end}}
 <div class="tiles">
-<article class="tile"><span class="tlabel">daemon</span><strong>{{if .Overview.Multica}}{{if .Overview.Multica.DaemonRunning}}运行中{{else if eq .Overview.Multica.State "stopped"}}已停止{{else if or (eq .Overview.Multica.State "daemon_error") .Overview.Multica.DaemonFailure}}daemon 异常{{else}}未启动{{end}}{{else}}未启动{{end}}</strong><span class="tsup">设备 {{.Overview.Device}} · profile {{.Overview.Profile}}{{if and .Overview.Multica .Overview.Multica.DaemonDetail}} · {{.Overview.Multica.DaemonDetail}}{{end}}</span>{{if and .Overview.Multica (eq .Overview.Multica.State "stopped")}}<a class="button-link" href="/multica">启动 daemon</a>{{end}}</article>
-<article class="tile"><span class="tlabel">最近登录</span><strong>{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.Status}}{{else}}暂无记录{{end}}{{else}}暂无记录{{end}}</strong><span class="tsup">{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.At}} · {{.Overview.Multica.LastLogin.Detail}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}</span></article>
-<article class="tile"><span class="tlabel">最近同步</span><strong>尚未同步</strong><span class="tsup">暂无记录 · 未选择工具</span></article>
+<article class="tile"><span class="tlabel">daemon</span><span class="tval"><i class="led{{with .Overview.DaemonDotClass}} {{.}}{{end}}"></i><strong>{{if .Overview.Multica}}{{if .Overview.Multica.DaemonRunning}}运行中{{else if eq .Overview.Multica.State "stopped"}}已停止{{else if or (eq .Overview.Multica.State "daemon_error") .Overview.Multica.DaemonFailure}}daemon 异常{{else}}未启动{{end}}{{else}}未启动{{end}}</strong></span><span class="tsup">设备 {{.Overview.Device}} · profile {{.Overview.Profile}}{{if and .Overview.Multica .Overview.Multica.DaemonDetail}} · {{.Overview.Multica.DaemonDetail}}{{end}}</span>{{if and .Overview.Multica (eq .Overview.Multica.State "stopped")}}<a class="button-link" href="/multica">启动 daemon</a>{{end}}</article>
+<article class="tile"><span class="tlabel">最近登录</span><span class="tval"><i class="led{{with .Overview.LoginDotClass}} {{.}}{{end}}"></i><strong>{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.Status}}{{else}}暂无记录{{end}}{{else}}暂无记录{{end}}</strong></span><span class="tsup">{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.At}} · {{.Overview.Multica.LastLogin.Detail}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}</span></article>
+<article class="tile"><span class="tlabel">最近同步</span><span class="tval"><i class="led"></i><strong>尚未同步</strong></span><span class="tsup">暂无记录 · 未选择工具</span></article>
 </div>
 <div class="grid g2 ov">
 <article class="card" id="overview-multica-card">
@@ -145,17 +145,17 @@
 <div class="error" role="alert" data-overview-magpie-startup-panel="failed">
 <p class="failure-reason"><b>{{if .StartupRender.Failure}}{{.StartupRender.Failure.Class}}{{else}}渲染失败{{end}}</b>：{{if .StartupRender.Failure}}{{.StartupRender.Failure.Reason}}{{else}}启动自动配置失败。{{end}}</p>
 {{if .StartupRender.Failure}}{{if .StartupRender.Failure.NextStep}}<p class="muted">下一步：{{.StartupRender.Failure.NextStep}}</p>{{end}}{{end}}
-<button type="button" data-overview-magpie-retry="startup">重试</button>
+<button type="button" class="btn sm" data-overview-magpie-retry="startup">重试</button>
 </div>
 {{else if eq .StartupRender.Status "partial"}}
 <div class="warn" role="status" data-overview-magpie-startup-panel="partial">
 <p class="failure-reason"><b>部分完成</b>：{{if .StartupRender.Failure}}{{.StartupRender.Failure.Reason}}{{else}}部分工具已配置，但还有内容没有完成。{{end}}</p>
 {{if .StartupRender.Failure}}{{if .StartupRender.Failure.NextStep}}<p class="muted">下一步：{{.StartupRender.Failure.NextStep}}</p>{{end}}{{end}}
-<button type="button" data-overview-magpie-retry="startup">重试</button>
+<button type="button" class="btn sm" data-overview-magpie-retry="startup">重试</button>
 </div>
 {{else}}
 <p class="muted">{{.StartupRender.Detail}}{{if .StartupRender.At}} · {{text .StartupRender.At}}{{end}}</p>
-{{if and (ne .StartupRender.Status "success") (ne .StartupRender.Status "running")}}<button type="button" data-overview-magpie-retry="startup">重试</button>{{end}}
+{{if and (ne .StartupRender.Status "success") (ne .StartupRender.Status "running")}}<button type="button" class="btn sm" data-overview-magpie-retry="startup">重试</button>{{end}}
 {{end}}
 </div>
 {{end}}

@@ -144,7 +144,7 @@
 <h3 id="magpie-confirm-title">确认 Magpie 操作</h3>
 <div id="magpie-confirm-body"></div>
 <footer class="dfoot">
-<button type="button" id="magpie-confirm-cancel" autofocus>取消</button>
+<button type="button" id="magpie-confirm-cancel" autofocus class="btn">取消</button>
 <button type="button" id="magpie-confirm-ok" class="btn primary">确认</button>
 </footer>
 </form>
@@ -267,7 +267,7 @@
 {{else if .KeyConfigured}}
 <div class="card"><p class="muted">已配置密钥，尚未查询。点击「查询密钥」查看名称、用量与额度。</p></div>
 {{else}}
-<div class="card"><p class="muted">还没有配置 Magpie 密钥。请先在上方填写服务根地址和密钥，并保存连接。</p></div>
+<div class="card"><p class="muted">还没有配置 Magpie 密钥。请先点「修改连接」填写服务根地址和密钥，并保存连接。</p></div>
 {{end}}
 {{end}}
 

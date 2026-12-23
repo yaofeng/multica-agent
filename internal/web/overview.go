@@ -86,6 +86,38 @@ type OverviewMultica struct {
 	ServiceURL       string          `json:"-"`
 }
 
+// DaemonDotClass returns the summary-tile status dot for the daemon tile.
+// Green when the daemon is running, yellow for a daemon error, and gray when
+// stopped, unstarted, or unavailable.
+func (o Overview) DaemonDotClass() string {
+	if o.Multica == nil {
+		return ""
+	}
+	if o.Multica.DaemonRunning {
+		return "ok"
+	}
+	if o.Multica.State == MulticaStateDaemonError || o.Multica.DaemonFailure != nil {
+		return "warn"
+	}
+	return ""
+}
+
+// LoginDotClass returns the summary-tile status dot for the last-login tile.
+// Green for a successful login, yellow for a failure, and gray for no record.
+func (o Overview) LoginDotClass() string {
+	if o.Multica == nil || o.Multica.LastLogin == nil {
+		return ""
+	}
+	switch o.Multica.LastLogin.Status {
+	case "成功":
+		return "ok"
+	case "失败":
+		return "warn"
+	default:
+		return ""
+	}
+}
+
 // OverviewMagpie is the read-only summary card for Magpie. It is rendered in
 // the card grid only; Magpie never contributes to the top overview notice
 // banner, which stays reserved for state-store and Multica login/daemon issues.

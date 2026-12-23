@@ -1,9 +1,11 @@
 package web
 
 import (
+	"bytes"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -57,6 +59,7 @@ func TestPlanAConsoleTemplatesAndStaticAssets(t *testing.T) {
 		`id="magpie-edit-scrim"`, `id="magpie-edit-cancel"`, `id="magpie-model-search"`,
 		`id="magpie-model-search-empty"`, `id="magpie-top-models-content"`, `id="unsaved-dialog"`,
 		`aria-modal="true"`, `aria-label="修改 Magpie 连接"`, `id="magpie-confirm-cancel" autofocus`,
+		`请先点「修改连接」填写服务根地址和密钥`,
 	} {
 		if !strings.Contains(magpie, want) {
 			t.Errorf("magpie.html missing Plan A marker %q", want)
@@ -273,5 +276,127 @@ func TestPlanAShellDotsComeFromExistingRenderedState(t *testing.T) {
 		if got := shellMagpieDotFromOverview(&OverviewMagpie{State: state}); got != "" {
 			t.Errorf("Magpie %s dot = %q, want empty", state, got)
 		}
+	}
+}
+
+func TestPlanAButtonsUseSharedButtonStyles(t *testing.T) {
+	files := []string{"login.html", "overview.html", "multica.html", "magpie.html", "placeholder.html"}
+	tagRE := regexp.MustCompile(`(?s)<button\b[^>]*>`)
+	attrRE := regexp.MustCompile(`([A-Za-z0-9_-]+)="([^"]*)"`)
+	seen := 0
+	for _, name := range files {
+		raw, err := os.ReadFile(filepath.Join("templates", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		buttons := tagRE.FindAllString(string(raw), -1)
+		if len(buttons) == 0 {
+			t.Errorf("%s contains no buttons; test would be vacuous", name)
+		}
+		for _, tag := range buttons {
+			seen++
+			attrs := map[string]string{}
+			for _, match := range attrRE.FindAllStringSubmatch(tag, -1) {
+				attrs[match[1]] = match[2]
+			}
+			class := attrs["class"]
+			fields := strings.Fields(class)
+			hasBtn := false
+			for _, field := range fields {
+				if field == "btn" {
+					hasBtn = true
+					break
+				}
+			}
+			if hasBtn {
+				continue
+			}
+			exception := false
+			switch {
+			case name == "login.html" && attrs["id"] == "login-submit" && class == "primary":
+				exception = true
+			case class == "xbtn":
+				exception = true
+			case name == "overview.html" && class == "cli-retry lnk":
+				exception = true
+			}
+			if !exception {
+				t.Errorf("%s button without btn style: %s", name, tag)
+			}
+		}
+	}
+	if seen == 0 {
+		t.Fatal("no buttons checked")
+	}
+}
+
+func TestOverviewSummaryTilesShowStatusDots(t *testing.T) {
+	srv, _ := newTestServer(t)
+	render := func(ov Overview) string {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := srv.overviewTmpl.Execute(&buf, overviewPageData{Overview: ov}); err != nil {
+			t.Fatalf("render overview template: %v", err)
+		}
+		return buf.String()
+	}
+	cases := []struct {
+		name string
+		ov   Overview
+		want string
+	}{
+		{
+			name: "daemon running",
+			ov:   Overview{Multica: &OverviewMultica{DaemonRunning: true}},
+			want: `<span class="tval"><i class="led ok"></i><strong>运行中</strong></span>`,
+		},
+		{
+			name: "daemon error",
+			ov:   Overview{Multica: &OverviewMultica{State: MulticaStateDaemonError}},
+			want: `<span class="tval"><i class="led warn"></i><strong>daemon 异常</strong></span>`,
+		},
+		{
+			name: "daemon failure",
+			ov:   Overview{Multica: &OverviewMultica{DaemonFailure: &FailureInfo{Class: FailureCLI}}},
+			want: `<span class="tval"><i class="led warn"></i><strong>daemon 异常</strong></span>`,
+		},
+		{
+			name: "daemon stopped",
+			ov:   Overview{Multica: &OverviewMultica{State: "stopped"}},
+			want: `<span class="tval"><i class="led"></i><strong>已停止</strong></span>`,
+		},
+		{
+			name: "daemon unstarted",
+			ov:   Overview{},
+			want: `<span class="tval"><i class="led"></i><strong>未启动</strong></span>`,
+		},
+		{
+			name: "login success",
+			ov:   Overview{Multica: &OverviewMultica{LastLogin: &ResultSummary{Status: "成功"}}},
+			want: `<span class="tval"><i class="led ok"></i><strong>成功</strong></span>`,
+		},
+		{
+			name: "login failure",
+			ov:   Overview{Multica: &OverviewMultica{LastLogin: &ResultSummary{Status: "失败"}}},
+			want: `<span class="tval"><i class="led warn"></i><strong>失败</strong></span>`,
+		},
+		{
+			name: "login no record",
+			ov:   Overview{},
+			want: `<span class="tval"><i class="led"></i><strong>暂无记录</strong></span>`,
+		},
+		{
+			name: "sync not started",
+			ov:   Overview{},
+			want: `<span class="tval"><i class="led"></i><strong>尚未同步</strong></span>`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			html := render(tc.ov)
+			if !strings.Contains(html, tc.want) {
+				t.Errorf("overview tile marker missing %q", tc.want)
+			}
+		})
 	}
 }

@@ -375,6 +375,9 @@
         if (selector === 'meta[name="csrf-token"]') {
           return csrfMeta;
         }
+        if (selector === ".shell") {
+          return env.el("shell", "DIV");
+        }
         return null;
       },
       createElement: function (tag) {
@@ -382,6 +385,7 @@
       }
     };
 
+    env.el("shell", "DIV");
     env.el("multica-page", "MAIN");
     env.el("connection-form", "FORM");
     var target = env.el("multica-target", "INPUT");
@@ -1545,6 +1549,7 @@
     assertNotContains(env.el("magpie-query-result").textContent, "OLD_QUERY", "old result remained after failure");
     var retry = errorBox.children[1];
     assert(retry && retry.getAttribute("data-magpie-retry") === "query", "retry button missing from local error");
+    assert(retry.className === "btn sm", "local query retry button missing btn sm style");
     assert(env.el("magpie-query-button").disabled === false, "query button stayed disabled after failure");
     env.el("magpie-page").dispatchEvent({ type: "click", target: retry });
     await env.flush();
@@ -1854,6 +1859,7 @@
     assertNotContains(box.textContent, "OLD_FAILURE_DETAIL", "overview old failure remained during retry");
     var localRetry = box.children[0].children[1];
     assert(localRetry && localRetry.getAttribute("data-overview-magpie-retry") === "startup", "overview local retry button missing");
+    assert(localRetry.className === "btn sm", "overview local retry button missing btn sm style");
     card.dispatchEvent({ type: "click", target: localRetry });
     await env.flush();
     assert(env.requestsTo("/api/magpie/startup-render/retry").length === 2, "overview retry button did not re-request");
@@ -2576,15 +2582,21 @@
     var drawer = env.el("multica-edit-drawer");
     var scrim = env.el("multica-edit-scrim");
     assert(drawer.hidden && scrim.hidden, "multica drawer starts closed");
+    assert(!env.el("shell").hasAttribute("inert"), "multica page starts inert");
     env.el("open-multica-edit").click();
     assert(!drawer.hidden && !scrim.hidden, "multica drawer did not open");
+    assert(env.el("shell").hasAttribute("inert"), "multica page not inert while drawer open");
     assert(env.focusedId === "multica-target", "focus did not enter multica drawer: " + env.focusedId);
     env.el("connection-discard").click();
     assert(drawer.hidden && scrim.hidden, "cancel did not close clean multica drawer");
+    assert(!env.el("shell").hasAttribute("inert"), "cancel did not restore multica page inert");
     assert(env.focusedId === "open-multica-edit", "focus did not return to multica edit button");
     env.el("open-multica-edit").click();
+    assert(env.el("shell").hasAttribute("inert"), "multica page not inert on second open");
     env.window.dispatchEvent({ type: "keydown", key: "Escape", preventDefault: function () {} });
     assert(drawer.hidden && scrim.hidden, "Esc did not close clean multica drawer");
+    assert(!env.el("shell").hasAttribute("inert"), "Esc did not restore multica page inert");
+    assert(env.focusedId === "open-multica-edit", "Esc did not return focus to multica opener");
     assert(env.el("multica-target").value === "https://example.test", "clean close changed target value");
   });
 
@@ -2595,6 +2607,7 @@
     var target = env.el("multica-target");
     var pat = env.el("multica-pat");
     env.el("open-multica-edit").click();
+    assert(env.el("shell").hasAttribute("inert"), "multica page not inert for unsaved test");
     target.value = "https://changed.example";
     target.dispatchEvent({ type: "input" });
     pat.value = "synthetic-harness-pat";
@@ -2607,6 +2620,7 @@
     env.el("unsaved-continue").click();
     await env.flush();
     assert(!env.unsavedDialog.open && !drawer.hidden, "continue did not keep drawer open");
+    assert(env.el("shell").hasAttribute("inert"), "continue released inert while drawer remained open");
     assert(target.value === "https://changed.example" && pat.value === "synthetic-harness-pat", "continue lost draft values");
     assert(env.focusedId === "multica-target", "continue did not return focus to drawer");
     env.el("connection-discard").click();
@@ -2614,6 +2628,7 @@
     env.el("unsaved-discard").click();
     await env.flush();
     assert(!env.unsavedDialog.open && drawer.hidden, "discard did not close drawer");
+    assert(!env.el("shell").hasAttribute("inert"), "discard did not restore multica page inert");
     assert(target.value === "https://example.test", "discard did not reset target");
     assert(pat.value === "", "discard did not clear pat");
     assert(env.el("connection-form").getAttribute("data-dirty") === "false", "discard left dirty state");
@@ -2676,33 +2691,46 @@
     var target = env.el("magpie-target");
     var key = env.el("magpie-key");
     assert(drawer.hidden && scrim.hidden, "magpie drawer starts closed");
+    assert(!env.el("shell").hasAttribute("inert"), "magpie page starts inert");
     env.el("open-magpie-edit").click();
     assert(!drawer.hidden && !scrim.hidden, "magpie drawer did not open");
+    assert(env.el("shell").hasAttribute("inert"), "magpie page not inert while drawer open");
     assert(env.focusedId === "magpie-target", "focus did not enter magpie drawer");
     target.value = "https://new.example";
     target.dispatchEvent({ type: "input" });
     key.value = "sk-synthetic-harness-key";
     key.dispatchEvent({ type: "input" });
     assert(env.el("magpie-connection-form").getAttribute("data-dirty") === "true", "magpie draft not dirty");
+    var unloadDirty = { type: "beforeunload", defaultPrevented: false, preventDefault: function () { this.defaultPrevented = true; } };
+    env.window.dispatchEvent(unloadDirty);
+    assert(unloadDirty.defaultPrevented && unloadDirty.returnValue === "", "magpie dirty unload did not prompt");
     env.el("magpie-edit-cancel").click();
     assert(env.unsavedDialog.open && !drawer.hidden, "unsaved dialog not shown for magpie cancel");
     assert(env.focusedId === "unsaved-continue", "magpie unsaved dialog focus not continue");
     env.el("unsaved-continue").click();
     await env.flush();
     assert(!env.unsavedDialog.open && !drawer.hidden, "magpie continue did not keep drawer open");
+    assert(env.el("shell").hasAttribute("inert"), "magpie continue released inert while drawer remained open");
     assert(target.value === "https://new.example" && key.value === "sk-synthetic-harness-key", "magpie continue lost draft");
     env.el("magpie-edit-close").click();
     assert(env.unsavedDialog.open, "magpie close did not ask unsaved dialog");
     env.el("unsaved-discard").click();
     await env.flush();
     assert(!env.unsavedDialog.open && drawer.hidden && scrim.hidden, "magpie discard did not close drawer");
+    assert(!env.el("shell").hasAttribute("inert"), "magpie discard did not restore page inert");
+    var unloadClean = { type: "beforeunload", defaultPrevented: false, preventDefault: function () { this.defaultPrevented = true; } };
+    env.window.dispatchEvent(unloadClean);
+    assert(!unloadClean.defaultPrevented, "clean magpie unload still prompted");
     assert(target.value === "https://old.example", "magpie discard did not reset target");
     assert(key.value === "", "magpie discard did not clear key");
     assert(env.el("magpie-normalized-target").textContent === "https://old.example", "magpie discard did not reset normalized target");
     assert(env.focusedId === "open-magpie-edit", "magpie discard did not return focus");
     env.el("open-magpie-edit").click();
+    assert(env.el("shell").hasAttribute("inert"), "magpie page not inert on reopened drawer");
     env.window.dispatchEvent({ type: "keydown", key: "Escape", preventDefault: function () {} });
     assert(drawer.hidden && scrim.hidden && !env.unsavedDialog.open, "magpie Esc did not close clean drawer");
+    assert(!env.el("shell").hasAttribute("inert"), "magpie Esc did not restore page inert");
+    assert(env.focusedId === "open-magpie-edit", "magpie Esc did not return focus to opener");
     assert(env.requests.length === 0, "drawer open/close triggered unexpected requests");
   });
 

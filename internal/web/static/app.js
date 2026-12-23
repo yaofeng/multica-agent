@@ -1,6 +1,23 @@
 (function () {
   "use strict";
 
+  function setShellInert(shell, inert) {
+    if (!shell) {
+      return;
+    }
+    if (inert) {
+      if (typeof shell.setAttribute === "function") {
+        shell.setAttribute("inert", "");
+      } else {
+        shell.inert = true;
+      }
+    } else if (typeof shell.removeAttribute === "function") {
+      shell.removeAttribute("inert");
+    } else {
+      shell.inert = false;
+    }
+  }
+
   function initLogin() {
     var form = document.getElementById("login-form");
     if (!form) {
@@ -241,6 +258,7 @@
     var previewBox = document.getElementById("connection-preview");
     var connectionError = document.getElementById("connection-error");
     var drawer = document.getElementById("multica-edit-drawer");
+    var shell = typeof document.querySelector === "function" ? document.querySelector(".shell") : null;
     var scrim = document.getElementById("multica-edit-scrim");
     var openEditButton = document.getElementById("open-multica-edit");
     var closeEditButton = document.getElementById("multica-edit-close");
@@ -685,6 +703,7 @@
       if (scrim) {
         scrim.hidden = true;
       }
+      setShellInert(shell, false);
       resetConnDraft();
       var opener = drawerOpener || openEditButton;
       drawerOpener = null;
@@ -708,12 +727,14 @@
       if (!drawer) {
         return;
       }
-      drawerOpener = (document.activeElement && document.activeElement.focus) ? document.activeElement : (openEditButton || null);
+      var active = document.activeElement;
+      drawerOpener = (active && active !== document.body && active.focus) ? active : (openEditButton || null);
       resetConnDraft();
       drawer.hidden = false;
       if (scrim) {
         scrim.hidden = false;
       }
+      setShellInert(shell, true);
       if (targetInput && targetInput.focus) {
         targetInput.focus();
       } else if (closeEditButton && closeEditButton.focus) {
@@ -2067,6 +2088,7 @@
       if (retryable) {
         var retry = document.createElement("button");
         retry.type = "button";
+        retry.className = "btn sm";
         retry.textContent = "重试";
         retry.setAttribute("data-overview-magpie-retry", "startup");
         wrap.appendChild(retry);
@@ -2222,6 +2244,7 @@
     var modelsResult = document.getElementById("magpie-models-result");
     var statusBody = document.getElementById("magpie-status-body");
     var drawer = document.getElementById("magpie-edit-drawer");
+    var shell = typeof document.querySelector === "function" ? document.querySelector(".shell") : null;
     var scrim = document.getElementById("magpie-edit-scrim");
     var openEditButton = document.getElementById("open-magpie-edit");
     var closeEditButton = document.getElementById("magpie-edit-close");
@@ -2656,6 +2679,7 @@
       box.appendChild(line);
       var retry = document.createElement("button");
       retry.type = "button";
+      retry.className = "btn sm";
       retry.textContent = "重试";
       retry.setAttribute("data-magpie-retry", retryKind);
       box.appendChild(retry);
@@ -2958,6 +2982,7 @@
       if (scrim) {
         scrim.hidden = true;
       }
+      setShellInert(shell, false);
       resetDraft();
       var opener = drawerOpener || openEditButton;
       drawerOpener = null;
@@ -2981,12 +3006,14 @@
       if (!drawer) {
         return;
       }
-      drawerOpener = (document.activeElement && document.activeElement.focus) ? document.activeElement : (openEditButton || null);
+      var active = document.activeElement;
+      drawerOpener = (active && active !== document.body && active.focus) ? active : (openEditButton || null);
       resetDraft();
       drawer.hidden = false;
       if (scrim) {
         scrim.hidden = false;
       }
+      setShellInert(shell, true);
       if (targetInput && targetInput.focus) {
         targetInput.focus();
       } else if (closeEditButton && closeEditButton.focus) {
@@ -3123,6 +3150,13 @@
     if (statusBody && statusBody.getAttribute("data-startup-render-status") === "running") {
       startStartupPolling();
     }
+    // Leaving with unsaved edits uses the same save/discard prompt as Multica.
+    window.addEventListener("beforeunload", function (event) {
+      if (dirty) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    });
   }
 
   initLogin();
