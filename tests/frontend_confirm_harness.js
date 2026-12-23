@@ -836,6 +836,155 @@
     assert(env.el("daemon-error").textContent === "FailureServer：有分类", "classified daemon failure formatting changed");
   });
 
+  // ---- Connection preview scenarios ----
+
+  function previewResponder(env, pending) {
+    return function (req) {
+      if (req.path === "/api/multica/connection/preview" && req.method === "POST") {
+        pending.push(req);
+        return { defer: true };
+      }
+      return { status: 404, data: { error: "unexpected " + req.method + " " + req.path } };
+    };
+  }
+
+  function setTargetAndInput(env, value) {
+    var input = env.el("multica-target");
+    input.value = value;
+    input.dispatchEvent({ type: "input" });
+  }
+
+  scenario("preview input change invalidates old text and in-flight response immediately", async function () {
+    var env = createEnv();
+    var pending = [];
+    env.respond = previewResponder(env, pending);
+    env.load();
+    setTargetAndInput(env, "https://a.example");
+    await env.advance(250);
+    assert(pending.length === 1 && pending[0].body.target === "https://a.example", "first preview request missing");
+    // Change to B: old preview text/state must vanish before debounce fires.
+    setTargetAndInput(env, "https://b.example");
+    await env.flush();
+    assert(env.el("connection-preview").hidden, "old preview text remained visible after input change");
+    assert(env.el("connection-preview").textContent === "", "old preview text not cleared immediately");
+    pending[0].resolve(200, { normalized_after: "https://a.example/" });
+    await env.flush();
+    assert(env.el("connection-preview").hidden, "stale A response restored old preview text");
+    assert(pending.length === 1, "changing input sent a request before debounce");
+    await env.advance(250);
+    assert(pending.length === 2 && pending[1].body.target === "https://b.example", "B preview request missing");
+    pending[1].resolve(200, { normalized_after: "https://b.example/" });
+    await env.flush();
+    assert(!env.el("connection-preview").hidden, "B preview not displayed");
+    assertContains(env.el("connection-preview").textContent, "https://b.example/", "B preview text wrong");
+  });
+
+  scenario("preview A-B-A ignores the first A response even when final value matches", async function () {
+    var env = createEnv();
+    var pending = [];
+    env.respond = previewResponder(env, pending);
+    env.load();
+    setTargetAndInput(env, "https://a.example");
+    await env.advance(250);
+    assert(pending.length === 1, "first A request missing");
+    var firstA = pending[0];
+    setTargetAndInput(env, "https://b.example");
+    setTargetAndInput(env, "https://a.example");
+    await env.flush();
+    assert(env.el("connection-preview").hidden, "preview text not cleared during A-B-A");
+    firstA.resolve(200, { normalized_after: "https://a-old-stale.example/" });
+    await env.flush();
+    assert(env.el("connection-preview").hidden, "stale first A response displayed after returning to A");
+    // No B request should have been sent before the debounce because the
+    // final value was A again.
+    await env.advance(250);
+    assert(pending.length === 2 && pending[1].body.target === "https://a.example", "final A request missing or duplicated");
+    pending[1].resolve(200, { normalized_after: "https://a-final.example/" });
+    await env.flush();
+    assertContains(env.el("connection-preview").textContent, "https://a-final.example/", "final A preview missing");
+    firstA.resolve(200, { normalized_after: "https://a-old-stale.example/" });
+    await env.flush();
+    assertContains(env.el("connection-preview").textContent, "https://a-final.example/", "late stale A overwrote final A preview");
+    assertNotContains(env.el("connection-preview").textContent, "stale.example", "stale A text leaked");
+  });
+
+  scenario("preview clearing invalidates response and empty blur sends nothing", async function () {
+    var env = createEnv();
+    var pending = [];
+    env.respond = previewResponder(env, pending);
+    env.load();
+    setTargetAndInput(env, "https://a.example");
+    await env.advance(250);
+    assert(pending.length === 1, "A request missing");
+    pending[0].resolve(200, { normalized_after: "https://a.example/" });
+    await env.flush();
+    assert(!env.el("connection-preview").hidden, "A preview not displayed");
+    setTargetAndInput(env, "https://b.example");
+    await env.advance(250);
+    assert(pending.length === 2, "B request missing");
+    var bReq = pending[1];
+    // Clearing the field immediately removes B's old text and invalidates its
+    // pending response.
+    setTargetAndInput(env, "");
+    await env.flush();
+    assert(env.el("connection-preview").hidden, "clearing input left old preview visible");
+    bReq.resolve(200, { normalized_after: "https://b.example/" });
+    await env.flush();
+    assert(env.el("connection-preview").hidden, "cleared preview was restored by stale response");
+    await env.advance(500);
+    env.el("multica-target").dispatchEvent({ type: "change" });
+    await env.flush();
+    assert(pending.length === 2, "empty preview or unchanged blur sent an extra request");
+  });
+
+  scenario("preview failure response is shown and unchanged blur does not repeat", async function () {
+    var env = createEnv();
+    var pending = [];
+    env.respond = previewResponder(env, pending);
+    env.load();
+    setTargetAndInput(env, "https://bad.example");
+    await env.advance(250);
+    assert(pending.length === 1, "bad preview request missing");
+    pending[0].resolve(400, { error: "预览地址无效" });
+    await env.flush();
+    assert(!env.el("connection-preview").hidden, "preview failure hidden");
+    assert(env.el("connection-preview").textContent === "预览地址无效", "preview failure text wrong");
+    // Blur with unchanged content must not re-issue the failed preview.
+    env.el("multica-target").dispatchEvent({ type: "change" });
+    await env.advance(500);
+    assert(pending.length === 1, "unchanged blur re-requested failed preview");
+    // A new input immediately clears the old failure and can show a new result.
+    setTargetAndInput(env, "https://ok.example");
+    await env.flush();
+    assert(env.el("connection-preview").hidden, "old failure text remained after input change");
+    await env.advance(250);
+    assert(pending.length === 2 && pending[1].body.target === "https://ok.example", "recovery preview request missing");
+    pending[1].resolve(200, { normalized_after: "https://ok.example/" });
+    await env.flush();
+    assertContains(env.el("connection-preview").textContent, "https://ok.example/", "recovery preview missing");
+  });
+
+  scenario("preview unchanged blur does not duplicate a successful request", async function () {
+    var env = createEnv();
+    var pending = [];
+    env.respond = previewResponder(env, pending);
+    env.load();
+    // Typing then blurring before the debounce must still send only one request.
+    setTargetAndInput(env, "https://a.example");
+    env.el("multica-target").dispatchEvent({ type: "change" });
+    await env.flush();
+    assert(pending.length === 0, "blur bypassed debounce and sent an early request");
+    await env.advance(250);
+    assert(pending.length === 1, "debounced request missing after blur");
+    pending[0].resolve(200, { normalized_after: "https://a.example/" });
+    await env.flush();
+    assertContains(env.el("connection-preview").textContent, "https://a.example/", "preview not shown after blur");
+    env.el("multica-target").dispatchEvent({ type: "change" });
+    await env.advance(500);
+    assert(pending.length === 1, "unchanged blur duplicated the preview request");
+    assertContains(env.el("connection-preview").textContent, "https://a.example/", "unchanged blur disturbed preview text");
+  });
+
   async function main() {
     var failures = 0;
     for (var i = 0; i < scenarios.length; i++) {

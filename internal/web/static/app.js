@@ -383,22 +383,29 @@
 
     var previewTimer = null;
     var previewRequestSeq = 0;
+    var previewInputSeq = 0;
+    var previewState = {
+      revision: 0,
+      value: targetInput ? targetInput.value : "",
+      status: "idle"
+    };
 
-    function refreshPreview() {
-      if (previewTimer) {
-        window.clearTimeout(previewTimer);
-        previewTimer = null;
+    function previewMatchesCurrentInput() {
+      if (!targetInput) {
+        return true;
       }
-      var requestedTarget = targetInput ? targetInput.value : "";
+      return previewState.revision === previewInputSeq &&
+        previewState.value === targetInput.value &&
+        (previewState.status === "pending" || previewState.status === "done");
+    }
+
+    function requestPreview(revision, requestedTarget) {
       var seq = ++previewRequestSeq;
-      if (!requestedTarget) {
-        showBox(previewBox, "");
-        return;
-      }
       postJSON("/api/multica/connection/preview", { target: requestedTarget }).then(function (res) {
-        if (seq !== previewRequestSeq || !targetInput || targetInput.value !== requestedTarget) {
+        if (seq !== previewRequestSeq || revision !== previewInputSeq || !targetInput || targetInput.value !== requestedTarget) {
           return;
         }
+        previewState = { revision: revision, value: requestedTarget, status: "done" };
         if (!res.ok) {
           showBox(previewBox, res.data.error || "预览失败");
           return;
@@ -416,28 +423,65 @@
         }
         showBox(previewBox, text);
       }).catch(function () {
-        if (seq !== previewRequestSeq || !targetInput || targetInput.value !== requestedTarget) {
+        if (seq !== previewRequestSeq || revision !== previewInputSeq || !targetInput || targetInput.value !== requestedTarget) {
           return;
         }
+        previewState = { revision: revision, value: requestedTarget, status: "done" };
         showBox(previewBox, "无法连接管理服务，请重试。");
       });
+    }
+
+    function refreshPreview() {
+      if (!targetInput) {
+        return;
+      }
+      if (previewMatchesCurrentInput()) {
+        return;
+      }
+      previewInputSeq++;
+      previewRequestSeq++;
+      if (previewTimer) {
+        window.clearTimeout(previewTimer);
+        previewTimer = null;
+      }
+      var requestedTarget = targetInput.value;
+      previewState = { revision: previewInputSeq, value: requestedTarget, status: "idle" };
+      showBox(previewBox, "");
+      if (!requestedTarget) {
+        previewState.status = "done";
+        return;
+      }
+      previewState.status = "pending";
+      requestPreview(previewInputSeq, requestedTarget);
     }
 
     function schedulePreview() {
       if (!targetInput) {
         return;
       }
+      // Input changes invalidate the old request and text immediately; the
+      // debounce only delays sending the new request.
+      previewInputSeq++;
+      previewRequestSeq++;
       if (previewTimer) {
         window.clearTimeout(previewTimer);
         previewTimer = null;
       }
+      var requestedTarget = targetInput.value;
+      previewState = { revision: previewInputSeq, value: requestedTarget, status: "idle" };
+      showBox(previewBox, "");
       if (!targetInput.value) {
-        refreshPreview();
+        previewState.status = "done";
         return;
       }
+      previewState.status = "pending";
+      var revision = previewInputSeq;
       previewTimer = window.setTimeout(function () {
         previewTimer = null;
-        refreshPreview();
+        if (revision !== previewInputSeq || !targetInput || targetInput.value !== requestedTarget) {
+          return;
+        }
+        requestPreview(revision, requestedTarget);
       }, 250);
     }
 
