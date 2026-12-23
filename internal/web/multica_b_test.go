@@ -3633,3 +3633,234 @@ func countMulticaPATCredentials(state State) int {
 
 // Ensure sync package is used when adding concurrent tests later in this file.
 var _ sync.Mutex
+
+func TestLoginConfirmTokenRejectsOtherSessionAddressChangeAndNewDaemon(t *testing.T) {
+	t.Run("address change", func(t *testing.T) {
+		loginMarker := filepath.Join(t.TempDir(), "login-invoked")
+		script := filepath.Join(t.TempDir(), "fake-multica")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\nif [ \"$3\" = \"login\" ]; then echo invoked >> "+loginMarker+"; fi\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		srv, _ := startBEnv(t, func(env *testEnv) { env.cfg.MulticaCLI = script })
+		target, _ := ParseCredentialTarget("https://example.test")
+		saveTestConnection(t, srv, target.String(), "pat-old")
+		sessionA, csrfA := newBAPISession(t, srv)
+		sessionB, csrfB := newBAPISession(t, srv)
+
+		code, confirm := apiJSONCall(t, srv, sessionA, csrfA, http.MethodPost, "/api/multica/login/confirm", map[string]any{"interrupt_daemon": false, "only_step1": true})
+		if code != http.StatusOK {
+			t.Fatalf("login confirm status=%d body=%v", code, confirm)
+		}
+		preview, _ := confirm["preview"].(map[string]any)
+		if preview["target"] != target.String() {
+			t.Fatalf("preview target=%v want %s", preview["target"], target.String())
+		}
+		token, _ := confirm["confirm_token"].(string)
+		if token == "" {
+			t.Fatal("login confirm missing token")
+		}
+		code, saved := apiJSONCall(t, srv, sessionB, csrfB, http.MethodPost, "/api/multica/connection/save", map[string]any{"target": "https://other.example", "pat": "pat-new"})
+		if code != http.StatusOK {
+			t.Fatalf("session B address change status=%d body=%v", code, saved)
+		}
+		code, payload := apiJSONCall(t, srv, sessionA, csrfA, http.MethodPost, "/api/multica/login", map[string]any{"confirm_token": token, "interrupt_daemon": false, "only_step1": true})
+		if code != http.StatusConflict {
+			t.Fatalf("stale login start status=%d body=%v, want 409", code, payload)
+		}
+		if _, err := os.Stat(loginMarker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale login token invoked CLI: %v", err)
+		}
+	})
+
+	t.Run("new daemon instance", func(t *testing.T) {
+		loginMarker := filepath.Join(t.TempDir(), "login-invoked")
+		script := filepath.Join(t.TempDir(), "fake-multica")
+		body := "#!/bin/sh\n" +
+			"if [ \"$3\" = \"daemon\" ] && [ \"$4\" = \"start\" ]; then exec sleep 30; fi\n" +
+			"if [ \"$3\" = \"login\" ]; then echo invoked >> " + loginMarker + "; fi\n" +
+			"exit 0\n"
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		srv, _ := startBEnv(t, func(env *testEnv) {
+			env.cfg.MulticaCLI = script
+			env.cfg.DaemonStartGrace = 50 * time.Millisecond
+		})
+		target, _ := ParseCredentialTarget("https://example.test")
+		saveTestConnection(t, srv, target.String(), "pat-old")
+		session, csrf := newBAPISession(t, srv)
+		code, confirm := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/login/confirm", map[string]any{"interrupt_daemon": false, "only_step1": true})
+		if code != http.StatusOK {
+			t.Fatalf("login confirm status=%d body=%v", code, confirm)
+		}
+		preview, _ := confirm["preview"].(map[string]any)
+		if preview["daemon_running"] != false {
+			t.Fatalf("preview daemon state=%v want false", preview["daemon_running"])
+		}
+		token, _ := confirm["confirm_token"].(string)
+		if err := srv.runtime.daemon.Start(ConnectionModeTakeover, target, "other-session"); err != nil {
+			t.Fatalf("start daemon: %v", err)
+		}
+		if !srv.runtime.daemon.Running() {
+			t.Fatal("daemon not running after start")
+		}
+		code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/login", map[string]any{"confirm_token": token, "interrupt_daemon": false, "only_step1": true})
+		if code != http.StatusConflict {
+			t.Fatalf("stale login start status=%d body=%v, want 409", code, payload)
+		}
+		if _, err := os.Stat(loginMarker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale login token invoked CLI: %v", err)
+		}
+	})
+}
+
+func TestWorkspaceChangeRequiresOneTimeTokenAndRejectsOtherSessionChange(t *testing.T) {
+	listPath := filepath.Join(t.TempDir(), "workspaces.json")
+	switchLog := filepath.Join(t.TempDir(), "switch.log")
+	script := filepath.Join(t.TempDir(), "fake-ws-multica")
+	body := "#!/bin/sh\n" +
+		"if [ \"$3\" = \"workspace\" ] && [ \"$4\" = \"list\" ]; then cat " + listPath + "; exit 0; fi\n" +
+		"if [ \"$3\" = \"workspace\" ] && [ \"$4\" = \"switch\" ]; then echo \"$5|$MULTICA_SERVER_URL\" >> " + switchLog + "; exit 0; fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(listPath, []byte(`{"workspaces":[{"id":"w1","slug":"alpha"},{"id":"w2","slug":"beta"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, env := startBEnv(t, func(env *testEnv) { env.cfg.MulticaCLI = script })
+	target, _ := ParseCredentialTarget("https://example.test")
+	saveTestConnection(t, srv, target.String(), "pat-ws")
+	profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+	_ = os.MkdirAll(filepath.Dir(profilePath), 0o700)
+	if err := os.WriteFile(profilePath, []byte(fmt.Sprintf(`{"token":"pat-ws","server_url":%q}`, target.String())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sessionA, csrfA := newBAPISession(t, srv)
+	sessionB, csrfB := newBAPISession(t, srv)
+	code, queried := apiJSONCall(t, srv, sessionB, csrfB, http.MethodPost, "/api/multica/workspaces/query", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("workspace query status=%d body=%v", code, queried)
+	}
+	code, preview := apiJSONCall(t, srv, sessionA, csrfA, http.MethodPost, "/api/multica/workspaces/preview", map[string]any{"workspace": "beta"})
+	if code != http.StatusOK {
+		t.Fatalf("workspace preview status=%d body=%v", code, preview)
+	}
+	tokenA, _ := preview["confirm_token"].(string)
+	if tokenA == "" || preview["new"] != "beta" {
+		t.Fatalf("workspace preview body=%v", preview)
+	}
+	// Manual change without a confirmation token is rejected and writes nothing.
+	code, payload := apiJSONCall(t, srv, sessionA, csrfA, http.MethodPost, "/api/multica/workspaces/change", map[string]any{"workspace": "beta"})
+	if code != http.StatusForbidden {
+		t.Fatalf("change without token status=%d body=%v, want 403", code, payload)
+	}
+	// A token issued for beta cannot authorize a different workspace.
+	code, payload = apiJSONCall(t, srv, sessionA, csrfA, http.MethodPost, "/api/multica/workspaces/change", map[string]any{"workspace": "alpha", "confirm_token": tokenA})
+	if code != http.StatusForbidden {
+		t.Fatalf("change with wrong workspace status=%d body=%v, want 403", code, payload)
+	}
+	if _, err := os.Stat(switchLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected change invoked switch: %v", err)
+	}
+	// Session B legitimately changes the workspace after A displayed its preview.
+	code, previewB := apiJSONCall(t, srv, sessionB, csrfB, http.MethodPost, "/api/multica/workspaces/preview", map[string]any{"workspace": "alpha"})
+	if code != http.StatusOK {
+		t.Fatalf("session B preview status=%d body=%v", code, previewB)
+	}
+	tokenB, _ := previewB["confirm_token"].(string)
+	code, changed := apiJSONCall(t, srv, sessionB, csrfB, http.MethodPost, "/api/multica/workspaces/change", map[string]any{"workspace": "alpha", "confirm_token": tokenB})
+	if code != http.StatusOK {
+		t.Fatalf("session B change status=%d body=%v", code, changed)
+	}
+	// A's token is now stale and must not overwrite B's confirmed workspace.
+	code, payload = apiJSONCall(t, srv, sessionA, csrfA, http.MethodPost, "/api/multica/workspaces/change", map[string]any{"workspace": "beta", "confirm_token": tokenA})
+	if code != http.StatusConflict {
+		t.Fatalf("stale workspace change status=%d body=%v, want 409", code, payload)
+	}
+	// Replaying B's consumed token is invalid and writes nothing.
+	code, payload = apiJSONCall(t, srv, sessionB, csrfB, http.MethodPost, "/api/multica/workspaces/change", map[string]any{"workspace": "alpha", "confirm_token": tokenB})
+	if code != http.StatusForbidden {
+		t.Fatalf("replayed workspace token status=%d body=%v, want 403", code, payload)
+	}
+	raw, _ := os.ReadFile(switchLog)
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 || lines[0] != "alpha|"+target.String() {
+		t.Fatalf("switch log = %q, want only session B alpha", raw)
+	}
+	snapshot, _ := srv.runtime.store.Snapshot()
+	if snapshot.Runtime.Workspace == nil || snapshot.Runtime.Workspace.Value != "alpha" {
+		t.Fatalf("workspace selection = %+v, want alpha", snapshot.Runtime.Workspace)
+	}
+}
+
+func TestClearAndRestoreConfirmTokensRejectDaemonAndRevisionChanges(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "fake-multica")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := startBEnv(t, func(env *testEnv) {
+		env.cfg.MulticaCLI = script
+		env.cfg.DaemonStartGrace = 50 * time.Millisecond
+	})
+	session, csrf := newBAPISession(t, srv)
+	code, confirm := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/connection/clear/confirm", map[string]any{"remove_profile_login": false})
+	if code != http.StatusOK {
+		t.Fatalf("clear confirm status=%d body=%v", code, confirm)
+	}
+	clearToken, _ := confirm["confirm_token"].(string)
+	target, _ := ParseCredentialTarget("https://example.test")
+	if err := srv.runtime.daemon.Start(ConnectionModeTakeover, target, "other-session"); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/connection/clear", map[string]any{"confirm_token": clearToken, "remove_profile_login": false})
+	if code != http.StatusConflict {
+		t.Fatalf("stale clear status=%d body=%v, want 409", code, payload)
+	}
+	snapshot, _ := srv.runtime.store.Snapshot()
+	if snapshot.Connections.Multica.Mode == ConnectionModeDisabled {
+		t.Fatal("stale clear disabled connection")
+	}
+	code, restore := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/connection/restore/confirm", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("restore confirm status=%d body=%v", code, restore)
+	}
+	restoreToken, _ := restore["confirm_token"].(string)
+	if err := srv.runtime.store.Update(func(st *State) error {
+		st.LastSync = &ResultSummary{At: "now", Status: "synthetic"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/connection/restore", map[string]any{"confirm_token": restoreToken})
+	if code != http.StatusConflict {
+		t.Fatalf("stale restore status=%d body=%v, want 409", code, payload)
+	}
+}
+
+func TestFrontendConfirmTokensAreRequestedAtDisplayAndReconfirmed(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("static", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(raw)
+	for _, want := range []string{
+		"showLoginConfirm(again.data.preview || {}, again.data.confirm_token, true, onlyStep1);",
+		"showClearConfirm(again.data.preview || {}, again.data.confirm_token, true, false);",
+		"postJSON(\"/api/multica/connection/clear/confirm\", { remove_profile_login: false })",
+		"postJSON(\"/api/multica/connection/restore/confirm\", {}).then(function (confirmRes) {",
+		"postJSON(\"/api/multica/workspaces/change\", { workspace: value, confirm_token: token })",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("app.js missing display-time token behavior %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"startLoginWithToken(again.data.confirm_token",
+		"postJSON(\"/api/multica/workspaces/change\", { workspace: value })",
+	} {
+		if strings.Contains(script, forbidden) {
+			t.Errorf("app.js still executes a token without re-displaying confirmation %q", forbidden)
+		}
+	}
+}

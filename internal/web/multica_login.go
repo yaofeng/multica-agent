@@ -126,11 +126,7 @@ type LoginPreview struct {
 	AlreadyConfigured bool   `json:"profile_already_configured"`
 }
 
-func (c *RuntimeController) loginPreview() (LoginPreview, error) {
-	snapshot, err := c.store.Snapshot()
-	if err != nil {
-		return LoginPreview{}, err
-	}
+func (c *RuntimeController) loginPreviewForSnapshot(snapshot State, daemonRunning bool) (LoginPreview, error) {
 	if snapshot.Connections.Multica.Mode != ConnectionModeTakeover {
 		return LoginPreview{}, errors.New("仅接管模式可从 Web 发起登录；继承模式请在外部配置。")
 	}
@@ -144,7 +140,7 @@ func (c *RuntimeController) loginPreview() (LoginPreview, error) {
 		Target:            saved.Target.String(),
 		Profile:           profile,
 		CredentialSource:  "Web 已保存 PAT（加密保存）",
-		DaemonRunning:     c.daemon.Running(),
+		DaemonRunning:     daemonRunning,
 		AlreadyConfigured: profileCfg.HasLogin(),
 		Impact:            "登录成功后更新 profile 登录字段并写入最近登录记录；不修改其他 profile 字段与权限。",
 	}
@@ -153,6 +149,15 @@ func (c *RuntimeController) loginPreview() (LoginPreview, error) {
 		preview.Impact += " 运行中的 daemon 将被中断；需要单独确认后才能继续。"
 	}
 	return preview, nil
+}
+
+func (c *RuntimeController) loginPreview() (LoginPreview, error) {
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return LoginPreview{}, err
+	}
+	_, running := c.daemon.Identity()
+	return c.loginPreviewForSnapshot(snapshot, running)
 }
 
 // loginStep1 performs login + profile readback + atomic merge. It is the only
@@ -845,11 +850,15 @@ type WorkspaceChangePreview struct {
 }
 
 func (c *RuntimeController) previewWorkspaceChange(newValue string) (WorkspaceChangePreview, error) {
-	newValue = strings.TrimSpace(newValue)
 	snapshot, err := c.store.Snapshot()
 	if err != nil {
 		return WorkspaceChangePreview{}, err
 	}
+	return c.previewWorkspaceChangeForSnapshot(snapshot, newValue)
+}
+
+func (c *RuntimeController) previewWorkspaceChangeForSnapshot(snapshot State, newValue string) (WorkspaceChangePreview, error) {
+	newValue = strings.TrimSpace(newValue)
 	mode := snapshot.Connections.Multica.Mode
 	if mode == "" {
 		mode = ConnectionModeInherited
@@ -900,15 +909,19 @@ func (c *RuntimeController) changeWorkspace(newValue string) error {
 		return err
 	}
 	defer release()
-	preview, err := c.previewWorkspaceChange(newValue)
-	if err != nil {
-		return err
-	}
-	newValue = strings.TrimSpace(newValue)
 	snapshot, err := c.store.Snapshot()
 	if err != nil {
 		return err
 	}
+	return c.changeWorkspaceWithSnapshot(snapshot, newValue)
+}
+
+func (c *RuntimeController) changeWorkspaceWithSnapshot(snapshot State, newValue string) error {
+	preview, err := c.previewWorkspaceChangeForSnapshot(snapshot, newValue)
+	if err != nil {
+		return err
+	}
+	newValue = strings.TrimSpace(newValue)
 	mode := snapshot.Connections.Multica.Mode
 	if mode == "" {
 		mode = ConnectionModeInherited

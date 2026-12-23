@@ -565,6 +565,48 @@
       postJSON("/api/multica/confirm/cancel", { confirm_token: token });
     }
 
+    function showLoginConfirm(preview, token, interrupt, onlyStep1) {
+      var lines = [
+        "目标：" + (preview.target || ""),
+        "profile：" + (preview.profile || ""),
+        "凭据来源：" + (preview.credential_source || ""),
+        "影响：" + (preview.impact || "")
+      ];
+      var canInterrupt = !interrupt && preview.daemon_running;
+      var warning = "";
+      if (canInterrupt) {
+        warning = "daemon 正在运行。不勾选下方选项时保留旧 daemon，登录后进入待重启；勾选则中断并重新启动。";
+      } else if (interrupt) {
+        warning = "将中断并重新启动正在运行的 daemon。";
+      }
+      openConfirm({
+        title: interrupt ? "确认中断 daemon 并登录" : "确认登录",
+        lines: lines,
+        warning: warning,
+        checkbox: canInterrupt ? "同时中断并重启 daemon（不勾选则登录后进入待重启）" : ""
+      }).then(function (choice) {
+        if (!choice.ok) {
+          cancelToken(token);
+          return;
+        }
+        if (canInterrupt && choice.checked) {
+          cancelToken(token);
+          postJSON("/api/multica/login/confirm", { interrupt_daemon: true, only_step1: !!onlyStep1 }).then(function (again) {
+            if (!again.ok) {
+              showBox(actionError, again.data.error || "无法确认中断 daemon。");
+              return;
+            }
+            // 重新申请的令牌必须用最新预览重新展示并再次确认。
+            showLoginConfirm(again.data.preview || {}, again.data.confirm_token, true, onlyStep1);
+          }).catch(function () {
+            showBox(actionError, "无法连接管理服务，请重试。");
+          });
+          return;
+        }
+        startLoginWithToken(token, interrupt, onlyStep1);
+      });
+    }
+
     function startLoginConfirm(onlyStep1) {
       showBox(actionError, "");
       postJSON("/api/multica/login/confirm", { interrupt_daemon: false, only_step1: !!onlyStep1 }).then(function (res) {
@@ -572,37 +614,7 @@
           showBox(actionError, res.data.error || "无法发起登录确认。");
           return;
         }
-        var preview = res.data.preview || {};
-        var token = res.data.confirm_token;
-        var lines = [
-          "目标：" + (preview.target || ""),
-          "profile：" + (preview.profile || ""),
-          "凭据来源：" + (preview.credential_source || ""),
-          "影响：" + (preview.impact || "")
-        ];
-        openConfirm({
-          title: "确认登录",
-          lines: lines,
-          warning: preview.daemon_running ? "daemon 正在运行。不勾选下方选项时保留旧 daemon，登录后进入待重启；勾选则中断并重新启动。" : "",
-          checkbox: preview.daemon_running ? "同时中断并重启 daemon（不勾选则登录后进入待重启）" : ""
-        }).then(function (choice) {
-          if (!choice.ok) {
-            cancelToken(token);
-            return;
-          }
-          if (preview.daemon_running && choice.checked) {
-            cancelToken(token);
-            postJSON("/api/multica/login/confirm", { interrupt_daemon: true, only_step1: !!onlyStep1 }).then(function (again) {
-              if (!again.ok) {
-                showBox(actionError, again.data.error || "无法确认中断 daemon。");
-                return;
-              }
-              startLoginWithToken(again.data.confirm_token, true, onlyStep1);
-            });
-            return;
-          }
-          startLoginWithToken(token, false, onlyStep1);
-        });
+        showLoginConfirm(res.data.preview || {}, res.data.confirm_token, false, onlyStep1);
       }).catch(function () {
         showBox(actionError, "无法连接管理服务，请重试。");
       });
@@ -647,49 +659,68 @@
       });
     }
 
+    function executeClear(token, removeLogin) {
+      return postJSON("/api/multica/connection/clear", {
+        confirm_token: token,
+        remove_profile_login: !!removeLogin
+      }).then(function (done) {
+        if (!done.ok) {
+          showBox(actionError, done.data.error || "清除失败。");
+          return;
+        }
+        window.location.reload();
+      });
+    }
+
+    function showClearConfirm(preview, token, removeLogin, allowCheckbox) {
+      var lines = [
+        "受影响 profile：" + ((preview.profiles || []).join("、") || "无"),
+        "profile 登录：" + (preview.profile_login ? "已配置" : "未配置"),
+        preview.daemon_impact || "",
+        preview.external_copies || ""
+      ];
+      if (removeLogin) {
+        lines.push("将同时删除 profile 登录（仅当仍匹配 Web 下发版本）。");
+      }
+      openConfirm({
+        title: removeLogin ? "确认清除凭据并删除 profile 登录" : "确认清除凭据",
+        lines: lines,
+        warning: "清除后进入“已停用”，不会自动停止正在运行的 daemon。",
+        checkbox: allowCheckbox ? "同时删除 profile 登录（仅当仍匹配 Web 下发版本）" : "",
+        checkboxDisabled: allowCheckbox && !preview.profile_matches_web
+      }).then(function (choice) {
+        if (!choice.ok) {
+          cancelToken(token);
+          return;
+        }
+        if (allowCheckbox && choice.checked) {
+          cancelToken(token);
+          postJSON("/api/multica/connection/clear/confirm", { remove_profile_login: true }).then(function (again) {
+            if (!again.ok) {
+              showBox(actionError, again.data.error || "无法确认清除。");
+              return;
+            }
+            // 重新申请的令牌必须用最新预览重新展示并再次确认。
+            showClearConfirm(again.data.preview || {}, again.data.confirm_token, true, false);
+          }).catch(function () {
+            showBox(actionError, "无法连接管理服务，请重试。");
+          });
+          return;
+        }
+        executeClear(token, removeLogin);
+      });
+    }
+
     var openClear = document.getElementById("open-clear");
     if (openClear) {
       openClear.addEventListener("click", function () {
         showBox(actionError, "");
-        postJSON("/api/multica/connection/clear/preview", {}).then(function (res) {
+        postJSON("/api/multica/connection/clear/confirm", { remove_profile_login: false }).then(function (res) {
           if (!res.ok) {
             showBox(actionError, res.data.error || "无法读取清除预览。");
             return;
           }
-          var preview = res.data;
-          openConfirm({
-            title: "确认清除凭据",
-            lines: [
-              "受影响 profile：" + ((preview.profiles || []).join("、") || "无"),
-              "profile 登录：" + (preview.profile_login ? "已配置" : "未配置"),
-              preview.daemon_impact || "",
-              preview.external_copies || ""
-            ],
-            warning: "清除后进入“已停用”，不会自动停止正在运行的 daemon。",
-            checkbox: "同时删除 profile 登录（仅当仍匹配 Web 下发版本）",
-            checkboxDisabled: !preview.profile_matches_web
-          }).then(function (choice) {
-            if (!choice.ok) {
-              return;
-            }
-            var removeLogin = !!choice.checked;
-            postJSON("/api/multica/connection/clear/confirm", { remove_profile_login: removeLogin }).then(function (confirmRes) {
-              if (!confirmRes.ok) {
-                showBox(actionError, confirmRes.data.error || "无法确认清除。");
-                return;
-              }
-              return postJSON("/api/multica/connection/clear", {
-                confirm_token: confirmRes.data.confirm_token,
-                remove_profile_login: removeLogin
-              }).then(function (done) {
-                if (!done.ok) {
-                  showBox(actionError, done.data.error || "清除失败。");
-                  return;
-                }
-                window.location.reload();
-              });
-            });
-          });
+          showClearConfirm(res.data.preview || {}, res.data.confirm_token, false, true);
         }).catch(function () {
           showBox(actionError, "无法连接管理服务，请重试。");
         });
@@ -700,20 +731,22 @@
     if (openRestore) {
       openRestore.addEventListener("click", function () {
         showBox(actionError, "");
-        openConfirm({
-          title: "确认恢复外部配置",
-          lines: ["恢复后 Multica 回到继承模式，旧入口重新可用；Web 保存的连接记录将被移除。"],
-          warning: "此操作需要再次确认。"
-        }).then(function (choice) {
-          if (!choice.ok) {
+        postJSON("/api/multica/connection/restore/confirm", {}).then(function (confirmRes) {
+          if (!confirmRes.ok) {
+            showBox(actionError, confirmRes.data.error || "无法确认恢复。");
             return;
           }
-          postJSON("/api/multica/connection/restore/confirm", {}).then(function (confirmRes) {
-            if (!confirmRes.ok) {
-              showBox(actionError, confirmRes.data.error || "无法确认恢复。");
+          var token = confirmRes.data.confirm_token;
+          openConfirm({
+            title: "确认恢复外部配置",
+            lines: [confirmRes.data.message || "恢复后 Multica 回到继承模式，旧入口重新可用；Web 保存的连接记录将被移除。"],
+            warning: "此操作需要再次确认。"
+          }).then(function (choice) {
+            if (!choice.ok) {
+              cancelToken(token);
               return;
             }
-            return postJSON("/api/multica/connection/restore", { confirm_token: confirmRes.data.confirm_token }).then(function (done) {
+            return postJSON("/api/multica/connection/restore", { confirm_token: token }).then(function (done) {
               if (!done.ok) {
                 showBox(actionError, done.data.error || "恢复失败。");
                 return;
@@ -721,6 +754,8 @@
               window.location.reload();
             });
           });
+        }).catch(function () {
+          showBox(actionError, "无法连接管理服务，请重试。");
         });
       });
     }
@@ -760,15 +795,17 @@
             return;
           }
           var preview = res.data;
+          var token = preview.confirm_token;
           openConfirm({
             title: "确认更改默认工作区",
             lines: ["原工作区：" + (preview.old || "未设置"), "新工作区：" + (preview.new || value), "确认后生效。"],
             warning: preview.changed ? "默认工作区将发生变化。" : ""
           }).then(function (choice) {
             if (!choice.ok) {
+              cancelToken(token);
               return;
             }
-            return postJSON("/api/multica/workspaces/change", { workspace: value }).then(function (done) {
+            return postJSON("/api/multica/workspaces/change", { workspace: value, confirm_token: token }).then(function (done) {
               if (!done.ok) {
                 showBox(workspaceError, done.data.error || "工作区更改失败。");
                 return;

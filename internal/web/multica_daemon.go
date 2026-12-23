@@ -110,18 +110,23 @@ func (d *DaemonRunner) SetContext(mode string, target CredentialTarget) {
 	d.mu.Unlock()
 }
 
-func (d *DaemonRunner) Instance() uint64 {
+func (d *DaemonRunner) Identity() (uint64, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cmd == nil {
-		return 0
+		return 0, false
 	}
 	select {
 	case <-d.done:
-		return 0
+		return 0, false
 	default:
-		return d.instance
+		return d.instance, true
 	}
+}
+
+func (d *DaemonRunner) Instance() uint64 {
+	instance, _ := d.Identity()
+	return instance
 }
 
 func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor string) error {

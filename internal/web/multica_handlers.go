@@ -58,20 +58,37 @@ func decodeRequestJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
-func (s *Server) currentConfirmBinding(session sessionRecord, action, payload string) (ConfirmBinding, error) {
+type confirmContext struct {
+	Snapshot       State
+	DaemonInstance uint64
+	DaemonRunning  bool
+}
+
+// captureConfirmContext reads the state snapshot and daemon identity once so a
+// preview and its confirmation token describe the same scene.
+func (s *Server) captureConfirmContext() (confirmContext, error) {
 	snapshot, err := s.runtime.store.Snapshot()
 	if err != nil {
-		return ConfirmBinding{}, err
+		return confirmContext{}, err
 	}
-	mode := snapshot.Connections.Multica.Mode
+	instance, running := s.runtime.daemon.Identity()
+	return confirmContext{Snapshot: snapshot, DaemonInstance: instance, DaemonRunning: running}, nil
+}
+
+func (c confirmContext) binding(session sessionRecord, action, payload string) ConfirmBinding {
+	mode := c.Snapshot.Connections.Multica.Mode
 	if mode == "" {
 		mode = ConnectionModeInherited
 	}
 	return ConfirmBinding{
 		SessionID: session.id, Action: action, Payload: payload,
-		Mode: mode, Revision: snapshot.Revision,
-		DaemonInstance: s.runtime.daemon.Instance(),
-	}, nil
+		Mode: mode, Revision: c.Snapshot.Revision,
+		DaemonInstance: c.DaemonInstance,
+	}
+}
+
+func workspaceConfirmPayload(workspace string) string {
+	return "w=" + strings.TrimSpace(workspace)
 }
 
 func writeConfirmFailure(w http.ResponseWriter, result ConfirmConsumeResult) {
@@ -203,7 +220,12 @@ func (s *Server) handleClearConfirm(w http.ResponseWriter, r *http.Request) {
 	if !decodeRequestJSON(w, r, &req) {
 		return
 	}
-	preview, err := s.runtime.clearPreview()
+	ctx, err := s.captureConfirmContext()
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, "状态存储只读，无法清除凭据。")
+		return
+	}
+	preview, err := s.runtime.clearPreviewForSnapshot(ctx.Snapshot, ctx.DaemonRunning)
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法清除凭据。")
 		return
@@ -212,11 +234,7 @@ func (s *Server) handleClearConfirm(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "profile 登录与 Web 下发版本不一致，不能勾选同时删除 profile 登录。")
 		return
 	}
-	binding, err := s.currentConfirmBinding(session, "clear", fmt.Sprintf("r=%t", req.RemoveProfileLogin))
-	if err != nil {
-		writeJSONError(w, http.StatusConflict, "状态存储只读，无法清除凭据。")
-		return
-	}
+	binding := ctx.binding(session, "clear", fmt.Sprintf("r=%t", req.RemoveProfileLogin))
 	token, err := s.confirm.Issue(binding)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal error")
@@ -246,12 +264,13 @@ func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	payload := fmt.Sprintf("r=%t", req.RemoveProfileLogin)
-	binding, err := s.currentConfirmBinding(session, "clear", payload)
+	ctx, err := s.captureConfirmContext()
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法清除凭据。")
 		return
 	}
+	payload := fmt.Sprintf("r=%t", req.RemoveProfileLogin)
+	binding := ctx.binding(session, "clear", payload)
 	if result := s.confirm.Consume(req.ConfirmToken, binding); result != ConfirmOK {
 		writeConfirmFailure(w, result)
 		return
@@ -271,11 +290,12 @@ func (s *Server) handleRestoreConfirm(w http.ResponseWriter, r *http.Request) {
 	if !requireSessionCSRF(w, r, session) {
 		return
 	}
-	binding, err := s.currentConfirmBinding(session, "restore", "")
+	ctx, err := s.captureConfirmContext()
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法恢复外部配置。")
 		return
 	}
+	binding := ctx.binding(session, "restore", "")
 	token, err := s.confirm.Issue(binding)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal error")
@@ -307,11 +327,12 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	binding, err := s.currentConfirmBinding(session, "restore", "")
+	ctx, err := s.captureConfirmContext()
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法恢复外部配置。")
 		return
 	}
+	binding := ctx.binding(session, "restore", "")
 	if result := s.confirm.Consume(req.ConfirmToken, binding); result != ConfirmOK {
 		writeConfirmFailure(w, result)
 		return
@@ -338,17 +359,18 @@ func (s *Server) handleLoginConfirm(w http.ResponseWriter, r *http.Request) {
 	if !decodeRequestJSON(w, r, &req) {
 		return
 	}
-	preview, err := s.runtime.loginPreview()
+	ctx, err := s.captureConfirmContext()
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, "状态存储只读，无法登录。")
+		return
+	}
+	preview, err := s.runtime.loginPreviewForSnapshot(ctx.Snapshot, ctx.DaemonRunning)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	payload := fmt.Sprintf("i=%t;s=%t", req.InterruptDaemon, req.OnlyStep1)
-	binding, err := s.currentConfirmBinding(session, "login", payload)
-	if err != nil {
-		writeJSONError(w, http.StatusConflict, "状态存储只读，无法登录。")
-		return
-	}
+	binding := ctx.binding(session, "login", payload)
 	token, err := s.confirm.Issue(binding)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal error")
@@ -387,12 +409,13 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 			release()
 		}
 	}()
-	payload := fmt.Sprintf("i=%t;s=%t", req.InterruptDaemon, req.OnlyStep1)
-	binding, err := s.currentConfirmBinding(session, "login", payload)
+	ctx, err := s.captureConfirmContext()
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法登录。")
 		return
 	}
+	payload := fmt.Sprintf("i=%t;s=%t", req.InterruptDaemon, req.OnlyStep1)
+	binding := ctx.binding(session, "login", payload)
 	if result := s.confirm.Consume(req.ConfirmToken, binding); result != ConfirmOK {
 		writeConfirmFailure(w, result)
 		return
@@ -478,7 +501,12 @@ func (s *Server) handleWorkspacePreview(w http.ResponseWriter, r *http.Request) 
 	if !decodeRequestJSON(w, r, &req) {
 		return
 	}
-	preview, err := s.runtime.previewWorkspaceChange(req.Workspace)
+	ctx, err := s.captureConfirmContext()
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, "状态存储只读，无法切换工作区。")
+		return
+	}
+	preview, err := s.runtime.previewWorkspaceChangeForSnapshot(ctx.Snapshot, req.Workspace)
 	if err != nil {
 		if errors.Is(err, ErrWorkspaceDisabled) {
 			writeJSONError(w, http.StatusConflict, err.Error())
@@ -487,7 +515,15 @@ func (s *Server) handleWorkspacePreview(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, preview)
+	token, err := s.confirm.Issue(ctx.binding(session, "workspace_change", workspaceConfirmPayload(req.Workspace)))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		WorkspaceChangePreview
+		ConfirmToken string `json:"confirm_token"`
+	}{WorkspaceChangePreview: preview, ConfirmToken: token})
 }
 
 func (s *Server) handleWorkspaceChange(w http.ResponseWriter, r *http.Request) {
@@ -499,12 +535,33 @@ func (s *Server) handleWorkspaceChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Workspace string `json:"workspace"`
+		Workspace    string `json:"workspace"`
+		ConfirmToken string `json:"confirm_token"`
 	}
 	if !decodeRequestJSON(w, r, &req) {
 		return
 	}
-	if err := s.runtime.changeWorkspace(req.Workspace); err != nil {
+	release, err := s.runtime.beginWrite()
+	if err != nil {
+		s.writeWriteStartFailure(w, err)
+		return
+	}
+	defer release()
+	ctx, err := s.captureConfirmContext()
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, "状态存储只读，无法切换工作区。")
+		return
+	}
+	if ctx.Snapshot.Connections.Multica.Mode == ConnectionModeDisabled {
+		writeJSONError(w, http.StatusConflict, ErrWorkspaceDisabled.Error())
+		return
+	}
+	binding := ctx.binding(session, "workspace_change", workspaceConfirmPayload(req.Workspace))
+	if result := s.confirm.Consume(req.ConfirmToken, binding); result != ConfirmOK {
+		writeConfirmFailure(w, result)
+		return
+	}
+	if err := s.runtime.changeWorkspaceWithSnapshot(ctx.Snapshot, req.Workspace); err != nil {
 		s.writeRuntimeMutationError(w, err)
 		return
 	}
@@ -546,15 +603,16 @@ func (s *Server) handleDaemonStopPrepare(w http.ResponseWriter, r *http.Request)
 	if !requireSessionCSRF(w, r, session) {
 		return
 	}
-	impact := "仅停止当前管理服务自己启动的 daemon 子进程；正在运行的任务可能中断。"
-	if !s.runtime.daemon.Running() {
-		impact = "daemon 当前未运行；确认后不会执行其他操作。"
-	}
-	binding, err := s.currentConfirmBinding(session, "daemon_stop", "")
+	ctx, err := s.captureConfirmContext()
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法停止 daemon。")
 		return
 	}
+	impact := "仅停止当前管理服务自己启动的 daemon 子进程；正在运行的任务可能中断。"
+	if !ctx.DaemonRunning {
+		impact = "daemon 当前未运行；确认后不会执行其他操作。"
+	}
+	binding := ctx.binding(session, "daemon_stop", "")
 	token, err := s.confirm.Issue(binding)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal error")
@@ -583,11 +641,12 @@ func (s *Server) handleDaemonStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	binding, err := s.currentConfirmBinding(session, "daemon_stop", "")
+	ctx, err := s.captureConfirmContext()
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法停止 daemon。")
 		return
 	}
+	binding := ctx.binding(session, "daemon_stop", "")
 	if result := s.confirm.Consume(req.ConfirmToken, binding); result != ConfirmOK {
 		writeConfirmFailure(w, result)
 		return
@@ -607,15 +666,16 @@ func (s *Server) handleDaemonRestartPrepare(w http.ResponseWriter, r *http.Reque
 	if !requireSessionCSRF(w, r, session) {
 		return
 	}
-	impact := "将停止当前管理服务自己启动的 daemon 子进程，然后使用当前登录重新启动；正在运行的任务可能中断。"
-	if !s.runtime.daemon.Running() {
-		impact = "daemon 当前未运行；确认后将直接使用当前登录启动 daemon。"
-	}
-	binding, err := s.currentConfirmBinding(session, "daemon_restart", "")
+	ctx, err := s.captureConfirmContext()
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法重启 daemon。")
 		return
 	}
+	impact := "将停止当前管理服务自己启动的 daemon 子进程，然后使用当前登录重新启动；正在运行的任务可能中断。"
+	if !ctx.DaemonRunning {
+		impact = "daemon 当前未运行；确认后将直接使用当前登录启动 daemon。"
+	}
+	binding := ctx.binding(session, "daemon_restart", "")
 	token, err := s.confirm.Issue(binding)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal error")
@@ -644,11 +704,12 @@ func (s *Server) handleDaemonRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	binding, err := s.currentConfirmBinding(session, "daemon_restart", "")
+	ctx, err := s.captureConfirmContext()
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法重启 daemon。")
 		return
 	}
+	binding := ctx.binding(session, "daemon_restart", "")
 	if result := s.confirm.Consume(req.ConfirmToken, binding); result != ConfirmOK {
 		writeConfirmFailure(w, result)
 		return

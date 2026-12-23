@@ -738,17 +738,13 @@ type ClearPreview struct {
 	ExternalCopies    string   `json:"external_copies"`
 }
 
-func (c *RuntimeController) clearPreview() (ClearPreview, error) {
-	snapshot, err := c.store.Snapshot()
-	if err != nil {
-		return ClearPreview{}, err
-	}
+func (c *RuntimeController) clearPreviewForSnapshot(snapshot State, daemonRunning bool) (ClearPreview, error) {
 	profileCfg, _ := readProfileConfig(c.cfg.Home, NormalizeRuntimeProfile(c.cfg.Profile))
 	preview := ClearPreview{
 		Profiles:          []string{NormalizeRuntimeProfile(c.cfg.Profile)},
 		ProfileLogin:      profileCfg.HasLogin(),
 		ProfileMatchesWeb: c.profileMatchingRecord(snapshot, profileCfg) != nil,
-		DaemonRunning:     c.daemon.Running(),
+		DaemonRunning:     daemonRunning,
 		ExternalCopies:    "其他位置（环境变量、其他文件或主机副本）的凭据不会被本机清除；本地清除不会吊销远端 token。",
 	}
 	if preview.DaemonRunning {
@@ -757,6 +753,15 @@ func (c *RuntimeController) clearPreview() (ClearPreview, error) {
 		preview.DaemonImpact = "daemon 当前未运行。"
 	}
 	return preview, nil
+}
+
+func (c *RuntimeController) clearPreview() (ClearPreview, error) {
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		return ClearPreview{}, err
+	}
+	_, running := c.daemon.Identity()
+	return c.clearPreviewForSnapshot(snapshot, running)
 }
 
 func (c *RuntimeController) connectionRecordMatchesProfile(record *ConnectionRecord, profileCfg ProfileConfig) bool {
