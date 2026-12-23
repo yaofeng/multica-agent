@@ -4925,6 +4925,24 @@ func TestFrontendConfirmTokensAreRequestedAtDisplayAndReconfirmed(t *testing.T) 
 	}
 }
 
+func TestFrontendConnectionPreviewTracksCurrentInput(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("static", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(raw)
+	for _, want := range []string{
+		`targetInput.addEventListener("input", schedulePreview);`,
+		"targetInput.value !== requestedTarget",
+		"previewRequestSeq",
+		`if (!targetInput.value) {`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("app.js missing current-input preview behavior %q", want)
+		}
+	}
+}
+
 func TestFrontendWorkspaceQueryFailureDoesNotAutoReload(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("static", "app.js"))
 	if err != nil {

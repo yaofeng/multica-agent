@@ -327,12 +327,24 @@
       loginButton.setAttribute("data-version-disabled", "1");
     }
 
+    var previewTimer = null;
+    var previewRequestSeq = 0;
+
     function refreshPreview() {
-      if (!targetInput || !targetInput.value) {
+      if (previewTimer) {
+        window.clearTimeout(previewTimer);
+        previewTimer = null;
+      }
+      var requestedTarget = targetInput ? targetInput.value : "";
+      var seq = ++previewRequestSeq;
+      if (!requestedTarget) {
         showBox(previewBox, "");
         return;
       }
-      postJSON("/api/multica/connection/preview", { target: targetInput.value }).then(function (res) {
+      postJSON("/api/multica/connection/preview", { target: requestedTarget }).then(function (res) {
+        if (seq !== previewRequestSeq || !targetInput || targetInput.value !== requestedTarget) {
+          return;
+        }
         if (!res.ok) {
           showBox(previewBox, res.data.error || "预览失败");
           return;
@@ -350,8 +362,29 @@
         }
         showBox(previewBox, text);
       }).catch(function () {
+        if (seq !== previewRequestSeq || !targetInput || targetInput.value !== requestedTarget) {
+          return;
+        }
         showBox(previewBox, "无法连接管理服务，请重试。");
       });
+    }
+
+    function schedulePreview() {
+      if (!targetInput) {
+        return;
+      }
+      if (previewTimer) {
+        window.clearTimeout(previewTimer);
+        previewTimer = null;
+      }
+      if (!targetInput.value) {
+        refreshPreview();
+        return;
+      }
+      previewTimer = window.setTimeout(function () {
+        previewTimer = null;
+        refreshPreview();
+      }, 250);
     }
 
     function clearConnError() {
@@ -392,6 +425,7 @@
         });
       });
       if (targetInput) {
+        targetInput.addEventListener("input", schedulePreview);
         targetInput.addEventListener("change", refreshPreview);
       }
       form.addEventListener("submit", function (event) {
