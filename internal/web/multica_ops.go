@@ -10,6 +10,11 @@ import (
 
 const confirmTokenTTL = 5 * time.Minute
 
+// expiredConfirmTokenRetention keeps expired token tombstones long enough
+// that a dialog left open for a long time still reports "expired" on cancel
+// rather than a generic cancellation failure.
+const expiredConfirmTokenRetention = 24 * time.Hour
+
 var (
 	ErrOperationConflict = errors.New("另一个运行写操作正在进行；请稍后重试。")
 	ErrConnectionChanged = errors.New("连接已变更，需重新确认。")
@@ -40,17 +45,37 @@ type confirmToken struct {
 	expiresAt time.Time
 }
 
+type expiredConfirmToken struct {
+	sessionID string
+	expiresAt time.Time
+}
+
+// ConfirmCancelResult classifies a cancellation request so the page can tell
+// an already-expired token (a no-op, not an error) from a failed cancellation.
+type ConfirmCancelResult int
+
+const (
+	// ConfirmCancelFailed means the token is unknown, belongs to another
+	// session, or could not be cancelled.
+	ConfirmCancelFailed ConfirmCancelResult = iota
+	// ConfirmCancelExpired means the token expired before it was used/cancelled.
+	ConfirmCancelExpired
+	// ConfirmCancelOK means an active token was removed.
+	ConfirmCancelOK
+)
+
 type ConfirmManager struct {
-	mu     sync.Mutex
-	now    func() time.Time
-	tokens map[string]confirmToken
+	mu      sync.Mutex
+	now     func() time.Time
+	tokens  map[string]confirmToken
+	expired map[string]expiredConfirmToken
 }
 
 func NewConfirmManager(now func() time.Time) *ConfirmManager {
 	if now == nil {
 		now = time.Now
 	}
-	return &ConfirmManager{now: now, tokens: make(map[string]confirmToken)}
+	return &ConfirmManager{now: now, tokens: make(map[string]confirmToken), expired: make(map[string]expiredConfirmToken)}
 }
 
 func (m *ConfirmManager) Issue(binding ConfirmBinding) (string, error) {
@@ -73,6 +98,15 @@ func (m *ConfirmManager) pruneLocked(now time.Time) {
 	for token, record := range m.tokens {
 		if !now.Before(record.expiresAt) {
 			delete(m.tokens, token)
+			m.expired[token] = expiredConfirmToken{sessionID: record.binding.SessionID, expiresAt: record.expiresAt}
+		}
+	}
+	// Keep expired tombstones so a late cancel can still be classified as
+	// expired instead of as a cancel failure. Memory stays bounded because
+	// every tombstone is dropped on the next prune after the retention window.
+	for token, record := range m.expired {
+		if !now.Before(record.expiresAt.Add(expiredConfirmTokenRetention)) {
+			delete(m.expired, token)
 		}
 	}
 }
@@ -106,16 +140,27 @@ func (m *ConfirmManager) Consume(token string, binding ConfirmBinding) ConfirmCo
 	return ConfirmOK
 }
 
-func (m *ConfirmManager) Cancel(sessionID, token string) bool {
+func (m *ConfirmManager) Cancel(sessionID, token string) ConfirmCancelResult {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.pruneLocked(m.now())
+	now := m.now()
 	record, ok := m.tokens[token]
-	if ok && record.binding.SessionID == sessionID {
-		delete(m.tokens, token)
-		return true
+	if !ok {
+		m.pruneLocked(now)
+		if expired, found := m.expired[token]; found && expired.sessionID == sessionID {
+			return ConfirmCancelExpired
+		}
+		return ConfirmCancelFailed
 	}
-	return false
+	if record.binding.SessionID != sessionID {
+		return ConfirmCancelFailed
+	}
+	delete(m.tokens, token)
+	if !now.Before(record.expiresAt) {
+		m.expired[token] = expiredConfirmToken{sessionID: record.binding.SessionID, expiresAt: record.expiresAt}
+		return ConfirmCancelExpired
+	}
+	return ConfirmCancelOK
 }
 
 func (m *ConfirmManager) DeleteSession(sessionID string) {

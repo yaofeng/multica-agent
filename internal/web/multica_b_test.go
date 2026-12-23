@@ -1124,26 +1124,33 @@ func TestConfirmTokensBindSessionActionPayloadModeRevisionAndDaemonInstance(t *t
 		}
 		token, _ = mgr.Issue(base)
 	}
-	mgr.Cancel("sess-1", token)
+	if got := mgr.Cancel("sess-1", token); got != ConfirmCancelOK {
+		t.Fatalf("valid cancel = %v, want cancelled", got)
+	}
 	if got := mgr.Consume(token, base); got != ConfirmInvalid {
 		t.Fatalf("cancelled token consume = %v", got)
 	}
 	token, _ = mgr.Issue(base)
-	if mgr.Cancel("other-session", token) {
-		t.Fatal("cross-session cancel reported success")
+	if got := mgr.Cancel("other-session", token); got != ConfirmCancelFailed {
+		t.Fatalf("cross-session cancel = %v, want failed", got)
 	}
 	if got := mgr.Consume(token, base); got != ConfirmOK {
 		t.Fatalf("cross-session cancel consumed token: %v", got)
 	}
 	token, _ = mgr.Issue(base)
-	if !mgr.Cancel("sess-1", token) {
-		t.Fatal("valid cancel did not report success")
-	}
 	clock.Advance(confirmTokenTTL + time.Second)
+	if got := mgr.Cancel("sess-1", token); got != ConfirmCancelExpired {
+		t.Fatalf("expired cancel = %v, want expired", got)
+	}
+	// Even after another request prunes expired records, cancel still reports
+	// expiration rather than a generic cancel failure.
 	token, _ = mgr.Issue(base)
 	clock.Advance(confirmTokenTTL + time.Second)
-	if mgr.Cancel("sess-1", token) {
-		t.Fatal("expired cancel reported success")
+	if _, err := mgr.Issue(base); err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.Cancel("sess-1", token); got != ConfirmCancelExpired {
+		t.Fatalf("pruned expired cancel = %v, want expired", got)
 	}
 	token, _ = mgr.Issue(base)
 	clock.Advance(confirmTokenTTL + time.Second)
@@ -4729,6 +4736,46 @@ func TestLoginConfirmTokenRejectsOtherSessionAddressChangeAndNewDaemon(t *testin
 	})
 }
 
+func TestConfirmCancelAPIReportsExpiredAndFailedSeparately(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	session, csrf := newBAPISession(t, srv)
+	binding := ConfirmBinding{SessionID: session.Value, Action: "login", Payload: "i=false;s=false", Mode: ConnectionModeInherited}
+
+	activeToken, err := srv.confirm.Issue(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, cancelled := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/confirm/cancel", map[string]any{"confirm_token": activeToken})
+	if code != http.StatusOK || cancelled["cancelled"] != true || cancelled["status"] != "cancelled" {
+		t.Fatalf("active cancel status=%d body=%v", code, cancelled)
+	}
+
+	expiredToken, err := srv.confirm.Issue(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.clock.Advance(confirmTokenTTL + time.Second)
+	code, expired := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/confirm/cancel", map[string]any{"confirm_token": expiredToken})
+	if code != http.StatusOK || expired["cancelled"] != false || expired["expired"] != true || expired["status"] != "expired" {
+		t.Fatalf("expired cancel status=%d body=%v", code, expired)
+	}
+
+	code, failed := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/confirm/cancel", map[string]any{"confirm_token": "not-a-token"})
+	if code != http.StatusOK || failed["cancelled"] != false || failed["expired"] != false || failed["status"] != "failed" {
+		t.Fatalf("failed cancel status=%d body=%v", code, failed)
+	}
+
+	expiredExecute, err := srv.confirm.Issue(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.clock.Advance(confirmTokenTTL + time.Second)
+	code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/login", map[string]any{"confirm_token": expiredExecute, "interrupt_daemon": false, "only_step1": true})
+	if code != http.StatusForbidden || payload["error"] != "确认已失效，请重新发起并确认。" {
+		t.Fatalf("expired execute status=%d body=%v, want 403 exact invalid token", code, payload)
+	}
+}
+
 func TestCrossSessionConfirmTokenRejectedWithoutConsuming(t *testing.T) {
 	loginMarker := filepath.Join(t.TempDir(), "login-invoked")
 	script := filepath.Join(t.TempDir(), "fake-multica")
@@ -4905,8 +4952,8 @@ func TestFrontendConfirmTokensAreRequestedAtDisplayAndReconfirmed(t *testing.T) 
 	}
 	script := string(raw)
 	for _, want := range []string{
-		"showLoginConfirm(again.data.preview || {}, again.data.confirm_token, true, onlyStep1);",
-		"showClearConfirm(again.data.preview || {}, again.data.confirm_token, true, false);",
+		"showLoginConfirm(flow, again.data.preview || {}, again.data.confirm_token, true, onlyStep1);",
+		"showClearConfirm(flow, again.data.preview || {}, again.data.confirm_token, true, false);",
 		"postJSON(\"/api/multica/connection/clear/confirm\", { remove_profile_login: false })",
 		"postJSON(\"/api/multica/connection/restore/confirm\", {}).then(function (confirmRes) {",
 		"postJSON(\"/api/multica/workspaces/change\", { workspace: value, confirm_token: token })",

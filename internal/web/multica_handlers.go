@@ -445,8 +445,23 @@ func (s *Server) handleConfirmCancel(w http.ResponseWriter, r *http.Request) {
 	if !decodeRequestJSON(w, r, &req) {
 		return
 	}
-	cancelled := s.confirm.Cancel(session.id, req.ConfirmToken)
-	writeJSON(w, http.StatusOK, map[string]bool{"cancelled": cancelled})
+	result := s.confirm.Cancel(session.id, req.ConfirmToken)
+	status := "failed"
+	cancelled := false
+	expired := false
+	switch result {
+	case ConfirmCancelOK:
+		status = "cancelled"
+		cancelled = true
+	case ConfirmCancelExpired:
+		status = "expired"
+		expired = true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":    status,
+		"cancelled": cancelled,
+		"expired":   expired,
+	})
 }
 
 func (s *Server) handleOperationGet(w http.ResponseWriter, r *http.Request) {

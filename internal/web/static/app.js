@@ -256,9 +256,11 @@
     var dirty = false;
     var confirmRound = null;
     var confirmRoundSeq = 0;
+    var confirmFlowSeq = 0;
+    var activeConfirmFlow = 0;
     var confirmFlowBusy = false;
-    var pendingDialogCloseEvents = 0;
     var pageLeaving = false;
+    var POST_TIMEOUT_MS = 10000;
 
     function setText(id, text) {
       var el = document.getElementById(id);
@@ -275,23 +277,73 @@
       el.hidden = !message;
     }
 
-    function postJSON(path, body) {
-      return fetch(path, {
-        method: "POST",
-        credentials: "same-origin",
-        headers: {
-          "Accept": "application/json",
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrf
-        },
-        body: JSON.stringify(body || {})
-      }).then(function (response) {
-        if (response.status === 401) {
-          window.location.assign("/");
-          return { ok: false, status: 401, data: {} };
+    function postJSON(path, body, timeoutMs) {
+      var limit = typeof timeoutMs === "number" ? timeoutMs : POST_TIMEOUT_MS;
+      return new Promise(function (resolve, reject) {
+        var settled = false;
+        var AbortCtor = (window && window.AbortController) || (typeof AbortController !== "undefined" ? AbortController : null);
+        var controller = AbortCtor ? new AbortCtor() : null;
+        var timer = window.setTimeout(function () {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (controller) {
+            try {
+              controller.abort();
+            } catch (e) {}
+          }
+          var timeoutError = new Error("request timed out");
+          timeoutError.requestTimedOut = true;
+          reject(timeoutError);
+        }, limit);
+        function finishResolve(result) {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          window.clearTimeout(timer);
+          resolve(result);
         }
-        return response.json().catch(function () { return {}; }).then(function (data) {
-          return { ok: response.ok, status: response.status, data: data || {} };
+        function finishReject(err) {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          window.clearTimeout(timer);
+          reject(err || new Error("request failed"));
+        }
+        var options = {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrf
+          },
+          body: JSON.stringify(body || {})
+        };
+        if (controller) {
+          options.signal = controller.signal;
+        }
+        var request;
+        try {
+          request = fetch(path, options);
+        } catch (e) {
+          finishReject(e);
+          return;
+        }
+        Promise.resolve(request).then(function (response) {
+          if (response.status === 401) {
+            finishResolve({ ok: false, status: 401, data: {} });
+            window.location.assign("/");
+            return;
+          }
+          return Promise.resolve(response.json()).catch(function () { return {}; }).then(function (data) {
+            finishResolve({ ok: response.ok, status: response.status, data: data || {} });
+          });
+        }).catch(function (err) {
+          finishReject(err);
         });
       });
     }
@@ -410,8 +462,8 @@
         setDirty(false);
         window.location.reload();
         return true;
-      }).catch(function () {
-        showBox(connectionError, "无法连接管理服务，请重试。");
+      }).catch(function (err) {
+        showBox(connectionError, executionUncertainMessage(err));
         return false;
       });
     }
@@ -488,16 +540,35 @@
       return false;
     }
 
-    function beginConfirmFlow() {
-      if (confirmFlowBusy || confirmRound || pageLeavingNow()) {
+    function confirmDialogVisible() {
+      if (!confirmDialog) {
         return false;
       }
-      confirmFlowBusy = true;
-      return true;
+      if (typeof confirmDialog.open === "boolean") {
+        return confirmDialog.open;
+      }
+      return !!(confirmDialog.hasAttribute && confirmDialog.hasAttribute("open"));
     }
 
-    function endConfirmFlow() {
+    function beginConfirmFlow() {
+      if (confirmFlowBusy || confirmRound || pageLeavingNow()) {
+        return 0;
+      }
+      confirmFlowBusy = true;
+      activeConfirmFlow = ++confirmFlowSeq;
+      return activeConfirmFlow;
+    }
+
+    function confirmFlowActive(flow) {
+      return !!flow && confirmFlowBusy && activeConfirmFlow === flow && !pageLeavingNow();
+    }
+
+    function endConfirmFlow(flow) {
+      if (flow && (activeConfirmFlow !== flow || !confirmFlowBusy)) {
+        return;
+      }
       confirmFlowBusy = false;
+      activeConfirmFlow = 0;
     }
 
     function confirmDisplayFailure() {
@@ -510,17 +581,11 @@
       if (!confirmDialog) {
         return;
       }
-      if (confirmDialog.close && confirmDialog.open) {
-        pendingDialogCloseEvents++;
+      if (confirmDialog.close && confirmDialogVisible()) {
         try {
           confirmDialog.close();
-        } catch (e) {
-          pendingDialogCloseEvents--;
-          if (pendingDialogCloseEvents < 0) {
-            pendingDialogCloseEvents = 0;
-          }
-        }
-        return;
+          return;
+        } catch (e) {}
       }
       if (confirmDialog.removeAttribute) {
         confirmDialog.removeAttribute("open");
@@ -534,13 +599,14 @@
       if (!confirmDialog || !confirmTitle || !confirmBody || !confirmWarning || !confirmCheckWrap || !confirmCheck || !confirmOk || !confirmCancel) {
         return Promise.reject(confirmDisplayFailure());
       }
-      if (confirmDialog.open) {
+      if (confirmDialogVisible()) {
         return Promise.reject(confirmDisplayFailure());
       }
       var round = {
         id: ++confirmRoundSeq,
         token: options.token || "",
         settled: false,
+        visible: false,
         resolve: null
       };
       confirmRound = round;
@@ -568,14 +634,15 @@
           } else {
             confirmDialog.setAttribute("open", "");
           }
-          if (typeof confirmDialog.open === "boolean" && !confirmDialog.open) {
+          if (!confirmDialogVisible()) {
             throw new Error("dialog did not open");
           }
+          round.visible = true;
         } catch (e) {
           if (confirmRound === round) {
             confirmRound = null;
           }
-          if (confirmDialog.open) {
+          if (confirmDialogVisible()) {
             closeConfirmDialog();
           }
           reject(confirmDisplayFailure());
@@ -607,8 +674,13 @@
         finishConfirm(confirmRound, { ok: false, checked: false }, false);
       });
       confirmDialog.addEventListener("close", function () {
-        if (pendingDialogCloseEvents > 0) {
-          pendingDialogCloseEvents--;
+        if (!confirmRound || confirmRound.settled) {
+          return;
+        }
+        // A close event from an earlier round can arrive after the next round
+        // has opened. While the current dialog is visible, it belongs to the
+        // visible round and must not cancel it.
+        if (confirmDialogVisible()) {
           return;
         }
         finishConfirm(confirmRound, { ok: false, checked: false }, true);
@@ -629,29 +701,48 @@
       return errorBox || actionError;
     }
 
-    function cancelToken(token, errorBox) {
+    function cancelToken(token, errorBox, flow) {
       if (!token) {
-        return Promise.resolve(true);
+        return Promise.resolve("cancelled");
       }
       var box = confirmTokenErrorBox(errorBox);
       return postJSON("/api/multica/confirm/cancel", { confirm_token: token }).then(function (res) {
-        if (!res.ok || res.data.cancelled !== true) {
-          showBox(box, res.data.error || "确认令牌注销失败，请刷新页面后重新发起操作。");
-          return false;
+        if (flow && !confirmFlowActive(flow)) {
+          return "inactive";
         }
-        return true;
-      }).catch(function () {
-        showBox(box, "无法连接管理服务，确认令牌注销失败。");
-        return false;
+        if (res.ok && res.data.cancelled === true) {
+          return "cancelled";
+        }
+        if (res.ok && (res.data.expired === true || res.data.status === "expired")) {
+          showBox(box, "确认已失效，请重新发起并确认。");
+          return "expired";
+        }
+        showBox(box, res.data.error || "确认令牌注销失败，请刷新页面后重新发起操作。");
+        return "failed";
+      }).catch(function (err) {
+        if (flow && !confirmFlowActive(flow)) {
+          return "inactive";
+        }
+        if (err && err.requestTimedOut) {
+          showBox(box, "确认令牌注销请求超时，注销失败；请刷新页面后重新发起操作。");
+        } else {
+          showBox(box, "无法连接管理服务，确认令牌注销失败。");
+        }
+        return "failed";
       });
     }
 
-    function confirmWithToken(options, token, errorBox) {
+    function confirmWithToken(options, token, errorBox, flow) {
       options.token = token;
       return openConfirm(options).catch(function (err) {
         if (err && err.confirmDisplayFailed) {
-          return cancelToken(token, errorBox).then(function (cancelled) {
-            if (!cancelled) {
+          return cancelToken(token, errorBox, flow).then(function (cancelled) {
+            if (flow && !confirmFlowActive(flow)) {
+              throw err;
+            }
+            if (cancelled === "expired") {
+              err.confirmErrorShown = true;
+            } else if (cancelled !== "cancelled" && cancelled !== "inactive") {
               err.confirmErrorShown = true;
               showBox(confirmTokenErrorBox(errorBox), "确认框未显示，确认令牌注销失败；请刷新页面后重新发起操作。");
             }
@@ -671,6 +762,25 @@
         return;
       }
       showBox(errorBox, "无法连接管理服务，请重试。");
+    }
+
+    function executionUncertainMessage(err) {
+      if (err && err.requestTimedOut) {
+        return "执行请求超时，结果未知；操作可能已执行，请刷新页面确认实际状态，不要重复提交。";
+      }
+      return "连接中断，结果未知；操作可能已执行，请刷新页面确认当前状态，不要重复提交。";
+    }
+
+    function formatDaemonFailure(data, fallback) {
+      data = data || {};
+      var failure = data.failure || {};
+      if (failure.class) {
+        return failure.class + "：" + (data.error || failure.reason || fallback);
+      }
+      if (data.error) {
+        return data.error;
+      }
+      return failure.reason || fallback;
     }
 
     function requireCleanDraft() {
@@ -768,7 +878,7 @@
       pollOperation(storedOp, opDoneParam);
     }
 
-    function showLoginConfirm(preview, token, interrupt, onlyStep1) {
+    function showLoginConfirm(flow, preview, token, interrupt, onlyStep1) {
       var lines = [
         "目标：" + (preview.target || ""),
         "profile：" + (preview.profile || ""),
@@ -787,63 +897,88 @@
         lines: lines,
         warning: warning,
         checkbox: canInterrupt ? "同时中断并重启 daemon（不勾选则登录后进入待重启）" : ""
-      }, token, actionError).then(function (choice) {
+      }, token, actionError, flow).then(function (choice) {
+        if (!confirmFlowActive(flow)) {
+          return;
+        }
         if (!choice.ok) {
-          return cancelToken(token, actionError).then(function () {
-            endConfirmFlow();
+          return cancelToken(token, actionError, flow).then(function () {
+            endConfirmFlow(flow);
           });
         }
         if (canInterrupt && choice.checked) {
-          return cancelToken(token, actionError).then(function () {
+          return cancelToken(token, actionError, flow).then(function () {
+            if (!confirmFlowActive(flow)) {
+              return;
+            }
             return postJSON("/api/multica/login/confirm", { interrupt_daemon: true, only_step1: !!onlyStep1 }).then(function (again) {
+              if (!confirmFlowActive(flow)) {
+                return;
+              }
               if (!again.ok) {
                 showBox(actionError, again.data.error || "无法确认中断 daemon。");
-                endConfirmFlow();
+                endConfirmFlow(flow);
                 return;
               }
               // 重新申请的令牌必须用最新预览重新展示并再次确认。
-              return showLoginConfirm(again.data.preview || {}, again.data.confirm_token, true, onlyStep1);
+              return showLoginConfirm(flow, again.data.preview || {}, again.data.confirm_token, true, onlyStep1);
             }, function () {
+              if (!confirmFlowActive(flow)) {
+                return;
+              }
               showBox(actionError, "无法连接管理服务，请重试。");
-              endConfirmFlow();
+              endConfirmFlow(flow);
             });
           });
         }
-        return startLoginWithToken(token, interrupt, onlyStep1);
+        return startLoginWithToken(flow, token, interrupt, onlyStep1);
       });
     }
 
     function startLoginConfirm(onlyStep1) {
-      if (!beginConfirmFlow()) {
+      var flow = beginConfirmFlow();
+      if (!flow) {
         return;
       }
       showBox(actionError, "");
       postJSON("/api/multica/login/confirm", { interrupt_daemon: false, only_step1: !!onlyStep1 }).then(function (res) {
-        if (!res.ok) {
-          showBox(actionError, res.data.error || "无法发起登录确认。");
-          endConfirmFlow();
+        if (!confirmFlowActive(flow)) {
           return;
         }
-        return showLoginConfirm(res.data.preview || {}, res.data.confirm_token, false, onlyStep1);
+        if (!res.ok) {
+          showBox(actionError, res.data.error || "无法发起登录确认。");
+          endConfirmFlow(flow);
+          return;
+        }
+        return showLoginConfirm(flow, res.data.preview || {}, res.data.confirm_token, false, onlyStep1);
       }, function () {
+        if (!confirmFlowActive(flow)) {
+          return;
+        }
         showBox(actionError, "无法连接管理服务，请重试。");
-        endConfirmFlow();
+        endConfirmFlow(flow);
       }).catch(function (err) {
+        if (!confirmFlowActive(flow)) {
+          return;
+        }
         handleConfirmFlowError(actionError, err);
-        endConfirmFlow();
+        endConfirmFlow(flow);
       });
     }
 
-    function startLoginWithToken(token, interrupt, onlyStep1) {
+    function startLoginWithToken(flow, token, interrupt, onlyStep1) {
       showBox(actionError, "");
       return postJSON("/api/multica/login", {
         confirm_token: token,
         interrupt_daemon: !!interrupt,
         only_step1: !!onlyStep1
       }).then(function (startRes) {
+        if (!confirmFlowActive(flow)) {
+          return;
+        }
         if (!startRes.ok) {
           showBox(actionError, startRes.data.error || "登录未启动。");
-          endConfirmFlow();
+          endConfirmFlow(flow);
           return;
         }
         var op = startRes.data.operation;
@@ -854,10 +989,13 @@
           renderOperation(op);
         }
         pollOperation(startRes.data.operation_id, false);
-        endConfirmFlow();
-      }).catch(function () {
-        showBox(actionError, "无法连接管理服务，请重试。");
-        endConfirmFlow();
+        endConfirmFlow(flow);
+      }, function (err) {
+        if (!confirmFlowActive(flow)) {
+          return;
+        }
+        showBox(actionError, executionUncertainMessage(err));
+        endConfirmFlow(flow);
       });
     }
 
@@ -879,25 +1017,31 @@
       });
     }
 
-    function executeClear(token, removeLogin) {
+    function executeClear(flow, token, removeLogin) {
       return postJSON("/api/multica/connection/clear", {
         confirm_token: token,
         remove_profile_login: !!removeLogin
       }).then(function (done) {
-        if (!done.ok) {
-          showBox(actionError, done.data.error || "清除失败。");
-          endConfirmFlow();
+        if (!confirmFlowActive(flow)) {
           return;
         }
-        endConfirmFlow();
+        if (!done.ok) {
+          showBox(actionError, done.data.error || "清除失败。");
+          endConfirmFlow(flow);
+          return;
+        }
+        endConfirmFlow(flow);
         window.location.reload();
-      }, function () {
-        showBox(actionError, "无法连接管理服务，请重试。");
-        endConfirmFlow();
+      }, function (err) {
+        if (!confirmFlowActive(flow)) {
+          return;
+        }
+        showBox(actionError, executionUncertainMessage(err));
+        endConfirmFlow(flow);
       });
     }
 
-    function showClearConfirm(preview, token, removeLogin, allowCheckbox) {
+    function showClearConfirm(flow, preview, token, removeLogin, allowCheckbox) {
       var lines = [
         "受影响 profile：" + ((preview.profiles || []).join("、") || "无"),
         "profile 登录：" + (preview.profile_login ? "已配置" : "未配置"),
@@ -913,52 +1057,74 @@
         warning: "清除后进入“已停用”，不会自动停止正在运行的 daemon。",
         checkbox: allowCheckbox ? "同时删除 profile 登录（仅当仍匹配 Web 下发版本）" : "",
         checkboxDisabled: allowCheckbox && !preview.profile_matches_web
-      }, token, actionError).then(function (choice) {
+      }, token, actionError, flow).then(function (choice) {
+        if (!confirmFlowActive(flow)) {
+          return;
+        }
         if (!choice.ok) {
-          return cancelToken(token, actionError).then(function () {
-            endConfirmFlow();
+          return cancelToken(token, actionError, flow).then(function () {
+            endConfirmFlow(flow);
           });
         }
         if (allowCheckbox && choice.checked) {
-          return cancelToken(token, actionError).then(function () {
+          return cancelToken(token, actionError, flow).then(function () {
+            if (!confirmFlowActive(flow)) {
+              return;
+            }
             return postJSON("/api/multica/connection/clear/confirm", { remove_profile_login: true }).then(function (again) {
+              if (!confirmFlowActive(flow)) {
+                return;
+              }
               if (!again.ok) {
                 showBox(actionError, again.data.error || "无法确认清除。");
-                endConfirmFlow();
+                endConfirmFlow(flow);
                 return;
               }
               // 重新申请的令牌必须用最新预览重新展示并再次确认。
-              return showClearConfirm(again.data.preview || {}, again.data.confirm_token, true, false);
+              return showClearConfirm(flow, again.data.preview || {}, again.data.confirm_token, true, false);
             }, function () {
+              if (!confirmFlowActive(flow)) {
+                return;
+              }
               showBox(actionError, "无法连接管理服务，请重试。");
-              endConfirmFlow();
+              endConfirmFlow(flow);
             });
           });
         }
-        return executeClear(token, removeLogin);
+        return executeClear(flow, token, removeLogin);
       });
     }
 
     var openClear = document.getElementById("open-clear");
     if (openClear) {
       openClear.addEventListener("click", function () {
-        if (!beginConfirmFlow()) {
+        var flow = beginConfirmFlow();
+        if (!flow) {
           return;
         }
         showBox(actionError, "");
         postJSON("/api/multica/connection/clear/confirm", { remove_profile_login: false }).then(function (res) {
-          if (!res.ok) {
-            showBox(actionError, res.data.error || "无法读取清除预览。");
-            endConfirmFlow();
+          if (!confirmFlowActive(flow)) {
             return;
           }
-          return showClearConfirm(res.data.preview || {}, res.data.confirm_token, false, true);
+          if (!res.ok) {
+            showBox(actionError, res.data.error || "无法读取清除预览。");
+            endConfirmFlow(flow);
+            return;
+          }
+          return showClearConfirm(flow, res.data.preview || {}, res.data.confirm_token, false, true);
         }, function () {
+          if (!confirmFlowActive(flow)) {
+            return;
+          }
           showBox(actionError, "无法连接管理服务，请重试。");
-          endConfirmFlow();
+          endConfirmFlow(flow);
         }).catch(function (err) {
+          if (!confirmFlowActive(flow)) {
+            return;
+          }
           handleConfirmFlowError(actionError, err);
-          endConfirmFlow();
+          endConfirmFlow(flow);
         });
       });
     }
@@ -966,14 +1132,18 @@
     var openRestore = document.getElementById("open-restore");
     if (openRestore) {
       openRestore.addEventListener("click", function () {
-        if (!beginConfirmFlow()) {
+        var flow = beginConfirmFlow();
+        if (!flow) {
           return;
         }
         showBox(actionError, "");
         postJSON("/api/multica/connection/restore/confirm", {}).then(function (confirmRes) {
+          if (!confirmFlowActive(flow)) {
+            return;
+          }
           if (!confirmRes.ok) {
             showBox(actionError, confirmRes.data.error || "无法确认恢复。");
-            endConfirmFlow();
+            endConfirmFlow(flow);
             return;
           }
           var token = confirmRes.data.confirm_token;
@@ -981,31 +1151,46 @@
             title: "确认恢复外部配置",
             lines: [confirmRes.data.message || "恢复后 Multica 回到继承模式，旧入口重新可用；Web 保存的连接记录将被移除。"],
             warning: "此操作需要再次确认。"
-          }, token, actionError).then(function (choice) {
+          }, token, actionError, flow).then(function (choice) {
+            if (!confirmFlowActive(flow)) {
+              return;
+            }
             if (!choice.ok) {
-              return cancelToken(token, actionError).then(function () {
-                endConfirmFlow();
+              return cancelToken(token, actionError, flow).then(function () {
+                endConfirmFlow(flow);
               });
             }
             return postJSON("/api/multica/connection/restore", { confirm_token: token }).then(function (done) {
-              if (!done.ok) {
-                showBox(actionError, done.data.error || "恢复失败。");
-                endConfirmFlow();
+              if (!confirmFlowActive(flow)) {
                 return;
               }
-              endConfirmFlow();
+              if (!done.ok) {
+                showBox(actionError, done.data.error || "恢复失败。");
+                endConfirmFlow(flow);
+                return;
+              }
+              endConfirmFlow(flow);
               window.location.reload();
-            }, function () {
-              showBox(actionError, "无法连接管理服务，请重试。");
-              endConfirmFlow();
+            }, function (err) {
+              if (!confirmFlowActive(flow)) {
+                return;
+              }
+              showBox(actionError, executionUncertainMessage(err));
+              endConfirmFlow(flow);
             });
           });
         }, function () {
+          if (!confirmFlowActive(flow)) {
+            return;
+          }
           showBox(actionError, "无法连接管理服务，请重试。");
-          endConfirmFlow();
+          endConfirmFlow(flow);
         }).catch(function (err) {
+          if (!confirmFlowActive(flow)) {
+            return;
+          }
           handleConfirmFlowError(actionError, err);
-          endConfirmFlow();
+          endConfirmFlow(flow);
         });
       });
     }
@@ -1040,13 +1225,17 @@
           showBox(workspaceError, "请选择工作区。");
           return;
         }
-        if (!beginConfirmFlow()) {
+        var flow = beginConfirmFlow();
+        if (!flow) {
           return;
         }
         postJSON("/api/multica/workspaces/preview", { workspace: value }).then(function (res) {
+          if (!confirmFlowActive(flow)) {
+            return;
+          }
           if (!res.ok) {
             showBox(workspaceError, res.data.error || "无法预览工作区更改。");
-            endConfirmFlow();
+            endConfirmFlow(flow);
             return;
           }
           var preview = res.data;
@@ -1055,31 +1244,46 @@
             title: "确认更改默认工作区",
             lines: ["原工作区：" + (preview.old || "未设置"), "新工作区：" + (preview.new || value), "确认后生效。"],
             warning: preview.changed ? "默认工作区将发生变化。" : ""
-          }, token, workspaceError).then(function (choice) {
+          }, token, workspaceError, flow).then(function (choice) {
+            if (!confirmFlowActive(flow)) {
+              return;
+            }
             if (!choice.ok) {
-              return cancelToken(token, workspaceError).then(function () {
-                endConfirmFlow();
+              return cancelToken(token, workspaceError, flow).then(function () {
+                endConfirmFlow(flow);
               });
             }
             return postJSON("/api/multica/workspaces/change", { workspace: value, confirm_token: token }).then(function (done) {
-              if (!done.ok) {
-                showBox(workspaceError, done.data.error || "工作区更改失败。");
-                endConfirmFlow();
+              if (!confirmFlowActive(flow)) {
                 return;
               }
-              endConfirmFlow();
+              if (!done.ok) {
+                showBox(workspaceError, done.data.error || "工作区更改失败。");
+                endConfirmFlow(flow);
+                return;
+              }
+              endConfirmFlow(flow);
               window.location.reload();
-            }, function () {
-              showBox(workspaceError, "无法连接管理服务，请重试。");
-              endConfirmFlow();
+            }, function (err) {
+              if (!confirmFlowActive(flow)) {
+                return;
+              }
+              showBox(workspaceError, executionUncertainMessage(err));
+              endConfirmFlow(flow);
             });
           });
         }, function () {
+          if (!confirmFlowActive(flow)) {
+            return;
+          }
           showBox(workspaceError, "无法连接管理服务，请重试。");
-          endConfirmFlow();
+          endConfirmFlow(flow);
         }).catch(function (err) {
+          if (!confirmFlowActive(flow)) {
+            return;
+          }
           handleConfirmFlowError(workspaceError, err);
-          endConfirmFlow();
+          endConfirmFlow(flow);
         });
       });
     }
@@ -1111,26 +1315,29 @@
         showBox(daemonError, "");
         postJSON("/api/multica/daemon/start", {}).then(function (res) {
           if (!res.ok) {
-            var failure = res.data.failure || {};
-            showBox(daemonError, (failure.class || "未识别") + "：" + (res.data.error || "daemon 启动失败"));
+            showBox(daemonError, formatDaemonFailure(res.data, "daemon 启动失败"));
             return;
           }
           window.location.reload();
-        }).catch(function () {
-          showBox(daemonError, "无法连接管理服务，请重试。");
+        }, function (err) {
+          showBox(daemonError, executionUncertainMessage(err));
         });
       });
     }
     function daemonConfirmedAction(preparePath, actionPath) {
       return function () {
-        if (!beginConfirmFlow()) {
+        var flow = beginConfirmFlow();
+        if (!flow) {
           return;
         }
         showBox(daemonError, "");
         postJSON(preparePath, {}).then(function (prep) {
+          if (!confirmFlowActive(flow)) {
+            return;
+          }
           if (!prep.ok) {
             showBox(daemonError, prep.data.error || "无法准备 daemon 操作确认。");
-            endConfirmFlow();
+            endConfirmFlow(flow);
             return;
           }
           var token = prep.data.confirm_token;
@@ -1138,32 +1345,46 @@
             title: "确认 daemon 操作",
             lines: [prep.data.impact || ""],
             warning: "默认取消；需要一次性确认令牌才能执行。"
-          }, token, daemonError).then(function (choice) {
+          }, token, daemonError, flow).then(function (choice) {
+            if (!confirmFlowActive(flow)) {
+              return;
+            }
             if (!choice.ok) {
-              return cancelToken(token, daemonError).then(function () {
-                endConfirmFlow();
+              return cancelToken(token, daemonError, flow).then(function () {
+                endConfirmFlow(flow);
               });
             }
             return postJSON(actionPath, { confirm_token: token }).then(function (res) {
-              if (!res.ok) {
-                var failure = res.data.failure || {};
-                showBox(daemonError, (failure.class || "未识别") + "：" + (res.data.error || "daemon 操作失败"));
-                endConfirmFlow();
+              if (!confirmFlowActive(flow)) {
                 return;
               }
-              endConfirmFlow();
+              if (!res.ok) {
+                showBox(daemonError, formatDaemonFailure(res.data, "daemon 操作失败"));
+                endConfirmFlow(flow);
+                return;
+              }
+              endConfirmFlow(flow);
               window.location.reload();
-            }, function () {
-              showBox(daemonError, "无法连接管理服务，请重试。");
-              endConfirmFlow();
+            }, function (err) {
+              if (!confirmFlowActive(flow)) {
+                return;
+              }
+              showBox(daemonError, executionUncertainMessage(err));
+              endConfirmFlow(flow);
             });
           });
         }, function () {
+          if (!confirmFlowActive(flow)) {
+            return;
+          }
           showBox(daemonError, "无法连接管理服务，请重试。");
-          endConfirmFlow();
+          endConfirmFlow(flow);
         }).catch(function (err) {
+          if (!confirmFlowActive(flow)) {
+            return;
+          }
           handleConfirmFlowError(daemonError, err);
-          endConfirmFlow();
+          endConfirmFlow(flow);
         });
       };
     }
@@ -1186,8 +1407,8 @@
             return;
           }
           window.location.reload();
-        }).catch(function () {
-          showBox(cleanupError, "无法连接管理服务，请重试。");
+        }, function (err) {
+          showBox(cleanupError, executionUncertainMessage(err));
         });
       });
     }
@@ -1197,22 +1418,34 @@
         showBox(actionError, "");
         postJSON("/api/multica/daemon/start", {}).then(function (res) {
           if (!res.ok) {
-            var failure = res.data.failure || {};
-            showBox(actionError, (failure.class || "未识别") + "：" + (res.data.error || "daemon 启动失败"));
+            showBox(actionError, formatDaemonFailure(res.data, "daemon 启动失败"));
             return;
           }
           window.location.reload();
-        }).catch(function () {
-          showBox(actionError, "无法连接管理服务，请重试。");
+        }, function (err) {
+          showBox(actionError, executionUncertainMessage(err));
         });
       });
     }
 
     window.addEventListener("pagehide", function () {
       pageLeaving = true;
+      if (confirmRound) {
+        finishConfirm(confirmRound, { ok: false, checked: false }, false);
+      } else if (confirmDialog && confirmDialogVisible()) {
+        closeConfirmDialog();
+      }
+      confirmFlowBusy = false;
+      activeConfirmFlow = 0;
     });
     window.addEventListener("pageshow", function () {
       pageLeaving = false;
+      if (confirmRound) {
+        finishConfirm(confirmRound, { ok: false, checked: false }, false);
+      }
+      if (confirmDialog && confirmDialogVisible()) {
+        closeConfirmDialog();
+      }
     });
 
     // Leaving with unsaved edits uses the same save/discard prompt.
