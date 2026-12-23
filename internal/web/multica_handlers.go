@@ -59,22 +59,29 @@ func decodeRequestJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 }
 
 type confirmContext struct {
-	Snapshot       State
-	DaemonInstance uint64
-	DaemonRunning  bool
-	DaemonRetained bool
+	Snapshot               State
+	DaemonInstance         uint64
+	DaemonRunning          bool
+	DaemonRetained         bool
+	DaemonRetainedInstance uint64
 }
 
-// captureConfirmContext reads the state snapshot and daemon identity once so a
-// preview and its confirmation token describe the same scene.
+// captureConfirmContext reads the state snapshot and one daemon identity
+// snapshot so a preview and its confirmation token describe the same scene,
+// including a retained generation number.
 func (s *Server) captureConfirmContext() (confirmContext, error) {
 	snapshot, err := s.runtime.store.Snapshot()
 	if err != nil {
 		return confirmContext{}, err
 	}
-	instance, running := s.runtime.daemon.Identity()
-	retained := s.runtime.daemon.RetainedCleanup()
-	return confirmContext{Snapshot: snapshot, DaemonInstance: instance, DaemonRunning: running, DaemonRetained: retained}, nil
+	daemon := s.runtime.daemon.confirmSnapshot()
+	return confirmContext{
+		Snapshot:               snapshot,
+		DaemonInstance:         daemon.Instance,
+		DaemonRunning:          daemon.Running,
+		DaemonRetained:         daemon.Retained,
+		DaemonRetainedInstance: daemon.RetainedInstance,
+	}, nil
 }
 
 func (c confirmContext) binding(session sessionRecord, action, payload string) ConfirmBinding {
@@ -85,7 +92,9 @@ func (c confirmContext) binding(session sessionRecord, action, payload string) C
 	return ConfirmBinding{
 		SessionID: session.id, Action: action, Payload: payload,
 		Mode: mode, Revision: c.Snapshot.Revision,
-		DaemonInstance: c.DaemonInstance,
+		DaemonInstance:         c.DaemonInstance,
+		DaemonRetained:         c.DaemonRetained,
+		DaemonRetainedInstance: c.DaemonRetainedInstance,
 	}
 }
 

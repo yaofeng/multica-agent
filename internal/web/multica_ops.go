@@ -22,14 +22,16 @@ var (
 
 // ConfirmBinding binds a one-time confirmation token to the session, action,
 // payload, server-resolved current mode, state revision and (for daemon
-// operations) current daemon instance.
+// operations) current daemon instance, retained state and retained generation.
 type ConfirmBinding struct {
-	SessionID      string
-	Action         string
-	Payload        string
-	Mode           string
-	Revision       int64
-	DaemonInstance uint64
+	SessionID              string
+	Action                 string
+	Payload                string
+	Mode                   string
+	Revision               int64
+	DaemonInstance         uint64
+	DaemonRetained         bool
+	DaemonRetainedInstance uint64
 }
 
 type ConfirmConsumeResult int
@@ -134,7 +136,9 @@ func (m *ConfirmManager) Consume(token string, binding ConfirmBinding) ConfirmCo
 	delete(m.tokens, token)
 	if record.binding.Mode != binding.Mode ||
 		record.binding.Revision != binding.Revision ||
-		record.binding.DaemonInstance != binding.DaemonInstance {
+		record.binding.DaemonInstance != binding.DaemonInstance ||
+		record.binding.DaemonRetained != binding.DaemonRetained ||
+		record.binding.DaemonRetainedInstance != binding.DaemonRetainedInstance {
 		return ConfirmStale
 	}
 	return ConfirmOK

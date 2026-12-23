@@ -65,10 +65,25 @@ type DaemonRunner struct {
 	// cleanupGroupOverride is a test seam for injecting process-group cleanup
 	// failures. It is nil in production.
 	cleanupGroupOverride func(pid int, deadline time.Time) error
+	groupMarker          string
+	groupOps             processGroupOps
 }
 
 func NewDaemonRunner(cfg Config) *DaemonRunner {
-	return &DaemonRunner{cfg: cfg.withDefaults()}
+	return &DaemonRunner{cfg: cfg.withDefaults(), groupOps: defaultProcessGroupOps()}
+}
+
+// groupCleanupFunc returns the cleanup function bound to the current retained
+// generation identity. Callers hold d.mu.
+func (d *DaemonRunner) groupCleanupFunc() func(int, time.Time) error {
+	if d.cleanupGroupOverride != nil {
+		return d.cleanupGroupOverride
+	}
+	ops := d.groupOps.withDefaults()
+	marker := d.groupMarker
+	return func(pid int, deadline time.Time) error {
+		return cleanupProcessGroup(processGroupIdentity{pid: pid, marker: marker}, deadline, ops)
+	}
 }
 
 func (d *DaemonRunner) commandPath() (string, error) {
@@ -143,16 +158,39 @@ func (d *DaemonRunner) Instance() uint64 {
 	return instance
 }
 
+type daemonConfirmSnapshot struct {
+	Instance         uint64
+	Running          bool
+	Retained         bool
+	RetainedInstance uint64
+}
+
+// confirmSnapshot reports running/retained state and the retained generation
+// number under one lock, so a preview context cannot mix two generations.
+func (d *DaemonRunner) confirmSnapshot() daemonConfirmSnapshot {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cmd == nil || d.done == nil {
+		return daemonConfirmSnapshot{}
+	}
+	select {
+	case <-d.done:
+		if d.cleanupErr != nil {
+			return daemonConfirmSnapshot{Retained: true, RetainedInstance: d.instance}
+		}
+		return daemonConfirmSnapshot{}
+	default:
+		return daemonConfirmSnapshot{Instance: d.instance, Running: true}
+	}
+}
+
 func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor string) error {
 	d.mu.Lock()
 	if d.cmd != nil {
 		select {
 		case <-d.done:
 			if d.cleanupErr != nil {
-				cleanupFn := d.cleanupGroupOverride
-				if cleanupFn == nil {
-					cleanupFn = cleanupProcessGroup
-				}
+				cleanupFn := d.groupCleanupFunc()
 				retryErr := cleanupFn(d.pid, time.Now().Add(500*time.Millisecond))
 				if retryErr != nil {
 					if !errors.Is(retryErr, ErrDaemonGroupUnconfirmed) {
@@ -168,12 +206,14 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 					return fmt.Errorf("上一代 daemon 进程组尚未完成清理，拒绝启动新的 daemon: %w", ErrDaemonGroupUnconfirmed)
 				}
 			}
+			removeDaemonGroupIdentity(d.groupMarker)
 			d.cmd = nil
 			d.pid = 0
 			d.done = nil
 			d.exited = nil
 			d.cleanupErr = nil
 			d.startedFor = ""
+			d.groupMarker = ""
 			d.stopDeadline = time.Time{}
 		default:
 			d.mu.Unlock()
@@ -200,6 +240,10 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	d.contextTarget = target
 	cmd := exec.Command(path, d.daemonArgs()...)
 	cmd.Env = daemonEnvironment(d.cfg, mode, target)
+	groupMarker, identityFile := createDaemonGroupIdentity()
+	if identityFile != nil {
+		cmd.ExtraFiles = []*os.File{identityFile}
+	}
 	// Direct, unbuffered passthrough to the container streams; output is never
 	// parsed, persisted or included in errors.
 	cmd.Stdout = d.cfg.Stdout
@@ -211,7 +255,12 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	// whole process group has to happen before exit is recorded or a restart
 	// is allowed.
 	cmd.WaitDelay = 150 * time.Millisecond
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	if identityFile != nil {
+		_ = identityFile.Close()
+	}
+	if err != nil {
+		removeDaemonGroupIdentity(groupMarker)
 		d.lastExit = "daemon 启动失败；请检查 CLI 后重试。"
 		failure := failureForClass(FailureCLI)
 		failure.Reason = "daemon 启动失败，CLI 可能缺失或不可执行。"
@@ -224,10 +273,7 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	}
 	done := make(chan struct{})
 	exited := make(chan struct{})
-	cleanupFn := d.cleanupGroupOverride
-	if cleanupFn == nil {
-		cleanupFn = cleanupProcessGroup
-	}
+	d.groupMarker = groupMarker
 	d.cmd = cmd
 	d.pid = cmd.Process.Pid
 	d.done = done
@@ -242,6 +288,7 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	d.cleanupErr = nil
 	d.stopDeadline = time.Time{}
 	d.instance++
+	cleanupFn := d.groupCleanupFunc()
 	grace := d.cfg.DaemonStartGrace
 	pid := cmd.Process.Pid
 	go func(cmd *exec.Cmd, done chan struct{}, exited chan struct{}, pid int, cleanupFn func(int, time.Time) error) {
@@ -269,6 +316,7 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 				failure.NextStep = "请检查残留 daemon 进程；清理完成前不会启动新的 daemon。"
 				d.lastFailure = &failure
 			} else {
+				removeDaemonGroupIdentity(d.groupMarker)
 				if !d.intentionalStop {
 					if err != nil {
 						d.lastExit = "daemon 异常退出；可在管理台单独重试启动。"
@@ -283,6 +331,7 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 				d.cmd = nil
 				d.pid = 0
 				d.startedFor = ""
+				d.groupMarker = ""
 				d.exited = nil
 			}
 		}
@@ -421,18 +470,17 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		if !deadline.IsZero() && deadline.Before(retryDeadline) {
 			retryDeadline = deadline
 		}
-		cleanupFn := d.cleanupGroupOverride
-		if cleanupFn == nil {
-			cleanupFn = cleanupProcessGroup
-		}
+		cleanupFn := d.groupCleanupFunc()
 		retryErr := cleanupFn(pid, retryDeadline)
 		if retryErr == nil {
+			removeDaemonGroupIdentity(d.groupMarker)
 			d.cleanupErr = nil
 			d.cmd = nil
 			d.pid = 0
 			d.done = nil
 			d.exited = nil
 			d.startedFor = ""
+			d.groupMarker = ""
 			d.stopDeadline = time.Time{}
 			d.intentionalStop = false
 			d.lastExit = ""
@@ -456,6 +504,8 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 	d.intentionalStop = true
 	d.stopDeadline = deadline
 	pid := cmd.Process.Pid
+	marker := d.groupMarker
+	groupOps := d.groupOps.withDefaults()
 	d.mu.Unlock()
 	cleanupErr := func() error {
 		d.mu.Lock()
@@ -479,8 +529,12 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		}
 		return ErrDaemonStopTimeout
 	}
+	identity := processGroupIdentity{pid: pid, marker: marker}
+	signalGroup := func(sig syscall.Signal) bool {
+		return signalOwnedProcessGroup(identity, sig, groupOps)
+	}
 	killGroup := func() {
-		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+		if !signalGroup(syscall.SIGKILL) {
 			_ = cmd.Process.Signal(syscall.SIGKILL)
 		}
 	}
@@ -493,8 +547,8 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		return ErrDaemonStopTimeout
 	}
 	// The child was started in its own process group (Setpgid). Signal the
-	// whole group so task processes cannot outlive the daemon.
-	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil {
+	// whole group only while its identity is proven to be this generation's.
+	if !signalGroup(syscall.SIGTERM) {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 	}
 	// Reserve part of the shared deadline for SIGKILL and process-group
@@ -531,32 +585,6 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		default:
 		}
 		return unconfirmed()
-	}
-}
-
-// cleanupProcessGroup kills and waits for the process group within deadline
-// (or 500ms when no shutdown deadline was supplied). A timeout is returned,
-// never treated as a completed cleanup.
-func cleanupProcessGroup(pid int, deadline time.Time) error {
-	if pid <= 0 {
-		return nil
-	}
-	if deadline.IsZero() {
-		deadline = time.Now().Add(500 * time.Millisecond)
-	}
-	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-		if err == syscall.ESRCH {
-			return nil
-		}
-	}
-	for {
-		if err := syscall.Kill(-pid, 0); err == syscall.ESRCH {
-			return nil
-		}
-		if !time.Now().Before(deadline) {
-			return ErrDaemonGroupUnconfirmed
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 

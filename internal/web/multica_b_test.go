@@ -1099,7 +1099,7 @@ func TestConfirmTokensBindSessionActionPayloadModeRevisionAndDaemonInstance(t *t
 	now := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
 	clock := &testClock{t: now}
 	mgr := NewConfirmManager(clock.Now)
-	base := ConfirmBinding{SessionID: "sess-1", Action: "clear", Payload: "r=false", Mode: "takeover", Revision: 2, DaemonInstance: 1}
+	base := ConfirmBinding{SessionID: "sess-1", Action: "clear", Payload: "r=false", Mode: "takeover", Revision: 2, DaemonInstance: 1, DaemonRetained: true, DaemonRetainedInstance: 4}
 	token, err := mgr.Issue(base)
 	if err != nil {
 		t.Fatal(err)
@@ -1111,9 +1111,11 @@ func TestConfirmTokensBindSessionActionPayloadModeRevisionAndDaemonInstance(t *t
 		t.Fatalf("cross-action consume = %v", got)
 	}
 	for name, changed := range map[string]ConfirmBinding{
-		"revision":        {SessionID: "sess-1", Action: "clear", Payload: "r=false", Mode: "takeover", Revision: 3, DaemonInstance: 1},
-		"mode":            {SessionID: "sess-1", Action: "clear", Payload: "r=false", Mode: "disabled", Revision: 2, DaemonInstance: 1},
-		"daemon instance": {SessionID: "sess-1", Action: "clear", Payload: "r=false", Mode: "takeover", Revision: 2, DaemonInstance: 2},
+		"revision":          {SessionID: "sess-1", Action: "clear", Payload: "r=false", Mode: "takeover", Revision: 3, DaemonInstance: 1},
+		"mode":              {SessionID: "sess-1", Action: "clear", Payload: "r=false", Mode: "disabled", Revision: 2, DaemonInstance: 1},
+		"daemon instance":   {SessionID: "sess-1", Action: "clear", Payload: "r=false", Mode: "takeover", Revision: 2, DaemonInstance: 2, DaemonRetained: true, DaemonRetainedInstance: 4},
+		"daemon retained":   {SessionID: "sess-1", Action: "clear", Payload: "r=false", Mode: "takeover", Revision: 2, DaemonInstance: 1, DaemonRetained: false, DaemonRetainedInstance: 4},
+		"retained instance": {SessionID: "sess-1", Action: "clear", Payload: "r=false", Mode: "takeover", Revision: 2, DaemonInstance: 1, DaemonRetained: true, DaemonRetainedInstance: 5},
 	} {
 		if got := mgr.Consume(token, changed); got != ConfirmStale {
 			t.Fatalf("%s changed consume = %v, want stale", name, got)
@@ -6807,5 +6809,153 @@ func TestLoginRollbackSuccessRecoveryRecordRemovalFailureEntersManualRecovery(t 
 	assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
 	if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
 		t.Fatalf("rollback removal failure recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
+	}
+}
+
+func TestCleanupProcessGroupNeverSignalsUnprovenOrReusedGroup(t *testing.T) {
+	signals := 0
+	ops := processGroupOps{
+		probe: func(int) bool { return true },
+		owned: func(int, string) bool { return false },
+		signal: func(int, syscall.Signal) error {
+			signals++
+			return nil
+		},
+	}
+	err := cleanupProcessGroup(processGroupIdentity{pid: 4242, marker: "identity"}, time.Now().Add(time.Second), ops)
+	if !errors.Is(err, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("unproven group cleanup err=%v, want ErrDaemonGroupUnconfirmed", err)
+	}
+	if signals != 0 {
+		t.Fatalf("unproven reused group received %d signals, want 0", signals)
+	}
+	if signalOwnedProcessGroup(processGroupIdentity{pid: 4242, marker: "identity"}, syscall.SIGTERM, ops) {
+		t.Fatal("signalOwnedProcessGroup claimed an unproven group was signalled")
+	}
+	if signals != 0 {
+		t.Fatalf("unproven reused group received %d signals after stop attempt, want 0", signals)
+	}
+
+	missingSignals := 0
+	missingOps := processGroupOps{
+		probe: func(int) bool { return false },
+		owned: func(int, string) bool { return true },
+		signal: func(int, syscall.Signal) error {
+			missingSignals++
+			return nil
+		},
+	}
+	if err := cleanupProcessGroup(processGroupIdentity{pid: 4242, marker: "identity"}, time.Time{}, missingOps); err != nil {
+		t.Fatalf("missing group cleanup err=%v, want nil", err)
+	}
+	if missingSignals != 0 {
+		t.Fatalf("missing group received %d signals, want 0", missingSignals)
+	}
+
+	ownedSignals := []syscall.Signal{}
+	ownedOps := processGroupOps{
+		probe: func(int) bool { return false },
+		owned: func(int, string) bool { return true },
+		signal: func(_ int, sig syscall.Signal) error {
+			ownedSignals = append(ownedSignals, sig)
+			return syscall.ESRCH
+		},
+	}
+	if !signalOwnedProcessGroup(processGroupIdentity{pid: 4242, marker: "identity"}, syscall.SIGTERM, ownedOps) {
+		t.Fatal("proven owned group signal was not sent")
+	}
+	if len(ownedSignals) != 1 || ownedSignals[0] != syscall.SIGTERM {
+		t.Fatalf("owned group signals=%v, want SIGTERM", ownedSignals)
+	}
+}
+
+func TestStaleConfirmTokenRejectsRetainedDaemonGenerationChange(t *testing.T) {
+	env := newTestEnv(t)
+	script := filepath.Join(env.dir, "fake-multica")
+	body := `if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
+  trap 'exit 0' TERM
+  while :; do sleep 0.05; done
+fi
+exit 0
+`
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env.cfg.MulticaCLI = script
+	env.cfg.RunCommand = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("multica 0.17.1\n"), nil
+	}
+	env.cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"93.184.216.34"}, nil }
+	env.cfg.Env = func(string) string { return "" }
+	env.cfg.Environ = func() []string { return []string{"PATH=/usr/bin:/bin"} }
+	env.cfg.DaemonStartGrace = 50 * time.Millisecond
+	env.cfg.DaemonStopGrace = 500 * time.Millisecond
+	srv, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	target, _ := ParseCredentialTarget("https://example.test")
+	saveTestConnection(t, srv, target.String(), "pat-retained-confirm")
+
+	var mu sync.Mutex
+	cleanupCalls := 0
+	failingCleanup := func(int, time.Time) error {
+		mu.Lock()
+		cleanupCalls++
+		mu.Unlock()
+		return errors.New("synthetic injected cleanup failure")
+	}
+	callCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return cleanupCalls
+	}
+
+	// Generation 1 is retained after failed cleanup.
+	srv.runtime.daemon.cleanupGroupOverride = failingCleanup
+	if err := srv.runtime.daemon.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+		t.Fatalf("start first daemon: %v", err)
+	}
+	if err := srv.runtime.stopDaemonOwned(); !errors.Is(err, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("first retained stop err=%v, want ErrDaemonGroupUnconfirmed", err)
+	}
+	session, csrf := newBAPISession(t, srv)
+	code, prepare := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/daemon/stop/prepare", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("retained stop prepare status=%d body=%v", code, prepare)
+	}
+	staleToken, _ := prepare["confirm_token"].(string)
+	if staleToken == "" {
+		t.Fatalf("retained stop prepare missing token: %v", prepare)
+	}
+
+	// Clear generation 1 and retain a different generation while the token is
+	// still alive.
+	srv.runtime.daemon.cleanupGroupOverride = nil
+	if err := srv.runtime.stopDaemonOwned(); err != nil {
+		t.Fatalf("clear retained generation 1: %v", err)
+	}
+	srv.runtime.daemon.cleanupGroupOverride = failingCleanup
+	if err := srv.runtime.daemon.Start(ConnectionModeTakeover, target, "fp"); err != nil {
+		t.Fatalf("start second daemon: %v", err)
+	}
+	if err := srv.runtime.stopDaemonOwned(); !errors.Is(err, ErrDaemonGroupUnconfirmed) {
+		t.Fatalf("second retained stop err=%v, want ErrDaemonGroupUnconfirmed", err)
+	}
+	callsBefore := callCount()
+	code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/daemon/stop", map[string]any{"confirm_token": staleToken})
+	if code != http.StatusConflict {
+		t.Fatalf("stale retained generation stop status=%d body=%v, want 409", code, payload)
+	}
+	if payload["error"] != "连接或 daemon 状态已变化，请重新确认。" {
+		t.Fatalf("stale retained generation stop error=%v", payload["error"])
+	}
+	if callsAfter := callCount(); callsAfter != callsBefore {
+		t.Fatalf("stale token executed retained cleanup recheck: calls %d -> %d", callsBefore, callsAfter)
+	}
+	srv.runtime.daemon.cleanupGroupOverride = nil
+	if err := srv.runtime.stopDaemonOwned(); err != nil {
+		t.Fatalf("clear retained generation 2: %v", err)
 	}
 }
