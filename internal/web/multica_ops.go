@@ -253,6 +253,10 @@ func (c *RuntimeController) beginWrite() (func(), error) {
 		<-c.opMu
 		return nil, err
 	}
+	if err := c.blockOnOnlineProfileRecoveryLocked(); err != nil {
+		<-c.opMu
+		return nil, err
+	}
 	return func() { <-c.opMu }, nil
 }
 
@@ -433,7 +437,7 @@ func (m *OperationManager) runLogin(opID string, target CredentialTarget, pat st
 		if failure.rollbackFailed {
 			message = "登录未完成；profile 未能恢复，已进入人工恢复，请核对 profile。"
 		} else if failure.manualRecovery {
-			message = "登录未能完成收尾；profile.recovery 恢复记录无法删除，已进入人工恢复，请核对 profile。"
+			message = "登录未完成并进入人工恢复，请核对 profile 与 profile.recovery 恢复记录。"
 		}
 		m.finishLogin(opID, "failed", message)
 		return

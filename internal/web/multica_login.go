@@ -314,6 +314,16 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 	// profile. If it cannot be written, do not publish anything; if the process
 	// stops between publish and commit/rollback, restart enters manual recovery.
 	recoveryPath := RuntimeContractForHome(c.cfg.Home).Recovery
+	if err := c.blockOnOnlineProfileRecoveryLocked(); err != nil {
+		info := failureForClass(FailureWriteVerification)
+		info.Reason = "profile.recovery 恢复记录已存在或损坏，未覆盖记录，未写入 profile，已进入人工恢复，请核对 profile。"
+		info.NextStep = "请人工核对 profile 配置，确认无误后删除 ~/.multica/web-runtime/profile.recovery 并重启服务。"
+		info.manualRecovery = true
+		return &info
+	}
+	if c.profileRecoveryWriteHook != nil {
+		c.profileRecoveryWriteHook()
+	}
 	if err := c.writeProfileRecoveryRecord(profile, RuntimeProfileRecoveryProfilePublish); err != nil {
 		info := failureForClass(FailureWriteVerification)
 		info.Reason = "无法写入 profile 恢复记录，未写入 profile。"

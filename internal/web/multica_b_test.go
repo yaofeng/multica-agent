@@ -5562,10 +5562,13 @@ func TestLoginProfileRecoveryRecordWriteFailureLeavesProfileUnpublished(t *testi
 			if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Mkdir(paths.Recovery, 0o700); err != nil {
-				t.Fatal(err)
+			restarted.runtime.profileRecoveryWriteHook = func() {
+				if err := os.Mkdir(paths.Recovery, 0o700); err != nil {
+					t.Errorf("create recovery directory: %v", err)
+				}
 			}
 			failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-recovery-write", "", "main", nil)
+			restarted.runtime.profileRecoveryWriteHook = nil
 			if failure == nil || failure.Class != FailureWriteVerification || !strings.Contains(failure.Reason, "恢复记录") {
 				t.Fatalf("recovery record write failure = %+v", failure)
 			}
@@ -5709,6 +5712,175 @@ func TestProfilePublishRecoveryRecordBlocksStartupAndWrites(t *testing.T) {
 	view := restarted.runtime.pageView()
 	if view.Status.State != MulticaStateRecovery || !view.Status.ManualRecovery {
 		t.Fatalf("profile_publish recovery status = %+v", view.Status)
+	}
+}
+
+func TestOnlineProfileRecoveryRecordBlocksSaveAndLoginWithoutRestart(t *testing.T) {
+	validRaw, err := json.Marshal(RuntimeProfileRecovery{
+		Version: 1, Service: ServiceMultica, Profile: "main",
+		ReasonCode: RuntimeProfileRecoveryProfilePublish, RecordedAt: "2026-12-23T08:30:00Z",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	validRaw = append(validRaw, '\n')
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "valid", raw: validRaw},
+		{name: "corrupt", raw: []byte(`{"version":1,"version":1,"service":"multica","profile":"main","reason_code":"profile_publish","recorded_at":"2026-12-23T08:30:00Z"}`)},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name+"/save", func(t *testing.T) {
+			srv, env := startBEnv(t, nil)
+			target, _ := ParseCredentialTarget("https://example.test")
+			saveTestConnection(t, srv, target.String(), "pat-old")
+			paths := RuntimeContractForHome(env.cfg.Home)
+			if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(paths.Recovery, tc.raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			recordBefore := mustReadFileBytes(t, paths.Recovery)
+			stateBefore := mustReadFileBytes(t, env.cfg.StateFile)
+			snapshotBefore, _ := srv.runtime.store.Snapshot()
+			credsBefore := countMulticaPATCredentials(snapshotBefore)
+			session, csrf := newBAPISession(t, srv)
+			code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/connection/save", map[string]any{
+				"target": target.String(), "pat": "pat-new",
+			})
+			if code != http.StatusConflict || payload["error"] != "profile 需要人工核对" {
+				t.Fatalf("save with online recovery record status=%d body=%v, want 409 manual recovery", code, payload)
+			}
+			if !errors.Is(srv.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+				t.Fatalf("recovery err = %v, want ErrRuntimeProfileRecovery", srv.runtime.recoveryErr())
+			}
+			snapshotAfter, _ := srv.runtime.store.Snapshot()
+			if snapshotAfter.Revision != snapshotBefore.Revision {
+				t.Fatalf("revision changed: %d -> %d", snapshotBefore.Revision, snapshotAfter.Revision)
+			}
+			if count := countMulticaPATCredentials(snapshotAfter); count != credsBefore {
+				t.Fatalf("rejected save sealed a PAT: %d -> %d", credsBefore, count)
+			}
+			assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+			assertFileBytesEqual(t, paths.Recovery, recordBefore)
+			view := srv.runtime.pageView()
+			if view.Status.State != MulticaStateRecovery || !view.Status.ManualRecovery || !strings.Contains(view.Status.RecoveryAction, "profile.recovery") {
+				t.Fatalf("page recovery status = %+v", view.Status)
+			}
+		})
+		t.Run(tc.name+"/login", func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "login-invoked")
+			srv, env := startBEnv(t, func(env *testEnv) {
+				writeFakeMultica(t, env.cfg.MulticaCLI, fmt.Sprintf("if [ \"$3\" = login ]; then touch %q; fi", marker))
+			})
+			target, _ := ParseCredentialTarget("https://example.test")
+			saveTestConnection(t, srv, target.String(), "pat-old")
+			profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+			if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			profileBefore := []byte(`{"token":"pat-old","server_url":"https://example.test"}`)
+			if err := os.WriteFile(profilePath, profileBefore, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			session, csrf := newBAPISession(t, srv)
+			code, confirm := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/login/confirm", map[string]any{
+				"interrupt_daemon": false, "only_step1": true,
+			})
+			if code != http.StatusOK {
+				t.Fatalf("login confirm status=%d body=%v", code, confirm)
+			}
+			token, _ := confirm["confirm_token"].(string)
+			if token == "" {
+				t.Fatal("login confirm missing token")
+			}
+			paths := RuntimeContractForHome(env.cfg.Home)
+			if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(paths.Recovery, tc.raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			recordBefore := mustReadFileBytes(t, paths.Recovery)
+			stateBefore := mustReadFileBytes(t, env.cfg.StateFile)
+			snapshotBefore, _ := srv.runtime.store.Snapshot()
+			code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/login", map[string]any{
+				"confirm_token": token, "interrupt_daemon": false, "only_step1": true,
+			})
+			if code != http.StatusConflict || payload["error"] != "profile 需要人工核对" {
+				t.Fatalf("login with online recovery record status=%d body=%v, want 409 manual recovery", code, payload)
+			}
+			if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("rejected login invoked CLI: %v", statErr)
+			}
+			if !errors.Is(srv.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+				t.Fatalf("recovery err = %v, want ErrRuntimeProfileRecovery", srv.runtime.recoveryErr())
+			}
+			snapshotAfter, _ := srv.runtime.store.Snapshot()
+			if snapshotAfter.Revision != snapshotBefore.Revision {
+				t.Fatalf("revision changed: %d -> %d", snapshotBefore.Revision, snapshotAfter.Revision)
+			}
+			assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+			assertFileBytesEqual(t, profilePath, profileBefore)
+			assertFileBytesEqual(t, paths.Recovery, recordBefore)
+			view := srv.runtime.pageView()
+			if view.Status.State != MulticaStateRecovery || !view.Status.ManualRecovery || !strings.Contains(view.Status.RecoveryAction, "profile.recovery") {
+				t.Fatalf("page recovery status = %+v", view.Status)
+			}
+		})
+		t.Run(tc.name+"/loginExec", func(t *testing.T) {
+			srv, env := startBEnv(t, nil)
+			_, target, stop := fakeMulticaWrapper(t, env, "tunnel")
+			defer stop()
+			srv.Close()
+			restarted, err := New(env.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(restarted.Close)
+			saveTestConnection(t, restarted, target.String(), "pat-old")
+			profilePath, original := originalProfile(t, env, target)
+			paths := RuntimeContractForHome(env.cfg.Home)
+			if err := WriteRuntimeProfileRecovery(paths.Recovery, RuntimeProfileRecovery{
+				Version: 1, Service: ServiceMultica, Profile: "main",
+				ReasonCode: RuntimeProfileRecoveryProfilePublish, RecordedAt: "2026-12-23T08:30:00Z",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "corrupt" {
+				if err := os.WriteFile(paths.Recovery, tc.raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recordBefore := mustReadFileBytes(t, paths.Recovery)
+			stateBefore := mustReadFileBytes(t, env.cfg.StateFile)
+			snapshotBefore, _ := restarted.runtime.store.Snapshot()
+			failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-new-online", "", "main", nil)
+			if failure == nil || !failure.manualRecovery || failure.Class != FailureWriteVerification {
+				t.Fatalf("loginExec failure = %+v, want manual recovery write-verification failure", failure)
+			}
+			if !strings.Contains(failure.Reason, "profile.recovery") || !strings.Contains(failure.NextStep, "profile.recovery") {
+				t.Fatalf("loginExec failure lacks recovery reason/next step: %+v", failure)
+			}
+			if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
+				t.Fatalf("recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
+			}
+			assertFileBytesEqual(t, profilePath, original)
+			assertFileBytesEqual(t, env.cfg.StateFile, stateBefore)
+			assertFileBytesEqual(t, paths.Recovery, recordBefore)
+			snapshotAfter, _ := restarted.runtime.store.Snapshot()
+			if snapshotAfter.Revision != snapshotBefore.Revision {
+				t.Fatalf("revision changed: %d -> %d", snapshotBefore.Revision, snapshotAfter.Revision)
+			}
+			view := restarted.runtime.pageView()
+			if view.Status.State != MulticaStateRecovery || !view.Status.ManualRecovery || !strings.Contains(view.Status.RecoveryAction, "profile.recovery") {
+				t.Fatalf("page recovery status = %+v", view.Status)
+			}
+		})
 	}
 }
 

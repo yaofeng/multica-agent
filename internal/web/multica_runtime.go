@@ -140,6 +140,9 @@ type RuntimeController struct {
 	// profilePublishHook is a test seam invoked at named phases around real
 	// profile publish/rollback so tests can simulate a concurrent editor.
 	profilePublishHook func(phase, path string)
+	// profileRecoveryWriteHook is a test seam invoked after the login's
+	// pre-write recovery record check and before it writes profile.recovery.
+	profileRecoveryWriteHook func()
 }
 
 func newRuntimeController(cfg Config, store *Store, lock *RuntimeLock, lockErr error) *RuntimeController {
@@ -496,6 +499,9 @@ func (c *RuntimeController) validatePendingCandidateLocked(pending RuntimeModePe
 // target) switch the controller to manual recovery and must be zero-write.
 func (c *RuntimeController) verifyPendingWriteStateLocked(snapshot State, targetMode string) error {
 	paths := RuntimeContractForHome(c.cfg.Home)
+	if err := c.blockOnOnlineProfileRecoveryLocked(); err != nil {
+		return err
+	}
 	if _, exists, err := LoadRuntimeModePending(paths.Pending); err != nil {
 		c.setRecovery(err)
 		return err
@@ -929,6 +935,22 @@ func (c *RuntimeController) connectionRecordMatchesProfile(record *ConnectionRec
 func (c *RuntimeController) profileRecoveryRecorded() bool {
 	_, exists, err := LoadRuntimeProfileRecovery(RuntimeContractForHome(c.cfg.Home).Recovery)
 	return exists || err != nil
+}
+
+// blockOnOnlineProfileRecoveryLocked rejects writes when a profile.recovery
+// record appeared after startup. The caller must hold the runtime write mutex
+// so the resulting recovery state is observed consistently by other writers.
+func (c *RuntimeController) blockOnOnlineProfileRecoveryLocked() error {
+	_, exists, err := LoadRuntimeProfileRecovery(RuntimeContractForHome(c.cfg.Home).Recovery)
+	if err != nil {
+		c.setRecovery(err)
+		return err
+	}
+	if exists {
+		c.setRecovery(ErrRuntimeProfileRecovery)
+		return ErrRuntimeProfileRecovery
+	}
+	return nil
 }
 
 // profileMatchingRecord returns the actual Web credential version represented
