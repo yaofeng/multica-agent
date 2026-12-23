@@ -311,8 +311,11 @@ Magpie 两页一致）；只有写操作都已结束而 `mode.pending` 仍在时
 今天/近 7 天/近 30 天三行显示，行保留 `data-magpie-period`；「用量构成」表改为列为
 今天/近 7 天/近 30 天（表头 `data-magpie-period`）、行为输入/输出/缓存读取/缓存写入/
 错误（行首 `th scope="row"`，行带 `data-magpie-metric`），保留类名
-`magpie-usage-breakdown`，数字右对齐；两张用量表都包在 `.table-wrap` 内，单元格不换行，
-宽表在卡片内横向滚动。额度行标签与数值保持单行（`.nowrap`）。「近 30 天常用」侧栏
+`magpie-usage-breakdown`，数字右对齐；两张用量表都包在 `.table-wrap` 内：主表使用 13px
+字号与 6px 左右内边距（首末列贴边），周期和数字不折行，宽度不足时只有 `次`、`tokens`
+等单位折到数字下一行，常见和九位数值不出现横向滚动，十位及以上数值在卡片内横向滚动；
+「用量构成」表整表不换行，行首标签与「Claude 档位」表同为 13px、颜色 `var(--tx2)`，
+两张表的末行行首标签不再保留底部边线。额度行标签与数值保持单行（`.nowrap`）。「近 30 天常用」侧栏
 仅在存在查询结果时显示，模型表格占满宽度，保留 `#magpie-top-models` 与
 `#magpie-top-models-content`，无查询结果时 `#magpie-top-models` 带 `hidden`，查询成功后
 移除；模型目录和密钥模型列表中标签为「未知」时不显示标签；「密钥模型与档位」去掉副

@@ -360,8 +360,7 @@ class ExternalRequestParser(HTMLParser):
         for name, value in attrs:
             if name.lower() != attr_name or value is None:
                 continue
-            value = value.lower()
-            value = value.strip("\t\r\n")
+            value = value.lower().strip()
             if value.startswith("http://") or value.startswith("https://") or value.startswith("//"):
                 self.found.append(f"<{tag} {attr_name}={value!r}>")
 

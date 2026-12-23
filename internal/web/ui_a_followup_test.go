@@ -589,7 +589,15 @@ func TestMagpieTableAndRetryStyles(t *testing.T) {
 	}
 	css := string(raw)
 	for _, want := range []string{
-		`.magpie-usage .tbl th,.magpie-usage .tbl td{white-space:nowrap}`,
+		`.magpie-usage .tbl{font-size:13px}`,
+		`.magpie-usage .tbl th,.magpie-usage .tbl td{padding-left:6px;padding-right:6px}`,
+		`.magpie-usage .tbl th:first-child,.magpie-usage .tbl td:first-child{padding-left:0}`,
+		`.magpie-usage .tbl th:last-child,.magpie-usage .tbl td:last-child{padding-right:0}`,
+		`.magpie-usage > .table-wrap:first-of-type td{white-space:normal;overflow-wrap:normal}`,
+		`.magpie-usage > .table-wrap:first-of-type td:first-child{white-space:nowrap}`,
+		`.magpie-usage-breakdown th,.magpie-usage-breakdown td{white-space:nowrap}`,
+		`.magpie-usage-breakdown tbody th{font-size:13px;color:var(--tx2)}`,
+		`.tbl tbody tr:last-child th{border-bottom:0}`,
 		`.error.card > .btn{align-self:flex-start}`,
 		`.siderow{display:flex;align-items:center;justify-content:space-between;gap:10px}`,
 	} {
