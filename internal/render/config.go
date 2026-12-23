@@ -78,6 +78,9 @@ type Config struct {
 	// Context optionally bounds HTTP model discovery. Nil keeps the legacy
 	// background-request behavior.
 	Context context.Context
+	// FileRename optionally replaces os.Rename for staged writes. Tests use it
+	// to inject write failures; production leaves it nil.
+	FileRename func(oldPath, newPath string) error
 }
 
 func envValue(name string) string {
@@ -149,6 +152,11 @@ func (c Config) homePath(parts ...string) string {
 	return filepath.Join(all...)
 }
 
+type selectionFlags struct {
+	Models bool
+	MCP    bool
+}
+
 type Renderer struct {
 	cfg             Config
 	fetched         []Model
@@ -158,6 +166,19 @@ type Renderer struct {
 	// stepApplied is reset before each tool step and set at the step's
 	// successful completion path (including an already-matching no-op pass).
 	stepApplied bool
+	// selection restricts which managed configuration sections a sync plan or
+	// apply may touch. Legacy RunDetailed keeps both enabled.
+	selection selectionFlags
+	// tool identifies the current tool ("dsh", "codex", "claude") while
+	// collecting structured sync plans and refusals.
+	tool string
+	// plan collects files, diffs, refusals and fingerprints in plan-only mode.
+	// It is nil for legacy writes.
+	plan *planCollector
+	// forceDefaultModel makes sync preview/apply switch the DSH default model
+	// even when the existing default belongs to another provider. Legacy
+	// startup rendering leaves such defaults untouched.
+	forceDefaultModel bool
 }
 
 func NewRenderer(cfg Config) *Renderer {
@@ -173,7 +194,7 @@ func NewRenderer(cfg Config) *Renderer {
 	if cfg.Env == nil {
 		cfg.Env = os.Environ()
 	}
-	return &Renderer{cfg: cfg}
+	return &Renderer{cfg: cfg, selection: selectionFlags{Models: true, MCP: true}}
 }
 
 func (r *Renderer) logf(format string, args ...any) {

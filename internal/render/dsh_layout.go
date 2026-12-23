@@ -223,8 +223,14 @@ func (r *Renderer) warnDSHLayoutRefusal(path string, failure *dshLayoutError) {
 	if line <= 0 {
 		line = 1
 	}
-	r.warnf("refusing %s:%d: key %s: %s; %s; leaving DSH profile unchanged",
+	message := sprintf("refusing %s:%d: key %s: %s; %s; leaving DSH profile unchanged",
 		path, line, failure.path, failure.reason, failure.remediation)
+	class := RefusalUnsafeEdit
+	if strings.Contains(failure.reason, "cannot parse") {
+		class = RefusalParse
+	}
+	r.recordRefusal(class, path, message)
+	r.warnf("%s", message)
 	r.markDSHFileRefused(path)
 }
 
@@ -981,7 +987,7 @@ func expectedDSHProviderEntry(entry *Map, provider *Map) *Map {
 	return clone
 }
 
-func expectedDSHDefaultModelEntry(entry *Map, model string) *Map {
+func expectedDSHDefaultModelEntry(entry *Map, model, provider string) *Map {
 	clone := entry.Clone()
 	configValue, hasConfig := clone.Get("config")
 	var config *Map
@@ -994,6 +1000,9 @@ func expectedDSHDefaultModelEntry(entry *Map, model string) *Map {
 		config = NewMap()
 	}
 	config.Set("model", model)
+	if provider != "" {
+		config.Set("provider", provider)
+	}
 	clone.Set("config", config)
 	return clone
 }

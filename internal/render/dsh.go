@@ -440,6 +440,41 @@ func applyDSHDefaultUpdate(doc *dshLineDoc, plan *dshDefaultPlan, model string) 
 	return true
 }
 
+func applyDSHDefaultSwitch(doc *dshLineDoc, plan *dshDefaultPlan, entry any, model string) bool {
+	if plan == nil || plan.configNode == nil {
+		return false
+	}
+	if !applyDSHDefaultUpdate(doc, plan, model) {
+		return false
+	}
+	entryMap, ok := entry.(*Map)
+	if !ok {
+		return true
+	}
+	configValue, _ := entryMap.Get("config")
+	configMap, _ := configValue.(*Map)
+	if configMap != nil {
+		if current, _ := configMap.GetString("provider"); current == Provider {
+			return true
+		}
+	}
+	lines := doc.Lines()
+	if _, hasProvider := yamlMappingLookup(plan.configNode, "provider"); hasProvider {
+		if span, ok := yamlMappingKeySpan(lines, plan.configNode, plan.configSpan.endLine, "provider"); ok {
+			if info, ok := parseYAMLLine(lines[span.keyLine]); ok {
+				doc.Replace(span.keyLine, span.keyLine+1, []string{info.render(formatYAMLValue(Provider))})
+			}
+		}
+		return true
+	}
+	insertAt := yamlMappingChildInsertIndex(lines, plan.configNode, plan.configSpan.endLine, plan.configChildIndent)
+	if insertAt < 0 {
+		insertAt = plan.configSpan.keyLine + 1
+	}
+	doc.Insert(insertAt, []string{strings.Repeat(" ", plan.configChildIndent) + "provider: " + formatYAMLValue(Provider)})
+	return true
+}
+
 func providerMapFromEntry(entry any) *Map {
 	entryMap, ok := entry.(*Map)
 	if !ok {
@@ -681,8 +716,10 @@ func (r *Renderer) warnDSHWriteFailure(path string, location dshWriteLocation, c
 	} else if rollback.attempted {
 		outcome = "rolled back previously written files (content restored, mtime not restored)"
 	}
-	r.warnf("refusing %s:%d: key %s: %s; %s; %s",
+	message := sprintf("refusing %s:%d: key %s: %s; %s; %s",
 		path, line, keyPath, reason, remediation, outcome)
+	r.recordRefusal(classifyWriteCause(cause), path, message)
+	r.warnf("%s", message)
 	r.markDSHFileRefused(path)
 }
 
@@ -715,14 +752,14 @@ func dshWriteFailure(plans []dshWritePlan, err error) (string, dshWriteLocation,
 func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool, scope dshFileManagedScope) (bool, fileTransactionEntry, dshWriteLocation) {
 	exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
 	if pathErr != nil {
-		r.warnf("skipping DSH profile patch %s: %v", path, pathErr)
+		r.warnRefusal(classifySafePathError(pathErr), path, "skipping DSH profile patch %s: %v", path, pathErr)
 		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
 	text := ""
 	if exists {
 		raw, err := readFileString(path)
 		if err != nil {
-			r.warnf("cannot read %s: %v", path, err)
+			r.warnRefusal(RefusalUnwritable, path, "cannot read %s: %v", path, err)
 			return false, fileTransactionEntry{}, dshWriteLocation{}
 		}
 		text = raw
@@ -748,13 +785,13 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool, s
 		if failure := dshNonScalarJSFailure(text); failure != nil {
 			return refuse(failure)
 		}
-		r.warnf("refusing %s: cannot parse YAML: %v; fix the YAML syntax and rerun; leaving DSH profile unchanged", path, parseErr)
+		r.warnRefusal(RefusalParse, path, "refusing %s: cannot parse YAML: %v; fix the YAML syntax and rerun; leaving DSH profile unchanged", path, parseErr)
 		r.markDSHFileRefused(path)
 		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
 	root, nodeErr := parseYAMLNode(text)
 	if nodeErr != nil {
-		r.warnf("refusing %s: cannot parse YAML: %v; fix the YAML syntax and rerun; leaving DSH profile unchanged", path, nodeErr)
+		r.warnRefusal(RefusalParse, path, "refusing %s: cannot parse YAML: %v; fix the YAML syntax and rerun; leaving DSH profile unchanged", path, nodeErr)
 		r.markDSHFileRefused(path)
 		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
@@ -872,7 +909,7 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool, s
 		if span.index < len(originalData) {
 			entry = originalData[span.index]
 		}
-		if entryProviderValue(entry) == Provider {
+		if entryProviderValue(entry) == Provider || r.forceDefaultModel {
 			plan, layoutErr := locateDSHDefaultPlan(lines, span)
 			if layoutErr != nil {
 				return refuse(layoutErr)
@@ -894,7 +931,7 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool, s
 			providerConflicted := false
 			if !existingBaseMatches(existingProvider, r.cfg.BaseURL) {
 				if keys := dshProviderRetainedCredentialKeys(providerDesired, r.cfg.APIKey != ""); len(keys) > 0 {
-					r.warnCredentialConflict("DSH provider in "+path, "baseURL", keys)
+					r.warnCredentialConflictAt(path, "DSH provider in "+path, "baseURL", keys)
 					providerConflicted = true
 				}
 			}
@@ -938,13 +975,13 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool, s
 			currentText := doc.Text()
 			currentData, err := ensurePatchList(currentText)
 			if err != nil {
-				r.warnf("refusing to write invalid YAML to %s: %v; leaving DSH profile unchanged", path, err)
+				r.warnRefusal(RefusalUnsafeEdit, path, "refusing to write invalid YAML to %s: %v; leaving DSH profile unchanged", path, err)
 				r.markDSHFileRefused(path)
 				return false, fileTransactionEntry{}, dshWriteLocation{}
 			}
 			currentRoot, err := parseYAMLNode(currentText)
 			if err != nil {
-				r.warnf("cannot parse %s: %v", path, err)
+				r.warnRefusal(RefusalParse, path, "cannot parse %s: %v", path, err)
 				r.markDSHFileRefused(path)
 				return false, fileTransactionEntry{}, dshWriteLocation{}
 			}
@@ -963,12 +1000,16 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool, s
 				if span.index < len(currentData) {
 					entry = currentData[span.index]
 				}
-				if entryProviderValue(entry) == Provider && !entryDefaultModelMatches(entry, r.cfg.DefaultModel) {
+				if (entryProviderValue(entry) == Provider || r.forceDefaultModel) && !entryDefaultModelMatches(entry, r.cfg.DefaultModel) {
 					plan, layoutErr := locateDSHDefaultPlan(doc.Lines(), span)
 					if layoutErr != nil {
 						return refuse(layoutErr)
 					}
-					if applyDSHDefaultUpdate(doc, plan, r.cfg.DefaultModel) {
+					if r.forceDefaultModel && entryProviderValue(entry) != Provider {
+						if applyDSHDefaultSwitch(doc, plan, entry, r.cfg.DefaultModel) {
+							defaultUpdated = true
+						}
+					} else if applyDSHDefaultUpdate(doc, plan, r.cfg.DefaultModel) {
 						defaultUpdated = true
 					}
 				}
@@ -1001,18 +1042,22 @@ func (r *Renderer) updateProfilePatch(path string, create, manageDefault bool, s
 	}
 	newText := doc.Text()
 	if _, err := ensurePatchList(newText); err != nil {
-		r.warnf("refusing to write invalid YAML to %s: %v; leaving DSH profile unchanged", path, err)
+		r.warnRefusal(RefusalUnsafeEdit, path, "refusing to write invalid YAML to %s: %v; leaving DSH profile unchanged", path, err)
 		r.markDSHFileRefused(path)
 		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
-	expectedData := buildExpectedDSHProfile(originalData, providerIndex, providerUpdated, providerCreated, expectedProvider, defaultIndex, defaultUpdated, defaultCreated, r.cfg.DefaultModel)
+	defaultProvider := ""
+	if r.forceDefaultModel && defaultUpdated && !defaultCreated {
+		defaultProvider = Provider
+	}
+	expectedData := buildExpectedDSHProfile(originalData, providerIndex, providerUpdated, providerCreated, expectedProvider, defaultIndex, defaultUpdated, defaultCreated, r.cfg.DefaultModel, defaultProvider)
 	if err := verifyDSHProfileCandidate(text, newText, expectedData); err != nil {
-		r.warnf("refusing to write %s: %v; leaving DSH profile unchanged", path, err)
+		r.warnRefusal(RefusalUnsafeEdit, path, "refusing to write %s: %v; leaving DSH profile unchanged", path, err)
 		r.markDSHFileRefused(path)
 		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
 	if _, err := checkSafePath(r.cfg.DshHome, path, controlledPathFile); err != nil {
-		r.warnf("refusing to write %s: %v", path, err)
+		r.warnRefusal(classifySafePathError(err), path, "refusing to write %s: %v", path, err)
 		r.markDSHFileRefused(path)
 		return false, fileTransactionEntry{}, dshWriteLocation{}
 	}
@@ -1112,7 +1157,7 @@ func entryDefaultModelMatches(entry any, model string) bool {
 	return ok && text == model
 }
 
-func buildExpectedDSHProfile(originalData []any, providerIndex int, providerUpdated, providerCreated bool, provider *Map, defaultIndex int, defaultUpdated, defaultCreated bool, defaultModel string) []any {
+func buildExpectedDSHProfile(originalData []any, providerIndex int, providerUpdated, providerCreated bool, provider *Map, defaultIndex int, defaultUpdated, defaultCreated bool, defaultModel, defaultProvider string) []any {
 	expected := make([]any, len(originalData))
 	for index := range originalData {
 		expected[index] = deepCopyValue(originalData[index])
@@ -1131,7 +1176,7 @@ func buildExpectedDSHProfile(originalData []any, providerIndex int, providerUpda
 	}
 	if defaultUpdated && !defaultCreated && defaultIndex >= 0 && defaultIndex < len(expected) {
 		if entry, ok := expected[defaultIndex].(*Map); ok {
-			expected[defaultIndex] = expectedDSHDefaultModelEntry(entry, defaultModel)
+			expected[defaultIndex] = expectedDSHDefaultModelEntry(entry, defaultModel, defaultProvider)
 		}
 	}
 	if defaultCreated {
@@ -1218,7 +1263,7 @@ func (r *Renderer) profileIsEligible(name, directory string) bool {
 
 func (r *Renderer) renderDSH() (bool, error) {
 	if _, err := checkSafePath(r.cfg.DshHome, r.cfg.DshHome, controlledPathDir); err != nil {
-		r.warnf("skipping DSH configuration: %v", err)
+		r.warnRefusal(classifySafePathError(err), "", "skipping DSH configuration: %v", err)
 		return false, nil
 	}
 	profilesRoot := filepath.Join(r.cfg.DshHome, "profiles")
@@ -1232,17 +1277,17 @@ func (r *Renderer) renderDSH() (bool, error) {
 			return
 		}
 		skippedProfileSymlinks[clean] = true
-		r.warnf("跳过 DSH profile %s（skipping DSH profile: symlink）：该目录是符号链接。其他安全候选照常校验与渲染，本轮暂停向全局补丁补齐 MCP 缺项。请改用容器内可见的真实目录或移除该链接后重试。", directory)
+		r.warnRefusal(RefusalPath, directory, "跳过 DSH profile %s（skipping DSH profile: symlink）：该目录是符号链接。其他安全候选照常校验与渲染，本轮暂停向全局补丁补齐 MCP 缺项。请改用容器内可见的真实目录或移除该链接后重试。", directory)
 	}
 	profilesSafe := true
 	profilesExists, profilesErr := checkSafePath(r.cfg.DshHome, profilesRoot, controlledPathDir)
 	if profilesErr != nil {
-		r.warnf("skipping DSH profiles directory %s: %v", profilesRoot, profilesErr)
+		r.warnRefusal(classifySafePathError(profilesErr), profilesRoot, "skipping DSH profiles directory %s: %v", profilesRoot, profilesErr)
 		profilesSafe = false
 	} else if profilesExists {
 		entries, readErr := os.ReadDir(profilesRoot)
 		if readErr != nil {
-			r.warnf("cannot read DSH profiles directory %s: %v", profilesRoot, readErr)
+			r.warnRefusal(RefusalUnwritable, profilesRoot, "cannot read DSH profiles directory %s: %v", profilesRoot, readErr)
 			profilesSafe = false
 		} else {
 			names := make([]string, 0, len(entries))
@@ -1259,7 +1304,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 				}
 				exists, pathErr := checkSafePath(r.cfg.DshHome, directory, controlledPathDir)
 				if pathErr != nil {
-					r.warnf("skipping DSH profile %s: %v", directory, pathErr)
+					r.warnRefusal(classifySafePathError(pathErr), directory, "skipping DSH profile %s: %v", directory, pathErr)
 					continue
 				}
 				if exists {
@@ -1295,172 +1340,176 @@ func (r *Renderer) renderDSH() (bool, error) {
 
 	providerPlans := make(map[string]fileTransactionEntry)
 	providerLocations := make(map[string]dshWriteLocation)
-	for _, name := range names {
-		directory := directories[name]
-		path := filepath.Join(directory, "cordis.patch.yml")
-		cleanPath := filepath.Clean(path)
-		scope := fileScopes[cleanPath]
-		if !scope.providerManaged {
-			continue
-		}
-		exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
-		if pathErr != nil {
-			r.warnf("skipping DSH profile patch %s: %v", path, pathErr)
-			continue
-		}
-		create := name == "multica" || exists
-		if planned, entry, location := r.updateProfilePatch(path, create, true, scope); planned {
-			providerPlans[cleanPath] = entry
-			providerLocations[cleanPath] = location
-		}
-		if r.hasDSHRefusal() {
-			return false, nil
-		}
-	}
-
-	if globalErr != nil {
-		r.warnf("skipping DSH profile patch %s: %v", globalPatch, globalErr)
-	} else if globalExists {
-		cleanGlobal := filepath.Clean(globalPatch)
-		if planned, entry, location := r.updateProfilePatch(globalPatch, false, false, fileScopes[cleanGlobal]); planned {
-			providerPlans[cleanGlobal] = entry
-			providerLocations[cleanGlobal] = location
-		}
-		if r.hasDSHRefusal() {
-			return false, nil
-		}
-	}
-
-	patchFiles := []string{globalPatch}
-	scanComplete := true
-	mcpProfilesExists, mcpProfilesErr := checkSafePath(r.cfg.DshHome, profilesRoot, controlledPathDir)
-	if mcpProfilesErr != nil {
-		r.warnf("skipping DSH profiles directory %s: %v", profilesRoot, mcpProfilesErr)
-		scanComplete = false
-	} else if mcpProfilesExists {
-		entries, readErr := os.ReadDir(profilesRoot)
-		if readErr != nil {
-			r.warnf("cannot read DSH profiles directory %s: %v", profilesRoot, readErr)
-			scanComplete = false
-		} else {
-			profileNames := make([]string, 0, len(entries))
-			for _, entry := range entries {
-				profileNames = append(profileNames, entry.Name())
+	if r.selection.Models {
+		for _, name := range names {
+			directory := directories[name]
+			path := filepath.Join(directory, "cordis.patch.yml")
+			cleanPath := filepath.Clean(path)
+			scope := fileScopes[cleanPath]
+			if !scope.providerManaged {
+				continue
 			}
-			sort.Strings(profileNames)
-			for _, name := range profileNames {
-				directory := filepath.Join(profilesRoot, name)
-				entryInfo, entryErr := os.Lstat(directory)
-				if entryErr != nil {
-					r.warnf("cannot inspect DSH profile %s: %v", directory, entryErr)
-					scanComplete = false
-					continue
-				}
-				if entryInfo.Mode()&os.ModeSymlink != 0 {
-					warnSkippedProfile(directory)
-					skippedProfileSymlink = true
-					continue
-				}
-				if !entryInfo.IsDir() {
-					continue
-				}
-				exists, pathErr := checkSafePath(r.cfg.DshHome, directory, controlledPathDir)
-				if pathErr != nil {
-					r.warnf("skipping DSH profile %s: %v", directory, pathErr)
-					scanComplete = false
-					continue
-				}
-				if !exists {
-					continue
-				}
-				patch := filepath.Join(directory, "cordis.patch.yml")
-				patchExists, patchErr := checkSafePath(r.cfg.DshHome, patch, controlledPathFile)
-				if patchErr != nil {
-					r.warnf("skipping DSH patch %s: %v", patch, patchErr)
-					scanComplete = false
-					continue
-				}
-				if patchExists {
-					patchFiles = append(patchFiles, patch)
-				}
-			}
-		}
-	}
-	if !scanComplete {
-		return false, nil
-	}
-
-	found := make(map[string]bool)
-	prepared := make([]preparedMCPFile, 0, len(patchFiles))
-	for _, patch := range patchFiles {
-		cleanPath := filepath.Clean(patch)
-		if r.isDSHFileRefused(cleanPath) {
-			return false, nil
-		}
-		exists := false
-		text := ""
-		if planned, ok := providerPlans[cleanPath]; ok {
-			text = planned.text
-			exists = true
-		} else {
-			pathExists, pathErr := checkSafePath(r.cfg.DshHome, cleanPath, controlledPathFile)
+			exists, pathErr := checkSafePath(r.cfg.DshHome, path, controlledPathFile)
 			if pathErr != nil {
-				r.warnf("skipping DSH patch %s: %v", cleanPath, pathErr)
+				r.warnRefusal(classifySafePathError(pathErr), path, "skipping DSH profile patch %s: %v", path, pathErr)
+				continue
+			}
+			create := name == "multica" || exists
+			if planned, entry, location := r.updateProfilePatch(path, create, true, scope); planned {
+				providerPlans[cleanPath] = entry
+				providerLocations[cleanPath] = location
+			}
+			if r.hasDSHRefusal() {
 				return false, nil
 			}
-			if pathExists {
-				raw, readErr := readFileString(cleanPath)
-				if readErr != nil {
-					r.warnf("cannot read %s: %v", cleanPath, readErr)
-					return false, nil
-				}
-				text = raw
-				exists = true
+		}
+
+		if globalErr != nil {
+			r.warnRefusal(classifySafePathError(globalErr), globalPatch, "skipping DSH profile patch %s: %v", globalPatch, globalErr)
+		} else if globalExists {
+			cleanGlobal := filepath.Clean(globalPatch)
+			if planned, entry, location := r.updateProfilePatch(globalPatch, false, false, fileScopes[cleanGlobal]); planned {
+				providerPlans[cleanGlobal] = entry
+				providerLocations[cleanGlobal] = location
+			}
+			if r.hasDSHRefusal() {
+				return false, nil
 			}
 		}
-		patchFound, file := r.prepareMCPInText(cleanPath, text, exists, fileScopes[cleanPath])
-		if file.changed {
-			if location, ok := providerLocations[cleanPath]; ok {
-				file.location = pickDSHWriteLocation(file.location, location)
-			}
-		}
-		for name := range patchFound {
-			found[name] = true
-		}
-		if file.failed || r.hasDSHRefusal() {
-			return false, nil
-		}
-		prepared = append(prepared, file)
 	}
 
-	missing := make([]string, 0)
-	for _, server := range MCPServers {
-		if !found[server.Name] {
-			missing = append(missing, server.Name)
-		}
-	}
-	if !skippedProfileSymlink && len(missing) > 0 && len(prepared) > 0 && filepath.Clean(prepared[0].path) == filepath.Clean(globalPatch) {
-		baseText := prepared[0].text
-		if !prepared[0].exists {
-			baseText = defaultDSHGlobalHeader()
-		}
-		newText, missingLocation, err := r.addMissingMCPToText(baseText, missing)
-		if err != nil {
-			if layoutErr, ok := err.(*dshLayoutError); ok {
-				r.warnDSHLayoutRefusal(globalPatch, layoutErr)
+	prepared := make([]preparedMCPFile, 0)
+	if r.selection.MCP {
+		patchFiles := []string{globalPatch}
+		scanComplete := true
+		mcpProfilesExists, mcpProfilesErr := checkSafePath(r.cfg.DshHome, profilesRoot, controlledPathDir)
+		if mcpProfilesErr != nil {
+			r.warnRefusal(classifySafePathError(mcpProfilesErr), profilesRoot, "skipping DSH profiles directory %s: %v", profilesRoot, mcpProfilesErr)
+			scanComplete = false
+		} else if mcpProfilesExists {
+			entries, readErr := os.ReadDir(profilesRoot)
+			if readErr != nil {
+				r.warnRefusal(RefusalUnwritable, profilesRoot, "cannot read DSH profiles directory %s: %v", profilesRoot, readErr)
+				scanComplete = false
 			} else {
-				r.warnf("cannot add missing DSH MCP servers to %s: %v", globalPatch, err)
-				r.markDSHFileRefused(globalPatch)
+				profileNames := make([]string, 0, len(entries))
+				for _, entry := range entries {
+					profileNames = append(profileNames, entry.Name())
+				}
+				sort.Strings(profileNames)
+				for _, name := range profileNames {
+					directory := filepath.Join(profilesRoot, name)
+					entryInfo, entryErr := os.Lstat(directory)
+					if entryErr != nil {
+						r.warnRefusal(RefusalUnwritable, directory, "cannot inspect DSH profile %s: %v", directory, entryErr)
+						scanComplete = false
+						continue
+					}
+					if entryInfo.Mode()&os.ModeSymlink != 0 {
+						warnSkippedProfile(directory)
+						skippedProfileSymlink = true
+						continue
+					}
+					if !entryInfo.IsDir() {
+						continue
+					}
+					exists, pathErr := checkSafePath(r.cfg.DshHome, directory, controlledPathDir)
+					if pathErr != nil {
+						r.warnRefusal(classifySafePathError(pathErr), directory, "skipping DSH profile %s: %v", directory, pathErr)
+						scanComplete = false
+						continue
+					}
+					if !exists {
+						continue
+					}
+					patch := filepath.Join(directory, "cordis.patch.yml")
+					patchExists, patchErr := checkSafePath(r.cfg.DshHome, patch, controlledPathFile)
+					if patchErr != nil {
+						r.warnRefusal(classifySafePathError(patchErr), patch, "skipping DSH patch %s: %v", patch, patchErr)
+						scanComplete = false
+						continue
+					}
+					if patchExists {
+						patchFiles = append(patchFiles, patch)
+					}
+				}
 			}
+		}
+		if !scanComplete {
 			return false, nil
 		}
-		prepared[0].text = newText
-		prepared[0].changed = true
-		prepared[0].exists = true
-		prepared[0].location = pickDSHWriteLocation(prepared[0].location, missingLocation)
-	}
-	if r.hasDSHRefusal() {
-		return false, nil
+
+		found := make(map[string]bool)
+		for _, patch := range patchFiles {
+			cleanPath := filepath.Clean(patch)
+			if r.isDSHFileRefused(cleanPath) {
+				return false, nil
+			}
+			exists := false
+			text := ""
+			if planned, ok := providerPlans[cleanPath]; ok {
+				text = planned.text
+				exists = true
+			} else {
+				pathExists, pathErr := checkSafePath(r.cfg.DshHome, cleanPath, controlledPathFile)
+				if pathErr != nil {
+					r.warnRefusal(classifySafePathError(pathErr), cleanPath, "skipping DSH patch %s: %v", cleanPath, pathErr)
+					return false, nil
+				}
+				if pathExists {
+					raw, readErr := readFileString(cleanPath)
+					if readErr != nil {
+						r.warnRefusal(RefusalUnwritable, cleanPath, "cannot read %s: %v", cleanPath, readErr)
+						return false, nil
+					}
+					text = raw
+					exists = true
+				}
+			}
+			patchFound, file := r.prepareMCPInText(cleanPath, text, exists, fileScopes[cleanPath])
+			if file.changed {
+				if location, ok := providerLocations[cleanPath]; ok {
+					file.location = pickDSHWriteLocation(file.location, location)
+				}
+			}
+			for name := range patchFound {
+				found[name] = true
+			}
+			if file.failed || r.hasDSHRefusal() {
+				return false, nil
+			}
+			prepared = append(prepared, file)
+		}
+
+		missing := make([]string, 0)
+		for _, server := range MCPServers {
+			if !found[server.Name] {
+				missing = append(missing, server.Name)
+			}
+		}
+		if !skippedProfileSymlink && len(missing) > 0 && len(prepared) > 0 && filepath.Clean(prepared[0].path) == filepath.Clean(globalPatch) {
+			baseText := prepared[0].text
+			if !prepared[0].exists {
+				baseText = defaultDSHGlobalHeader()
+			}
+			newText, missingLocation, err := r.addMissingMCPToText(baseText, missing)
+			if err != nil {
+				if layoutErr, ok := err.(*dshLayoutError); ok {
+					r.warnDSHLayoutRefusal(globalPatch, layoutErr)
+				} else {
+					r.warnRefusal(RefusalUnsafeEdit, globalPatch, "cannot add missing DSH MCP servers to %s: %v", globalPatch, err)
+					r.markDSHFileRefused(globalPatch)
+				}
+				return false, nil
+			}
+			prepared[0].text = newText
+			prepared[0].changed = true
+			prepared[0].exists = true
+			prepared[0].location = pickDSHWriteLocation(prepared[0].location, missingLocation)
+		}
+		if r.hasDSHRefusal() {
+			return false, nil
+		}
 	}
 
 	final := make(map[string]fileTransactionEntry)
@@ -1476,6 +1525,15 @@ func (r *Renderer) renderDSH() (bool, error) {
 		cleanPath := filepath.Clean(file.path)
 		final[cleanPath] = fileTransactionEntry{path: file.path, text: file.text, newMode: 0o644}
 		locations[cleanPath] = pickDSHWriteLocation(locations[cleanPath], file.location)
+	}
+	if r.plan != nil {
+		for cleanPath := range providerPlans {
+			r.notePlanPath(cleanPath)
+		}
+		for _, file := range prepared {
+			r.notePlanPath(file.path)
+		}
+		r.notePlanPath(globalPatch)
 	}
 	if len(final) == 0 {
 		for _, file := range prepared {
@@ -1510,7 +1568,11 @@ func (r *Renderer) renderDSH() (bool, error) {
 			}
 			continue
 		}
-		if err := checkDSHWritePreflight(plan.entry.path); err != nil {
+		preflight := checkDSHWritePreflight
+		if r.plan != nil {
+			preflight = checkSyncWritePreflight
+		}
+		if err := preflight(plan.entry.path); err != nil {
 			if preflightErr == nil {
 				preflightPath = plan.entry.path
 				preflightLocation = plan.location
@@ -1529,7 +1591,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 	if err != nil {
 		failedPath, failedLocation, cause, rollback := dshWriteFailure(writePlans, err)
 		if failedPath == "" {
-			r.warnf("cannot write DSH configuration: %v", err)
+			r.warnRefusal(classifyWriteCause(err), "", "cannot write DSH configuration: %v", err)
 		} else {
 			r.warnDSHWriteFailure(failedPath, failedLocation, cause, rollback)
 		}
@@ -2061,7 +2123,7 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool, scope dshFil
 		merged := plan.merged
 		if dshMCPAddressChanged(existing, r.cfg.BaseURL+mcpPath(serverName)) {
 			if keys := dshMCPRetainedCredentialKeys(merged, r.cfg.APIKey != ""); len(keys) > 0 {
-				r.warnCredentialConflict("DSH MCP item "+serverName+" in "+path, "url", keys)
+				r.warnCredentialConflictAt(path, "DSH MCP item "+serverName+" in "+path, "url", keys)
 				expected[serverName] = deepCopyValue(existing).(*Map)
 				continue
 			}
@@ -2118,7 +2180,7 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool, scope dshFil
 		return fail()
 	}
 	if err := verifyDSHMCPCandidate(text, newText, expected); err != nil {
-		r.warnf("refusing to write %s: %v; leaving it unchanged", path, err)
+		r.warnRefusal(RefusalUnsafeEdit, path, "refusing to write %s: %v; leaving it unchanged", path, err)
 		r.markDSHFileRefused(path)
 		return fail()
 	}

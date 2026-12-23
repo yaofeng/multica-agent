@@ -389,6 +389,9 @@ func (r *Renderer) commitStagedFileGroup(staged []stagedFileTransaction, rename 
 }
 
 func (r *Renderer) writeFileGroup(entries []fileTransactionEntry) (bool, error) {
+	if r.plan != nil {
+		return r.capturePlanFileGroup(entries)
+	}
 	staged, err := r.stageFileGroup(entries)
 	if err != nil {
 		return false, err
@@ -517,7 +520,7 @@ func (r *Renderer) loadJSON(path string) (*Map, bool) {
 		if os.IsNotExist(err) {
 			return NewMap(), true
 		}
-		r.warnf("cannot read %s: %v", path, err)
+		r.warnRefusal(RefusalUnwritable, path, "cannot read %s: %v", path, err)
 		return nil, false
 	}
 	if strings.TrimSpace(string(raw)) == "" {
@@ -525,12 +528,12 @@ func (r *Renderer) loadJSON(path string) (*Map, bool) {
 	}
 	value, err := parseJSONOrdered(raw)
 	if err != nil {
-		r.warnf("cannot parse %s: %v", path, err)
+		r.warnRefusal(RefusalParse, path, "cannot parse %s: %v", path, err)
 		return nil, false
 	}
 	object, ok := value.(*Map)
 	if !ok {
-		r.warnf("%s is not a JSON object; leaving it untouched", path)
+		r.warnRefusal(RefusalUnsafeEdit, path, "%s is not a JSON object; leaving it untouched", path)
 		return nil, false
 	}
 	return object, true

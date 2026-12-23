@@ -286,7 +286,7 @@ type codexCatalogPlan struct {
 
 func (r *Renderer) validateCodexCatalogCandidate(catalogPath, rendered string) bool {
 	if _, err := parseJSONOrdered([]byte(rendered)); err != nil {
-		r.warnf("cannot update the Codex model catalog at %s: generated catalog is invalid: %v", catalogPath, err)
+		r.warnRefusal(RefusalUnsafeEdit, catalogPath, "cannot update the Codex model catalog at %s: generated catalog is invalid: %v", catalogPath, err)
 		return false
 	}
 	return true
@@ -299,7 +299,7 @@ func (r *Renderer) planCodexCatalog(config map[string]any) codexCatalogPlan {
 	configured, _ := config["model_catalog_json"].(string)
 	catalogPath, err := r.resolveCodexCatalogPath(configured)
 	if err != nil {
-		r.warnf("cannot update the Codex model catalog: %v", err)
+		r.warnRefusal(RefusalPath, "", "cannot update the Codex model catalog: %v", err)
 		return codexCatalogPlan{stopCodex: true}
 	}
 
@@ -307,21 +307,21 @@ func (r *Renderer) planCodexCatalog(config map[string]any) codexCatalogPlan {
 	if statErr == nil && !info.IsDir() {
 		raw, err := os.ReadFile(catalogPath)
 		if err != nil {
-			r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
+			r.warnRefusal(RefusalUnwritable, catalogPath, "cannot update the Codex model catalog at %s: %v", catalogPath, err)
 			return codexCatalogPlan{path: catalogPath, stopCodex: true}
 		}
 		value, err := parseJSONOrdered(raw)
 		if err != nil {
-			r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
+			r.warnRefusal(RefusalParse, catalogPath, "cannot update the Codex model catalog at %s: %v", catalogPath, err)
 			return codexCatalogPlan{path: catalogPath, stopCodex: true}
 		}
 		data, ok := value.(*Map)
 		if !ok {
-			r.warnf("cannot update the Codex model catalog at %s: catalog is not a JSON object", catalogPath)
+			r.warnRefusal(RefusalUnsafeEdit, catalogPath, "cannot update the Codex model catalog at %s: catalog is not a JSON object", catalogPath)
 			return codexCatalogPlan{path: catalogPath, stopCodex: true}
 		}
 		if err := mergeCodexCatalog(data, r.fetched, r.cfg.DefaultModel); err != nil {
-			r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
+			r.warnRefusal(RefusalUnsafeEdit, catalogPath, "cannot update the Codex model catalog at %s: %v", catalogPath, err)
 			return codexCatalogPlan{path: catalogPath, stopCodex: true}
 		}
 		rendered := formatJSON(data, false)
@@ -337,10 +337,14 @@ func (r *Renderer) planCodexCatalog(config map[string]any) codexCatalogPlan {
 			usable:      true,
 		}
 	} else if statErr != nil && !os.IsNotExist(statErr) {
-		r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, statErr)
+		r.warnRefusal(RefusalUnwritable, catalogPath, "cannot update the Codex model catalog at %s: %v", catalogPath, statErr)
 		return codexCatalogPlan{path: catalogPath, stopCodex: true}
 	}
-
+	if r.plan != nil {
+		// Preview must not create temporary directories or run the codex
+		// binary; a missing catalog degrades to the TOML rendering path.
+		return codexCatalogPlan{path: catalogPath}
+	}
 	data, err := r.codexBuiltinCatalog()
 	if err != nil {
 		r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
@@ -451,7 +455,7 @@ func (r *Renderer) renderCodex() (bool, error) {
 	path := filepath.Join(r.cfg.CodexHome, "config.toml")
 	configExists, pathErr := checkSafePath(r.cfg.CodexHome, path, controlledPathFile)
 	if pathErr != nil {
-		r.warnf("skipping Codex configuration %s: %v", path, pathErr)
+		r.warnRefusal(classifySafePathError(pathErr), path, "skipping Codex configuration %s: %v", path, pathErr)
 		return false, nil
 	}
 	text := ""
@@ -459,50 +463,55 @@ func (r *Renderer) renderCodex() (bool, error) {
 		var readErr error
 		text, readErr = readFileString(path)
 		if readErr != nil {
-			r.warnf("cannot read %s: %v", path, readErr)
+			r.warnRefusal(RefusalUnwritable, path, "cannot read %s: %v", path, readErr)
 			return false, nil
 		}
 	}
 	config, err := parseTOMLDocument(text)
 	if err != nil {
-		r.warnf("cannot parse %s: %v", path, err)
+		r.warnRefusal(RefusalParse, path, "cannot parse %s: %v", path, err)
 		return false, nil
 	}
 	document, err := parseTOMLForEdit(text)
 	if err != nil {
-		r.warnf("cannot parse %s: %v", path, err)
+		r.warnRefusal(RefusalParse, path, "cannot parse %s: %v", path, err)
 		return false, nil
 	}
 	patcher := newTOMLPatcher(document, config)
 
-	catalogPlan := r.planCodexCatalog(config)
-	if catalogPlan.stopCodex {
-		return false, nil
+	var catalogPlan codexCatalogPlan
+	if r.selection.Models {
+		catalogPlan = r.planCodexCatalog(config)
+		if catalogPlan.stopCodex {
+			return false, nil
+		}
 	}
 
-	if r.cfg.DefaultModel != "" {
+	if r.selection.Models && r.cfg.DefaultModel != "" {
 		patcher.setTopLevelValue("model", tomlString(r.cfg.DefaultModel))
 		patcher.setTopLevelValue("model_provider", tomlString(Provider))
 		if contextWindow := r.defaultContextWindow(); contextWindow != nil && *contextWindow != 0 {
 			patcher.setTopLevelValue("model_context_window", strconv.Itoa(*contextWindow))
 		}
 	}
-	if catalogPlan.usable {
+	if r.selection.Models && catalogPlan.usable {
 		patcher.setTopLevelValue("model_catalog_json", tomlString(catalogPlan.path))
 	}
 
 	providerBasePath := "model_providers." + Provider + ".base_url"
 	providerTargetBase := r.cfg.BaseURL + "/v1"
 	providerConflicted := false
-	existingBase, hasBase := getPath(config, providerBasePath)
-	baseChanged := !hasBase || !sameServiceBase(configString(existingBase), providerTargetBase)
-	if baseChanged {
-		if keys := codexProviderRetainedCredentialKeys(config, r.cfg.APIKey != ""); len(keys) > 0 {
-			r.warnCredentialConflict("Codex model_providers."+Provider, "base_url", keys)
-			providerConflicted = true
+	if r.selection.Models {
+		existingBase, hasBase := getPath(config, providerBasePath)
+		baseChanged := !hasBase || !sameServiceBase(configString(existingBase), providerTargetBase)
+		if baseChanged {
+			if keys := codexProviderRetainedCredentialKeys(config, r.cfg.APIKey != ""); len(keys) > 0 {
+				r.warnCredentialConflictAt(path, "Codex model_providers."+Provider, "base_url", keys)
+				providerConflicted = true
+			}
 		}
 	}
-	if !providerConflicted {
+	if r.selection.Models && !providerConflicted {
 		providerManaged := []tomlKV{
 			{"name", tomlString("magpie")},
 			{"base_url", tomlString(providerTargetBase)},
@@ -522,12 +531,15 @@ func (r *Renderer) renderCodex() (bool, error) {
 	}
 
 	for _, server := range MCPServers {
+		if !r.selection.MCP {
+			break
+		}
 		targetURL := r.cfg.BaseURL + server.Path
 		serverPath := "mcp_servers." + server.Name
 		if keys := codexMCPRetainedCredentialKeys(config, server.Name, r.cfg.APIKey != ""); len(keys) > 0 {
 			existingURL, hasURL := getPath(config, serverPath+".url")
 			if !hasURL || configString(existingURL) != targetURL {
-				r.warnCredentialConflict("Codex MCP server "+server.Name, "url", keys)
+				r.warnCredentialConflictAt(path, "Codex MCP server "+server.Name, "url", keys)
 				continue
 			}
 		}
@@ -546,35 +558,38 @@ func (r *Renderer) renderCodex() (bool, error) {
 	}
 
 	if patcher.inlineError != nil {
-		r.warnf("refusing to write TOML to %s: %v", path, patcher.inlineError)
+		r.warnRefusal(RefusalUnsafeEdit, path, "refusing to write TOML to %s: %v", path, patcher.inlineError)
 		return false, nil
 	}
 	rendered, _, err := patcher.apply()
 	if err != nil {
-		r.warnf("refusing to write TOML to %s: %v", path, err)
+		r.warnRefusal(RefusalUnsafeEdit, path, "refusing to write TOML to %s: %v", path, err)
 		return false, nil
 	}
 	renderedConfig, err := parseTOMLDocument(rendered)
 	if err != nil {
-		r.warnf("refusing to write invalid TOML to %s: %v", path, err)
+		r.warnRefusal(RefusalUnsafeEdit, path, "refusing to write invalid TOML to %s: %v", path, err)
 		return false, nil
 	}
 	if err := patcher.verifyNonManaged(renderedConfig); err != nil {
-		r.warnf("refusing to write TOML to %s: %v", path, err)
+		r.warnRefusal(RefusalUnsafeEdit, path, "refusing to write TOML to %s: %v", path, err)
 		return false, nil
 	}
 
 	if _, err := checkSafePath(r.cfg.CodexHome, path, controlledPathFile); err != nil {
-		r.warnf("refusing to write %s: %v", path, err)
+		r.warnRefusal(classifySafePathError(err), path, "refusing to write %s: %v", path, err)
 		return false, nil
 	}
 	writes := make([]fileTransactionEntry, 0, 2)
-	if catalogPlan.writeTarget {
+	if r.selection.Models && catalogPlan.writeTarget {
 		if _, err := checkSafePath(r.cfg.CodexHome, catalogPlan.path, controlledPathFile); err != nil {
-			r.warnf("refusing to write Codex model catalog %s: %v", catalogPlan.path, err)
+			r.warnRefusal(classifySafePathError(err), catalogPlan.path, "refusing to write Codex model catalog %s: %v", catalogPlan.path, err)
 			return false, nil
 		}
 		writes = append(writes, fileTransactionEntry{path: catalogPlan.path, text: catalogPlan.rendered, newMode: 0o600})
+	}
+	if !r.selection.Models && !r.selection.MCP {
+		return false, nil
 	}
 	writes = append(writes, fileTransactionEntry{path: path, text: rendered, newMode: 0o600})
 	changed, err := r.writeFileGroup(writes)

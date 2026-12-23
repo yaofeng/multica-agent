@@ -201,6 +201,12 @@ func claudeSettingsRetainedCredentialKeys(environment *Map, withKey bool) []stri
 }
 
 func (r *Renderer) warnCredentialConflict(label, addressField string, keys []string) {
-	r.warnf("skipping %s update: changing %s would send existing credential key(s) [%s] to the new address; remove or update these keys (or set MAGPIE_API_KEY) and rerun",
+	r.warnCredentialConflictAt("", label, addressField, keys)
+}
+
+func (r *Renderer) warnCredentialConflictAt(path, label, addressField string, keys []string) {
+	message := sprintf("skipping %s update: changing %s would send existing credential key(s) [%s] to the new address; remove or update these keys (or set MAGPIE_API_KEY) and rerun",
 		label, addressField, strings.Join(keys, ", "))
+	r.recordRefusal(RefusalCredentialConflict, path, message)
+	r.warnf("%s", message)
 }
