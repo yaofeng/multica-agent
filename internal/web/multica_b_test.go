@@ -4358,6 +4358,119 @@ exit 0
 	srv.runtime.daemon.cleanupGroupOverride = nil
 }
 
+func startFakeStopRunner(t *testing.T, ops processGroupOps) (*DaemonRunner, chan struct{}, chan struct{}) {
+	t.Helper()
+	env := newTestEnv(t)
+	runner := NewDaemonRunner(env.cfg)
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start fake stop process: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	runner.mu.Lock()
+	runner.cmd = cmd
+	runner.pid = cmd.Process.Pid
+	runner.done = done
+	runner.exited = exited
+	runner.groupMarker = "synthetic-marker"
+	runner.groupOps = ops
+	runner.mu.Unlock()
+	return runner, done, exited
+}
+
+func TestStopUntilDoesNotSignalNumericGroupAfterExited(t *testing.T) {
+	t.Run("exited closed before done", func(t *testing.T) {
+		var mu sync.Mutex
+		var signals []syscall.Signal
+		ops := processGroupOps{
+			owned: func(int, string) bool { return true },
+			signal: func(_ int, sig syscall.Signal) error {
+				mu.Lock()
+				signals = append(signals, sig)
+				mu.Unlock()
+				return nil
+			},
+		}
+		runner, done, exited := startFakeStopRunner(t, ops)
+		close(exited)
+		result := make(chan error, 1)
+		go func() {
+			result <- runner.StopUntil(time.Now().Add(time.Second))
+		}()
+		time.Sleep(30 * time.Millisecond)
+		close(done)
+		if err := <-result; err != nil {
+			t.Fatalf("StopUntil after main exited err=%v, want nil", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(signals) != 0 {
+			t.Fatalf("StopUntil sent numeric group signals with exited closed: %v", signals)
+		}
+	})
+
+	t.Run("TERM wait transitions to reaped", func(t *testing.T) {
+		var mu sync.Mutex
+		var signals []syscall.Signal
+		var postReapSignals []syscall.Signal
+		reaped := false
+		termSeen := make(chan struct{})
+		var termOnce sync.Once
+		ops := processGroupOps{
+			owned: func(int, string) bool { return true },
+			signal: func(_ int, sig syscall.Signal) error {
+				mu.Lock()
+				signals = append(signals, sig)
+				if reaped {
+					postReapSignals = append(postReapSignals, sig)
+				}
+				mu.Unlock()
+				if sig == syscall.SIGTERM {
+					termOnce.Do(func() { close(termSeen) })
+				}
+				return nil
+			},
+		}
+		runner, done, exited := startFakeStopRunner(t, ops)
+		result := make(chan error, 1)
+		deadline := time.Now().Add(600 * time.Millisecond)
+		go func() {
+			result <- runner.StopUntil(deadline)
+		}()
+		select {
+		case <-termSeen:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StopUntil did not send TERM before the deadline")
+		}
+		mu.Lock()
+		reaped = true
+		mu.Unlock()
+		close(exited)
+		go func() {
+			time.Sleep(180 * time.Millisecond)
+			close(done)
+		}()
+		if err := <-result; err != nil {
+			t.Fatalf("StopUntil after TERM wait reap err=%v, want nil", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(postReapSignals) != 0 {
+			t.Fatalf("StopUntil sent numeric group signals after reap: %v (all=%v)", postReapSignals, signals)
+		}
+		for _, sig := range signals {
+			if sig == syscall.SIGKILL {
+				t.Fatalf("StopUntil sent SIGKILL with exited closed: %v", signals)
+			}
+		}
+	})
+}
+
 func TestStopUntilPastDeadlineKillsGroupWithoutWaiting(t *testing.T) {
 	env := newTestEnv(t)
 	pidPath := filepath.Join(env.dir, "daemon.pid")

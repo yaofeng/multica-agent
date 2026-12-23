@@ -523,6 +523,32 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 			return false
 		}
 	}
+	waitCleanup := func() error {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			select {
+			case <-done:
+				return cleanupErr()
+			default:
+				return ErrDaemonGroupUnconfirmed
+			}
+		}
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return cleanupErr()
+		case <-ctx.Done():
+			return errors.New("daemon 停止被取消。")
+		case <-timer.C:
+			select {
+			case <-done:
+				return cleanupErr()
+			default:
+				return ErrDaemonGroupUnconfirmed
+			}
+		}
+	}
 	unconfirmed := func() error {
 		if mainExited() {
 			return ErrDaemonGroupUnconfirmed
@@ -531,24 +557,33 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 	}
 	identity := processGroupIdentity{pid: pid, marker: marker}
 	signalGroup := func(sig syscall.Signal) bool {
+		if mainExited() {
+			return false
+		}
 		return signalOwnedProcessGroup(identity, sig, groupOps)
 	}
 	killGroup := func() {
-		if !signalGroup(syscall.SIGKILL) {
+		if mainExited() {
+			return
+		}
+		if !signalGroup(syscall.SIGKILL) && !mainExited() {
 			_ = cmd.Process.Signal(syscall.SIGKILL)
 		}
 	}
+	if mainExited() {
+		return waitCleanup()
+	}
 	if !time.Now().Before(deadline) {
-		mainWasExited := mainExited()
 		killGroup()
-		if mainWasExited {
+		if mainExited() {
 			return ErrDaemonGroupUnconfirmed
 		}
 		return ErrDaemonStopTimeout
 	}
 	// The child was started in its own process group (Setpgid). Signal the
-	// whole group only while its identity is proven to be this generation's.
-	if !signalGroup(syscall.SIGTERM) {
+	// whole group only while its identity is proven to be this generation's
+	// and the main process has not been reaped yet.
+	if !signalGroup(syscall.SIGTERM) && !mainExited() {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 	}
 	// Reserve part of the shared deadline for SIGKILL and process-group
@@ -564,9 +599,17 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		return cleanupErr()
 	case <-ctx.Done():
 		return errors.New("daemon 停止被取消。")
+	case <-exited:
+		return waitCleanup()
 	case <-termTimer.C:
 	}
+	if mainExited() {
+		return waitCleanup()
+	}
 	killGroup()
+	if mainExited() {
+		return waitCleanup()
+	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
 		return unconfirmed()
@@ -578,6 +621,8 @@ func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error 
 		return cleanupErr()
 	case <-ctx.Done():
 		return errors.New("daemon 停止被取消。")
+	case <-exited:
+		return waitCleanup()
 	case <-killTimer.C:
 		select {
 		case <-done:
