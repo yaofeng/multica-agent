@@ -9,10 +9,11 @@
 #
 set -euo pipefail
 
-# Capture custom gh overrides before sourcing the locked defaults; the default
-# architecture is always pinned by scripts/versions.env.
+# Capture custom gh and Multica CLI overrides before sourcing the defaults
+# pinned by scripts/versions.env; the gh default architecture is always pinned.
 GH_VERSION_ENV="${GH_VERSION:-}"
 GH_SHA256_ENV="${GH_SHA256:-}"
+MULTICA_VERSION_ENV="${MULTICA_VERSION:-}"
 
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
@@ -29,6 +30,11 @@ if [ -n "$GH_VERSION_ENV" ]; then
     GH_VERSION="$GH_VERSION_ENV"
 fi
 GH_ARCH="$GH_ARCH_LOCKED"
+
+MULTICA_VERSION_DEFAULT="$MULTICA_VERSION"
+if [ -n "$MULTICA_VERSION_ENV" ]; then
+    MULTICA_VERSION="$MULTICA_VERSION_ENV"
+fi
 
 info() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m ✓\033[0m %s\n' "$*"; }
@@ -53,6 +59,10 @@ case "$NODE_ARCH" in ''|*[!0-9A-Za-z_-]*) die "Invalid NODE_ARCH in scripts/vers
 case "$GO_ARCH" in ''|*[!0-9A-Za-z_-]*) die "Invalid GO_ARCH in scripts/versions.env" ;; esac
 case "$GH_ARCH" in ''|*[!0-9A-Za-z_-]*) die "Invalid GH_ARCH in scripts/versions.env" ;; esac
 case "$GH_VERSION" in ''|*[!0-9A-Za-z._-]*) die "Invalid GH_VERSION '${GH_VERSION}'" ;; esac
+case "$MULTICA_VERSION_DEFAULT" in ''|*[!0-9A-Za-z._-]*)
+    die "MULTICA_VERSION in scripts/versions.env is missing or invalid (got '${MULTICA_VERSION_DEFAULT}')"
+;; esac
+case "$MULTICA_VERSION" in ''|*[!0-9A-Za-z._-]*) die "Invalid MULTICA_VERSION '${MULTICA_VERSION}'" ;; esac
 
 GH_EXPLICIT_SHA256=""
 if [ -n "$GH_SHA256_ENV" ]; then
@@ -61,7 +71,6 @@ if [ -n "$GH_SHA256_ENV" ]; then
         || die "GH_SHA256 must be a 64-character hexadecimal SHA-256 digest (got '${GH_SHA256_ENV}')"
 fi
 
-MULTICA_VERSION="${MULTICA_VERSION:-}"      # empty = resolve the latest release
 NPM_PACKAGES=(
   "@anthropic-ai/claude-code"
   "@openai/codex"
@@ -658,29 +667,23 @@ fi
 
 # ---------------------------------------------------------------------------
 # 4. Multica CLI binary (linux-amd64)
+#
+# The default version is pinned in scripts/versions.env and must stay in sync
+# with internal/web/multica_types.go VerifiedMulticaCLIVersions and the
+# verified list in tests/verify-image.sh. An explicit MULTICA_VERSION=<version>
+# overrides the default; there is no implicit latest-release lookup.
 # ---------------------------------------------------------------------------
 MULTICA_BIN="$OFFLINE/bin/multica"
 assert_file_target "$MULTICA_BIN"
 if [ ! -x "$MULTICA_BIN" ] || [ "$FORCE" = 1 ]; then
     MULTICA_STAGE="$STAGE_ROOT/multica"
     mkdir -p "$MULTICA_STAGE" || die "Could not create a staging directory for the Multica CLI"
-    if [ -z "$MULTICA_VERSION" ]; then
-        MULTICA_RELEASE_URL="https://github.com/multica-ai/multica/releases/latest"
-        MULTICA_HEADERS="$MULTICA_STAGE/headers.txt"
-        if ! retry "resolve latest Multica release from $MULTICA_RELEASE_URL" \
-            curl -fsSI --connect-timeout "$CURL_CONNECT_TIMEOUT" "${CURL_FETCH_ARGS[@]}" \
-                -o "$MULTICA_HEADERS" "$MULTICA_RELEASE_URL"; then
-            die "Could not resolve the latest Multica release from ${MULTICA_RELEASE_URL} after retries; set MULTICA_VERSION=<version> or check network/proxy (HTTPS_PROXY/HTTP_PROXY)"
-        fi
-        MULTICA_VERSION="$(sed -n 's#^[Ll]ocation: .*/tag/v\{0,1\}##p' "$MULTICA_HEADERS" | tr -d '\r\n')" || true
-        [ -n "$MULTICA_VERSION" ] || die "Could not resolve the latest Multica release from ${MULTICA_RELEASE_URL} (no Location tag); set MULTICA_VERSION=<version>"
-    fi
-    info "Downloading Multica CLI ${MULTICA_VERSION}"
+    info "Downloading Multica CLI ${MULTICA_VERSION} (set MULTICA_VERSION=<version> to override default ${MULTICA_VERSION_DEFAULT})"
     MULTICA_URL="https://github.com/multica-ai/multica/releases/download/v${MULTICA_VERSION}/multica-cli-${MULTICA_VERSION}-linux-amd64.tar.gz"
     if ! retry "download Multica CLI ${MULTICA_VERSION} from $MULTICA_URL" \
         curl -fsSL --connect-timeout "$CURL_CONNECT_TIMEOUT" "${CURL_DOWNLOAD_ARGS[@]}" \
             -o "$MULTICA_STAGE/multica.tar.gz" "$MULTICA_URL"; then
-        die "Could not download Multica CLI ${MULTICA_VERSION} from ${MULTICA_URL} after retries; set MULTICA_VERSION=<version> to try another release or check network/proxy (HTTPS_PROXY/HTTP_PROXY)"
+        die "Could not download Multica CLI ${MULTICA_VERSION} from ${MULTICA_URL} after retries; set MULTICA_VERSION=<version> to try another release (default ${MULTICA_VERSION_DEFAULT}) or check network/proxy (HTTPS_PROXY/HTTP_PROXY)"
     fi
     if ! tar -xzf "$MULTICA_STAGE/multica.tar.gz" -C "$MULTICA_STAGE" multica; then
         die "Could not extract Multica CLI ${MULTICA_VERSION} from ${MULTICA_URL}"

@@ -543,15 +543,6 @@ if [ -n "${FAKE_CURL_STATE_DIR:-}" ] && [ -n "${FAKE_CURL_FAIL_MATCH:-}" ] \
     fi
 fi
 if [ "$head" = 1 ]; then
-    case "$url" in
-        */releases/latest)
-            if [ -n "${FAKE_MULTICA_LATEST:-}" ]; then
-                printf 'HTTP/2 302\r\nlocation: https://github.com/multica-ai/multica/releases/tag/v%s\r\n\r\n' \
-                    "$FAKE_MULTICA_LATEST" > "$out"
-                exit 0
-            fi
-            ;;
-    esac
     echo "fake curl: unexpected HEAD URL: $url" >&2
     exit 64
 fi
@@ -922,7 +913,9 @@ echo "PASS go-download: checksum failure preserved existing tarball"
 #    cached-file validation, and old-cache preservation.
 node_good_sha="$(printf 'new-node-tarball\n' | sha256sum | awk '{print $1}')"
 
-# 6a. Latest Multica release resolution retries transient failures, then succeeds.
+# 6a. Default Multica CLI download uses the pinned version URL (no releases/latest)
+#     and retries transient download failures before installing.
+default_multica_url="https://github.com/multica-ai/multica/releases/download/v${MULTICA_VERSION}/multica-cli-${MULTICA_VERSION}-linux-amd64.tar.gz"
 mkdir -p "$WORK/multica-src"
 cat > "$WORK/multica-src/multica" <<'MULTICA'
 #!/bin/sh
@@ -930,47 +923,103 @@ echo "multica 9.9.9"
 MULTICA
 chmod +x "$WORK/multica-src/multica"
 tar -czf "$WORK/multica-test.tar.gz" -C "$WORK/multica-src" multica
-repo="$WORK/resolve-retry"
+repo="$WORK/pinned-retry"
 make_repo "$repo"
 rm -f "$repo/offline/bin/multica"
-mkdir -p "$repo/.tmp" "$WORK/resolve-retry-state"
-log="$WORK/resolve-retry.log"
+mkdir -p "$repo/.tmp" "$WORK/pinned-retry-state"
+log="$WORK/pinned-retry.log"
 run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
-    FAKE_CURL_LOG="$WORK/resolve-retry.curl.log" \
-    FAKE_CURL_STATE_DIR="$WORK/resolve-retry-state" \
-    FAKE_CURL_FAIL_MATCH="releases/latest" FAKE_CURL_FAIL_TIMES=2 \
-    FAKE_MULTICA_LATEST=9.9.9 FAKE_MULTICA_TARBALL="$WORK/multica-test.tar.gz" || {
+    FAKE_CURL_LOG="$WORK/pinned-retry.curl.log" \
+    FAKE_CURL_STATE_DIR="$WORK/pinned-retry-state" \
+    FAKE_CURL_FAIL_MATCH="releases/download/v${MULTICA_VERSION}/multica-cli-${MULTICA_VERSION}-linux-amd64.tar.gz" \
+    FAKE_CURL_FAIL_TIMES=2 \
+    FAKE_MULTICA_TARBALL="$WORK/multica-test.tar.gz" || {
     cat "$log" >&2
-    echo "FAIL resolve-retry: prepare failed after transient errors" >&2
+    echo "FAIL pinned-retry: prepare failed after transient errors" >&2
     exit 1
 }
-grep -q 'resolve latest Multica release from https://github.com/multica-ai/multica/releases/latest.*retrying' "$log" || { cat "$log" >&2; echo "FAIL resolve-retry: retry warning missing" >&2; exit 1; }
-grep -q -- '--connect-timeout' "$WORK/resolve-retry.curl.log" || { cat "$WORK/resolve-retry.curl.log" >&2; echo "FAIL resolve-retry: curl connect timeout missing" >&2; exit 1; }
-grep -q -- '--max-time' "$WORK/resolve-retry.curl.log" || { cat "$WORK/resolve-retry.curl.log" >&2; echo "FAIL resolve-retry: metadata timeout missing" >&2; exit 1; }
-[ "$("$repo/offline/bin/multica" version)" = "multica 9.9.9" ] || { cat "$log" >&2; echo "FAIL resolve-retry: resolved binary not installed" >&2; exit 1; }
-assert_no_asset_leftovers "$repo" || exit 1
-echo "PASS resolve-retry: version resolution retried and succeeded"
-
-# 6b. Latest Multica release resolution permanent failure names URL and alternative.
-repo="$WORK/resolve-fail"
-make_repo "$repo"
-rm -f "$repo/offline/bin/multica"
-mkdir -p "$repo/.tmp" "$WORK/resolve-fail-state"
-log="$WORK/resolve-fail.log"
-if run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
-    FAKE_CURL_STATE_DIR="$WORK/resolve-fail-state" \
-    FAKE_CURL_FAIL_MATCH="releases/latest" FAKE_CURL_FAIL_ALWAYS=1; then
-    cat "$log" >&2
-    echo "FAIL resolve-fail: prepare unexpectedly succeeded" >&2
+grep -Fq "download Multica CLI ${MULTICA_VERSION} from ${default_multica_url}" "$log" || { cat "$log" >&2; echo "FAIL pinned-retry: pinned download URL missing from warning" >&2; exit 1; }
+grep -Fq 'retrying' "$log" || { cat "$log" >&2; echo "FAIL pinned-retry: retry warning missing" >&2; exit 1; }
+grep -Fq "$default_multica_url" "$WORK/pinned-retry.curl.log" || { cat "$WORK/pinned-retry.curl.log" >&2; echo "FAIL pinned-retry: curl did not request the pinned version URL" >&2; exit 1; }
+grep -q -- '--connect-timeout' "$WORK/pinned-retry.curl.log" || { cat "$WORK/pinned-retry.curl.log" >&2; echo "FAIL pinned-retry: curl connect timeout missing" >&2; exit 1; }
+grep -q -- '--speed-limit' "$WORK/pinned-retry.curl.log" || { cat "$WORK/pinned-retry.curl.log" >&2; echo "FAIL pinned-retry: curl low-speed limit missing" >&2; exit 1; }
+grep -q -- '--speed-time' "$WORK/pinned-retry.curl.log" || { cat "$WORK/pinned-retry.curl.log" >&2; echo "FAIL pinned-retry: curl low-speed time missing" >&2; exit 1; }
+if grep -Fq 'releases/latest' "$log" "$WORK/pinned-retry.curl.log"; then
+    cat "$log" "$WORK/pinned-retry.curl.log" >&2
+    echo "FAIL pinned-retry: default path requested releases/latest" >&2
     exit 1
 fi
-grep -q 'https://github.com/multica-ai/multica/releases/latest' "$log" || { cat "$log" >&2; echo "FAIL resolve-fail: URL missing from error" >&2; exit 1; }
-grep -q 'MULTICA_VERSION' "$log" || { cat "$log" >&2; echo "FAIL resolve-fail: MULTICA_VERSION hint missing" >&2; exit 1; }
-grep -q 'after retries' "$log" || { cat "$log" >&2; echo "FAIL resolve-fail: explicit retry failure message missing" >&2; exit 1; }
-grep -q 'failed after 4 attempt(s)' "$log" || { cat "$log" >&2; echo "FAIL resolve-fail: attempt count missing" >&2; exit 1; }
-[ ! -e "$repo/offline/bin/multica" ] || { cat "$log" >&2; echo "FAIL resolve-fail: partial multica binary left behind" >&2; exit 1; }
+if grep -Eq 'curl ([^ ]*I|.*--head)' "$WORK/pinned-retry.curl.log"; then
+    cat "$WORK/pinned-retry.curl.log" >&2
+    echo "FAIL pinned-retry: default path issued a HEAD request" >&2
+    exit 1
+fi
+[ "$("$repo/offline/bin/multica" version)" = "multica 9.9.9" ] || { cat "$log" >&2; echo "FAIL pinned-retry: pinned binary not installed" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
-echo "PASS resolve-fail: URL and MULTICA_VERSION reported, no partial binary"
+echo "PASS pinned-retry: default download used pinned URL and retried without releases/latest"
+
+# 6b. Explicit MULTICA_VERSION overrides the pinned default for the download URL.
+override_multica_version="9.9.8"
+mkdir -p "$WORK/multica-override-src"
+printf '#!/bin/sh\necho "multica %s"\n' "$override_multica_version" > "$WORK/multica-override-src/multica"
+chmod +x "$WORK/multica-override-src/multica"
+tar -czf "$WORK/multica-override.tar.gz" -C "$WORK/multica-override-src" multica
+override_multica_url="https://github.com/multica-ai/multica/releases/download/v${override_multica_version}/multica-cli-${override_multica_version}-linux-amd64.tar.gz"
+repo="$WORK/multica-override"
+make_repo "$repo"
+rm -f "$repo/offline/bin/multica"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-override.log"
+run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    MULTICA_VERSION="$override_multica_version" \
+    FAKE_CURL_LOG="$WORK/multica-override.curl.log" \
+    FAKE_MULTICA_TARBALL="$WORK/multica-override.tar.gz" || {
+    cat "$log" >&2
+    echo "FAIL multica-override: prepare failed with explicit MULTICA_VERSION" >&2
+    exit 1
+}
+grep -Fq "$override_multica_url" "$WORK/multica-override.curl.log" || { cat "$WORK/multica-override.curl.log" >&2; echo "FAIL multica-override: override version URL not requested" >&2; exit 1; }
+if grep -Fq "releases/download/v${MULTICA_VERSION}/" "$WORK/multica-override.curl.log"; then
+    cat "$WORK/multica-override.curl.log" >&2
+    echo "FAIL multica-override: pinned default was downloaded despite override" >&2
+    exit 1
+fi
+if grep -Fq 'releases/latest' "$log" "$WORK/multica-override.curl.log"; then
+    cat "$log" "$WORK/multica-override.curl.log" >&2
+    echo "FAIL multica-override: override path requested releases/latest" >&2
+    exit 1
+fi
+[ "$("$repo/offline/bin/multica" version)" = "multica ${override_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-override: override binary not installed" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-override: explicit MULTICA_VERSION downloaded override version"
+
+# 6b-2. Pinned Multica download permanent failure names URL and alternative.
+repo="$WORK/pinned-fail"
+make_repo "$repo"
+rm -f "$repo/offline/bin/multica"
+mkdir -p "$repo/.tmp" "$WORK/pinned-fail-state"
+log="$WORK/pinned-fail.log"
+if run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_CURL_LOG="$WORK/pinned-fail.curl.log" \
+    FAKE_CURL_STATE_DIR="$WORK/pinned-fail-state" \
+    FAKE_CURL_FAIL_MATCH="releases/download/v${MULTICA_VERSION}/multica-cli-${MULTICA_VERSION}-linux-amd64.tar.gz" \
+    FAKE_CURL_FAIL_ALWAYS=1; then
+    cat "$log" >&2
+    echo "FAIL pinned-fail: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -Fq "$default_multica_url" "$log" || { cat "$log" >&2; echo "FAIL pinned-fail: URL missing from error" >&2; exit 1; }
+grep -q 'MULTICA_VERSION' "$log" || { cat "$log" >&2; echo "FAIL pinned-fail: MULTICA_VERSION hint missing" >&2; exit 1; }
+grep -q 'after retries' "$log" || { cat "$log" >&2; echo "FAIL pinned-fail: explicit retry failure message missing" >&2; exit 1; }
+grep -q 'failed after 4 attempt(s)' "$log" || { cat "$log" >&2; echo "FAIL pinned-fail: attempt count missing" >&2; exit 1; }
+if grep -Fq 'releases/latest' "$log" "$WORK/pinned-fail.curl.log"; then
+    cat "$log" "$WORK/pinned-fail.curl.log" >&2
+    echo "FAIL pinned-fail: failure path requested releases/latest" >&2
+    exit 1
+fi
+[ ! -e "$repo/offline/bin/multica" ] || { cat "$log" >&2; echo "FAIL pinned-fail: partial multica binary left behind" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS pinned-fail: URL and MULTICA_VERSION reported, no partial binary"
 
 # 6c. Node archive download retries transient failures, then verifies and replaces.
 #     The trusted digest is locked locally, so no SHA256SUMS request is made.
@@ -1278,7 +1327,7 @@ run_force_gh_prepare() {
     shift 2
     run_prepare_force "$root" "$logfile" TMPDIR="$root/.tmp" \
         GH_VERSION="$gh_force_version" GH_SHA256="$GH_FORCE_NEW_SHA" \
-        FAKE_MULTICA_LATEST=9.9.9 FAKE_MULTICA_TARBALL="$WORK/multica-test.tar.gz" \
+        FAKE_MULTICA_TARBALL="$WORK/multica-test.tar.gz" \
         FAKE_DOCKER_MODE=success \
         FAKE_NODE_DOWNLOAD_BODY=node \
         FAKE_GO_DOWNLOAD_BODY=fake-go-tarball \
