@@ -63,7 +63,7 @@ Multica runtime。首次启动时完成 Multica 登录。
 | Ubuntu `.deb` | `offline/debs/` | 在临时 `ubuntu:24.04` 容器里按基础镜像解析依赖，走 USTC 镜像 |
 | Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9；版本、架构和 SHA-256 锁定在 `scripts/versions.env`，缓存命中只做本地校验 |
 | claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制 |
-| Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64` |
+| Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64`；默认固定 0.17.1（版本锁定在 `scripts/versions.env`），显式设置 `MULTICA_VERSION=<版本>` 可覆盖 |
 | GitHub CLI | `offline/gh/gh_*.deb` | 官方 release Debian 包，构建时由 apt 本地安装；默认 2.107.0 的版本、架构和 SHA-256 锁定在 `scripts/versions.env`。自定义 `GH_VERSION` 需提供可信的 `GH_SHA256`，或首次联网取得官方校验清单并在验证成功后按版本和架构原子保存摘要 |
 | DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
 | Go 工具链 1.27.5 | `offline/go/go1.27.5.linux-amd64.tar.gz` | 官方 linux-amd64 tarball，版本、架构与 SHA-256 锁定在 `scripts/versions.env`（复用缓存也校验） |
@@ -72,6 +72,9 @@ Multica runtime。首次启动时完成 Multica 登录。
 Go、Node 与默认 gh 的版本、架构和 SHA-256 统一锁定在 `scripts/versions.env`，由
 `scripts/prepare.sh`、`Dockerfile`、`start.sh` 和 `tests/verify-image.sh` 共用；不能用
 环境变量覆盖（否则 Dockerfile `COPY` 的固定 tarball 路径会与实际下载文件不一致）。
+Multica CLI 的默认版本同样锁定在 `scripts/versions.env`（当前 0.17.1，与
+`internal/web/multica_types.go` 的 `VerifiedMulticaCLIVersions` 和 `tests/verify-image.sh`
+的已验证清单保持一致），但可在执行 `prepare.sh` 时显式设置 `MULTICA_VERSION=<版本>` 覆盖。
 升级工具链时修改该文件后执行 `./scripts/prepare.sh --force`。
 
 `prepare.sh` 的所有下载和替换都先落在 `offline/` 下的独占暂存目录，并拒绝符号链接形式的
@@ -786,7 +789,7 @@ docker compose exec runtime nvidia-smi
 
 | 工具 | 版本来源 |
 | --- | --- |
-| `multica` | GitHub Release（prepare 时确定，默认最新） |
+| `multica` | GitHub Release（prepare 时下载；默认固定 0.17.1，显式设置 `MULTICA_VERSION` 可覆盖） |
 | `node` / `npm` | Node 24.24.0 |
 | `claude` | `@anthropic-ai/claude-code`（含原生二进制） |
 | `codex` | `@openai/codex`（含 linux-x64 原生二进制） |
@@ -1189,7 +1192,15 @@ docker compose down                       # 停止（保留 ./data 与挂载）
 ## 更新
 
 ```bash
-# 更新 CLI 版本（默认取 npm/ GitHub 最新）
+# 重新准备离线素材并重建（npm CLI 取最新；Multica CLI 默认固定 0.17.1）
+./scripts/prepare.sh --force
+docker compose build
+docker compose up -d
+```
+
+如需换成其他 Multica CLI 版本，在 `prepare.sh` 上显式设置 `MULTICA_VERSION`：
+
+```bash
 MULTICA_VERSION=0.14.3 ./scripts/prepare.sh --force
 docker compose build
 docker compose up -d
@@ -1236,6 +1247,6 @@ Docker Hub 上会有三个 tag：
 docker pull <DOCKERHUB_USERNAME>/multica-runtime:<version>
 ```
 
-镜像里的离线素材在发布时由 `prepare.sh` 确定（Multica CLI 默认取当时最新版）；
-如需固定版本，可在 workflow 的 `Prepare offline build assets` 步骤里设置
-`MULTICA_VERSION` 等环境变量。
+镜像里的离线素材在发布时由 `prepare.sh` 确定：Multica CLI 默认固定下载 0.17.1，
+不会请求 `releases/latest`；如需其他版本，可在 workflow 的 `Prepare offline build assets`
+步骤里显式设置 `MULTICA_VERSION` 等环境变量。
