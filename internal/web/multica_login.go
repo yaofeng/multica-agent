@@ -317,7 +317,7 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 	if err := c.blockOnOnlineProfileRecoveryLocked(); err != nil {
 		info := failureForClass(FailureWriteVerification)
 		info.Reason = "profile.recovery 恢复记录已存在或损坏，未覆盖记录，未写入 profile，已进入人工恢复，请核对 profile。"
-		info.NextStep = "请人工核对 profile 配置，确认无误后删除 ~/.multica/web-runtime/profile.recovery 并重启服务。"
+		info.NextStep = profileRecoveryManualHint
 		info.manualRecovery = true
 		return &info
 	}
@@ -334,7 +334,7 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 			c.setRecovery(ErrRuntimeProfileRecovery)
 			info := failureForClass(FailureWriteVerification)
 			info.Reason = "profile.recovery 恢复记录已存在或损坏，未覆盖记录，未写入 profile，已进入人工恢复，请核对 profile。"
-			info.NextStep = "请人工核对 profile 配置，确认无误后删除 ~/.multica/web-runtime/profile.recovery 并重启服务。"
+			info.NextStep = profileRecoveryManualHint
 			info.manualRecovery = true
 			return &info
 		}
@@ -531,6 +531,8 @@ func (c *RuntimeController) recordProfileRecovery(profile, reasonCode string, ex
 }
 
 const profileRecoveryConditionalHint = "核对 profile；若恢复记录仍在，核对后删除，再重启"
+
+const profileRecoveryManualHint = "请先停止 Web 服务并确认 ~/.multica/web-runtime/runtime.lock 已释放，再核对 profile；若恢复记录仍在，核对后删除 ~/.multica/web-runtime/profile.recovery，最后重启服务。"
 
 func (c *RuntimeController) profileRecoveryCleanupFailure(origin, class string, cause error) *FailureInfo {
 	if class == "" {

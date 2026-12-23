@@ -6820,6 +6820,10 @@ func TestLoginRecoveryCreateOnlyPreservesExistingObjectsAndEntersManualRecovery(
 					!strings.Contains(failure.Reason, "profile.recovery") || !strings.Contains(failure.NextStep, "profile.recovery") {
 					t.Fatalf("login failure = %+v, want manual recovery with profile.recovery guidance", failure)
 				}
+				wantNextStep := "请先停止 Web 服务并确认 ~/.multica/web-runtime/runtime.lock 已释放，再核对 profile；若恢复记录仍在，核对后删除 ~/.multica/web-runtime/profile.recovery，最后重启服务。"
+				if failure.NextStep != wantNextStep {
+					t.Fatalf("create-only recovery next step = %q, want %q", failure.NextStep, wantNextStep)
+				}
 				assertFileBytesEqual(t, paths.Recovery, tc.body)
 				if existingProfile {
 					assertFileBytesEqual(t, profilePath, original)
@@ -7217,6 +7221,10 @@ func TestOnlineProfileRecoveryRecordBlocksSaveAndLoginWithoutRestart(t *testing.
 			}
 			if !strings.Contains(failure.Reason, "profile.recovery") || !strings.Contains(failure.NextStep, "profile.recovery") {
 				t.Fatalf("loginExec failure lacks recovery reason/next step: %+v", failure)
+			}
+			wantNextStep := "请先停止 Web 服务并确认 ~/.multica/web-runtime/runtime.lock 已释放，再核对 profile；若恢复记录仍在，核对后删除 ~/.multica/web-runtime/profile.recovery，最后重启服务。"
+			if failure.NextStep != wantNextStep {
+				t.Fatalf("loginExec existing-record next step = %q, want %q", failure.NextStep, wantNextStep)
 			}
 			if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeProfileRecovery) {
 				t.Fatalf("recovery err = %v, want ErrRuntimeProfileRecovery", restarted.runtime.recoveryErr())
