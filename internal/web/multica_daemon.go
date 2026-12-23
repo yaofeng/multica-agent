@@ -301,10 +301,12 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	cleanupFn := d.groupCleanupFunc()
 	grace := d.cfg.DaemonStartGrace
 	go func(cmd *exec.Cmd, done chan struct{}, exited chan struct{}, pid int, cleanupFn func(int, time.Time) error, lifecycle *processGroupLifecycle) {
-		// On platforms with a native fixed identity, wait for the main
-		// process to exit and mark it reaped under the lifecycle lock before
-		// Wait reaps it, so no numeric group signal can race with or follow
-		// kernel reaping. Other platforms have no numeric group-signal path.
+		// On platforms with a native fixed identity, awaitNativeExit closes
+		// this generation's numeric group-signal window under the lifecycle
+		// lock before Wait is called: it records the observed main-process
+		// exit, or disables numeric group signals when that wait is
+		// unavailable or fails. Wait marks the main process reaped only after
+		// it returns. Other platforms have no numeric group-signal path.
 		lifecycle.awaitNativeExit()
 		err := cmd.Wait()
 		lifecycle.markReaped()
