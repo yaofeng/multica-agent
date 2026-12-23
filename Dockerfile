@@ -114,7 +114,7 @@ COPY offline/npm-global/ /usr/local/
 COPY offline/dsh-bundle/ /opt/dsh-bundle/
 
 COPY offline/bin/multica /usr/local/bin/multica
-RUN chmod 0755 /usr/local/bin/multica && multica version
+RUN chmod 0755 /usr/local/bin/multica && multica --version
 
 # ---------------------------------------------------------------------------
 # 5. Runtime manager binary (render-config subcommand), licenses, user and

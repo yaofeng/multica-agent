@@ -803,7 +803,7 @@ docker compose exec runtime nvidia-smi
 
 ```bash
 docker compose exec runtime bash -lc \
-  'multica version; gh --version; claude --version; codex --version; dsh --version'
+  'multica --version; gh --version; claude --version; codex --version; dsh --version'
 ```
 
 ## GitHub CLI（gh）

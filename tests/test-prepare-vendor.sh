@@ -951,7 +951,7 @@ if grep -Eq 'curl ([^ ]*I|.*--head)' "$WORK/pinned-retry.curl.log"; then
     echo "FAIL pinned-retry: default path issued a HEAD request" >&2
     exit 1
 fi
-[ "$("$repo/offline/bin/multica" version)" = "multica ${MULTICA_VERSION}" ] || { cat "$log" >&2; echo "FAIL pinned-retry: pinned binary not installed" >&2; exit 1; }
+[ "$("$repo/offline/bin/multica" --version)" = "multica ${MULTICA_VERSION}" ] || { cat "$log" >&2; echo "FAIL pinned-retry: pinned binary not installed" >&2; exit 1; }
 [ -f "$repo/offline/bin/multica.version" ] && [ "$(cat "$repo/offline/bin/multica.version")" = "$MULTICA_VERSION" ] || { cat "$log" >&2; echo "FAIL pinned-retry: version stamp not written" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS pinned-retry: default download used pinned URL and retried without releases/latest"
@@ -987,7 +987,7 @@ if grep -Fq 'releases/latest' "$log" "$WORK/multica-override.curl.log"; then
     echo "FAIL multica-override: override path requested releases/latest" >&2
     exit 1
 fi
-[ "$("$repo/offline/bin/multica" version)" = "multica ${override_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-override: override binary not installed" >&2; exit 1; }
+[ "$("$repo/offline/bin/multica" --version)" = "multica ${override_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-override: override binary not installed" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS multica-override: explicit MULTICA_VERSION downloaded override version"
 
@@ -1045,7 +1045,7 @@ if grep -Fq 'releases/latest' "$log" "$WORK/multica-cache-mismatch.curl.log"; th
     echo "FAIL multica-cache-mismatch: stale cache path requested releases/latest" >&2
     exit 1
 fi
-[ "$("$repo/offline/bin/multica" version)" = "multica ${pinned_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-cache-mismatch: requested binary not installed" >&2; exit 1; }
+[ "$("$repo/offline/bin/multica" --version)" = "multica ${pinned_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-cache-mismatch: requested binary not installed" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS multica-cache-mismatch: stale cached version re-downloaded default"
 
@@ -1074,7 +1074,7 @@ if grep -Fq 'releases/latest' "$log" "$WORK/multica-override-version-mismatch.cu
     echo "FAIL multica-override-version-mismatch: override mismatch path requested releases/latest" >&2
     exit 1
 fi
-[ "$("$repo/offline/bin/multica" version)" = "multica ${override_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-override-version-mismatch: override binary not installed" >&2; exit 1; }
+[ "$("$repo/offline/bin/multica" --version)" = "multica ${override_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-override-version-mismatch: override binary not installed" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS multica-override-version-mismatch: cached default replaced by override"
 
@@ -1112,7 +1112,7 @@ for match_mode in default override; do
     fi
     [ ! -e "$WORK/multica-cache-match-$match_mode.curl.log" ] || { cat "$WORK/multica-cache-match-$match_mode.curl.log" >&2; echo "FAIL multica-cache-match-$match_mode: matching cache invoked download" >&2; exit 1; }
     grep -Fq "Multica CLI already present (${requested_multica_version})" "$log" || { cat "$log" >&2; echo "FAIL multica-cache-match-$match_mode: reuse message missing" >&2; exit 1; }
-    [ "$("$repo/offline/bin/multica" version)" = "multica ${requested_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-cache-match-$match_mode: cached binary changed" >&2; exit 1; }
+    [ "$("$repo/offline/bin/multica" --version)" = "multica ${requested_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-cache-match-$match_mode: cached binary changed" >&2; exit 1; }
     assert_no_asset_leftovers "$repo" || exit 1
 done
 echo "PASS multica-cache-match: matching cached version reused without download"
@@ -1137,7 +1137,7 @@ if grep -Fq 'releases/latest' "$log" "$WORK/multica-cache-unreadable.curl.log"; 
     echo "FAIL multica-cache-unreadable: unreadable cache path requested releases/latest" >&2
     exit 1
 fi
-[ "$("$repo/offline/bin/multica" version)" = "multica ${pinned_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-cache-unreadable: requested binary not installed" >&2; exit 1; }
+[ "$("$repo/offline/bin/multica" --version)" = "multica ${pinned_multica_version}" ] || { cat "$log" >&2; echo "FAIL multica-cache-unreadable: requested binary not installed" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS multica-cache-unreadable: unreadable cached version re-downloaded"
 
@@ -1181,6 +1181,31 @@ grep -Fq "Multica CLI already present (${MULTICA_VERSION})" "$log" || { cat "$lo
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS multica-stamp-match-unrunnable: unrunnable cache reused via matching stamp"
 
+# 6b-8b. The version probe uses the unified --version subcommand.
+repo="$WORK/multica-version-flag"
+make_repo "$repo"
+cat > "$repo/offline/bin/multica" <<'MULTICA'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+    echo "multica 0.17.1"
+    exit 0
+fi
+exit 1
+MULTICA
+chmod +x "$repo/offline/bin/multica"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-version-flag.log"
+run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_CURL_LOG="$WORK/multica-version-flag.curl.log" FAKE_CURL_FAIL_ALL=1 || {
+    cat "$log" >&2
+    echo "FAIL multica-version-flag: prepare did not reuse --version-only cache" >&2
+    exit 1
+}
+[ ! -e "$WORK/multica-version-flag.curl.log" ] || { cat "$WORK/multica-version-flag.curl.log" >&2; echo "FAIL multica-version-flag: version probe triggered download" >&2; exit 1; }
+grep -Fq "Multica CLI already present (${MULTICA_VERSION})" "$log" || { cat "$log" >&2; echo "FAIL multica-version-flag: reuse message missing" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-version-flag: prepare probes Multica with --version"
+
 # 6b-9. A non-executable cache with a mismatched or missing stamp re-downloads
 #       and writes the installed version stamp.
 for stamp_mode in mismatch missing; do
@@ -1200,7 +1225,7 @@ for stamp_mode in mismatch missing; do
         exit 1
     }
     grep -Fq "$default_multica_url" "$WORK/multica-stamp-redownload-$stamp_mode.curl.log" || { cat "$log" >&2; echo "FAIL multica-stamp-redownload-$stamp_mode: download not requested" >&2; exit 1; }
-    [ "$("$repo/offline/bin/multica" version)" = "multica ${MULTICA_VERSION}" ] || { cat "$log" >&2; echo "FAIL multica-stamp-redownload-$stamp_mode: requested binary not installed" >&2; exit 1; }
+    [ "$("$repo/offline/bin/multica" --version)" = "multica ${MULTICA_VERSION}" ] || { cat "$log" >&2; echo "FAIL multica-stamp-redownload-$stamp_mode: requested binary not installed" >&2; exit 1; }
     [ "$(cat "$repo/offline/bin/multica.version")" = "$MULTICA_VERSION" ] || { cat "$log" >&2; echo "FAIL multica-stamp-redownload-$stamp_mode: stamp not updated" >&2; exit 1; }
     assert_no_asset_leftovers "$repo" || exit 1
 done
@@ -1232,7 +1257,7 @@ grep -Fq 'reports version 9.9.9' "$log" || { cat "$log" >&2; echo "FAIL multica-
 grep -Fq "expected ${MULTICA_VERSION}" "$log" || { cat "$log" >&2; echo "FAIL multica-download-mismatch: expected version missing from error" >&2; exit 1; }
 [ "$(SHA256 "$repo/offline/bin/multica")" = "$old_binary_sha" ] || { cat "$log" >&2; echo "FAIL multica-download-mismatch: existing binary was modified" >&2; exit 1; }
 [ "$(SHA256 "$repo/offline/bin/multica.version")" = "$old_stamp_sha" ] || { cat "$log" >&2; echo "FAIL multica-download-mismatch: existing stamp was modified" >&2; exit 1; }
-[ "$("$repo/offline/bin/multica" version)" = "multica 0.0.0" ] || { cat "$log" >&2; echo "FAIL multica-download-mismatch: existing binary no longer runs" >&2; exit 1; }
+[ "$("$repo/offline/bin/multica" --version)" = "multica 0.0.0" ] || { cat "$log" >&2; echo "FAIL multica-download-mismatch: existing binary no longer runs" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS multica-download-mismatch: wrong downloaded version rejected and original preserved"
 

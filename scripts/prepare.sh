@@ -146,7 +146,7 @@ sha256_file() {
 # or mismatched cache entry.
 multica_bin_version() {
     local bin="$1" raw version
-    if ! raw="$("$bin" version 2>/dev/null)"; then
+    if ! raw="$("$bin" --version 2>/dev/null)"; then
         return 1
     fi
     version="$(printf '%s\n' "$raw" | awk 'NR == 1 { sub(/\r$/, "", $2); print $2 }')" || return 1
@@ -770,7 +770,11 @@ if [ "$FORCE" = 1 ] || [ ! -f "$MULTICA_BIN" ] || [ "$cached_multica_version" !=
     if ! mv -f "$MULTICA_STAGE/multica.version" "$MULTICA_VERSION_STAMP"; then
         die "Could not install the Multica CLI version stamp at ${MULTICA_VERSION_STAMP}"
     fi
-    ok "Multica CLI $( "$MULTICA_BIN" version | head -n 1 | awk '{print $2}' )"
+    installed_multica_version="$(multica_bin_version "$MULTICA_BIN" || true)"
+    if [ -z "$installed_multica_version" ]; then
+        installed_multica_version="$MULTICA_VERSION"
+    fi
+    ok "Multica CLI ${installed_multica_version}"
 else
     ok "Multica CLI already present (${cached_multica_version})"
 fi

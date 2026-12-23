@@ -233,6 +233,12 @@ if grep -Eq '^[[:space:]]*(COPY|ADD)[[:space:]].*(tests/|fake-multica)' "$ROOT/D
     fail "Dockerfile must not copy tests or fake-multica into the image"
 fi
 grep -Fq 'MULTICA_CLI_VERSION' "$VERIFY" || fail "verify-image.sh must report/check the image Multica CLI version"
+grep -Fq '"$bin" --version' "$PREPARE" || fail "prepare.sh must probe Multica with --version"
+grep -Fq 'multica --version' "$DOCKERFILE" || fail "Dockerfile must verify Multica with --version"
+grep -Fq 'multica --version' "$VERIFY" || fail "verify-image.sh must verify Multica with --version"
+if grep -Fq 'multica version' "$PREPARE" "$DOCKERFILE" "$VERIFY"; then
+    fail "Multica version checks must use the unified --version subcommand"
+fi
 [ "$MULTICA_VERSION" = "0.17.1" ] || fail "MULTICA_VERSION default must stay pinned to 0.17.1"
 VERIFY_MULTICA_VERSIONS="$(sed -n 's/^MULTICA_VERIFIED_VERSIONS="\([^"]*\)"$/\1/p' "$VERIFY")"
 [ -n "$VERIFY_MULTICA_VERSIONS" ] || fail "verify-image.sh must lock the verified Multica CLI version list"
