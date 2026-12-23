@@ -1,0 +1,10 @@
+{
+  "name": "空目录网关",
+  "version": "v0",
+  "readOnly": false,
+  "models": [],
+  "tiers": {},
+  "usage": {},
+  "topModels": [],
+  "limits": []
+}

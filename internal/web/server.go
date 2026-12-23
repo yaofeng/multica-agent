@@ -47,6 +47,7 @@ type Server struct {
 	overviewTmpl    *template.Template
 	placeholderTmpl *template.Template
 	multicaTmpl     *template.Template
+	magpieTmpl      *template.Template
 	handler         http.Handler
 }
 
@@ -71,7 +72,15 @@ func parsePageTemplate(name string) (*template.Template, error) {
 	if err != nil {
 		return nil, err
 	}
-	return template.New(name + ".html").Parse(string(data))
+	funcs := template.FuncMap{
+		// text pre-escapes arbitrary strings and marks only the escaped result
+		// safe, preserving characters such as '+' in UTC+8 timestamps that
+		// html/template would otherwise encode as numeric entities.
+		"text": func(value string) template.HTML {
+			return template.HTML(template.HTMLEscapeString(value))
+		},
+	}
+	return template.New(name + ".html").Funcs(funcs).Parse(string(data))
 }
 
 func loadAdminMaterial(cfg Config) (tls.Certificate, PasswordDigest, error) {
@@ -119,6 +128,10 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	magpieTmpl, err := parsePageTemplate("magpie")
+	if err != nil {
+		return nil, err
+	}
 	store, runtime, stateErr := newRuntimeCore(cfg, true)
 	s := &Server{
 		cfg:             cfg,
@@ -133,6 +146,7 @@ func New(cfg Config) (*Server, error) {
 		overviewTmpl:    overviewTmpl,
 		placeholderTmpl: placeholderTmpl,
 		multicaTmpl:     multicaTmpl,
+		magpieTmpl:      magpieTmpl,
 		confirm:         NewConfirmManager(cfg.Now),
 	}
 	s.handler = s.buildHandler()
@@ -219,7 +233,16 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/multica/daemon/stop", s.handleDaemonStop)
 	mux.HandleFunc("POST /api/multica/daemon/restart/prepare", s.handleDaemonRestartPrepare)
 	mux.HandleFunc("POST /api/multica/daemon/restart", s.handleDaemonRestart)
-	mux.HandleFunc("GET /magpie", s.handlePlaceholder("Magpie", "magpie"))
+	mux.HandleFunc("GET /magpie", s.handleMagpiePage)
+	mux.HandleFunc("GET /api/magpie", s.handleMagpieAPI)
+	mux.HandleFunc("POST /api/magpie/connection/preview", s.handleMagpiePreview)
+	mux.HandleFunc("POST /api/magpie/connection/save", s.handleMagpieSave)
+	mux.HandleFunc("POST /api/magpie/connection/clear/confirm", s.handleMagpieClearConfirm)
+	mux.HandleFunc("POST /api/magpie/connection/clear", s.handleMagpieClear)
+	mux.HandleFunc("POST /api/magpie/connection/restore/confirm", s.handleMagpieRestoreConfirm)
+	mux.HandleFunc("POST /api/magpie/connection/restore", s.handleMagpieRestore)
+	mux.HandleFunc("POST /api/magpie/key/query", s.handleMagpieKeyQuery)
+	mux.HandleFunc("POST /api/magpie/models/refresh", s.handleMagpieModelsRefresh)
 	mux.HandleFunc("GET /sync", s.handlePlaceholder("工具同步", "sync"))
 	staticFS, err := fs.Sub(webAssets, "static")
 	if err == nil {

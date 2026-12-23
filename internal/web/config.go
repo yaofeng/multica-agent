@@ -7,6 +7,7 @@ package web
 
 import (
 	"context"
+	"crypto/x509"
 	"io"
 	"net"
 	"os"
@@ -35,6 +36,7 @@ const (
 	DefaultStatusTimeout    = 10 * time.Second
 	DefaultDaemonStopGrace  = 10 * time.Second
 	DefaultDaemonStartGrace = 500 * time.Millisecond
+	DefaultMagpieTimeout    = 10 * time.Second
 )
 
 // Config holds all paths, timeouts and injectable dependencies of the web
@@ -54,6 +56,8 @@ type Config struct {
 	WorkspacesRoot   string
 	ServerURL        string
 	AllowedTargets   []string
+	MagpieCAFile     string
+	MagpieRootCAs    *x509.CertPool
 	MulticaCLI       string
 	PATSecretFile    string
 	TempRoot         string
@@ -74,6 +78,7 @@ type Config struct {
 	StatusTimeout    time.Duration
 	DaemonStopGrace  time.Duration
 	DaemonStartGrace time.Duration
+	MagpieTimeout    time.Duration
 
 	Now       func() time.Time
 	StartedAt time.Time
@@ -202,6 +207,7 @@ func LoadConfig() Config {
 		WorkspacesRoot:   workspacesRoot,
 		ServerURL:        serverURL,
 		AllowedTargets:   allowedTargets,
+		MagpieCAFile:     envValue("MULTICA_WEB_MAGPIE_CA_FILE"),
 		MulticaCLI:       cliPath,
 		PATSecretFile:    patSecret,
 		Env:              os.Getenv,
@@ -217,6 +223,7 @@ func LoadConfig() Config {
 		StatusTimeout:    envDuration("MULTICA_WEB_STATUS_TIMEOUT", DefaultStatusTimeout),
 		DaemonStopGrace:  envDuration("MULTICA_WEB_DAEMON_STOP_GRACE", DefaultDaemonStopGrace),
 		DaemonStartGrace: envDuration("MULTICA_WEB_DAEMON_START_GRACE", DefaultDaemonStartGrace),
+		MagpieTimeout:    envDuration("MULTICA_WEB_MAGPIE_TIMEOUT", DefaultMagpieTimeout),
 		Now:              now,
 		StartedAt:        now(),
 		Stdout:           os.Stdout,
@@ -298,6 +305,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.DaemonStartGrace <= 0 {
 		c.DaemonStartGrace = DefaultDaemonStartGrace
+	}
+	if c.MagpieTimeout <= 0 {
+		c.MagpieTimeout = DefaultMagpieTimeout
 	}
 	if c.Env == nil {
 		c.Env = os.Getenv

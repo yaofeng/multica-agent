@@ -1,18 +1,39 @@
 #!/usr/bin/env python3
-"""Minimal fake Magpie gateway for end-to-end render tests.
+"""Minimal fake Magpie gateway for end-to-end Web and render tests.
 
-Listens only on the supplied host:port and serves fixture JSON for:
+Without a scenario prefix it serves the same fixture JSON as before:
 
   GET /v1/models      -> tests/fixtures/models.json
   GET /v1/magpie/me   -> tests/fixtures/magpie-me.json
 
-Every request is appended to the log file as "<METHOD> <PATH>" only. Request
-headers, query strings, and bodies are never logged, so credentials cannot leak.
+Scenario prefixes under the service path keep the same endpoints and let Web
+tests exercise the Magpie page without another server:
+
+  /readonly/v1/magpie/me          -> magpie-me-readonly.json
+  /exhausted/v1/magpie/me         -> magpie-me-exhausted.json
+  /empty/v1/magpie/me             -> magpie-me-empty.json
+  /empty/v1/models                -> models-empty.json
+  /empty-model-list/v1/models     -> models-empty.json
+  /unauthorized/...               -> 401 JSON with a synthetic raw-body marker
+  /forbidden/...                  -> 403 JSON
+  /rate-limited/...               -> 429 JSON
+  /missing/...                    -> 404 JSON
+  /html/...                       -> 200 text/html
+  /malformed/...                  -> 200 malformed JSON
+  /redirect/...                   -> 302 without following
+  /oversize/...                   -> 200 JSON larger than the 8 MiB cap
+  /models-fail/v1/models          -> 500 JSON with a synthetic raw-body marker
+
+Optional --tls-cert/--tls-key serve HTTPS so the Web client can be tested with
+a private CA.  Every request is appended to the log file as "<METHOD> <PATH>"
+only.  Request headers, query strings, and bodies are never logged, so
+credentials cannot leak.
 """
 
 import argparse
 import os
 import signal
+import ssl
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,17 +41,47 @@ from urllib.parse import urlsplit
 
 
 DEFAULT_FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+SCENARIOS = (
+    "readonly",
+    "exhausted",
+    "empty",
+    "empty-model-list",
+    "unauthorized",
+    "forbidden",
+    "rate-limited",
+    "missing",
+    "html",
+    "malformed",
+    "redirect",
+    "oversize",
+    "models-fail",
+)
+ENDPOINTS = ("/v1/models", "/v1/magpie/me")
+RAW_BODY_MARKERS = {
+    "unauthorized": b'{"error":{"message":"SYNTHETIC_GATEWAY_RAW_401_BODY_SHOULD_NOT_LEAK"}}\n',
+    "forbidden": b'{"error":{"message":"SYNTHETIC_GATEWAY_RAW_403_BODY_SHOULD_NOT_LEAK"}}\n',
+    "rate-limited": b'{"error":{"message":"SYNTHETIC_GATEWAY_RAW_429_BODY_SHOULD_NOT_LEAK"}}\n',
+    "missing": b'{"error":{"message":"SYNTHETIC_GATEWAY_RAW_404_BODY_SHOULD_NOT_LEAK"}}\n',
+    "models-fail": b'{"error":{"message":"SYNTHETIC_GATEWAY_RAW_500_BODY_SHOULD_NOT_LEAK"}}\n',
+}
 
 
 class GatewayServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, fixtures, log_path):
+    def __init__(self, address, fixtures, log_path, tls_cert=None, tls_key=None):
         self.fixtures = fixtures
         self.log_lock = threading.Lock()
         self.log_file = open(log_path, "a", encoding="utf-8", buffering=1)
         super().__init__(address, GatewayHandler)
+        if tls_cert or tls_key:
+            if not tls_cert or not tls_key:
+                raise ValueError("both --tls-cert and --tls-key are required")
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+            self.socket = context.wrap_socket(self.socket, server_side=True)
 
     def record(self, method, path):
         with self.log_lock:
@@ -44,6 +95,18 @@ class GatewayServer(ThreadingHTTPServer):
             with self.log_lock:
                 self.log_file.flush()
                 self.log_file.close()
+
+
+def split_route(path):
+    if path in ENDPOINTS:
+        return "", path
+    for prefix in SCENARIOS:
+        marker = "/" + prefix
+        if path.startswith(marker + "/"):
+            endpoint = path[len(marker):]
+            if endpoint in ENDPOINTS:
+                return prefix, endpoint
+    return None, path
 
 
 class GatewayHandler(BaseHTTPRequestHandler):
@@ -60,14 +123,52 @@ class GatewayHandler(BaseHTTPRequestHandler):
         path = parsed.path
         self.server.record(self.command, path)
         if self.command not in ("GET", "HEAD"):
-            self._send_json(405, b'{"error":"method not allowed"}\n', send_body=False)
+            self._send_bytes(405, b'{"error":"method not allowed"}\n')
             return
-        if path == "/v1/models":
+        scenario, endpoint = split_route(path)
+        if scenario is None:
+            self._send_bytes(404, b'{"error":"not found"}\n')
+            return
+        if scenario in RAW_BODY_MARKERS:
+            status = {
+                "unauthorized": 401,
+                "forbidden": 403,
+                "rate-limited": 429,
+                "missing": 404,
+                "models-fail": 500,
+            }[scenario]
+            if scenario == "models-fail" and endpoint == "/v1/magpie/me":
+                self._send_fixture("magpie-me.json")
+                return
+            self._send_bytes(status, RAW_BODY_MARKERS[scenario])
+            return
+        if scenario == "html":
+            self._send_bytes(200, b"<!doctype html><html><body>synthetic page</body></html>\n", "text/html; charset=utf-8")
+            return
+        if scenario == "malformed":
+            self._send_bytes(200, b'{"name": "truncated"\n')
+            return
+        if scenario == "redirect":
+            self._send_bytes(302, b"", "application/json", {"Location": "https://example.invalid/redirected"})
+            return
+        if scenario == "oversize":
+            self._send_bytes(200, b'{"data":"' + (b"a" * (8 * 1024 * 1024 + 64)) + b'"}')
+            return
+        if endpoint == "/v1/models":
+            if scenario in ("empty", "empty-model-list"):
+                self._send_fixture("models-empty.json")
+                return
             self._send_fixture("models.json")
-        elif path == "/v1/magpie/me":
-            self._send_fixture("magpie-me.json")
-        else:
-            self._send_json(404, b'{"error":"not found"}\n')
+            return
+        if endpoint == "/v1/magpie/me":
+            fixture = {
+                "readonly": "magpie-me-readonly.json",
+                "exhausted": "magpie-me-exhausted.json",
+                "empty": "magpie-me-empty.json",
+            }.get(scenario, "magpie-me.json")
+            self._send_fixture(fixture)
+            return
+        self._send_bytes(404, b'{"error":"not found"}\n')
 
     def _send_fixture(self, name):
         path = os.path.join(self.server.fixtures, name)
@@ -76,19 +177,25 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 body = fixture.read()
         except OSError as exc:
             message = ('{"error":"fixture unavailable: %s"}\n' % name).encode("utf-8")
-            self._send_json(500, message)
+            self._send_bytes(500, message)
             sys.stderr.write("fake-magpie-gateway: cannot read %s: %s\n" % (path, exc))
             return
-        self._send_json(200, body)
+        self._send_bytes(200, body)
 
-    def _send_json(self, status, body, send_body=True):
+    def _send_bytes(self, status, body, content_type="application/json", extra_headers=None):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
+        if extra_headers:
+            for name, value in extra_headers.items():
+                self.send_header(name, value)
         self.end_headers()
-        if send_body and self.command != "HEAD":
+        if self.command != "HEAD" and body:
             self.wfile.write(body)
+
+    def _send_json(self, status, body, send_body=True):
+        self._send_bytes(status, body if send_body else b"", "application/json")
 
     def do_GET(self):
         self._route()
@@ -146,11 +253,31 @@ def main():
         metavar="FILE",
         help="request log file receiving '<METHOD> <PATH>' lines only",
     )
+    parser.add_argument(
+        "--tls-cert",
+        default="",
+        metavar="FILE",
+        help="PEM certificate chain for HTTPS mode (requires --tls-key)",
+    )
+    parser.add_argument(
+        "--tls-key",
+        default="",
+        metavar="FILE",
+        help="PEM private key for HTTPS mode (requires --tls-cert)",
+    )
     args = parser.parse_args()
+    if bool(args.tls_cert) != bool(args.tls_key):
+        parser.error("--tls-cert and --tls-key must be supplied together")
 
     try:
-        server = GatewayServer(args.listen, args.fixtures, args.log)
-    except OSError as exc:
+        server = GatewayServer(
+            args.listen,
+            args.fixtures,
+            args.log,
+            tls_cert=args.tls_cert or None,
+            tls_key=args.tls_key or None,
+        )
+    except (OSError, ValueError, ssl.SSLError) as exc:
         parser.error("cannot listen on %s:%s: %s" % (args.listen[0], args.listen[1], exc))
 
     stop = threading.Event()
@@ -162,7 +289,8 @@ def main():
     signal.signal(signal.SIGINT, request_stop)
     server.timeout = 0.25
     host, port = server.server_address[:2]
-    sys.stdout.write("listening on http://%s:%d\n" % (host, port))
+    scheme = "https" if args.tls_cert else "http"
+    sys.stdout.write("listening on %s://%s:%d\n" % (scheme, host, port))
     sys.stdout.flush()
     try:
         while not stop.is_set():

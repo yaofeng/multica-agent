@@ -52,7 +52,8 @@
     this.attributes = {};
     this.listeners = {};
     this.children = [];
-    this.textContent = "";
+    this._textContent = "";
+    this._innerHTML = "";
     this.hidden = false;
     this.disabled = false;
     this.checked = false;
@@ -117,6 +118,46 @@
   FakeElement.prototype.click = function () {
     this.dispatchEvent({ type: "click" });
   };
+  FakeElement.prototype.focus = function () {
+    this.focused = true;
+    if (this.env) {
+      this.env.focused = this;
+      this.env.focusedId = this.id;
+    }
+  };
+  Object.defineProperty(FakeElement.prototype, "textContent", {
+    get: function () {
+      if (this.children.length) {
+        return this.children.map(function (child) {
+          return child && child.textContent != null ? String(child.textContent) : "";
+        }).join("");
+      }
+      return this._textContent || "";
+    },
+    set: function (value) {
+      this.children = [];
+      this._innerHTML = "";
+      this._textContent = value == null ? "" : String(value);
+    }
+  });
+  Object.defineProperty(FakeElement.prototype, "innerHTML", {
+    get: function () {
+      if (this._innerHTML) {
+        return this._innerHTML;
+      }
+      return this.children.map(function (child) {
+        if (child && child.innerHTML != null) {
+          return String(child.innerHTML);
+        }
+        return child && child.textContent != null ? String(child.textContent) : "";
+      }).join("");
+    },
+    set: function (value) {
+      this.children = [];
+      this._textContent = "";
+      this._innerHTML = value == null ? "" : String(value);
+    }
+  });
 
   function FakeDialog(env, id) {
     FakeElement.call(this, env, id, "DIALOG");
@@ -211,6 +252,8 @@
       failShowModal: false,
       dropCloseEvents: 0,
       elements: {},
+      focused: null,
+      focusedId: "",
       handle: null
     };
 
@@ -350,6 +393,30 @@
     env.el("confirm-cancel", "BUTTON");
     env.dialog = new FakeDialog(env, "confirm-dialog");
     env.elements["confirm-dialog"] = env.dialog;
+    if (options.magpie) {
+      env.el("magpie-page", "MAIN");
+      env.el("magpie-status-body");
+      env.el("magpie-connection-form", "FORM");
+      var magpieTarget = env.el("magpie-target", "INPUT");
+      magpieTarget.value = "https://old.example";
+      env.el("magpie-key", "INPUT");
+      env.el("magpie-normalized-target", "CODE").textContent = "https://old.example";
+      env.el("magpie-preview").hidden = true;
+      env.el("magpie-connection-error").hidden = true;
+      env.el("magpie-action-error").hidden = true;
+      env.el("magpie-save", "BUTTON");
+      env.el("magpie-clear", "BUTTON");
+      env.el("magpie-restore", "BUTTON");
+      env.el("magpie-query-button", "BUTTON");
+      env.el("magpie-models-button", "BUTTON");
+      env.el("magpie-query-result");
+      env.el("magpie-models-result");
+      env.el("magpie-confirm-body");
+      env.el("magpie-confirm-cancel", "BUTTON");
+      env.el("magpie-confirm-ok", "BUTTON");
+      env.magpieDialog = new FakeDialog(env, "magpie-confirm-dialog");
+      env.elements["magpie-confirm-dialog"] = env.magpieDialog;
+    }
 
     env.respond = options.respond || function () {
       return { status: 404, data: { error: "unexpected request" } };
@@ -1338,6 +1405,255 @@
     await env.advance(500);
     assert(pending.length === 1, "unchanged blur duplicated the preview request");
     assertContains(env.el("connection-preview").textContent, "https://a.example/", "unchanged blur disturbed preview text");
+  });
+
+  // ---- Magpie page scenarios ----
+
+  function magpieFragmentResponse(queryHtml, modelsHtml, statusHtml) {
+    return {
+      status: 200,
+      data: {
+        ok: true,
+        failure: null,
+        query: null,
+        models: null,
+        view: { status: { state: "takeover", label: "已接管", mode: "takeover" }, target: "https://magpie.example" },
+        status_html: statusHtml || "<p>status</p>",
+        query_html: queryHtml || "<p>query</p>",
+        models_html: modelsHtml || "<p>models</p>"
+      }
+    };
+  }
+
+  scenario("magpie query and models progress clears its own old result without clobbering the other", async function () {
+    var env = createEnv({ magpie: true });
+    var pendingQuery = null;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/key/query") {
+        pendingQuery = req;
+        return { defer: true };
+      }
+      if (req.path === "/api/magpie/models/refresh") {
+        return magpieFragmentResponse("<p>WRONG_QUERY</p>", "<p>NEW_MODELS</p>", "<p>STATUS_MODELS</p>");
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("magpie-query-result").innerHTML = "<p>OLD_QUERY</p>";
+    env.el("magpie-models-result").innerHTML = "<p>OLD_MODELS</p>";
+    env.el("magpie-query-button").click();
+    env.el("magpie-query-button").click();
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/key/query").length === 1, "double click started more than one query request");
+    assert(env.el("magpie-query-result").innerHTML === "", "query progress did not clear old query result");
+    assertContains(env.el("magpie-query-result").textContent, "正在查询密钥", "query progress text missing");
+    assert(env.el("magpie-query-button").disabled === true, "query button not disabled while pending");
+    env.el("magpie-models-button").click();
+    await env.flush();
+    assertContains(env.el("magpie-models-result").innerHTML, "NEW_MODELS", "models result not applied");
+    assertNotContains(env.el("magpie-models-result").innerHTML, "WRONG_QUERY", "models response applied query fragment");
+    assertContains(env.el("magpie-query-result").textContent, "正在查询密钥", "models response replaced query progress");
+    assertContains(env.el("magpie-status-body").innerHTML, "STATUS_MODELS", "status fragment not applied");
+    pendingQuery.resolve(200, magpieFragmentResponse("<p>NEW_QUERY</p>", "<p>WRONG_MODELS</p>", "<p>STATUS_QUERY</p>").data);
+    await env.flush();
+    assertContains(env.el("magpie-query-result").innerHTML, "NEW_QUERY", "query result not applied");
+    assertNotContains(env.el("magpie-query-result").innerHTML, "OLD_QUERY", "old query result remained after success");
+    assertContains(env.el("magpie-models-result").innerHTML, "NEW_MODELS", "query response clobbered models result");
+    assertNotContains(env.el("magpie-models-result").innerHTML, "WRONG_MODELS", "query response applied models fragment");
+    assertContains(env.el("magpie-status-body").innerHTML, "STATUS_QUERY", "latest status fragment not applied");
+    assert(env.el("magpie-query-button").disabled === false, "query button remained disabled after success");
+    assert(env.el("magpie-page").getAttribute("data-target") === "https://magpie.example", "page target attribute not updated from view");
+    assert(env.el("magpie-normalized-target").textContent === "https://magpie.example", "normalized target not updated from view");
+  });
+
+  scenario("magpie local query failure replaces old result and retry triggers a new query", async function () {
+    var env = createEnv({ magpie: true });
+    var queryCount = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/key/query") {
+        queryCount++;
+        if (queryCount === 1) {
+          return { status: 500, data: { error: "服务暂时不可用" } };
+        }
+        if (queryCount === 2) {
+          return magpieFragmentResponse("<p>NEW_QUERY</p>", "<p>M</p>", "<p>S</p>");
+        }
+        if (queryCount === 3) {
+          return { hang: true };
+        }
+        return magpieFragmentResponse("<p>AFTER_TIMEOUT_QUERY</p>", "<p>M</p>", "<p>S</p>");
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("magpie-query-result").innerHTML = "<p>OLD_QUERY</p>";
+    env.el("magpie-query-button").click();
+    await env.flush();
+    var errorBox = env.el("magpie-query-result").children[0];
+    assert(errorBox, "local error box not rendered");
+    assertContains(env.el("magpie-query-result").textContent, "服务暂时不可用", "local error message missing");
+    assertNotContains(env.el("magpie-query-result").textContent, "OLD_QUERY", "old result remained after failure");
+    var retry = errorBox.children[1];
+    assert(retry && retry.getAttribute("data-magpie-retry") === "query", "retry button missing from local error");
+    assert(env.el("magpie-query-button").disabled === false, "query button stayed disabled after failure");
+    env.el("magpie-page").dispatchEvent({ type: "click", target: retry });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/key/query").length === 2, "retry did not trigger a second query request");
+    assertContains(env.el("magpie-query-result").innerHTML, "NEW_QUERY", "retry result not rendered");
+    env.el("magpie-query-button").click();
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/key/query").length === 3, "timeout query not started");
+    await env.advance(20000);
+    assertContains(env.el("magpie-query-result").textContent, "查询超时", "query timeout message missing");
+    assertNotContains(env.el("magpie-query-result").textContent, "NEW_QUERY", "old result remained after timeout");
+    var timeoutRetry = env.el("magpie-query-result").children[0].children[1];
+    assert(timeoutRetry && timeoutRetry.getAttribute("data-magpie-retry") === "query", "timeout retry button missing");
+    assert(env.el("magpie-query-button").disabled === false, "query button stayed disabled after timeout");
+    env.el("magpie-page").dispatchEvent({ type: "click", target: timeoutRetry });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/key/query").length === 4, "timeout retry did not trigger a new query");
+    assertContains(env.el("magpie-query-result").innerHTML, "AFTER_TIMEOUT_QUERY", "timeout retry result not rendered");
+  });
+
+  scenario("magpie save preview validation and address-change confirmation", async function () {
+    var env = createEnv({ magpie: true });
+    var previewCount = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/connection/preview") {
+        previewCount++;
+        if (previewCount === 1) {
+          return { status: 200, data: { target_valid: false, error: "请改填服务根地址。", suggestion: "https://magpie.example" } };
+        }
+        return {
+          status: 200,
+          data: {
+            target_valid: true,
+            normalized_before: "https://old.example",
+            normalized_after: "https://new.example",
+            address_changed: true,
+            requires_key: true,
+            confirm_token: "addr-token-" + previewCount,
+            message: "保存后，原来的密钥不再使用，查询结果和模型列表会被清除。"
+          }
+        };
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/magpie/connection/save") {
+        return { status: 200, data: { status: { state: "takeover" } } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("magpie-target").value = "https://bad.example/me";
+    env.el("magpie-key").value = "sk-synthetic-harness-key";
+    env.el("magpie-connection-form").dispatchEvent({ type: "submit" });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/connection/preview").length === 1, "preview request missing");
+    assertContains(env.el("magpie-connection-error").textContent, "请改填服务根地址。", "invalid preview error missing");
+    assertContains(env.el("magpie-connection-error").textContent, "https://magpie.example", "invalid preview suggestion missing");
+    assert(!env.magpieDialog.open, "invalid preview opened confirm dialog");
+    assert(env.requestsTo("/api/magpie/connection/save").length === 0, "invalid preview saved");
+    assert(env.el("magpie-save").disabled === false, "save button stayed disabled after invalid preview");
+    env.el("magpie-target").value = "https://new.example";
+    env.el("magpie-connection-form").dispatchEvent({ type: "submit" });
+    await env.flush();
+    assert(env.el("magpie-connection-error").hidden === true, "connection error not cleared before second preview");
+    assert(env.magpieDialog.open, "address change confirm dialog not open");
+    assertContains(env.el("magpie-confirm-body").textContent, "保存后，原来的密钥不再使用，查询结果和模型列表会被清除。", "address change copy missing");
+    assert(env.focusedId === "magpie-confirm-cancel", "default focus is not cancel: " + env.focusedId);
+    assert(env.el("magpie-normalized-target").textContent === "https://new.example", "normalized target not updated from preview");
+    assert(env.requestsTo("/api/magpie/connection/save").length === 0, "save sent before address-change confirmation");
+    env.el("magpie-confirm-cancel").click();
+    await env.flush();
+    var cancels = env.requestsTo("/api/multica/confirm/cancel");
+    assert(cancels.length === 1 && cancels[0].body.confirm_token === "addr-token-2", "address-change cancel did not cancel token");
+    assert(env.requestsTo("/api/magpie/connection/save").length === 0, "cancelled address change still saved");
+    assert(!env.magpieDialog.open, "address-change cancel left dialog open");
+    assert(env.el("magpie-key").value === "sk-synthetic-harness-key", "cancelled address change cleared key input");
+    assert(env.el("magpie-save").disabled === false, "save button not re-enabled after cancel");
+    env.el("magpie-connection-form").dispatchEvent({ type: "submit" });
+    await env.flush();
+    assert(env.magpieDialog.open, "second address-change dialog not open");
+    assert(env.focusedId === "magpie-confirm-cancel", "default focus changed on second dialog");
+    env.el("magpie-confirm-ok").click();
+    await env.flush();
+    var saves = env.requestsTo("/api/magpie/connection/save");
+    assert(saves.length === 1, "confirmed save request missing");
+    assert(saves[0].body.target === "https://new.example", "save target wrong");
+    assert(saves[0].body.api_key === "sk-synthetic-harness-key", "save omitted key");
+    assert(saves[0].body.confirm_token === "addr-token-3", "save confirm token wrong");
+    assert(env.reloads === 1, "confirmed save did not reload");
+    assert(env.el("magpie-key").value === "", "save did not clear key input before reload");
+  });
+
+  scenario("magpie clear and restore confirm dialogs use exact copy and cancel safely", async function () {
+    var env = createEnv({ magpie: true });
+    var clearCount = 0;
+    var restoreCount = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/connection/clear/confirm") {
+        clearCount++;
+        return {
+          status: 200,
+          data: {
+            confirm_token: "clear-token-" + clearCount,
+            message: "删除页面保存的 Magpie 地址和密钥，并停止管理 Magpie。已经写入工具配置的内容不会被改动，之后启动时不再自动配置工具。"
+          }
+        };
+      }
+      if (req.path === "/api/magpie/connection/restore/confirm") {
+        restoreCount++;
+        return {
+          status: 200,
+          data: {
+            confirm_token: "restore-token-" + restoreCount,
+            message: "改回使用容器环境变量里的 Magpie 地址和密钥。下次启动时按环境变量自动配置工具，Claude 的密钥除外。"
+          }
+        };
+      }
+      if (req.path === "/api/multica/confirm/cancel") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/magpie/connection/clear") {
+        return { status: 200, data: { status: { state: "disabled" } } };
+      }
+      if (req.path === "/api/magpie/connection/restore") {
+        return { status: 200, data: { status: { state: "unconfigured" } } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("magpie-clear").click();
+    await env.flush();
+    assert(env.magpieDialog.open, "clear confirm dialog not open");
+    assert(env.el("magpie-confirm-body").textContent === "删除页面保存的 Magpie 地址和密钥，并停止管理 Magpie。已经写入工具配置的内容不会被改动，之后启动时不再自动配置工具。", "clear copy wrong: " + env.el("magpie-confirm-body").textContent);
+    assert(env.focusedId === "magpie-confirm-cancel", "clear dialog default focus not cancel");
+    env.el("magpie-confirm-cancel").click();
+    await env.flush();
+    var cancels = env.requestsTo("/api/multica/confirm/cancel");
+    assert(cancels.length === 1 && cancels[0].body.confirm_token === "clear-token-1", "clear cancel token wrong");
+    assert(env.requestsTo("/api/magpie/connection/clear").length === 0, "cancelled clear still executed");
+    assert(env.el("magpie-clear").disabled === false && env.el("magpie-restore").disabled === false, "action buttons stayed disabled after clear cancel");
+    env.el("magpie-restore").click();
+    await env.flush();
+    assert(env.magpieDialog.open, "restore confirm dialog not open");
+    assert(env.el("magpie-confirm-body").textContent === "改回使用容器环境变量里的 Magpie 地址和密钥。下次启动时按环境变量自动配置工具，Claude 的密钥除外。", "restore copy wrong: " + env.el("magpie-confirm-body").textContent);
+    assert(env.focusedId === "magpie-confirm-cancel", "restore dialog default focus not cancel");
+    env.magpieDialog.pressEscape();
+    await env.flush();
+    cancels = env.requestsTo("/api/multica/confirm/cancel");
+    assert(cancels.length === 2 && cancels[1].body.confirm_token === "restore-token-1", "restore Esc did not cancel token");
+    assert(!env.magpieDialog.open, "restore Esc left dialog open");
+    assert(env.requestsTo("/api/magpie/connection/restore").length === 0, "restore Esc still executed action");
+    env.el("magpie-clear").click();
+    await env.flush();
+    env.el("magpie-confirm-ok").click();
+    await env.flush();
+    var clears = env.requestsTo("/api/magpie/connection/clear");
+    assert(clears.length === 1 && clears[0].body.confirm_token === "clear-token-2", "clear confirm did not submit token");
+    assert(env.reloads === 1, "clear confirm did not reload");
   });
 
   async function main() {

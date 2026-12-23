@@ -23,9 +23,15 @@
 #   - fake-DOM frontend harness runs with node inside the runtime image and
 #     covers confirmation-dialog races, bounded requests, expired tokens and
 #     preview ordering; a missing node or failing scenario fails this script
+#   - Magpie connection/key query/model refresh over a private-CA HTTPS fake
+#     gateway: /me suggestion, root and /v1 normalization, takeover save,
+#     non-zero usage, read-only and exhausted limits, empty data, failure
+#     classes without raw body or key leakage, memory-only results, address
+#     change confirmation/clearing, clear/restore and marker/state consistency
 #
 # The fake CLI is mounted read-only into the temporary container override; it
-# is never copied into, or expected in, the product image.
+# is never copied into, or expected in, the product image. The fake Magpie
+# gateway and fixtures are mounted read-only into the target container only.
 #
 # Usage:
 #   tests/e2e-web-b.sh
@@ -39,8 +45,9 @@
 #   WEB_PORT      host and container admin port (default: free ephemeral port)
 #   E2E_KEEP_TMP  set to 1 to retain the temporary directory
 #
-# Requires Docker, Python 3 and curl (inside the image). --self-test runs only
-# hermetic cleanup negative controls without Docker or an image.
+# Requires Docker, Python 3, curl (inside the image) and openssl on the host.
+# --self-test runs only hermetic cleanup negative controls without Docker or
+# an image.
 #
 set -uo pipefail
 
@@ -52,7 +59,11 @@ KEEP_TMP="${E2E_KEEP_TMP:-0}"
 FAKE_MULTICA="$ROOT/tests/fake-multica"
 FAKE_PAT="pat-e2e-synthetic-only-0123456789"
 FAKE_PAT2="pat-e2e-synthetic-newonly-9876543210"
+FAKE_MAGPIE_KEY="sk-e2e-magpie-synthetic-key-0123456789"
+FAKE_MAGPIE_KEY2="sk-e2e-magpie-synthetic-key2-9876543210"
+FAKE_MAGPIE_GATEWAY="$ROOT/tests/fake-magpie-gateway"
 TARGET_PORT=19443
+MAGPIE_PORT=19444
 
 NAME="multica-web-b-e2e-$$"
 TARGET_CONTAINER="$NAME-target"
@@ -457,6 +468,13 @@ case "$WEB_PORT" in
 esac
 
 TARGET="https://${TARGET_CONTAINER}:${TARGET_PORT}/"
+MAGPIE_TARGET="https://${TARGET_CONTAINER}:${MAGPIE_PORT}"
+MAGPIE_SCENARIOS="readonly exhausted empty empty-model-list unauthorized forbidden rate-limited missing html malformed redirect oversize models-fail"
+MAGPIE_ALLOWED_TARGETS="$MAGPIE_TARGET"
+for _magpie_scenario in $MAGPIE_SCENARIOS; do
+    MAGPIE_ALLOWED_TARGETS="$MAGPIE_ALLOWED_TARGETS,$MAGPIE_TARGET/$_magpie_scenario"
+done
+unset _magpie_scenario
 
 start_target_listener() {
     docker exec -d -u ubuntu "$TARGET_CONTAINER" python3 -c '
@@ -535,7 +553,10 @@ start_web() {
         MULTICA_SERVER_URL="$TARGET" \
         MULTICA_TOKEN_FILE=/tmp/e2e/secrets/multica_pat \
         MULTICA_TOKEN= \
-        MULTICA_WEB_ALLOWED_TARGETS="$TARGET" \
+        MULTICA_WEB_ALLOWED_TARGETS="$TARGET,$MAGPIE_ALLOWED_TARGETS" \
+        MULTICA_WEB_MAGPIE_CA_FILE=/tmp/e2e/magpie-certs/ca.crt \
+        MAGPIE_BASE_URL= \
+        MAGPIE_API_KEY= \
         MULTICA_DEBUG=1 \
         MULTICA_WORKSPACE_ID=should-be-stripped \
         /bin/sh -c 'echo $$ > /tmp/e2e/serve.pid; exec /usr/local/bin/runtime-manager serve >>/tmp/e2e/serve.log 2>&1' \
@@ -646,9 +667,56 @@ CLEANUP_DOCKER=1
 docker network create "$NETWORK" >/dev/null || fail "create Docker network $NETWORK"
 docker volume create "$VOLUME" >/dev/null || fail "create Docker volume $VOLUME"
 docker run -d --name "$TARGET_CONTAINER" --network "$NETWORK" \
+    -v "$VOLUME:/tmp/e2e" \
+    -v "$ROOT/tests/fixtures:/opt/e2e/fixtures:ro" \
+    -v "$FAKE_MAGPIE_GATEWAY:/opt/e2e/fake-magpie-gateway:ro" \
     --entrypoint /bin/sleep "$IMAGE" 3600 >/dev/null || fail "start target container $TARGET_CONTAINER"
 start_target_listener
 run_main_container
+generate_magpie_tls() {
+    local dir="$TMP/magpie-tls"
+    mkdir -p "$dir" || fail "could not create Magpie TLS directory"
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$dir/ca.key" -out "$dir/ca.crt" -days 2 \
+        -subj "/CN=Multica E2E Magpie CA" >/dev/null 2>&1 \
+        || fail "could not generate Magpie test CA"
+    openssl req -newkey rsa:2048 -nodes \
+        -keyout "$dir/server.key" -out "$dir/server.csr" \
+        -subj "/CN=$TARGET_CONTAINER" >/dev/null 2>&1 \
+        || fail "could not generate Magpie test server key"
+    printf 'subjectAltName=DNS:%s\n' "$TARGET_CONTAINER" >"$dir/ext.cnf" \
+        || fail "could not write Magpie certificate SAN config"
+    openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
+        -CAcreateserial -out "$dir/server.crt" -days 2 -extfile "$dir/ext.cnf" \
+        >/dev/null 2>&1 || fail "could not sign Magpie test server certificate"
+    docker exec -u ubuntu "$NAME" mkdir -p /tmp/e2e/magpie-certs \
+        || fail "could not create Magpie certificate directory in container"
+    local file
+    for file in ca.crt server.crt server.key; do
+        docker exec -i -u ubuntu "$NAME" sh -c "cat > /tmp/e2e/magpie-certs/$file && chmod 600 /tmp/e2e/magpie-certs/$file" \
+            < "$dir/$file" || fail "could not copy Magpie TLS file $file into container"
+    done
+}
+
+start_magpie_gateway() {
+    docker exec -d -u ubuntu "$TARGET_CONTAINER" sh -c "exec python3 /opt/e2e/fake-magpie-gateway --listen 0.0.0.0:${MAGPIE_PORT} --fixtures /opt/e2e/fixtures --log /tmp/e2e/magpie-gateway.log --tls-cert /tmp/e2e/magpie-certs/server.crt --tls-key /tmp/e2e/magpie-certs/server.key > /tmp/e2e/magpie-gateway.out 2> /tmp/e2e/magpie-gateway.err" \
+        || fail "start fake Magpie gateway"
+    local ready=0
+    for _ in $(seq 1 100); do
+        if docker exec -u ubuntu "$NAME" sh -c 'test -s /tmp/e2e/magpie-gateway.out'; then
+            ready=1
+            break
+        fi
+        sleep 0.05
+    done
+    if [ "$ready" != 1 ]; then
+        docker exec -u ubuntu "$NAME" sh -c 'cat /tmp/e2e/magpie-gateway.err 2>/dev/null || true' >&2 || true
+        fail "fake Magpie gateway did not start"
+    fi
+}
+
+generate_magpie_tls
+start_magpie_gateway
 run_frontend_harness
 
 docker exec -u ubuntu "$NAME" sh -c '
@@ -686,7 +754,7 @@ import urllib.request
 
 BASE = f"https://127.0.0.1:{os.environ['WEB_PORT']}"
 CTX = ssl._create_unverified_context()
-SECRETS = [os.environ[k] for k in ("FAKE_PAT", "FAKE_PAT2") if os.environ.get(k)]
+SECRETS = [os.environ[k] for k in ("FAKE_PAT", "FAKE_PAT2", "FAKE_MAGPIE_KEY", "FAKE_MAGPIE_KEY2") if os.environ.get(k)]
 
 
 class Client:
@@ -717,7 +785,8 @@ class Client:
         except urllib.error.HTTPError as exc:
             code, raw = exc.code, exc.read().decode()
         for secret in SECRETS:
-            assert secret not in raw, f"PAT leaked in response to {method} {path}"
+            assert secret not in raw, f"secret leaked in response to {method} {path}"
+        assert "SYNTHETIC_GATEWAY_RAW" not in raw, f"raw gateway body leaked in response to {method} {path}"
         return code, raw
 
     def api(self, method, path, body=None):
@@ -785,6 +854,324 @@ PY
 
 start_web
 wait_inherited_startup
+
+if ! docker exec -i -u ubuntu "$NAME" env \
+    WEB_PORT="$WEB_PORT" \
+    MAGPIE_TARGET="$MAGPIE_TARGET" \
+    FAKE_MAGPIE_KEY="$FAKE_MAGPIE_KEY" \
+    FAKE_MAGPIE_KEY2="$FAKE_MAGPIE_KEY2" \
+    python3 - "magpie-c1" <<'PY'
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, "/tmp/e2e")
+import api_lib
+
+target = os.environ["MAGPIE_TARGET"]
+key = os.environ["FAKE_MAGPIE_KEY"]
+key2 = os.environ["FAKE_MAGPIE_KEY2"]
+state_path = "/tmp/e2e/data/state.json"
+marker_path = "/tmp/e2e/home/.multica/web-runtime/takeover.json"
+gateway_log = "/tmp/e2e/magpie-gateway.log"
+NO_SYNC = "已接管 Magpie。目前还没有已确认的同步范围，工具配置不会被改动。"
+ADDRESS_CHANGE = "保存后，原来的密钥不再使用，查询结果和模型列表会被清除。"
+CLEAR = "删除页面保存的 Magpie 地址和密钥，并停止管理 Magpie。已经写入工具配置的内容不会被改动，之后启动时不再自动配置工具。"
+RESTORE = "改回使用容器环境变量里的 Magpie 地址和密钥。下次启动时按环境变量自动配置工具，Claude 的密钥除外。"
+READONLY_NOTE = "只读密钥只能查看信息和用量，不能用于同步"
+
+
+def read_json(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def gateway_lines():
+    if not os.path.exists(gateway_log):
+        return []
+    with open(gateway_log, encoding="utf-8") as handle:
+        lines = [line.strip() for line in handle if line.strip()]
+    for line in lines:
+        assert re.match(r"^(GET|HEAD|POST|PUT|DELETE|PATCH) /\S*$", line), line
+        assert key not in line and key2 not in line and "Bearer" not in line, line
+    return lines
+
+
+def get_magpie(client):
+    code, page, text = client.api("GET", "/api/magpie")
+    assert code == 200, (code, page, text)
+    return page
+
+
+def page_html(client):
+    code, html = client.request("GET", "/magpie")
+    assert code == 200, (code, html[:200])
+    return html
+
+
+def preview(client, raw_target):
+    code, payload, text = client.api("POST", "/api/magpie/connection/preview", {"target": raw_target})
+    assert code == 200, (code, payload, text)
+    return payload
+
+
+def save_target(client, raw_target, api_key, expected_target):
+    p = preview(client, raw_target)
+    assert p.get("target_valid") is True, p
+    assert p.get("normalized_after") == expected_target, p
+    token = p.get("confirm_token", "")
+    if p.get("address_changed"):
+        assert token, p
+        assert p.get("message") == ADDRESS_CHANGE, p
+        code, err, _ = client.api("POST", "/api/magpie/connection/save", {
+            "target": raw_target, "api_key": "", "confirm_token": token,
+        })
+        assert code == 400, (code, err)
+        code, page, text = client.api("POST", "/api/magpie/connection/save", {
+            "target": raw_target, "api_key": api_key, "confirm_token": token,
+        })
+    else:
+        code, page, text = client.api("POST", "/api/magpie/connection/save", {
+            "target": raw_target, "api_key": api_key,
+        })
+    assert code == 200, (code, page, text)
+    assert page["status"]["state"] == "takeover" and page["status"]["label"] == "已接管", page["status"]
+    assert page["target"] == expected_target, page
+    assert page.get("no_sync_scope_text") == NO_SYNC, page
+    assert page.get("key_configured") is True, page
+    assert not page.get("query") and not page.get("models"), page
+    return page
+
+
+client = api_lib.login_client()
+page = get_magpie(client)
+assert page["status"]["state"] == "unconfigured", page["status"]
+assert page["status"]["label"] == "未配置 Magpie", page["status"]
+assert page.get("target") in ("", None) and page.get("key_configured") is False, page
+html = page_html(client)
+assert "未配置 Magpie" in html and "查询密钥" in html and "尚未开放" not in html
+assert key not in html and key2 not in html
+assert read_json(state_path)["connections"]["magpie"]["mode"] == "inherited"
+assert gateway_lines() == []
+
+bad = target + "/me"
+p = preview(client, bad)
+assert p.get("target_valid") is False, p
+assert p.get("error") == "请改填服务根地址。", p
+assert p.get("suggestion") == target, p
+code, err, _ = client.api("POST", "/api/magpie/connection/save", {"target": bad, "api_key": key})
+assert code == 400 and err.get("error") == "请改填服务根地址。" and err.get("suggestion") == target, (code, err)
+assert gateway_lines() == []
+
+page = save_target(client, target + "/v1/", key, target)
+marker = read_json(marker_path)
+assert marker["services"]["magpie"]["mode"] == "takeover", marker
+assert marker["services"]["multica"]["mode"] == "inherited", marker
+
+code, bad, _ = client.api("POST", "/api/magpie/connection/save", {
+    "target": target, "api_key": key, "default_model": "demo/base",
+})
+assert code == 400, (code, bad)
+saved_state = read_json(state_path)["connections"]["magpie"]["saved"]
+assert saved_state["target"]["scheme"] == "https", saved_state
+
+before_state = open(state_path, "rb").read()
+code, result, text = client.api("POST", "/api/magpie/key/query", {})
+assert code == 200 and result.get("ok") is True, result
+q = result["query"]
+assert q["name"] == "测***" and q["version"] == "v1.0-e2e" and q["read_only"] is False, q
+assert q["status"] == "查询成功" and " UTC" in q["at"], q
+assert q["usage"][0]["calls"] == "2" and q["usage"][0]["errors"] == "1", q["usage"]
+assert q["usage"][0]["total"] == "37" and q["usage"][1]["total"] == "160" and q["usage"][2]["total"] == "260", q["usage"]
+for needle in [
+    "查询成功", "测***", "v1.0-e2e", "2 次", "37 tokens", "US$0.0012",
+    "输入 10", "输出 20", "缓存读取 3", "缓存写入 4", "错误 1",
+    "近 7 天", "160 tokens", "近 30 天", "260 tokens",
+    "近 30 天常用", "demo/base", "demo/pro", "账户已用 12.5%", "停止线 80%",
+]:
+    assert needle in result["query_html"], (needle, result["query_html"])
+assert "unpriced" not in result["query_html"], result["query_html"]
+assert open(state_path, "rb").read() == before_state, "query changed state.json"
+assert gateway_lines() == ["GET /v1/magpie/me"], gateway_lines()
+
+code, result, text = client.api("POST", "/api/magpie/models/refresh", {})
+assert code == 200 and result.get("ok") is True, result
+models = result["models"]["models"]
+assert len(models) == 3, models
+first = [item for item in models if item["id"] == "group/deepseek-v4.1-flash"][0]
+assert first["context"] == "1,048,576" and first["max_output"] == "393,216", first
+assert first["modalities"] == "文本、图像", first
+second = [item for item in models if item["id"] == "group/glm-5.3-flash"][0]
+assert second["label"] == "GLM 5.3 Flash" and second["modalities"] == "文本、图像", second
+third = [item for item in models if item["id"] == "nanogpt/z-ai/glm-5.3-uncensored"][0]
+assert third["context"] == "1,048,576" and third["modalities"] == "文本", third
+for needle in ["刷新成功", "上下文 1,048,576", "最大输出 393,216", "文本、图像", "GLM 5.3 Flash"]:
+    assert needle in result["models_html"], (needle, result["models_html"])
+assert open(state_path, "rb").read() == before_state, "refresh changed state.json"
+assert gateway_lines() == ["GET /v1/magpie/me", "GET /v1/models"], gateway_lines()
+page = get_magpie(client)
+assert page["query"]["status"] == "查询成功" and page["models"]["status"] == "刷新成功", page
+html = page_html(client)
+assert "查询成功" in html and "刷新成功" in html and "上下文 1,048,576" in html
+assert key not in html and key2 not in html
+
+readonly = target + "/readonly"
+p = preview(client, readonly)
+assert p.get("target_valid") is True and p.get("address_changed") is True, p
+assert p.get("normalized_before") == target and p.get("normalized_after") == readonly, p
+assert p.get("requires_key") is True and p.get("confirm_token"), p
+assert p.get("message") == ADDRESS_CHANGE, p
+save_target(client, readonly, key2, readonly)
+code, result, text = client.api("POST", "/api/magpie/key/query", {})
+assert code == 200 and result.get("ok") is True, result
+q = result["query"]
+assert q["read_only"] is True and q["name"] == "只***", q
+view = result["view"]
+assert view.get("read_only_tag") == "只读" and view.get("read_only_note") == READONLY_NOTE, view
+assert READONLY_NOTE in result["query_html"], result["query_html"]
+page = get_magpie(client)
+assert page.get("read_only_tag") == "只读" and page.get("read_only_note") == READONLY_NOTE, page
+html = page_html(client)
+assert READONLY_NOTE in html and "只读" in html
+assert gateway_lines()[-1] == "GET /readonly/v1/magpie/me", gateway_lines()
+
+exhausted = target + "/exhausted"
+save_target(client, exhausted, key, exhausted)
+code, result, text = client.api("POST", "/api/magpie/key/query", {})
+assert code == 200 and result.get("ok") is True, result
+limits = result["query"]["limits"]
+today = [item for item in limits if item["period"] == "今天"][0]
+total = [item for item in limits if item["total"] is True][0]
+assert today["exhausted"] == "已耗尽" and today["model"] == "demo/base", today
+assert today["reset_at"] == "2026-12-24 00:32:00 UTC+8", today
+assert total["reset_at"] == "未知", total
+for needle in [
+    "已耗尽", "重置时间 2026-12-24 00:32:00 UTC+8",
+    "tokens 500 / 1000", "US$0.2 / US$1", "账户已用 50%", "停止线 95%",
+]:
+    assert needle in result["query_html"], (needle, result["query_html"])
+assert "2026-12-31" not in result["query_html"], result["query_html"]
+
+empty = target + "/empty"
+save_target(client, empty, key2, empty)
+code, result, text = client.api("POST", "/api/magpie/key/query", {})
+assert code == 200 and result.get("ok") is True, result
+q = result["query"]
+assert q["name"] == "空***" and not q.get("limits") and not q.get("models") and not q.get("top_models"), q
+for item in q["usage"]:
+    assert item["total"] == "未知", item
+for needle in [
+    "未设额度限制", "近 30 天暂无模型使用记录。", "这组密钥没有可用模型。",
+    "网关未返回 Claude 档位配置。", "密钥模型 0 个",
+]:
+    assert needle in result["query_html"], (needle, result["query_html"])
+code, result, text = client.api("POST", "/api/magpie/models/refresh", {})
+assert code == 200 and result.get("ok") is True, result
+assert not result["models"].get("models"), result["models"]
+assert "网关没有返回任何模型。" in result["models_html"], result["models_html"]
+
+modfail = target + "/models-fail"
+save_target(client, modfail, key, modfail)
+code, result, text = client.api("POST", "/api/magpie/key/query", {})
+assert code == 200 and result.get("ok") is True, result
+assert result["query"]["name"] == "测***", result["query"]
+code, result, text = client.api("POST", "/api/magpie/models/refresh", {})
+assert code == 200 and result.get("ok") is False, result
+assert result["failure"]["class"] == "服务端错误", result["failure"]
+assert result.get("models") is None, result
+assert result["view"]["query"]["name"] == "测***", result["view"]
+assert "重试" in result["models_html"] and "服务端错误" in result["models_html"], result["models_html"]
+assert "SYNTHETIC_GATEWAY_RAW" not in text
+page = get_magpie(client)
+assert page["query"]["name"] == "测***" and page["models_failure"]["class"] == "服务端错误", page
+html = page_html(client)
+assert "测***" in html and "服务端错误" in html and "重试" in html
+
+
+def check_query_failure(raw_target, api_key, expected_class, reason_part):
+    save_target(client, raw_target, api_key, raw_target)
+    code, result, text = client.api("POST", "/api/magpie/key/query", {})
+    assert code == 200 and result.get("ok") is False, result
+    failure = result["failure"]
+    assert failure["class"] == expected_class, failure
+    assert reason_part in failure["reason"], failure
+    assert result.get("query") is None, result
+    view = result["view"]
+    assert not view.get("query") and not view.get("models"), view
+    assert view["query_failure"]["class"] == expected_class, view
+    assert "重试" in result["query_html"], result["query_html"]
+    assert "SYNTHETIC_GATEWAY_RAW" not in text
+    page = get_magpie(client)
+    assert not page.get("query") and page["query_failure"]["class"] == expected_class, page
+    html = page_html(client)
+    assert expected_class in html and "重试" in html
+    return result
+
+
+check_query_failure(target + "/unauthorized", key2, "凭据被拒", "拒绝")
+check_query_failure(target + "/html", key, "响应无效", "网页")
+check_query_failure(target + "/malformed", key2, "响应无效", "格式异常")
+check_query_failure(target + "/redirect", key, "响应无效", "重定向")
+check_query_failure(target + "/oversize", key2, "响应过大", "8 MiB")
+
+code, confirm, _ = client.api("POST", "/api/magpie/connection/clear/confirm", {})
+assert code == 200 and confirm.get("message") == CLEAR and confirm.get("confirm_token"), (code, confirm)
+code, cancelled, _ = client.api("POST", "/api/multica/confirm/cancel", {"confirm_token": confirm["confirm_token"]})
+assert code == 200, (code, cancelled)
+code, err, _ = client.api("POST", "/api/magpie/connection/clear", {"confirm_token": confirm["confirm_token"]})
+assert code in (403, 409), (code, err)
+assert get_magpie(client)["status"]["state"] in ("takeover", "manual_recovery"), get_magpie(client)["status"]
+code, confirm, _ = client.api("POST", "/api/magpie/connection/clear/confirm", {})
+assert code == 200 and confirm.get("message") == CLEAR and confirm.get("confirm_token"), (code, confirm)
+code, page, text = client.api("POST", "/api/magpie/connection/clear", {"confirm_token": confirm["confirm_token"]})
+assert code == 200 and page["status"]["state"] == "disabled", (code, page)
+assert page["status"]["label"] == "已停用", page["status"]
+assert not page["saved"]["configured"], page["saved"]
+assert read_json(marker_path)["services"]["magpie"]["mode"] == "disabled"
+code, result, _ = client.api("POST", "/api/magpie/key/query", {})
+assert code == 200 and result.get("ok") is False and result["failure"]["class"] == "已停用", result
+assert read_json(state_path)["credentials"] == {}
+
+code, confirm, _ = client.api("POST", "/api/magpie/connection/restore/confirm", {})
+assert code == 200 and confirm.get("message") == RESTORE and confirm.get("confirm_token"), (code, confirm)
+code, page, text = client.api("POST", "/api/magpie/connection/restore", {"confirm_token": confirm["confirm_token"]})
+assert code == 200 and page["status"]["mode"] == "inherited", (code, page)
+assert page["status"]["state"] == "unconfigured" and page["status"]["label"] == "未配置 Magpie", page["status"]
+assert read_json(marker_path)["services"]["magpie"]["mode"] == "inherited"
+assert read_json(state_path)["connections"]["magpie"]["mode"] == "inherited"
+assert read_json(state_path)["credentials"] == {}
+code, result, _ = client.api("POST", "/api/magpie/key/query", {})
+assert code == 200 and result.get("ok") is False and result["failure"]["class"] == "未配置", result
+html = page_html(client)
+assert "未配置 Magpie" in html and "已接管" not in html
+assert key not in html and key2 not in html
+
+lines = gateway_lines()
+for expected in [
+    "GET /v1/magpie/me", "GET /v1/models",
+    "GET /readonly/v1/magpie/me", "GET /exhausted/v1/magpie/me",
+    "GET /empty/v1/magpie/me", "GET /empty/v1/models",
+    "GET /models-fail/v1/magpie/me", "GET /models-fail/v1/models",
+    "GET /unauthorized/v1/magpie/me", "GET /html/v1/magpie/me",
+    "GET /malformed/v1/magpie/me", "GET /redirect/v1/magpie/me",
+    "GET /oversize/v1/magpie/me",
+]:
+    assert expected in lines, (expected, lines)
+for path in [
+    "/tmp/e2e/magpie-gateway.log", "/tmp/e2e/magpie-gateway.out",
+    "/tmp/e2e/magpie-gateway.err", "/tmp/e2e/serve.log",
+    "/tmp/e2e/data/state.json", "/tmp/e2e/init.log",
+]:
+    if os.path.exists(path):
+        content = open(path, encoding="utf-8", errors="replace").read()
+        assert key not in content and key2 not in content, f"Magpie key leaked in {path}"
+        assert "SYNTHETIC_GATEWAY_RAW" not in content, f"gateway raw body leaked in {path}"
+print("PASS: Magpie C-1 page/API/TLS/key/query/models/limits/failures/clear/restore")
+PY
+then
+    fail "phase magpie-c1 API flow failed"
+fi
 
 if ! docker exec -i -u ubuntu "$NAME" env WEB_PORT="$WEB_PORT" TARGET="$TARGET" \
     FAKE_PAT="$FAKE_PAT" FAKE_PAT2="$FAKE_PAT2" python3 - "initial-save" <<'PY'

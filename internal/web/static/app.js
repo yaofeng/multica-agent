@@ -1703,7 +1703,494 @@
     });
   }
 
+
+  function initMagpie() {
+    var page = document.getElementById("magpie-page");
+    if (!page) {
+      return;
+    }
+    var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+    var csrf = csrfMeta ? csrfMeta.getAttribute("content") : "";
+    var form = document.getElementById("magpie-connection-form");
+    var targetInput = document.getElementById("magpie-target");
+    var keyInput = document.getElementById("magpie-key");
+    var normalizedTarget = document.getElementById("magpie-normalized-target");
+    var previewBox = document.getElementById("magpie-preview");
+    var connectionError = document.getElementById("magpie-connection-error");
+    var actionError = document.getElementById("magpie-action-error");
+    var queryButton = document.getElementById("magpie-query-button");
+    var modelsButton = document.getElementById("magpie-models-button");
+    var queryResult = document.getElementById("magpie-query-result");
+    var modelsResult = document.getElementById("magpie-models-result");
+    var statusBody = document.getElementById("magpie-status-body");
+    var clearButton = document.getElementById("magpie-clear");
+    var restoreButton = document.getElementById("magpie-restore");
+    var confirmDialog = document.getElementById("magpie-confirm-dialog");
+    var confirmBody = document.getElementById("magpie-confirm-body");
+    var confirmCancel = document.getElementById("magpie-confirm-cancel");
+    var confirmOk = document.getElementById("magpie-confirm-ok");
+    var confirmResolve = null;
+    var queryPending = false;
+    var modelsPending = false;
+    var savePending = false;
+    var actionPending = false;
+    var redirecting = false;
+
+    function showBox(element, message) {
+      if (!element) {
+        return;
+      }
+      element.textContent = message || "";
+      element.hidden = !message;
+    }
+
+    function responseUnreadableError() {
+      var err = new Error("response body unreadable");
+      err.responseUnreadable = true;
+      return err;
+    }
+
+    function requestJSON(path, body, timeoutMs) {
+      var limit = typeof timeoutMs === "number" ? timeoutMs : 15000;
+      return new Promise(function (resolve, reject) {
+        var settled = false;
+        var AbortCtor = (window && window.AbortController) || (typeof AbortController !== "undefined" ? AbortController : null);
+        var controller = AbortCtor ? new AbortCtor() : null;
+        var timer = window.setTimeout(function () {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (controller) {
+            try {
+              controller.abort();
+            } catch (e) {}
+          }
+          var timeoutError = new Error("request timed out");
+          timeoutError.requestTimedOut = true;
+          reject(timeoutError);
+        }, limit);
+        function finishResolve(result) {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          window.clearTimeout(timer);
+          resolve(result);
+        }
+        function finishReject(err) {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          window.clearTimeout(timer);
+          reject(err || new Error("request failed"));
+        }
+        var options = {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrf
+          },
+          body: JSON.stringify(body || {})
+        };
+        if (controller) {
+          options.signal = controller.signal;
+        }
+        fetch(path, options).then(function (response) {
+          if (response.status === 401) {
+            if (!redirecting) {
+              redirecting = true;
+              window.location.assign("/");
+            }
+            finishResolve({ status: 401, ok: false, redirect: true, data: null });
+            return null;
+          }
+          return response.json().then(function (data) {
+            finishResolve({ status: response.status, ok: response.ok, data: data || {} });
+          }, function () {
+            throw responseUnreadableError();
+          });
+        }).catch(function (err) {
+          finishReject(err);
+        });
+      });
+    }
+
+    function askConfirm(message) {
+      if (!confirmDialog || !confirmBody || confirmResolve) {
+        return Promise.resolve(false);
+      }
+      confirmBody.textContent = "";
+      var line = document.createElement("p");
+      line.textContent = message || "";
+      confirmBody.appendChild(line);
+      return new Promise(function (resolve) {
+        confirmResolve = resolve;
+        try {
+          if (confirmDialog.showModal) {
+            confirmDialog.showModal();
+          } else {
+            confirmDialog.setAttribute("open", "");
+          }
+          if (confirmCancel && confirmCancel.focus) {
+            confirmCancel.focus();
+          }
+        } catch (e) {
+          confirmResolve = null;
+          if (confirmDialog.open && confirmDialog.close) {
+            try {
+              confirmDialog.close();
+            } catch (closeErr) {}
+          }
+          resolve(false);
+        }
+      });
+    }
+
+    function closeConfirm(ok) {
+      var resolve = confirmResolve;
+      confirmResolve = null;
+      if (confirmDialog) {
+        if (confirmDialog.open && confirmDialog.close) {
+          try {
+            confirmDialog.close();
+          } catch (e) {}
+        } else if (confirmDialog.removeAttribute) {
+          confirmDialog.removeAttribute("open");
+        }
+      }
+      if (resolve) {
+        resolve(!!ok);
+      }
+    }
+
+    if (confirmDialog) {
+      confirmDialog.addEventListener("cancel", function (event) {
+        event.preventDefault();
+        closeConfirm(false);
+      });
+      confirmDialog.addEventListener("close", function () {
+        if (confirmResolve) {
+          closeConfirm(false);
+        }
+      });
+    }
+    if (confirmCancel) {
+      confirmCancel.addEventListener("click", function () {
+        closeConfirm(false);
+      });
+    }
+    if (confirmOk) {
+      confirmOk.addEventListener("click", function () {
+        closeConfirm(true);
+      });
+    }
+
+    function cancelConfirmToken(token) {
+      if (!token) {
+        return Promise.resolve();
+      }
+      return requestJSON("/api/multica/confirm/cancel", { confirm_token: token }, 10000).then(function () {}, function () {});
+    }
+
+    function firstLineError(data, fallback) {
+      if (!data) {
+        return fallback;
+      }
+      var message = data.error || fallback;
+      if (data.suggestion) {
+        message += " 建议填写：" + data.suggestion;
+      }
+      return message;
+    }
+
+    function updateNormalized(preview) {
+      if (preview && preview.target_valid && preview.normalized_after) {
+        if (normalizedTarget) {
+          normalizedTarget.textContent = preview.normalized_after;
+        }
+        page.setAttribute("data-target", preview.normalized_after);
+      }
+    }
+
+    function applyResult(data, kind) {
+      if (!data) {
+        return;
+      }
+      if (typeof data.status_html === "string" && statusBody) {
+        statusBody.innerHTML = data.status_html;
+      }
+      if (kind === "query" && typeof data.query_html === "string" && queryResult) {
+        queryResult.innerHTML = data.query_html;
+      }
+      if (kind === "models" && typeof data.models_html === "string" && modelsResult) {
+        modelsResult.innerHTML = data.models_html;
+      }
+      if (data.view && data.view.status && data.view.status.state) {
+        page.setAttribute("data-magpie-state", data.view.status.state);
+      }
+      if (data.view && typeof data.view.target === "string" && data.view.target) {
+        page.setAttribute("data-target", data.view.target);
+        if (normalizedTarget) {
+          normalizedTarget.textContent = data.view.target;
+        }
+      }
+    }
+
+    function setResultProgress(container, text) {
+      if (!container) {
+        return;
+      }
+      container.textContent = "";
+      var line = document.createElement("p");
+      line.className = "muted";
+      line.textContent = text;
+      container.appendChild(line);
+    }
+
+    function localResultError(container, message, retryKind) {
+      if (!container) {
+        return;
+      }
+      container.textContent = "";
+      var box = document.createElement("div");
+      box.className = "error";
+      box.setAttribute("role", "alert");
+      var line = document.createElement("p");
+      line.textContent = message || "操作失败，请重试。";
+      box.appendChild(line);
+      var retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = "重试";
+      retry.setAttribute("data-magpie-retry", retryKind);
+      box.appendChild(retry);
+      container.appendChild(box);
+    }
+
+    function runQuery() {
+      if (queryPending) {
+        return;
+      }
+      queryPending = true;
+      if (queryButton) {
+        queryButton.disabled = true;
+        queryButton.textContent = "查询中…";
+      }
+      setResultProgress(queryResult, "正在查询密钥…");
+      requestJSON("/api/magpie/key/query", {}, 20000).then(function (res) {
+        if (!res || res.redirect) {
+          return;
+        }
+        if (!res.ok || !res.data || typeof res.data.query_html !== "string") {
+          localResultError(queryResult, firstLineError(res.data, "查询失败，请重试。"), "query");
+          return;
+        }
+        applyResult(res.data, "query");
+      }).catch(function (err) {
+        localResultError(queryResult, err && err.requestTimedOut ? "查询超时，请重试。" : "无法连接管理服务，请重试。", "query");
+      }).then(function () {
+        queryPending = false;
+        if (queryButton) {
+          queryButton.disabled = false;
+          queryButton.textContent = "查询密钥";
+        }
+      });
+    }
+
+    function runModels() {
+      if (modelsPending) {
+        return;
+      }
+      modelsPending = true;
+      if (modelsButton) {
+        modelsButton.disabled = true;
+        modelsButton.textContent = "刷新中…";
+      }
+      setResultProgress(modelsResult, "正在刷新模型目录…");
+      requestJSON("/api/magpie/models/refresh", {}, 20000).then(function (res) {
+        if (!res || res.redirect) {
+          return;
+        }
+        if (!res.ok || !res.data || typeof res.data.models_html !== "string") {
+          localResultError(modelsResult, firstLineError(res.data, "刷新失败，请重试。"), "models");
+          return;
+        }
+        applyResult(res.data, "models");
+      }).catch(function (err) {
+        localResultError(modelsResult, err && err.requestTimedOut ? "刷新超时，请重试。" : "无法连接管理服务，请重试。", "models");
+      }).then(function () {
+        modelsPending = false;
+        if (modelsButton) {
+          modelsButton.disabled = false;
+          modelsButton.textContent = "刷新模型";
+        }
+      });
+    }
+
+    function submitSave() {
+      if (savePending) {
+        return;
+      }
+      showBox(connectionError, "");
+      showBox(previewBox, "");
+      var target = targetInput ? targetInput.value.trim() : "";
+      var key = keyInput ? keyInput.value : "";
+      var saveButton = document.getElementById("magpie-save");
+      savePending = true;
+      if (saveButton) {
+        saveButton.disabled = true;
+      }
+      requestJSON("/api/magpie/connection/preview", { target: target }, 15000).then(function (res) {
+        if (!res || res.redirect) {
+          return null;
+        }
+        if (!res.ok) {
+          showBox(connectionError, firstLineError(res.data, "无法校验服务根地址，请重试。"));
+          return null;
+        }
+        var preview = res.data || {};
+        if (!preview.target_valid) {
+          showBox(connectionError, firstLineError(preview, "服务根地址无效。"));
+          return null;
+        }
+        updateNormalized(preview);
+        var token = preview.confirm_token || "";
+        if (preview.address_changed) {
+          var message = preview.message || "保存后，原来的密钥不再使用，查询结果和模型列表会被清除。";
+          return askConfirm(message).then(function (ok) {
+            if (!ok) {
+              return cancelConfirmToken(token).then(function () {
+                return null;
+              });
+            }
+            return { token: token };
+          });
+        }
+        return { token: token };
+      }).then(function (confirmed) {
+        if (!confirmed) {
+          return null;
+        }
+        return requestJSON("/api/magpie/connection/save", { target: target, api_key: key, confirm_token: confirmed.token }, 15000).then(function (saveRes) {
+          if (!saveRes || saveRes.redirect) {
+            return;
+          }
+          if (!saveRes.ok) {
+            showBox(connectionError, firstLineError(saveRes.data, "保存 Magpie 连接失败，请重试。"));
+            return;
+          }
+          if (keyInput) {
+            keyInput.value = "";
+          }
+          window.location.reload();
+        });
+      }).catch(function (err) {
+        showBox(connectionError, err && err.requestTimedOut ? "请求超时，请重试。" : "无法连接管理服务，请重试。");
+      }).then(function () {
+        savePending = false;
+        if (saveButton) {
+          saveButton.disabled = false;
+        }
+      });
+    }
+
+    function runConnectionAction(confirmPath, actionPath) {
+      if (actionPending) {
+        return;
+      }
+      actionPending = true;
+      showBox(actionError, "");
+      showBox(previewBox, "");
+      var buttons = [clearButton, restoreButton];
+      buttons.forEach(function (button) {
+        if (button) {
+          button.disabled = true;
+        }
+      });
+      requestJSON(confirmPath, {}, 15000).then(function (res) {
+        if (!res || res.redirect) {
+          return null;
+        }
+        if (!res.ok) {
+          showBox(actionError, firstLineError(res.data, "无法准备确认，请重试。"));
+          return null;
+        }
+        var token = res.data.confirm_token || "";
+        return askConfirm(res.data.message || "").then(function (ok) {
+          if (!ok) {
+            return cancelConfirmToken(token).then(function () {
+              return null;
+            });
+          }
+          return requestJSON(actionPath, { confirm_token: token }, 15000).then(function (actionRes) {
+            if (!actionRes || actionRes.redirect) {
+              return;
+            }
+            if (!actionRes.ok) {
+              showBox(actionError, firstLineError(actionRes.data, "操作失败，请重试。"));
+              return;
+            }
+            window.location.reload();
+          });
+        });
+      }).catch(function (err) {
+        showBox(actionError, err && err.requestTimedOut ? "请求超时，请重试。" : "无法连接管理服务，请重试。");
+      }).then(function () {
+        actionPending = false;
+        buttons.forEach(function (button) {
+          if (button) {
+            button.disabled = false;
+          }
+        });
+      });
+    }
+
+    if (form) {
+      form.addEventListener("submit", function (event) {
+        event.preventDefault();
+        submitSave();
+      });
+    }
+    if (queryButton) {
+      queryButton.addEventListener("click", runQuery);
+    }
+    if (modelsButton) {
+      modelsButton.addEventListener("click", runModels);
+    }
+    if (clearButton) {
+      clearButton.addEventListener("click", function () {
+        runConnectionAction("/api/magpie/connection/clear/confirm", "/api/magpie/connection/clear");
+      });
+    }
+    if (restoreButton) {
+      restoreButton.addEventListener("click", function () {
+        runConnectionAction("/api/magpie/connection/restore/confirm", "/api/magpie/connection/restore");
+      });
+    }
+    page.addEventListener("click", function (event) {
+      var target = event.target;
+      while (target && target !== page) {
+        if (target.getAttribute) {
+          var retry = target.getAttribute("data-magpie-retry");
+          if (retry === "query") {
+            runQuery();
+            return;
+          }
+          if (retry === "models") {
+            runModels();
+            return;
+          }
+        }
+        target = target.parentNode;
+      }
+    });
+  }
+
   initLogin();
   initOverview();
   initMultica();
+  initMagpie();
 })();

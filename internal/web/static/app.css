@@ -69,3 +69,8 @@ footer{justify-content:flex-end;border-top:1px solid #D8DFE8;padding-top:12px;ma
 #dirty-dialog{position:fixed;inset:0;background:rgba(16,32,54,.35);display:flex;align-items:center;justify-content:center;z-index:15}
 #dirty-dialog[hidden]{display:none!important}
 .status-card .end0{margin-left:0}
+h4{font-size:14px;margin:14px 0 6px}
+.magpie-cards{grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr))}
+.magpie-query-meta{font-weight:600}
+.magpie-usage-period,.magpie-limit{border-top:1px solid #E3E8EF;padding-top:8px;margin-top:8px}
+.magpie-model-row p{margin:2px 0}

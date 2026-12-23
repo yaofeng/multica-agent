@@ -1,0 +1,318 @@
+package web
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func decodeMagpieTestJSON(t *testing.T, raw string) map[string]any {
+	t.Helper()
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
+	var value map[string]any
+	if err := decoder.Decode(&value); err != nil {
+		t.Fatalf("decode JSON: %v", err)
+	}
+	return value
+}
+
+func renderMagpieTestTemplate(t *testing.T, name string, data any) string {
+	t.Helper()
+	tmpl, err := parsePageTemplate("magpie")
+	if err != nil {
+		t.Fatalf("parse template: %v", err)
+	}
+	var buffer bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buffer, name, data); err != nil {
+		t.Fatalf("execute %s: %v", name, err)
+	}
+	return buffer.String()
+}
+
+func TestMaskMagpieName(t *testing.T) {
+	cases := map[string]string{
+		"示例网关": "示***",
+		"A":    "***",
+		"":     "***",
+		"ab":   "a***",
+		"密钥":   "密***",
+		"é":    "***",
+		"éé":   "é***",
+	}
+	for input, want := range cases {
+		if got := maskMagpieName(input); got != want {
+			t.Errorf("maskMagpieName(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
+	raw := decodeMagpieTestJSON(t, `{
+	  "name": "示例网关", "version": "1.2.3", "readOnly": true,
+	  "models": [{"id": "example/model", "label": "示例模型"}],
+	  "tiers": {"opus": {"model": "claude-opus-x"}, "sonnet": "claude-sonnet-x", "haiku": {"id": "claude-haiku-x"}},
+	  "topModels": [
+	    {"model": "example/model", "tokens": 260},
+	    {"model_id": "other/model", "input": 1, "output": 2, "cache_read": 3, "cache_write": 4}
+	  ],
+	  "limits": [
+	    {"period": "today", "model": "m1", "exhausted": true, "resetAt": "2026-12-24T00:00:00+08:00",
+	     "tokens": 100, "tokenLimit": 1000, "cost": 0.25, "costLimit": 5, "accountUsed": 12.5, "usedPct": 90},
+	    {"period": "total", "resetAt": "2026-12-24T00:00:00Z", "tokens": 5},
+	    {"period": "7d", "model": "m2"}
+	  ],
+	  "usage": {
+	    "today": {"calls": 2, "errors": 1, "input": 10, "output": 20, "cache_read": 3, "cache_write": 4, "cost": 0.0012, "unpriced": 7},
+	    "7d": {"calls": 0, "errors": 0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cost": 0, "unpriced": 0},
+	    "30d": {"calls": 9, "cost": 1.5}
+	  }
+	}`)
+	now := time.Date(2026, 12, 23, 14, 32, 0, 0, time.FixedZone("UTC+8", 8*3600))
+	view, failure := parseMagpieQueryResponse(raw, now)
+	if failure != nil {
+		t.Fatalf("parse failure = %+v", failure)
+	}
+	if view.At != "14:32 UTC+8" || view.Status != "查询成功" {
+		t.Fatalf("at/status = %q / %q", view.At, view.Status)
+	}
+	if view.Name != "示***" || view.Version != "1.2.3" || !view.ReadOnly {
+		t.Fatalf("identity = %+v", view)
+	}
+	if len(view.Models) != 1 || view.Models[0].ID != "example/model" || view.Models[0].Label != "示例模型" {
+		t.Fatalf("models = %+v", view.Models)
+	}
+	if len(view.Tiers) != 3 || view.Tiers[0].Tier != "opus" || view.Tiers[0].Model != "claude-opus-x" ||
+		view.Tiers[1].Model != "claude-sonnet-x" || view.Tiers[2].Model != "claude-haiku-x" {
+		t.Fatalf("tiers = %+v", view.Tiers)
+	}
+	if len(view.Top) != 2 || view.Top[0].ID != "example/model" || view.Top[0].Tokens != "260" ||
+		view.Top[1].ID != "other/model" || view.Top[1].Tokens != "10" {
+		t.Fatalf("top = %+v", view.Top)
+	}
+	if len(view.Usage) != 3 {
+		t.Fatalf("usage length = %d", len(view.Usage))
+	}
+	today, week, month := view.Usage[0], view.Usage[1], view.Usage[2]
+	if today.Label != "今天" || today.Calls != "2" || today.Errors != "1" || today.Input != "10" ||
+		today.Output != "20" || today.CacheRead != "3" || today.CacheWrite != "4" ||
+		today.Total != "37" || today.Cost != "US$0.0012" {
+		t.Fatalf("today = %+v", today)
+	}
+	if week.Label != "近 7 天" || week.Calls != "0" || week.Total != "0" || week.Cost != "US$0" {
+		t.Fatalf("7d = %+v", week)
+	}
+	if month.Label != "近 30 天" || month.Calls != "9" || month.Total != "未知" || month.Cost != "US$1.5" || month.Errors != "未知" {
+		t.Fatalf("30d = %+v", month)
+	}
+	if len(view.Limits) != 3 {
+		t.Fatalf("limits = %+v", view.Limits)
+	}
+	first := view.Limits[0]
+	if first.Period != "今天" || first.Model != "m1" || first.Exhausted != "已耗尽" ||
+		first.ResetAt != "2026-12-24 00:00:00 UTC+8" || first.Tokens != "100" || first.TokenLimit != "1000" ||
+		first.Cost != "US$0.25" || first.CostLimit != "US$5" || first.AccountUse != "12.5%" || first.UsedPct != "90%" {
+		t.Fatalf("first limit = %+v", first)
+	}
+	if !view.Limits[1].Total || view.Limits[1].Period != "总额" || view.Limits[1].ResetAt != "未知" {
+		t.Fatalf("total limit = %+v", view.Limits[1])
+	}
+	third := view.Limits[2]
+	if third.Period != "近 7 天" || third.Model != "m2" || third.Exhausted != "未知" ||
+		third.Tokens != "未知" || third.TokenLimit != "未知" || third.Cost != "未知" || third.CostLimit != "未知" ||
+		third.AccountUse != "未知" || third.UsedPct != "未知" || third.ResetAt != "未知" {
+		t.Fatalf("third limit = %+v", third)
+	}
+
+	page := MagpiePageView{
+		Query: view, KeyConfigured: true,
+		ReadOnlyTag: MagpieReadOnlyTag, ReadOnlyNote: MagpieReadOnlyNote,
+	}
+	html := renderMagpieTestTemplate(t, "magpie-query-result", page)
+	for _, want := range []string{
+		"14:32 UTC+8 查询成功", "示***", "1.2.3", "只读", "只读密钥只能查看信息和用量，不能用于同步",
+		"今天", "2 次", "37 tokens", "US$0.0012", "输入 10", "输出 20", "缓存读取 3", "缓存写入 4",
+		"错误 1", "近 7 天", "近 30 天", "example/model", "示例模型", "claude-opus-x", "已耗尽",
+		"账户已用 12.5%", "停止线 90%", "重置时间 2026-12-24 00:00:00 UTC+8",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("query HTML missing %q:\n%s", want, html)
+		}
+	}
+	if strings.Contains(html, "unpriced") || strings.Contains(html, ">7<") {
+		t.Errorf("query HTML leaked unpriced field:\n%s", html)
+	}
+	if strings.Contains(html, "读取 错误") {
+		t.Errorf("errors were mixed into detail line:\n%s", html)
+	}
+}
+
+func TestParseMagpieQueryResponseMissingFieldsShowUnknown(t *testing.T) {
+	raw := decodeMagpieTestJSON(t, `{"name":"A","readOnly":false,"version":7}`)
+	now := time.Date(2026, 12, 23, 8, 30, 0, 0, time.UTC)
+	if _, failure := parseMagpieQueryResponse(raw, now); failure == nil {
+		t.Fatal("invalid version type should fail parsing")
+	}
+	raw = decodeMagpieTestJSON(t, `{"name":"A","readOnly":false,"models":[],"tiers":{},"limits":[],"topModels":[],"usage":{}}`)
+	view, failure := parseMagpieQueryResponse(raw, now)
+	if failure != nil {
+		t.Fatalf("parse failure = %+v", failure)
+	}
+	if view.Name != "***" || view.Version != "未知" {
+		t.Fatalf("view = %+v", view)
+	}
+	for _, period := range view.Usage {
+		if period.Calls != "未知" || period.Errors != "未知" || period.Input != "未知" ||
+			period.Output != "未知" || period.CacheRead != "未知" || period.CacheWrite != "未知" ||
+			period.Total != "未知" || period.Cost != "未知" {
+			t.Fatalf("missing period = %+v", period)
+		}
+	}
+	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
+	for _, want := range []string{
+		"未设额度限制", "近 30 天暂无模型使用记录。", "这组密钥没有可用模型。",
+		"网关未返回 Claude 档位配置。", "Claude 档位未设置",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("empty query HTML missing %q:\n%s", want, html)
+		}
+	}
+	if strings.Contains(html, "只读") {
+		t.Errorf("non-readonly query showed readonly tag:\n%s", html)
+	}
+}
+
+func TestParseMagpieQueryResponseMalformedShapes(t *testing.T) {
+	bad := []string{
+		`{}`,
+		`{"name":"x"}`,
+		`{"name":1,"readOnly":false}`,
+		`{"name":"x","readOnly":"no"}`,
+		`{"name":"x","readOnly":false,"models":{}}`,
+		`{"name":"x","readOnly":false,"models":[{"id":""}]}`,
+		`{"name":"x","readOnly":false,"tiers":[]}`,
+		`{"name":"x","readOnly":false,"tiers":{"opus":3}}`,
+		`{"name":"x","readOnly":false,"usage":[]}`,
+		`{"name":"x","readOnly":false,"usage":{"today":{"calls":"2"}}}`,
+		`{"name":"x","readOnly":false,"usage":{"today":{"unpriced":"many"}}}`,
+		`{"name":"x","readOnly":false,"topModels":{}}`,
+		`{"name":"x","readOnly":false,"topModels":[{"tokens":1}]}`,
+		`{"name":"x","readOnly":false,"limits":{}}`,
+		`{"name":"x","readOnly":false,"limits":[{"exhausted":"yes"}]}`,
+		`{"name":"x","readOnly":false,"limits":[{"accountUsed":"many"}]}`,
+	}
+	now := time.Date(2026, 12, 23, 8, 30, 0, 0, time.UTC)
+	for _, raw := range bad {
+		view, failure := parseMagpieQueryResponse(decodeMagpieTestJSON(t, raw), now)
+		if failure == nil || view != nil || failure.Class != FailureInvalidResponse {
+			t.Errorf("parse(%s) = view=%+v failure=%+v, want invalid response", raw, view, failure)
+		}
+	}
+}
+
+func TestMagpieTotalLimitHidesResetTime(t *testing.T) {
+	raw := decodeMagpieTestJSON(t, `{"name":"x","readOnly":false,"limits":[{"period":"total","resetAt":"2026-12-24T00:00:00Z","accountUsed":0}]}`)
+	view, failure := parseMagpieQueryResponse(raw, time.Date(2026, 12, 23, 8, 30, 0, 0, time.UTC))
+	if failure != nil {
+		t.Fatalf("parse failure = %+v", failure)
+	}
+	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
+	if strings.Contains(html, "重置时间") || strings.Contains(html, "2026-12-24") {
+		t.Errorf("total limit rendered reset time:\n%s", html)
+	}
+	if !strings.Contains(html, "账户已用 0%") {
+		t.Errorf("real zero account usage should show 0%%:\n%s", html)
+	}
+	raw = decodeMagpieTestJSON(t, `{"name":"x","readOnly":false,"limits":[{"period":"today"}]}`)
+	view, failure = parseMagpieQueryResponse(raw, time.Date(2026, 12, 23, 8, 30, 0, 0, time.UTC))
+	if failure != nil {
+		t.Fatalf("parse failure = %+v", failure)
+	}
+	html = renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
+	if !strings.Contains(html, "账户已用 未知") || !strings.Contains(html, "重置时间 未知") {
+		t.Errorf("missing limit fields were not rendered as 未知:\n%s", html)
+	}
+}
+
+func TestParseMagpieModelsResponseAndDisplay(t *testing.T) {
+	raw := decodeMagpieTestJSON(t, `{"data":[
+	  {"id":"example/model","display_name":"示例模型","context_window":32768,"max_output_tokens":4096,"input_modalities":["text"]},
+	  {"id":"m2","context_length":128000,"max_tokens":16384,"modalities":{"input":["text","image"]}},
+	  {"id":"m3","architecture":{"input_modalities":["audio"]},"top_provider":{"context_length":1048576,"max_completion_tokens":131072}}
+	]}`)
+	now := time.Date(2026, 12, 23, 14, 33, 0, 0, time.FixedZone("UTC+8", 8*3600))
+	view, failure := parseMagpieModelsResponse(raw, now)
+	if failure != nil {
+		t.Fatalf("parse failure = %+v", failure)
+	}
+	if view.At != "14:33 UTC+8" || view.Status != "刷新成功" || len(view.Models) != 3 {
+		t.Fatalf("models view = %+v", view)
+	}
+	if view.Models[0].ID != "example/model" || view.Models[0].Label != "示例模型" ||
+		view.Models[0].Context != "32,768" || view.Models[0].MaxOutput != "4,096" || view.Models[0].Modalities != "文本" {
+		t.Fatalf("model 0 = %+v", view.Models[0])
+	}
+	if view.Models[1].Label != "未知" || view.Models[1].Context != "128,000" || view.Models[1].MaxOutput != "16,384" || view.Models[1].Modalities != "文本、图像" {
+		t.Fatalf("model 1 = %+v", view.Models[1])
+	}
+	if view.Models[2].Context != "1,048,576" || view.Models[2].MaxOutput != "131,072" || view.Models[2].Modalities != "音频" {
+		t.Fatalf("model 2 = %+v", view.Models[2])
+	}
+	html := renderMagpieTestTemplate(t, "magpie-models-result", MagpiePageView{Models: view, KeyConfigured: true})
+	for _, want := range []string{
+		"14:33 UTC+8 刷新成功", "example/model", "示例模型",
+		"上下文 32,768", "最大输出 4,096", "文本", "文本、图像",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("models HTML missing %q:\n%s", want, html)
+		}
+	}
+	empty, failure := parseMagpieModelsResponse(decodeMagpieTestJSON(t, `{"data":[]}`), now)
+	if failure != nil {
+		t.Fatalf("empty parse failure = %+v", failure)
+	}
+	html = renderMagpieTestTemplate(t, "magpie-models-result", MagpiePageView{Models: empty, KeyConfigured: true})
+	if !strings.Contains(html, "网关没有返回任何模型。") {
+		t.Errorf("empty models HTML = %s", html)
+	}
+	for _, bad := range []string{
+		`{}`, `{"data":{}}`, `{"data":[{"id":""}]}`, `{"data":[{"id":"x","context_window":"many"}]}`,
+		`{"data":[{"id":"x","top_provider":[]}]}`, `{"data":[{"id":"x","input_modalities":"text"}]}`,
+	} {
+		if _, failure := parseMagpieModelsResponse(decodeMagpieTestJSON(t, bad), now); failure == nil {
+			t.Errorf("parse(%s) succeeded, want malformed failure", bad)
+		}
+	}
+}
+
+func TestMagpieTemplateEscapesGatewayContentAndHasExactCopy(t *testing.T) {
+	raw := decodeMagpieTestJSON(t, `{"name":"<script>","readOnly":false,"models":[{"id":"m","label":"<img src=x>"}],"topModels":[{"model":"<b>","tokens":1}],"limits":[{"period":"today","model":"<i>"}]}`)
+	view, failure := parseMagpieQueryResponse(raw, time.Date(2026, 12, 23, 8, 30, 0, 0, time.UTC))
+	if failure != nil {
+		t.Fatalf("parse failure = %+v", failure)
+	}
+	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
+	if strings.Contains(html, "<script>") || strings.Contains(html, "<img src=x>") || strings.Contains(html, "<i>") || !strings.Contains(html, "&lt;b&gt;") {
+		t.Errorf("gateway content was not escaped:\n%s", html)
+	}
+	full, err := parsePageTemplate("magpie")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buffer bytes.Buffer
+	pageView := MagpiePageView{KeyConfigured: false, Status: MagpieStatusView{State: MagpieStateUnconfigured, Label: "未配置 Magpie"}}
+	if err := full.Execute(&buffer, magpiePageData{View: pageView, CSRF: "csrf"}); err != nil {
+		t.Fatal(err)
+	}
+	page := buffer.String()
+	for _, want := range []string{
+		`id="magpie-page"`, `确认 Magpie 操作`, `id="magpie-confirm-cancel" autofocus`,
+		`还没有配置 Magpie 密钥`, `查询密钥`, `刷新模型`, `/sync`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("page HTML missing %q", want)
+		}
+	}
+}

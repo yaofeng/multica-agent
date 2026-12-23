@@ -131,6 +131,10 @@ type RuntimeController struct {
 	shutdownOnce sync.Once
 	shutdownDone chan struct{}
 
+	magpieMu          sync.Mutex
+	magpieQueryCache  *magpieQueryCache
+	magpieModelsCache *magpieModelsCache
+
 	// stopDaemonOverride is a test seam for deterministic Stop failure tests;
 	// production always uses DaemonRunner.StopContext.
 	stopDaemonOverride func(context.Context, time.Duration) error
@@ -215,9 +219,6 @@ func (c *RuntimeController) preflightBeforeStart() error {
 		return err
 	}
 	if exists {
-		if pending.Service != ServiceMultica {
-			return fmt.Errorf("%w: pending belongs to %s", ErrRuntimeTransitionPending, pending.Service)
-		}
 		stateExists := false
 		if _, statErr := os.Stat(c.cfg.StateFile); statErr == nil {
 			stateExists = true
@@ -298,10 +299,6 @@ func (c *RuntimeController) initializeRuntime(stateErr error) {
 		return
 	}
 	if exists {
-		if pending.Service != ServiceMultica {
-			c.setRecovery(fmt.Errorf("%w: pending belongs to %s", ErrRuntimeTransitionPending, pending.Service))
-			return
-		}
 		if err := c.reconcilePendingLocked(pending); err != nil {
 			c.setRecovery(err)
 			return
@@ -395,6 +392,9 @@ func (c *RuntimeController) applyPendingState(pending RuntimeModePending, expect
 			}
 		} else {
 			state.Connections.Magpie = target
+			if pending.DeleteCredentials {
+				deleteMagpieKeyCredentials(state)
+			}
 		}
 		return nil
 	})
@@ -497,7 +497,7 @@ func (c *RuntimeController) validatePendingCandidateLocked(pending RuntimeModePe
 // failures (corrupt marker or invalid mode, marker profile owned by another
 // profile, existing pending, or a marker mode matching neither baseline nor
 // target) switch the controller to manual recovery and must be zero-write.
-func (c *RuntimeController) verifyPendingWriteStateLocked(snapshot State, targetMode string) error {
+func (c *RuntimeController) verifyPendingWriteStateLocked(snapshot State, service, targetMode string) error {
 	paths := RuntimeContractForHome(c.cfg.Home)
 	if err := c.blockOnOnlineProfileRecoveryLocked(); err != nil {
 		return err
@@ -510,18 +510,18 @@ func (c *RuntimeController) verifyPendingWriteStateLocked(snapshot State, target
 		c.setRecovery(err)
 		return err
 	}
-	markerMode, err := RuntimeServiceMode(marker, markerExists, ServiceMultica)
+	markerMode, err := RuntimeServiceMode(marker, markerExists, service)
 	if err != nil {
 		c.setRecovery(err)
 		return err
 	}
 	profile := NormalizeRuntimeProfile(c.cfg.Profile)
-	if markerExists && markerMode != ConnectionModeInherited && marker.Profile != profile {
+	if service == ServiceMultica && markerExists && markerMode != ConnectionModeInherited && marker.Profile != profile {
 		err := fmt.Errorf("%w: marker profile does not match requested profile", ErrRuntimeStateMismatch)
 		c.setRecovery(err)
 		return err
 	}
-	baselineMode := pendingBaselineMode(snapshot, ServiceMultica)
+	baselineMode := pendingBaselineMode(snapshot, service)
 	if !markerModeMatchesBaselineOrTarget(markerMode, baselineMode, targetMode) {
 		err := fmt.Errorf("%w: marker mode %s matches neither baseline %s nor target %s", ErrRuntimeStateMismatch, markerMode, baselineMode, targetMode)
 		c.setRecovery(err)
@@ -648,7 +648,7 @@ func (c *RuntimeController) commitPendingLocked(pending RuntimeModePending) erro
 	if err := c.validatePendingCandidateLocked(pending, snapshot); err != nil {
 		return err
 	}
-	if err := c.verifyPendingWriteStateLocked(snapshot, pending.Mode); err != nil {
+	if err := c.verifyPendingWriteStateLocked(snapshot, pending.Service, pending.Mode); err != nil {
 		return err
 	}
 	paths := RuntimeContractForHome(c.cfg.Home)
@@ -771,7 +771,7 @@ func (c *RuntimeController) saveConnectionLocked(input SaveConnectionInput) erro
 		}
 		newPAT = []byte(normalized)
 	}
-	if err := c.verifyPendingWriteStateLocked(snapshot, ConnectionModeTakeover); err != nil {
+	if err := c.verifyPendingWriteStateLocked(snapshot, ServiceMultica, ConnectionModeTakeover); err != nil {
 		return err
 	}
 	clearResults := saved == nil || saved.Target != target || patInput != ""
@@ -847,7 +847,7 @@ func (c *RuntimeController) restoreExternalLocked() error {
 	if err != nil {
 		return err
 	}
-	if err := c.verifyPendingWriteStateLocked(snapshot, ConnectionModeInherited); err != nil {
+	if err := c.verifyPendingWriteStateLocked(snapshot, ServiceMultica, ConnectionModeInherited); err != nil {
 		return err
 	}
 	baseline := snapshot.Revision
@@ -871,6 +871,14 @@ func (c *RuntimeController) restoreExternalLocked() error {
 func deleteMulticaPATCredentials(state *State) {
 	for id, envelope := range state.Credentials {
 		if envelope.Service == ServiceMultica && envelope.Field == "pat" {
+			delete(state.Credentials, id)
+		}
+	}
+}
+
+func deleteMagpieKeyCredentials(state *State) {
+	for id, envelope := range state.Credentials {
+		if envelope.Service == ServiceMagpie {
 			delete(state.Credentials, id)
 		}
 	}

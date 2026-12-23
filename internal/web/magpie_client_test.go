@@ -1,0 +1,474 @@
+package web
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func gatewayMagpieConfig(g *magpieTestGateway) Config {
+	return Config{
+		AllowedTargets: []string{g.target},
+		MagpieRootCAs:  g.pool,
+		ResolveHostIP: func(host string) ([]string, error) {
+			return []string{"203.0.113.10"}, nil
+		},
+		DialProxy: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, g.addr)
+		},
+		Env:      func(string) string { return "" },
+		Environ:  func() []string { return []string{"HTTPS_PROXY=http://127.0.0.1:1"} },
+		Now:      func() time.Time { return time.Date(2026, 12, 23, 8, 30, 0, 0, time.FixedZone("UTC+8", 8*3600)) },
+		ReadFile: os.ReadFile,
+	}
+}
+
+func fetchTestTarget(t *testing.T, raw string) CredentialTarget {
+	t.Helper()
+	target, _, err := ParseMagpieTarget(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target
+}
+
+func failureJSON(f *FailureInfo) string {
+	raw, _ := json.Marshal(f)
+	return string(raw)
+}
+
+func TestFetchMagpieJSONRequestShapeAndAuthorization(t *testing.T) {
+	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		magpieWriteJSON(w, http.StatusOK, `{"ok":true}`)
+	})
+	cfg := gatewayMagpieConfig(g)
+	key := "sk-synthetic-key-for-request-shape"
+	raw, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), key, magpieMeEndpoint)
+	if failure != nil {
+		t.Fatalf("fetch failure = %+v", failure)
+	}
+	if raw["ok"] != true {
+		t.Fatalf("raw = %+v", raw)
+	}
+	requests := g.requestSnapshot()
+	if len(requests) != 1 {
+		t.Fatalf("request count = %d", len(requests))
+	}
+	req := requests[0]
+	if req.Method != http.MethodGet || req.Path != "/v1/magpie/me" || req.RawQuery != "" {
+		t.Fatalf("request = %+v", req)
+	}
+	if len(req.Authorization) != 1 || req.Authorization[0] != "Bearer "+key {
+		t.Fatalf("Authorization = %v", req.Authorization)
+	}
+	if req.Accept != "application/json" {
+		t.Fatalf("Accept = %q", req.Accept)
+	}
+}
+
+func TestFetchMagpieJSONNormalizesEquivalentRootPaths(t *testing.T) {
+	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/magpie/me" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		magpieWriteJSON(w, http.StatusOK, `{"ok":true}`)
+	})
+	base := g.target
+	for _, suffix := range []string{"", "/", "/v1", "/v1/"} {
+		cfg := gatewayMagpieConfig(g)
+		cfg.AllowedTargets = []string{base}
+		raw, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, base+suffix), "synthetic-key", magpieMeEndpoint)
+		if failure != nil {
+			t.Errorf("suffix %q failure = %+v", suffix, failure)
+			continue
+		}
+		if raw["ok"] != true {
+			t.Errorf("suffix %q raw = %+v", suffix, raw)
+		}
+	}
+	for _, req := range g.requestSnapshot() {
+		if req.Path != "/v1/magpie/me" {
+			t.Errorf("requested path = %q", req.Path)
+		}
+	}
+}
+
+func TestFetchMagpieJSONStatusFailuresNeverLeakBodyOrKeyTail(t *testing.T) {
+	tail := "SYNTHETICKEYTAIL9f8e7d6c"
+	key := "sk-synthetic-prefix-" + tail
+	cases := []struct {
+		status     int
+		class      string
+		wantReason string
+	}{
+		{http.StatusUnauthorized, FailureCredentialRejected, "网关拒绝了这组密钥"},
+		{http.StatusForbidden, FailureForbidden, "共享访问"},
+		{http.StatusTooManyRequests, FailureRateLimited, "过于频繁"},
+		{http.StatusNotFound, FailureInvalidResponse, "查询路径"},
+		{http.StatusInternalServerError, FailureServerError, "服务端错误"},
+		{http.StatusBadGateway, FailureServerError, "服务端错误"},
+		{http.StatusTeapot, FailureInvalidResponse, "拒绝了请求"},
+		{http.StatusCreated, FailureInvalidResponse, "无法识别的状态"},
+	}
+	for _, tc := range cases {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"error":"gateway rejected key ` + tail + ` raw body marker"}`))
+			})
+			cfg := gatewayMagpieConfig(g)
+			_, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), key, magpieMeEndpoint)
+			if failure == nil {
+				t.Fatal("expected failure")
+			}
+			if failure.Class != tc.class || !strings.Contains(failure.Reason, tc.wantReason) {
+				t.Fatalf("failure = %+v, want class %q reason containing %q", failure, tc.class, tc.wantReason)
+			}
+			text := failure.Class + failure.Reason + failure.NextStep + failureJSON(failure)
+			if strings.Contains(text, tail) || strings.Contains(text, "raw body marker") {
+				t.Fatalf("failure leaked gateway body or key tail: %+v", failure)
+			}
+			if failure.NextStep == "" {
+				t.Fatalf("failure missing next step: %+v", failure)
+			}
+		})
+	}
+}
+
+func TestFetchMagpieJSONRejectsRedirectsWithoutFollowing(t *testing.T) {
+	var otherHits int32
+	other := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&otherHits, 1)
+		magpieWriteJSON(w, http.StatusOK, `{"ok":true}`)
+	})
+	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", other.target+"/v1/magpie/me")
+		w.WriteHeader(http.StatusFound)
+	})
+	cfg := gatewayMagpieConfig(g)
+	_, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), "synthetic-key", magpieMeEndpoint)
+	if failure == nil || failure.Class != FailureInvalidResponse || !strings.Contains(failure.Reason, "重定向") {
+		t.Fatalf("failure = %+v", failure)
+	}
+	if atomic.LoadInt32(&otherHits) != 0 {
+		t.Fatal("client followed redirect")
+	}
+	if len(g.requestSnapshot()) != 1 {
+		t.Fatalf("redirect request count = %d", len(g.requestSnapshot()))
+	}
+}
+
+func TestFetchMagpieJSONRejectsHTMLAndMalformedResponses(t *testing.T) {
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+		wantClass   string
+	}{
+		{"html content type", "text/html; charset=utf-8", `{}`, FailureInvalidResponse},
+		{"html looking body", "application/json", `<html><body>login</body></html>`, FailureInvalidResponse},
+		{"malformed json", "application/json", `{"name":`, FailureInvalidResponse},
+		{"trailing json", "application/json", `{"name":"a"} {"name":"b"}`, FailureInvalidResponse},
+		{"array root", "application/json", `[{"name":"a"}]`, FailureInvalidResponse},
+		{"string root", "application/json", `"text"`, FailureInvalidResponse},
+		{"empty body", "application/json", ``, FailureInvalidResponse},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.contentType != "" {
+					w.Header().Set("Content-Type", tc.contentType)
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			cfg := gatewayMagpieConfig(g)
+			_, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), "synthetic-key", magpieMeEndpoint)
+			if failure == nil || failure.Class != tc.wantClass {
+				t.Fatalf("failure = %+v, want class %q", failure, tc.wantClass)
+			}
+			if strings.Contains(failure.Reason, "login") || strings.Contains(failure.Reason, "name") {
+				t.Fatalf("failure leaked body details: %+v", failure)
+			}
+		})
+	}
+}
+
+func TestFetchMagpieJSONEnforcesResponseSizeCap(t *testing.T) {
+	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":"`))
+		chunk := make([]byte, 64*1024)
+		for i := range chunk {
+			chunk[i] = 'a'
+		}
+		remaining := magpieMaxResponseSize
+		for remaining > 0 {
+			n := len(chunk)
+			if n > remaining {
+				n = remaining
+			}
+			_, _ = w.Write(chunk[:n])
+			remaining -= n
+		}
+		_, _ = w.Write([]byte(`"}`))
+	})
+	cfg := gatewayMagpieConfig(g)
+	_, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), "synthetic-key", magpieMeEndpoint)
+	if failure == nil || failure.Class != FailureResponseTooLarge {
+		t.Fatalf("failure = %+v, want %q", failure, FailureResponseTooLarge)
+	}
+	if !strings.Contains(failure.Reason, "8 MiB") {
+		t.Fatalf("reason = %q", failure.Reason)
+	}
+}
+
+func TestFetchMagpieJSONTimeout(t *testing.T) {
+	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(time.Second):
+		}
+	})
+	cfg := gatewayMagpieConfig(g)
+	cfg.MagpieTimeout = 80 * time.Millisecond
+	start := time.Now()
+	_, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), "synthetic-key", magpieMeEndpoint)
+	if failure == nil || failure.Class != FailureTimeout {
+		t.Fatalf("failure = %+v, want timeout", failure)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("timeout took too long: %v", elapsed)
+	}
+}
+
+func TestFetchMagpieJSONTLSCertificateAndHostnameFailures(t *testing.T) {
+	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		magpieWriteJSON(w, http.StatusOK, `{"ok":true}`)
+	})
+	t.Run("untrusted CA", func(t *testing.T) {
+		cfg := gatewayMagpieConfig(g)
+		cfg.MagpieRootCAs = nil
+		_, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), "synthetic-key", magpieMeEndpoint)
+		if failure == nil || failure.Class != FailureNetwork || !strings.Contains(failure.Reason, "证书") {
+			t.Fatalf("failure = %+v", failure)
+		}
+		if !strings.Contains(failure.NextStep, "MULTICA_WEB_MAGPIE_CA_FILE") {
+			t.Fatalf("next step = %q", failure.NextStep)
+		}
+	})
+	t.Run("hostname mismatch", func(t *testing.T) {
+		host := "other.test"
+		wrong := newMagpieTestGatewayWithDNS(t, []string{host}, nil)
+		cfg := gatewayMagpieConfig(wrong)
+		cfg.AllowedTargets = []string{g.target}
+		cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"203.0.113.10"}, nil }
+		cfg.DialProxy = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, wrong.addr)
+		}
+		_, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), "synthetic-key", magpieMeEndpoint)
+		if failure == nil || failure.Class != FailureNetwork || !strings.Contains(failure.Reason, "证书") {
+			t.Fatalf("failure = %+v", failure)
+		}
+	})
+}
+
+func newMagpieTestGatewayWithDNS(t *testing.T, dnsNames []string, ips []net.IP) *magpieTestGateway {
+	t.Helper()
+	// The helper mirrors newMagpieTestGateway but lets the certificate carry a
+	// deliberately mismatched name.
+	return newMagpieTestGatewayWithCertificate(t, dnsNames, ips, func(w http.ResponseWriter, r *http.Request) {
+		magpieWriteJSON(w, http.StatusOK, `{"ok":true}`)
+	})
+}
+
+func newMagpieTestGatewayWithCertificate(t *testing.T, dnsNames []string, ips []net.IP, handler http.HandlerFunc) *magpieTestGateway {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, certObj := generateMagpieTestCertificate(t, dnsNames, ips)
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		listener.Close()
+		t.Fatal(err)
+	}
+	pool := func() *x509.CertPool { p := x509.NewCertPool(); p.AddCert(certObj); return p }()
+	port := listener.Addr().(*net.TCPAddr).Port
+	g := &magpieTestGateway{
+		t: t, target: "https://magpie.test:" + strconv.Itoa(port),
+		addr: listener.Addr().String(), pool: pool, certPEM: certPEM,
+	}
+	server := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		TLSConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{cert},
+		},
+	}
+	go func() { _ = server.Serve(tls.NewListener(listener, server.TLSConfig)) }()
+	t.Cleanup(func() { _ = server.Close() })
+	return g
+}
+
+func TestFetchMagpieJSONPrivateCAFileAndBadCAFiles(t *testing.T) {
+	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		magpieWriteJSON(w, http.StatusOK, `{"ok":true}`)
+	})
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "magpie-ca.pem")
+	if err := os.WriteFile(caPath, g.certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := gatewayMagpieConfig(g)
+	cfg.MagpieRootCAs = nil
+	cfg.MagpieCAFile = caPath
+	raw, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), "synthetic-key", magpieMeEndpoint)
+	if failure != nil || raw["ok"] != true {
+		t.Fatalf("private CA fetch failure=%+v raw=%+v", failure, raw)
+	}
+	cfg.MagpieCAFile = filepath.Join(dir, "missing.pem")
+	if _, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), "synthetic-key", magpieMeEndpoint); failure == nil || failure.Class != FailureNetwork {
+		t.Fatalf("missing CA failure = %+v", failure)
+	}
+	badPath := filepath.Join(dir, "bad.pem")
+	if err := os.WriteFile(badPath, []byte("not a pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.MagpieCAFile = badPath
+	if _, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, fetchTestTarget(t, g.target), "synthetic-key", magpieMeEndpoint); failure == nil || !strings.Contains(failure.Reason, "PEM") {
+		t.Fatalf("bad CA failure = %+v", failure)
+	}
+}
+
+func TestFetchMagpieJSONDialPinsValidatedAddressesAndResolvesEveryRequest(t *testing.T) {
+	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		magpieWriteJSON(w, http.StatusOK, `{"ok":true}`)
+	})
+	var mu sync.Mutex
+	var dials []string
+	var resolves int32
+	cfg := gatewayMagpieConfig(g)
+	cfg.ResolveHostIP = func(host string) ([]string, error) {
+		atomic.AddInt32(&resolves, 1)
+		return []string{"203.0.113.10", "203.0.113.11"}, nil
+	}
+	cfg.DialProxy = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		mu.Lock()
+		dials = append(dials, addr)
+		mu.Unlock()
+		if strings.HasPrefix(addr, "203.0.113.10:") {
+			return nil, &net.OpError{Op: "dial", Net: network, Err: context.DeadlineExceeded}
+		}
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, g.addr)
+	}
+	target := fetchTestTarget(t, g.target)
+	for i := 0; i < 2; i++ {
+		// Reset only the attempt counter behavior by allowing the second dial
+		// of each request to connect.
+		if _, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, target, "synthetic-key", magpieMeEndpoint); failure != nil {
+			t.Fatalf("fetch %d failure = %+v", i, failure)
+		}
+	}
+	if got := atomic.LoadInt32(&resolves); got != 2 {
+		t.Fatalf("resolver calls = %d, want 2 (one per request)", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	port := strings.TrimPrefix(g.target, "https://magpie.test:")
+	want := []string{
+		"203.0.113.10:" + port, "203.0.113.11:" + port,
+		"203.0.113.10:" + port, "203.0.113.11:" + port,
+	}
+	if len(dials) != len(want) {
+		t.Fatalf("dials = %v, want %v", dials, want)
+	}
+	for i, addr := range dials {
+		if addr != want[i] {
+			t.Errorf("dial[%d] = %q, want %q", i, addr, want[i])
+		}
+		if strings.Contains(addr, "magpie.test") {
+			t.Errorf("dial[%d] used hostname: %q", i, addr)
+		}
+	}
+}
+
+func TestFetchMagpieJSONRejectsLoopbackBeforeDial(t *testing.T) {
+	var dialed int32
+	cfg := Config{
+		AllowedTargets: []string{"https://127.0.0.1:8443"},
+		DialProxy: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			atomic.AddInt32(&dialed, 1)
+			return nil, &net.OpError{Op: "dial", Net: network, Err: context.DeadlineExceeded}
+		},
+	}
+	target := fetchTestTarget(t, "https://127.0.0.1:8443")
+	_, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, target, "synthetic-key", magpieMeEndpoint)
+	if failure == nil || failure.Class != FailureTargetNotApproved {
+		t.Fatalf("failure = %+v", failure)
+	}
+	if atomic.LoadInt32(&dialed) != 0 {
+		t.Fatal("loopback target reached dialer")
+	}
+}
+
+func TestFetchMagpieJSONTLSMinVersionRejectsLegacyServer(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, certObj := generateMagpieTestCertificate(t, []string{"magpie.test"}, nil)
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		listener.Close()
+		t.Fatal(err)
+	}
+	pool := func() *x509.CertPool { p := x509.NewCertPool(); p.AddCert(certObj); return p }()
+	port := listener.Addr().(*net.TCPAddr).Port
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			magpieWriteJSON(w, http.StatusOK, `{"ok":true}`)
+		}),
+		TLSConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS10,
+			MaxVersion:   tls.VersionTLS11,
+			Certificates: []tls.Certificate{cert},
+		},
+	}
+	go func() { _ = server.Serve(tls.NewListener(listener, server.TLSConfig)) }()
+	defer server.Close()
+	cfg := Config{
+		AllowedTargets: []string{"https://magpie.test:" + strconv.Itoa(port)},
+		MagpieRootCAs:  pool,
+		ResolveHostIP: func(string) ([]string, error) {
+			return []string{"203.0.113.10"}, nil
+		},
+		DialProxy: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, listener.Addr().String())
+		},
+	}
+	target := fetchTestTarget(t, cfg.AllowedTargets[0])
+	_, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, target, "synthetic-key", magpieMeEndpoint)
+	if failure == nil {
+		t.Fatal("TLS 1.1 server unexpectedly accepted despite min TLS 1.2")
+	}
+	if failure.Class != FailureNetwork && failure.Class != FailureTimeout {
+		t.Fatalf("unexpected TLS failure class: %+v", failure)
+	}
+}

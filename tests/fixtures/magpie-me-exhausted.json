@@ -1,0 +1,64 @@
+{
+  "name": "额度测试网关",
+  "version": "v2.3-exhausted",
+  "readOnly": false,
+  "models": [
+    { "id": "demo/base", "label": "基础模型" }
+  ],
+  "tiers": {},
+  "usage": {
+    "today": {
+      "calls": 20,
+      "errors": 3,
+      "input": 100,
+      "output": 150,
+      "cache_read": 20,
+      "cache_write": 30,
+      "cost": 0.2
+    },
+    "7d": {
+      "calls": 200,
+      "errors": 5,
+      "input": 1000,
+      "output": 1500,
+      "cache_read": 200,
+      "cache_write": 300,
+      "cost": 0.9
+    },
+    "30d": {
+      "calls": 900,
+      "errors": 9,
+      "input": 4000,
+      "output": 5000,
+      "cache_read": 800,
+      "cache_write": 900,
+      "cost": 1.2
+    }
+  },
+  "topModels": [],
+  "limits": [
+    {
+      "period": "today",
+      "model": "demo/base",
+      "exhausted": true,
+      "resetAt": "2026-12-24T00:32:00+08:00",
+      "tokens": 500,
+      "tokenLimit": 1000,
+      "cost": 0.2,
+      "costLimit": 1,
+      "accountUsed": 50,
+      "usedPct": 95
+    },
+    {
+      "period": "total",
+      "exhausted": false,
+      "resetAt": "2026-12-31T00:00:00+08:00",
+      "tokens": 900,
+      "tokenLimit": 1000,
+      "cost": 1.2,
+      "costLimit": 2,
+      "accountUsed": 45,
+      "usedPct": 99
+    }
+  ]
+}

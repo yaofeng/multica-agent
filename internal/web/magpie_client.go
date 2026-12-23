@@ -1,0 +1,1003 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	FailureRateLimited      = "请求受限"
+	FailureInvalidResponse  = "响应无效"
+	FailureResponseTooLarge = "响应过大"
+)
+
+func magpieFailure(class, reason, nextStep string) FailureInfo {
+	return FailureInfo{Class: class, Reason: reason, NextStep: nextStep}
+}
+
+func magpieStatusFailure(status int) FailureInfo {
+	switch {
+	case status == http.StatusUnauthorized:
+		return magpieFailure(FailureCredentialRejected, "网关拒绝了这组密钥，请检查密钥是否正确或已失效。", "请更换为正确的密钥后重新查询。")
+	case status == http.StatusForbidden:
+		return magpieFailure(FailureForbidden, "网关未向这组密钥开放共享访问。", "请确认密钥是否开通了所需权限，或联系部署者。")
+	case status == http.StatusTooManyRequests:
+		return magpieFailure(FailureRateLimited, "请求过于频繁或额度受限。", "请稍后重试。")
+	case status == http.StatusNotFound:
+		return magpieFailure(FailureInvalidResponse, "网关未找到查询路径，可能填写的是页面地址或不是服务根地址。", "请检查并改填 Magpie 服务根地址，不要包含 /me 等页面路径。")
+	case status >= 300 && status < 400:
+		return magpieFailure(FailureInvalidResponse, "网关返回了重定向，已拒绝跟随。", "请核对服务根地址，确保填写的是 Magpie 服务根地址。")
+	case status >= 500 && status <= 599:
+		return magpieFailure(FailureServerError, "Magpie 网关返回了服务端错误。", "请稍后重试；若持续出现，请联系部署者检查网关。")
+	case status >= 400 && status <= 499:
+		return magpieFailure(FailureInvalidResponse, "Magpie 网关拒绝了请求。", "请核对服务根地址和密钥后重试。")
+	default:
+		return magpieFailure(FailureInvalidResponse, "Magpie 网关返回了无法识别的状态。", "请核对服务根地址后重试。")
+	}
+}
+
+func magpieHTMLFailure() FailureInfo {
+	return magpieFailure(FailureInvalidResponse, "网关返回了网页而不是数据接口。", "请改填 Magpie 服务根地址，不要填写管理页面或其他网页地址。")
+}
+
+func magpieMalformedFailure() FailureInfo {
+	return magpieFailure(FailureInvalidResponse, "网关返回的数据格式异常，无法识别所需字段。", "请确认该地址是 Magpie 服务根地址，并稍后重试。")
+}
+
+func magpieTooLargeFailure() FailureInfo {
+	return magpieFailure(FailureResponseTooLarge, "网关响应超过 8 MiB 上限，已停止读取。", "请确认该地址是 Magpie 服务根地址，或联系部署者检查网关响应。")
+}
+
+func magpieTimeoutFailure() FailureInfo {
+	return magpieFailure(FailureTimeout, "请求 Magpie 网关超时。", "请稍后重试，并确认网络与网关状态。")
+}
+
+func magpieCertFailure() FailureInfo {
+	return magpieFailure(FailureNetwork, "网关 TLS 证书校验失败。", "请确认服务根地址与证书；使用私有 CA 时由部署者挂载证书并设置 MULTICA_WEB_MAGPIE_CA_FILE。")
+}
+
+func magpieNetworkFailure() FailureInfo {
+	return magpieFailure(FailureNetwork, "无法连接 Magpie 网关。", "请核对服务根地址、DNS 与网络后重试。")
+}
+
+func isCertOrTLSFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var certInvalid x509.CertificateInvalidError
+	if errors.As(err, &unknownAuthority) || errors.As(err, &hostnameErr) || errors.As(err, &certInvalid) {
+		return true
+	}
+	var recordErr tls.RecordHeaderError
+	if errors.As(err, &recordErr) {
+		return true
+	}
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "x509:") || strings.Contains(text, "tls:") || strings.Contains(text, "certificate")
+}
+
+func magpieFailureFromError(err error, ctxErr error) FailureInfo {
+	if errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return magpieTimeoutFailure()
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return magpieTimeoutFailure()
+	}
+	if isCertOrTLSFailure(err) {
+		return magpieCertFailure()
+	}
+	return magpieNetworkFailure()
+}
+
+func magpieRootCAs(cfg Config) (*x509.CertPool, *FailureInfo) {
+	if cfg.MagpieCAFile == "" {
+		return cfg.MagpieRootCAs, nil
+	}
+	readFile := cfg.ReadFile
+	if readFile == nil {
+		readFile = os.ReadFile
+	}
+	raw, err := readFile(cfg.MagpieCAFile)
+	if err != nil {
+		f := magpieFailure(FailureNetwork, "无法读取配置的私有 CA 文件。", "请部署者检查 MULTICA_WEB_MAGPIE_CA_FILE 指向的挂载文件。")
+		return nil, &f
+	}
+	var pool *x509.CertPool
+	if cfg.MagpieRootCAs != nil {
+		pool = cfg.MagpieRootCAs.Clone()
+	} else {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(raw) {
+		f := magpieFailure(FailureNetwork, "配置的私有 CA 文件不含有效 PEM 证书。", "请部署者检查 MULTICA_WEB_MAGPIE_CA_FILE 指向的证书内容。")
+		return nil, &f
+	}
+	return pool, nil
+}
+
+// fetchMagpieJSON performs one read-only Magpie gateway request. It re-resolves
+// and validates the target for every request, dials only the validated IPs,
+// never uses environment proxies, never follows redirects, verifies TLS >= 1.2,
+// enforces the configured timeout and the 8 MiB response cap, and only accepts
+// an HTTP 200 JSON object. Raw status bodies and gateway messages never leave
+// this function.
+func fetchMagpieJSON(cfg Config, mode string, target CredentialTarget, key string, endpoint string) (map[string]any, *FailureInfo) {
+	cfg = cfg.withDefaults()
+	addrs, resolveFailure := resolveMagpieTargetForMode(cfg, mode, target)
+	if resolveFailure != nil {
+		return nil, resolveFailure
+	}
+	if strings.TrimSpace(key) == "" {
+		f := magpieFailure("未配置密钥", "尚未配置 Magpie 密钥。", "请填写并保存 Magpie 密钥后重试。")
+		return nil, &f
+	}
+	rootCAs, caFailure := magpieRootCAs(cfg)
+	if caFailure != nil {
+		return nil, caFailure
+	}
+	timeout := cfg.MagpieTimeout
+	if timeout <= 0 {
+		timeout = DefaultMagpieTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	dial := cfg.DialProxy
+	if dial == nil {
+		dialer := &net.Dialer{Timeout: 5 * time.Second}
+		dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, addr)
+		}
+	}
+	port := strconv.Itoa(target.Port)
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var lastErr error
+			for _, addr := range addrs {
+				conn, err := dial(ctx, "tcp", net.JoinHostPort(addr, port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			if lastErr == nil {
+				lastErr = errors.New("no resolved address")
+			}
+			return nil, lastErr
+		},
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ServerName: target.Host,
+			RootCAs:    rootCAs,
+		},
+		DisableKeepAlives: true,
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, MagpieEndpointURL(target, endpoint), nil)
+	if err != nil {
+		f := magpieMalformedFailure()
+		return nil, &f
+	}
+	request.Header.Set("Authorization", "Bearer "+key)
+	request.Header.Set("Accept", "application/json")
+	response, err := client.Do(request)
+	if err != nil {
+		f := magpieFailureFromError(err, ctx.Err())
+		return nil, &f
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		f := magpieStatusFailure(response.StatusCode)
+		return nil, &f
+	}
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, magpieMaxResponseSize+1))
+	if readErr != nil {
+		f := magpieFailureFromError(readErr, ctx.Err())
+		return nil, &f
+	}
+	if len(body) > magpieMaxResponseSize {
+		f := magpieTooLargeFailure()
+		return nil, &f
+	}
+	contentType := strings.ToLower(response.Header.Get("Content-Type"))
+	trimmed := bytes.TrimSpace(body)
+	if strings.Contains(contentType, "text/html") || bytes.HasPrefix(trimmed, []byte("<")) {
+		f := magpieHTMLFailure()
+		return nil, &f
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var decoded any
+	if err := decoder.Decode(&decoded); err != nil {
+		f := magpieMalformedFailure()
+		return nil, &f
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		f := magpieMalformedFailure()
+		return nil, &f
+	}
+	object, ok := decoded.(map[string]any)
+	if !ok {
+		f := magpieMalformedFailure()
+		return nil, &f
+	}
+	return object, nil
+}
+
+func magpieObject(value any) (map[string]any, bool) {
+	object, ok := value.(map[string]any)
+	return object, ok
+}
+
+func magpieArray(value any) ([]any, bool) {
+	array, ok := value.([]any)
+	return array, ok
+}
+
+func magpieField(object map[string]any, names ...string) (any, string, bool) {
+	for _, name := range names {
+		if value, ok := object[name]; ok {
+			return value, name, true
+		}
+	}
+	return nil, "", false
+}
+
+func magpieStringField(object map[string]any, names ...string) (string, bool, bool) {
+	value, _, present := magpieField(object, names...)
+	if !present {
+		return "", false, true
+	}
+	if value == nil {
+		return "", false, true
+	}
+	text, ok := value.(string)
+	if !ok {
+		return "", true, false
+	}
+	return text, true, true
+}
+
+func magpieBoolField(object map[string]any, names ...string) (bool, bool, bool) {
+	value, _, present := magpieField(object, names...)
+	if !present || value == nil {
+		return false, false, true
+	}
+	flag, ok := value.(bool)
+	if !ok {
+		return false, true, false
+	}
+	return flag, true, true
+}
+
+func magpieNumberText(value any) (string, bool) {
+	switch typed := value.(type) {
+	case json.Number:
+		text := typed.String()
+		if _, err := strconv.ParseFloat(text, 64); err != nil {
+			return "", false
+		}
+		return text, true
+	case float64:
+		return strconv.FormatFloat(typed, 'f', -1, 64), true
+	case int:
+		return strconv.Itoa(typed), true
+	case int64:
+		return strconv.FormatInt(typed, 10), true
+	default:
+		return "", false
+	}
+}
+
+func magpieNumberField(object map[string]any, names ...string) (text string, present bool, valid bool) {
+	value, _, exists := magpieField(object, names...)
+	if !exists || value == nil {
+		return "", false, true
+	}
+	text, ok := magpieNumberText(value)
+	if !ok {
+		return "", true, false
+	}
+	return text, true, true
+}
+
+func magpieNumberFloat(object map[string]any, names ...string) (*float64, bool) {
+	text, present, valid := magpieNumberField(object, names...)
+	if !valid {
+		return nil, false
+	}
+	if !present {
+		return nil, true
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return nil, false
+	}
+	return &value, true
+}
+
+func magpieBoolAny(object map[string]any, names ...string) (bool, bool, bool) {
+	return magpieBoolField(object, names...)
+}
+
+func magpieFormatFloat(value float64) string {
+	return strconv.FormatFloat(value, 'f', -1, 64)
+}
+
+func magpieFormatCost(text string, present bool) string {
+	if !present {
+		return "未知"
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return "未知"
+	}
+	return "US$" + strconv.FormatFloat(value, 'f', -1, 64)
+}
+
+func magpieDisplayCount(text string) string {
+	if text == "" || text == "未知" {
+		return text
+	}
+	for _, r := range text {
+		if r < '0' || r > '9' {
+			return text
+		}
+	}
+	if len(text) <= 3 {
+		return text
+	}
+	var builder strings.Builder
+	lead := len(text) % 3
+	if lead > 0 {
+		builder.WriteString(text[:lead])
+	}
+	for index := lead; index < len(text); index += 3 {
+		if builder.Len() > 0 {
+			builder.WriteByte(',')
+		}
+		builder.WriteString(text[index : index+3])
+	}
+	return builder.String()
+}
+
+func maskMagpieName(raw string) string {
+	runes := []rune(raw)
+	if len(runes) <= 1 {
+		return "***"
+	}
+	return string(runes[:1]) + "***"
+}
+
+func magpieZoneLabel(t time.Time) string {
+	_, offset := t.Zone()
+	if offset == 0 {
+		return "UTC"
+	}
+	sign := "+"
+	if offset < 0 {
+		sign = "-"
+		offset = -offset
+	}
+	hours := offset / 3600
+	minutes := (offset % 3600) / 60
+	if minutes == 0 {
+		return fmt.Sprintf("UTC%s%d", sign, hours)
+	}
+	return fmt.Sprintf("UTC%s%d:%02d", sign, hours, minutes)
+}
+
+func formatMagpieTime(t time.Time) string {
+	return t.Format("2006-01-02 15:04:05") + " " + magpieZoneLabel(t)
+}
+
+func formatMagpieShortTime(t time.Time) string {
+	return t.Format("15:04") + " " + magpieZoneLabel(t)
+}
+
+type MagpieModelOption struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+type MagpieTier struct {
+	Tier  string `json:"tier"`
+	Model string `json:"model"`
+}
+
+type MagpieUsagePeriod struct {
+	Key        string `json:"key"`
+	Label      string `json:"label"`
+	Calls      string `json:"calls"`
+	Errors     string `json:"errors"`
+	Input      string `json:"input"`
+	Output     string `json:"output"`
+	CacheRead  string `json:"cache_read"`
+	CacheWrite string `json:"cache_write"`
+	Total      string `json:"total"`
+	Cost       string `json:"cost"`
+}
+
+type MagpieTopModel struct {
+	ID     string `json:"id"`
+	Tokens string `json:"tokens"`
+}
+
+type MagpieLimit struct {
+	Period     string `json:"period"`
+	Model      string `json:"model"`
+	Exhausted  string `json:"exhausted"`
+	ExhaustedC bool   `json:"exhausted_exhausted,omitempty"`
+	ResetAt    string `json:"reset_at"`
+	Total      bool   `json:"total"`
+	Tokens     string `json:"tokens"`
+	TokenLimit string `json:"token_limit"`
+	Cost       string `json:"cost"`
+	CostLimit  string `json:"cost_limit"`
+	AccountUse string `json:"account_used"`
+	UsedPct    string `json:"used_pct"`
+}
+
+type MagpieQueryView struct {
+	At       string              `json:"at"`
+	Status   string              `json:"status"`
+	Name     string              `json:"name"`
+	Version  string              `json:"version"`
+	ReadOnly bool                `json:"read_only"`
+	Models   []MagpieModelOption `json:"models"`
+	Tiers    []MagpieTier        `json:"tiers"`
+	Usage    []MagpieUsagePeriod `json:"usage"`
+	Top      []MagpieTopModel    `json:"top_models"`
+	Limits   []MagpieLimit       `json:"limits"`
+}
+
+type MagpieModelEntry struct {
+	ID         string `json:"id"`
+	Label      string `json:"label"`
+	Context    string `json:"context"`
+	MaxOutput  string `json:"max_output"`
+	Modalities string `json:"modalities"`
+}
+
+type MagpieModelsView struct {
+	At     string             `json:"at"`
+	Status string             `json:"status"`
+	Models []MagpieModelEntry `json:"models"`
+}
+
+func parseMagpieUsagePeriod(raw any) (MagpieUsagePeriod, bool) {
+	period := MagpieUsagePeriod{
+		Calls: "未知", Errors: "未知", Input: "未知", Output: "未知",
+		CacheRead: "未知", CacheWrite: "未知", Total: "未知", Cost: "未知",
+	}
+	if raw == nil {
+		return period, true
+	}
+	object, ok := magpieObject(raw)
+	if !ok {
+		return MagpieUsagePeriod{}, false
+	}
+	calls, callsPresent, valid := magpieNumberField(object, "calls")
+	if !valid {
+		return MagpieUsagePeriod{}, false
+	}
+	if callsPresent {
+		period.Calls = calls
+	}
+	errorsText, errorsPresent, valid := magpieNumberField(object, "errors")
+	if !valid {
+		return MagpieUsagePeriod{}, false
+	}
+	if errorsPresent {
+		period.Errors = errorsText
+	}
+	parts := []*string{&period.Input, &period.Output, &period.CacheRead, &period.CacheWrite}
+	partNames := []string{"input", "output", "cache_read", "cache_write"}
+	allPresent := true
+	var sum big.Rat
+	for index, name := range partNames {
+		text, present, ok := magpieNumberField(object, name)
+		if !ok {
+			return MagpieUsagePeriod{}, false
+		}
+		if !present {
+			allPresent = false
+			continue
+		}
+		*parts[index] = text
+		value, ok := new(big.Rat).SetString(text)
+		if !ok {
+			return MagpieUsagePeriod{}, false
+		}
+		sum.Add(&sum, value)
+	}
+	if allPresent {
+		period.Total = sumString(sum)
+	}
+	cost, costPresent, valid := magpieNumberField(object, "cost")
+	if !valid {
+		return MagpieUsagePeriod{}, false
+	}
+	if costPresent {
+		period.Cost = magpieFormatCost(cost, true)
+	}
+	if unpriced, _, valid := magpieNumberField(object, "unpriced"); !valid {
+		return MagpieUsagePeriod{}, false
+	} else {
+		_ = unpriced
+	}
+	return period, true
+}
+
+func sumString(value big.Rat) string {
+	if value.IsInt() {
+		return value.Num().String()
+	}
+	return strings.TrimRight(strings.TrimRight(value.FloatString(6), "0"), ".")
+}
+
+func parseMagpieQueryResponse(raw map[string]any, now time.Time) (*MagpieQueryView, *FailureInfo) {
+	name, namePresent, valid := magpieStringField(raw, "name")
+	if !valid || !namePresent {
+		f := magpieMalformedFailure()
+		return nil, &f
+	}
+	readOnly, readOnlyPresent, valid := magpieBoolField(raw, "readOnly")
+	if !valid || !readOnlyPresent {
+		f := magpieMalformedFailure()
+		return nil, &f
+	}
+	version, versionPresent, valid := magpieStringField(raw, "version")
+	if !valid {
+		f := magpieMalformedFailure()
+		return nil, &f
+	}
+	if !versionPresent {
+		version = "未知"
+	}
+	view := &MagpieQueryView{
+		At: formatMagpieShortTime(now), Status: "查询成功",
+		Name: maskMagpieName(name), Version: version, ReadOnly: readOnly,
+	}
+	if modelsRaw, present := raw["models"]; present && modelsRaw != nil {
+		array, ok := magpieArray(modelsRaw)
+		if !ok {
+			f := magpieMalformedFailure()
+			return nil, &f
+		}
+		for _, item := range array {
+			object, ok := magpieObject(item)
+			if !ok {
+				f := magpieMalformedFailure()
+				return nil, &f
+			}
+			id, idPresent, valid := magpieStringField(object, "id")
+			if !valid || !idPresent || strings.TrimSpace(id) == "" {
+				f := magpieMalformedFailure()
+				return nil, &f
+			}
+			label, labelPresent, valid := magpieStringField(object, "label")
+			if !valid {
+				f := magpieMalformedFailure()
+				return nil, &f
+			}
+			if !labelPresent {
+				label = "未知"
+			}
+			view.Models = append(view.Models, MagpieModelOption{ID: id, Label: label})
+		}
+	}
+	if tiersRaw, present := raw["tiers"]; present && tiersRaw != nil {
+		object, ok := magpieObject(tiersRaw)
+		if !ok {
+			f := magpieMalformedFailure()
+			return nil, &f
+		}
+		for _, key := range []string{"opus", "sonnet", "haiku"} {
+			if value, ok := object[key]; ok && value != nil {
+				model, valid := parseMagpieTierValue(value)
+				if !valid {
+					f := magpieMalformedFailure()
+					return nil, &f
+				}
+				if model != "" {
+					view.Tiers = append(view.Tiers, MagpieTier{Tier: key, Model: model})
+				}
+			}
+		}
+	}
+	usageRaw, usagePresent := raw["usage"]
+	if usagePresent && usageRaw != nil {
+		usageObject, ok := magpieObject(usageRaw)
+		if !ok {
+			f := magpieMalformedFailure()
+			return nil, &f
+		}
+		for _, period := range []struct{ Key, Label string }{{"today", "今天"}, {"7d", "近 7 天"}, {"30d", "近 30 天"}} {
+			parsed, ok := parseMagpieUsagePeriod(usageObject[period.Key])
+			if !ok {
+				f := magpieMalformedFailure()
+				return nil, &f
+			}
+			parsed.Key = period.Key
+			parsed.Label = period.Label
+			view.Usage = append(view.Usage, parsed)
+		}
+	} else {
+		for _, period := range []struct{ Key, Label string }{{"today", "今天"}, {"7d", "近 7 天"}, {"30d", "近 30 天"}} {
+			view.Usage = append(view.Usage, MagpieUsagePeriod{
+				Key: period.Key, Label: period.Label,
+				Calls: "未知", Errors: "未知", Input: "未知", Output: "未知",
+				CacheRead: "未知", CacheWrite: "未知", Total: "未知", Cost: "未知",
+			})
+		}
+	}
+	if topRaw, present := raw["topModels"]; present && topRaw != nil {
+		array, ok := magpieArray(topRaw)
+		if !ok {
+			f := magpieMalformedFailure()
+			return nil, &f
+		}
+		for _, item := range array {
+			object, ok := magpieObject(item)
+			if !ok {
+				f := magpieMalformedFailure()
+				return nil, &f
+			}
+			id, idPresent, valid := magpieStringField(object, "model", "id", "model_id", "modelId")
+			if !valid || !idPresent || strings.TrimSpace(id) == "" {
+				f := magpieMalformedFailure()
+				return nil, &f
+			}
+			tokens, tokensPresent, valid := magpieNumberField(object, "tokens", "total_tokens", "totalTokens")
+			if !valid {
+				f := magpieMalformedFailure()
+				return nil, &f
+			}
+			if !tokensPresent {
+				var sum big.Rat
+				allPresent := true
+				for _, field := range []string{"input", "output", "cache_read", "cache_write"} {
+					text, present, ok := magpieNumberField(object, field)
+					if !ok {
+						f := magpieMalformedFailure()
+						return nil, &f
+					}
+					if !present {
+						allPresent = false
+						continue
+					}
+					value, ok := new(big.Rat).SetString(text)
+					if !ok {
+						f := magpieMalformedFailure()
+						return nil, &f
+					}
+					sum.Add(&sum, value)
+				}
+				if allPresent {
+					tokens = sumString(sum)
+					tokensPresent = true
+				}
+			}
+			if !tokensPresent {
+				tokens = "未知"
+			}
+			view.Top = append(view.Top, MagpieTopModel{ID: id, Tokens: tokens})
+		}
+	}
+	if limitsRaw, present := raw["limits"]; present && limitsRaw != nil {
+		array, ok := magpieArray(limitsRaw)
+		if !ok {
+			f := magpieMalformedFailure()
+			return nil, &f
+		}
+		for _, item := range array {
+			limit, ok := parseMagpieLimit(item)
+			if !ok {
+				f := magpieMalformedFailure()
+				return nil, &f
+			}
+			view.Limits = append(view.Limits, limit)
+		}
+	}
+	return view, nil
+}
+
+func parseMagpieTierValue(value any) (string, bool) {
+	if text, ok := value.(string); ok {
+		return text, true
+	}
+	object, ok := magpieObject(value)
+	if !ok {
+		return "", false
+	}
+	text, present, valid := magpieStringField(object, "model", "id", "model_id", "modelId")
+	if !valid {
+		return "", false
+	}
+	if !present {
+		return "", true
+	}
+	return text, true
+}
+
+func parseMagpiePercent(object map[string]any, names ...string) (string, bool) {
+	text, present, valid := magpieNumberField(object, names...)
+	if !valid {
+		return "", false
+	}
+	if !present {
+		return "未知", true
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return "", false
+	}
+	return magpieFormatFloat(value) + "%", true
+}
+
+func parseMagpieLimit(raw any) (MagpieLimit, bool) {
+	limit := MagpieLimit{
+		Period: "未知", Model: "未知", Exhausted: "未知", ResetAt: "未知",
+		Tokens: "未知", TokenLimit: "未知", Cost: "未知", CostLimit: "未知",
+		AccountUse: "未知", UsedPct: "未知",
+	}
+	object, ok := magpieObject(raw)
+	if !ok {
+		return MagpieLimit{}, false
+	}
+	period, periodPresent, valid := magpieStringField(object, "period", "window", "scope")
+	if !valid {
+		return MagpieLimit{}, false
+	}
+	isTotal, totalPresent, valid := magpieBoolField(object, "isTotal", "is_total", "total")
+	if !valid {
+		return MagpieLimit{}, false
+	}
+	if (totalPresent && isTotal) || period == "total" || period == "all" || period == "lifetime" {
+		limit.Total = true
+	}
+	if periodPresent {
+		switch strings.ToLower(period) {
+		case "today", "day", "daily":
+			limit.Period = "今天"
+		case "7d", "week", "weekly":
+			limit.Period = "近 7 天"
+		case "30d", "month", "monthly":
+			limit.Period = "近 30 天"
+		case "total", "all", "lifetime":
+			limit.Period = "总额"
+		default:
+			limit.Period = period
+		}
+	}
+	if model, present, valid := magpieStringField(object, "model", "model_id", "modelId"); !valid {
+		return MagpieLimit{}, false
+	} else if present {
+		limit.Model = model
+	}
+	if exhausted, present, valid := magpieBoolField(object, "exhausted"); !valid {
+		return MagpieLimit{}, false
+	} else if present {
+		limit.ExhaustedC = exhausted
+		if exhausted {
+			limit.Exhausted = "已耗尽"
+		} else {
+			limit.Exhausted = "未耗尽"
+		}
+	}
+	if reset, present, valid := magpieStringField(object, "resetAt", "reset_at", "reset"); !valid {
+		return MagpieLimit{}, false
+	} else if present && !limit.Total {
+		if reset == "" {
+			limit.ResetAt = "未知"
+		} else if parsed, err := time.Parse(time.RFC3339, reset); err == nil {
+			limit.ResetAt = formatMagpieTime(parsed.In(parsed.Location()))
+		} else {
+			limit.ResetAt = "未知"
+		}
+	}
+	tokens, tokensPresent, valid := magpieNumberField(object, "tokens", "tokenUsed", "tokensUsed")
+	if !valid {
+		return MagpieLimit{}, false
+	}
+	if tokensPresent {
+		limit.Tokens = tokens
+	}
+	tokenLimit, tokenLimitPresent, valid := magpieNumberField(object, "tokenLimit", "tokensLimit", "limitTokens")
+	if !valid {
+		return MagpieLimit{}, false
+	}
+	if tokenLimitPresent {
+		limit.TokenLimit = tokenLimit
+	}
+	cost, costPresent, valid := magpieNumberField(object, "cost", "costUsed")
+	if !valid {
+		return MagpieLimit{}, false
+	}
+	if costPresent {
+		limit.Cost = magpieFormatCost(cost, true)
+	}
+	costLimit, costLimitPresent, valid := magpieNumberField(object, "costLimit", "limitCost")
+	if !valid {
+		return MagpieLimit{}, false
+	}
+	if costLimitPresent {
+		limit.CostLimit = magpieFormatCost(costLimit, true)
+	}
+	if accountUsed, ok := parseMagpiePercent(object, "accountUsed", "account_used", "accountUsedPct"); !ok {
+		return MagpieLimit{}, false
+	} else if accountUsed != "未知" {
+		limit.AccountUse = accountUsed
+	}
+	if usedPct, ok := parseMagpiePercent(object, "usedPct", "used_pct", "stopPct"); !ok {
+		return MagpieLimit{}, false
+	} else if usedPct != "未知" {
+		limit.UsedPct = usedPct
+	}
+	return limit, true
+}
+
+func parseMagpieModelsResponse(raw map[string]any, now time.Time) (*MagpieModelsView, *FailureInfo) {
+	var items []any
+	if data, present := raw["data"]; present {
+		array, ok := magpieArray(data)
+		if !ok {
+			f := magpieMalformedFailure()
+			return nil, &f
+		}
+		items = array
+	} else {
+		f := magpieMalformedFailure()
+		return nil, &f
+	}
+	view := &MagpieModelsView{At: formatMagpieShortTime(now), Status: "刷新成功"}
+	for _, item := range items {
+		object, ok := magpieObject(item)
+		if !ok {
+			f := magpieMalformedFailure()
+			return nil, &f
+		}
+		id, idPresent, valid := magpieStringField(object, "id")
+		if !valid || !idPresent || strings.TrimSpace(id) == "" {
+			f := magpieMalformedFailure()
+			return nil, &f
+		}
+		label, labelPresent, valid := magpieStringField(object, "display_name", "label", "name")
+		if !valid {
+			f := magpieMalformedFailure()
+			return nil, &f
+		}
+		if !labelPresent {
+			label = "未知"
+		}
+		entry := MagpieModelEntry{ID: id, Label: label, Context: "未知", MaxOutput: "未知", Modalities: "未知"}
+		if text, present, valid := magpieNumberField(object, "context_window", "context_length", "contextWindow", "contextLength"); !valid {
+			f := magpieMalformedFailure()
+			return nil, &f
+		} else if present {
+			entry.Context = magpieDisplayCount(text)
+		} else if nested, ok := magpieObject(object["top_provider"]); ok {
+			if text, present, valid := magpieNumberField(nested, "context_length", "context_window"); !valid {
+				f := magpieMalformedFailure()
+				return nil, &f
+			} else if present {
+				entry.Context = magpieDisplayCount(text)
+			}
+		} else if object["top_provider"] != nil {
+			f := magpieMalformedFailure()
+			return nil, &f
+		}
+		if text, present, valid := magpieNumberField(object, "max_output_tokens", "max_tokens", "maxOutputTokens", "maxTokens"); !valid {
+			f := magpieMalformedFailure()
+			return nil, &f
+		} else if present {
+			entry.MaxOutput = magpieDisplayCount(text)
+		} else if nested, ok := magpieObject(object["top_provider"]); ok {
+			if text, present, valid := magpieNumberField(nested, "max_completion_tokens", "max_output_tokens", "max_tokens"); !valid {
+				f := magpieMalformedFailure()
+				return nil, &f
+			} else if present {
+				entry.MaxOutput = magpieDisplayCount(text)
+			}
+		}
+		if modalities, ok := parseMagpieModalities(object); !ok {
+			f := magpieMalformedFailure()
+			return nil, &f
+		} else if modalities != "" {
+			entry.Modalities = modalities
+		}
+		view.Models = append(view.Models, entry)
+	}
+	return view, nil
+}
+
+func parseMagpieModalities(object map[string]any) (string, bool) {
+	var raw any
+	if value, ok := object["input_modalities"]; ok {
+		raw = value
+	} else if architecture, ok := object["architecture"]; ok {
+		if archObject, ok := magpieObject(architecture); ok {
+			if value, ok := archObject["input_modalities"]; ok {
+				raw = value
+			}
+		} else if architecture != nil {
+			return "", false
+		}
+	}
+	if raw == nil {
+		if modalities, ok := object["modalities"]; ok && modalities != nil {
+			if modalityObject, ok := magpieObject(modalities); ok {
+				if value, ok := modalityObject["input"]; ok {
+					raw = value
+				}
+			} else {
+				return "", false
+			}
+		}
+	}
+	if raw == nil {
+		return "", true
+	}
+	array, ok := magpieArray(raw)
+	if !ok {
+		return "", false
+	}
+	parts := make([]string, 0, len(array))
+	for _, item := range array {
+		text, ok := item.(string)
+		if !ok {
+			return "", false
+		}
+		parts = append(parts, magpieDisplayModality(text))
+	}
+	return strings.Join(parts, "、"), true
+}
+
+func magpieDisplayModality(text string) string {
+	switch strings.ToLower(strings.TrimSpace(text)) {
+	case "text":
+		return "文本"
+	case "image":
+		return "图像"
+	case "audio":
+		return "音频"
+	case "video":
+		return "视频"
+	case "file":
+		return "文件"
+	default:
+		return text
+	}
+}
+
+func magpieKeyHash(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}

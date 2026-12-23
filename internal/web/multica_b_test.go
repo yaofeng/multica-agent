@@ -3456,42 +3456,64 @@ func TestStartupPreflightPendingCasesDoNotAdvanceSnapshot(t *testing.T) {
 	t.Run("other service pending", func(t *testing.T) {
 		srv, env := startBEnv(t, nil)
 		paths := RuntimeContractForHome(env.cfg.Home)
+		target, err := ParseCredentialTarget("https://magpie.example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.runtime.store.PutCredential(ServiceMagpie, magpieKeyField, target, 1, []byte("synthetic-magpie-key")); err != nil {
+			t.Fatal(err)
+		}
 		before, err := srv.runtime.store.Snapshot()
 		if err != nil {
 			t.Fatal(err)
 		}
-		stateBefore, _ := os.ReadFile(env.cfg.StateFile)
+		multicaBefore := before.Connections.Multica
 		srv.Close()
+		record := &ConnectionRecord{
+			Target: target, CredentialField: magpieKeyField, CredentialVersion: 1,
+		}
 		pending := RuntimeModePending{
 			Version: 2, Service: ServiceMagpie, BaselineRevision: before.Revision, TargetRevision: before.Revision + 1,
-			Mode: ConnectionModeTakeover, Snapshot: ServiceConnectionState{Mode: ConnectionModeTakeover},
+			Mode: ConnectionModeTakeover,
+			Snapshot: ServiceConnectionState{
+				Mode:  ConnectionModeTakeover,
+				Saved: record, Effective: copyConnectionRecord(record),
+			},
 		}
 		if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
 			t.Fatal(err)
 		}
-		pendingBefore, _ := os.ReadFile(paths.Pending)
 		restarted, err := New(env.cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(restarted.Close)
-		if !errors.Is(restarted.runtime.recoveryErr(), ErrRuntimeTransitionPending) {
+		if restarted.runtime.recoveryErr() != nil {
 			t.Fatalf("recovery = %v", restarted.runtime.recoveryErr())
 		}
-		stateAfter, _ := os.ReadFile(env.cfg.StateFile)
-		if !bytes.Equal(stateBefore, stateAfter) {
-			t.Fatal("other-service pending startup changed state bytes")
+		if _, exists, loadErr := LoadRuntimeModePending(paths.Pending); loadErr != nil || exists {
+			t.Fatalf("magpie pending not removed exists=%v err=%v", exists, loadErr)
 		}
-		after, _ := NewStore(env.cfg.StateFile, env.cfg.MasterKeyFile, env.cfg.Now).Snapshot()
-		if after.Revision != before.Revision {
-			t.Fatalf("revision advanced from %d to %d", before.Revision, after.Revision)
+		after, err := restarted.runtime.store.Snapshot()
+		if err != nil {
+			t.Fatal(err)
 		}
-		pendingAfter, _ := os.ReadFile(paths.Pending)
-		if !bytes.Equal(pendingBefore, pendingAfter) {
-			t.Fatal("other-service pending file changed")
+		if after.Revision < pending.TargetRevision || after.Connections.Magpie.Mode != ConnectionModeTakeover ||
+			after.Connections.Magpie.Saved == nil || after.Connections.Magpie.Effective == nil {
+			t.Fatalf("magpie pending state not forward-filled: revision=%d magpie=%+v", after.Revision, after.Connections.Magpie)
 		}
-		if _, exists, loadErr := LoadTakeoverMarker(paths.Marker); loadErr != nil || exists {
-			t.Fatalf("marker written exists=%v err=%v", exists, loadErr)
+		if after.Connections.Multica != multicaBefore {
+			t.Fatalf("magpie pending changed multica mode: %+v", after.Connections.Multica)
+		}
+		marker, exists, loadErr := LoadTakeoverMarker(paths.Marker)
+		if loadErr != nil || !exists {
+			t.Fatalf("marker missing exists=%v err=%v", exists, loadErr)
+		}
+		if mode, modeErr := RuntimeServiceMode(marker, exists, ServiceMagpie); modeErr != nil || mode != ConnectionModeTakeover {
+			t.Fatalf("marker magpie mode=%q err=%v", mode, modeErr)
+		}
+		if mode, modeErr := RuntimeServiceMode(marker, exists, ServiceMultica); modeErr != nil || mode != ConnectionModeInherited {
+			t.Fatalf("marker multica mode=%q err=%v", mode, modeErr)
 		}
 	})
 }

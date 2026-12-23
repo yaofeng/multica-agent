@@ -173,18 +173,15 @@ func (p RuntimeModePending) Validate() error {
 		return err
 	}
 	if p.Service == ServiceMagpie {
-		if p.DeleteCredentials || p.Cleanup != nil {
-			return fmt.Errorf("%w: pending magpie cannot delete credentials or clean profiles", ErrRuntimeMarkerCorrupt)
-		}
-		if p.Snapshot.Saved != nil || p.Snapshot.Effective != nil {
-			return fmt.Errorf("%w: pending magpie snapshot cannot contain multica records", ErrRuntimeMarkerCorrupt)
+		if p.Cleanup != nil {
+			return fmt.Errorf("%w: pending magpie cannot clean profiles", ErrRuntimeMarkerCorrupt)
 		}
 	}
 	if p.Mode == ConnectionModeTakeover && p.DeleteCredentials {
 		return fmt.Errorf("%w: takeover pending cannot delete credentials", ErrRuntimeMarkerCorrupt)
 	}
-	if p.DeleteCredentials && (p.Service != ServiceMultica || p.Mode == ConnectionModeTakeover) {
-		return fmt.Errorf("%w: delete credentials is only valid for disabling or restoring inherited multica", ErrRuntimeMarkerCorrupt)
+	if p.DeleteCredentials && p.Mode == ConnectionModeTakeover {
+		return fmt.Errorf("%w: delete credentials is only valid for disabling or restoring inherited", ErrRuntimeMarkerCorrupt)
 	}
 	if p.Service == ServiceMultica {
 		if p.Mode == ConnectionModeTakeover {
@@ -193,6 +190,17 @@ func (p RuntimeModePending) Validate() error {
 			}
 		} else if p.Snapshot.Saved != nil || p.Snapshot.Effective != nil {
 			return fmt.Errorf("%w: pending multica %s cannot contain connection records", ErrRuntimeMarkerCorrupt, p.Mode)
+		}
+	} else {
+		if p.Mode == ConnectionModeTakeover {
+			if p.Snapshot.Saved == nil || p.Snapshot.Effective == nil {
+				return fmt.Errorf("%w: pending magpie takeover requires saved and effective records", ErrRuntimeMarkerCorrupt)
+			}
+			if !connectionRecordEqual(p.Snapshot.Saved, p.Snapshot.Effective) {
+				return fmt.Errorf("%w: pending magpie saved and effective must match", ErrRuntimeMarkerCorrupt)
+			}
+		} else if p.Snapshot.Saved != nil || p.Snapshot.Effective != nil {
+			return fmt.Errorf("%w: pending magpie %s cannot contain connection records", ErrRuntimeMarkerCorrupt, p.Mode)
 		}
 	}
 	if p.Cleanup != nil {

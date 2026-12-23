@@ -329,20 +329,35 @@ if docker exec -u ubuntu \
             pid=$!
             ok=0
             for i in 1 2 3 4 5 6 7 8 9 10; do
-                if curl -sk --max-time 2 https://127.0.0.1:18443/ > /tmp/multica-web-verify/login.html 2>/dev/null; then
+                if curl -sk --max-time 2 -c /tmp/multica-web-verify/cookies.txt https://127.0.0.1:18443/ -o /tmp/multica-web-verify/login.html 2>/dev/null; then
                     ok=1
                     break
                 fi
                 sleep 0.3
             done
+            if [ "$ok" != 1 ]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; exit 1; fi
+            grep -q "进入管理台" /tmp/multica-web-verify/login.html || exit 2
+            csrf="$(grep -o "name=\"csrf_token\" value=\"[^\"]*\"" /tmp/multica-web-verify/login.html | head -n 1 | sed "s/.*value=\"//;s/\"$//")"
+            test -n "$csrf" || exit 5
+            password="$(cat /tmp/multica-web-verify/host/admin-password.txt)"
+            login_code="$(curl -sk --max-time 3 -b /tmp/multica-web-verify/cookies.txt -c /tmp/multica-web-verify/cookies.txt -o /dev/null -w "%{http_code}" -H "Origin: https://127.0.0.1:18443" --data-urlencode "csrf_token=$csrf" --data-urlencode "password=$password" https://127.0.0.1:18443/login)"
+            test "$login_code" = 303 || exit 6
+            magpie_code="$(curl -sk --max-time 3 -b /tmp/multica-web-verify/cookies.txt -o /tmp/multica-web-verify/magpie.html -w "%{http_code}" https://127.0.0.1:18443/magpie)"
+            test "$magpie_code" = 200 || exit 7
+            grep -q "密钥查询" /tmp/multica-web-verify/magpie.html || exit 8
+            grep -q "未配置 Magpie" /tmp/multica-web-verify/magpie.html || exit 9
+            if grep -q "尚未开放" /tmp/multica-web-verify/magpie.html; then exit 10; fi
+            js_code="$(curl -sk --max-time 3 -o /tmp/multica-web-verify/app.js -w "%{http_code}" https://127.0.0.1:18443/static/app.js)"
+            test "$js_code" = 200 || exit 11
+            grep -q "function initMagpie" /tmp/multica-web-verify/app.js || exit 12
+            grep -q "initMagpie();" /tmp/multica-web-verify/app.js || exit 13
+            if grep -Eq "localStorage|sessionStorage|document.cookie" /tmp/multica-web-verify/app.js; then exit 14; fi
             kill -TERM "$pid" 2>/dev/null || true
             wait "$pid" || true
-            test "$ok" = 1 || exit 1
-            grep -q "进入管理台" /tmp/multica-web-verify/login.html || exit 2
             test "$(stat -c %a /tmp/multica-web-verify/state/state.json)" = 600 || exit 3
             python3 -c "import json; d=json.load(open(\"/tmp/multica-web-verify/state/state.json\")); assert d[\"version\"] == 1 and d[\"credentials\"] == {} and d[\"connections\"][\"multica\"][\"mode\"] == \"inherited\" and d[\"connections\"][\"magpie\"][\"mode\"] == \"inherited\"" || exit 4
         '; then
-    echo "PASS: serve listens with HTTPS, renders the embedded login page and creates version 1 state.json with mode 600"
+    echo "PASS: serve listens with HTTPS, renders embedded login and real Magpie pages without persistent JS storage, and creates version 1 state.json with mode 600"
 else
-    fail "serve HTTPS/login/state image check failed"
+    fail "serve HTTPS/login/Magpie/state image check failed"
 fi

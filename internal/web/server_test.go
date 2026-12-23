@@ -762,17 +762,25 @@ func TestNewKeepsAdminAvailableWhenStateIsReadOnly(t *testing.T) {
 func TestResponseDoesNotCachePlaceholderPages(t *testing.T) {
 	srv, _ := newTestServer(t)
 	session, _ := loginSession(t, srv)
-	// /multica is now the real connection/login page; only Magpie and tool
-	// sync remain placeholders in this segment.
+	// /multica and /magpie are now real pages; only tool sync remains a
+	// placeholder in this segment.
 	for _, path := range []string{"/magpie", "/sync"} {
 		rec := performRequest(srv, http.MethodGet, path, nil, nil, session)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s status = %d", path, rec.Code)
 		}
 		assertSecurityHeaders(t, rec, path)
-		if !strings.Contains(rec.Body.String(), "尚未开放") {
+		if path == "/sync" && !strings.Contains(rec.Body.String(), "尚未开放") {
 			t.Fatalf("%s placeholder content missing", path)
 		}
+	}
+	magpie := performRequest(srv, http.MethodGet, "/magpie", nil, nil, session)
+	if magpie.Code != http.StatusOK {
+		t.Fatalf("/magpie status = %d", magpie.Code)
+	}
+	assertSecurityHeaders(t, magpie, "/magpie")
+	if !strings.Contains(magpie.Body.String(), "密钥查询") || strings.Contains(magpie.Body.String(), "尚未开放") {
+		t.Fatal("/magpie did not render the real Magpie page")
 	}
 	multica := performRequest(srv, http.MethodGet, "/multica", nil, nil, session)
 	if multica.Code != http.StatusOK {
@@ -803,7 +811,7 @@ func TestMulticaAppScriptUsesSingleTopLevelIIFE(t *testing.T) {
 	if !strings.HasPrefix(trimmed, "(function () {") || !strings.HasSuffix(trimmed, "})();") {
 		t.Fatal("app.js is not wrapped in one top-level IIFE")
 	}
-	for _, call := range []string{"initLogin();", "initOverview();", "initMultica();"} {
+	for _, call := range []string{"initLogin();", "initOverview();", "initMultica();", "initMagpie();"} {
 		if count := strings.Count(script, call); count != 1 {
 			t.Fatalf("app.js calls %s %d times, want exactly 1", call, count)
 		}

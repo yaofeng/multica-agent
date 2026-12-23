@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{.CSRF}}">
+<title>Magpie · Multica Runtime</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header>
+<strong>Multica Runtime</strong><span class="tag">本机</span>
+<form method="post" action="/logout" class="end logout-form">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<button type="submit">退出管理 ↗</button>
+</form>
+</header>
+<nav aria-label="主导航">
+<a href="/">概览</a>
+<a href="/multica">Multica</a>
+<a href="/magpie" aria-current="page">Magpie</a>
+<a href="/sync">工具同步</a>
+</nav>
+<main id="magpie-page" data-magpie-state="{{.View.Status.State}}" data-target="{{.View.Target}}">
+<div class="row"><h2>Magpie</h2></div>
+
+<article class="status-card" id="magpie-status-card" data-status-state="{{.View.Status.State}}">
+<div id="magpie-status-body">{{template "magpie-status-body" .View}}</div>
+</article>
+
+<div class="grid magpie-cards">
+<article id="magpie-connection-card">
+<h3>连接</h3>
+<form id="magpie-connection-form" autocomplete="off">
+<label for="magpie-target">服务根地址（仅 HTTPS 根地址）</label>
+<input class="field-input" id="magpie-target" type="url" value="{{.View.TargetInput}}" placeholder="https://magpie.example" autocomplete="off">
+<label for="magpie-key">密钥</label>
+<input class="field-input" id="magpie-key" type="password" value="" autocomplete="new-password" placeholder="{{if .View.KeyConfigured}}留空表示不修改{{else}}请输入密钥{{end}}">
+<p>密钥状态：<b id="magpie-key-state">{{if .View.KeyConfigured}}已配置{{else}}未配置{{end}}</b> <span class="muted">（{{.View.KeySource}}）</span></p>
+<p class="muted">当前地址：<code id="magpie-normalized-target">{{if .View.Target}}{{.View.Target}}{{else}}未配置{{end}}</code></p>
+<div id="magpie-preview" class="notice" hidden></div>
+<div id="magpie-connection-error" class="error" role="alert" hidden></div>
+<footer>
+<button type="submit" id="magpie-save" class="primary">保存连接</button>
+</footer>
+</form>
+<div id="magpie-connection-actions">
+{{if or (eq .View.Status.State "takeover") (eq .View.Status.State "inherited")}}
+<button type="button" id="magpie-clear">清除并停用…</button>
+{{end}}
+{{if or (eq .View.Status.State "takeover") (eq .View.Status.State "disabled")}}
+<button type="button" id="magpie-restore">恢复继承配置</button>
+{{end}}
+</div>
+<div id="magpie-action-error" class="error" role="alert" hidden></div>
+{{if .View.AllowedTargetsSet}}<p class="muted">部署者核准目标：{{range .View.AllowedTargets}}<code>{{.}}</code> {{end}}</p>{{end}}
+</article>
+
+<article id="magpie-query-card">
+<h3>密钥查询</h3>
+<div class="row">
+<button type="button" id="magpie-query-button">查询密钥</button>
+</div>
+<div id="magpie-query-result">{{template "magpie-query-result" .View}}</div>
+</article>
+
+<article id="magpie-models-card">
+<h3>模型目录</h3>
+<div class="row">
+<button type="button" id="magpie-models-button">刷新模型</button>
+</div>
+<div id="magpie-models-result">{{template "magpie-models-result" .View}}</div>
+</article>
+</div>
+
+<dialog id="magpie-confirm-dialog" class="modal">
+<form method="dialog" id="magpie-confirm-form">
+<h3 id="magpie-confirm-title">确认 Magpie 操作</h3>
+<div id="magpie-confirm-body"></div>
+<footer>
+<button type="button" id="magpie-confirm-cancel" autofocus>取消</button>
+<button type="button" id="magpie-confirm-ok" class="primary">确认</button>
+</footer>
+</form>
+</dialog>
+</main>
+</body>
+</html>
+
+{{define "magpie-status-body"}}
+<div class="row"><h3 class="end0">当前状态</h3><span class="status-badge status-{{.Status.State}} end">{{.Status.Label}}</span></div>
+<p class="status-line">{{.Status.Label}}</p>
+{{if .Status.Reason}}<p class="muted">{{.Status.Reason}}</p>{{end}}
+{{if .NoSyncScopeText}}<p class="muted">{{.NoSyncScopeText}}</p>{{end}}
+{{if .ClaudeStartupSkipped}}<div class="warn">{{.ClaudeStartupText}} <a href="/sync">工具同步</a></div>{{end}}
+{{if .Status.NextStep}}<p class="muted">下一步：{{.Status.NextStep}}</p>{{end}}
+{{if .Status.LockHeld}}<div class="warn">{{.Status.LockMessage}}</div>{{end}}
+{{if .Status.ManualRecovery}}<div class="warn">需人工恢复：{{.Status.BlockedReason}}。{{.Status.RecoveryAction}}</div>{{end}}
+{{if .Target}}<p class="muted">当前地址：<code>{{.Target}}</code>{{if .KeyConfigured}} · 密钥已配置{{else}} · 密钥未配置{{end}}</p>{{end}}
+{{if .ReadOnlyTag}}<p><span class="tag">{{.ReadOnlyTag}}</span> {{.ReadOnlyNote}}</p>{{end}}
+{{end}}
+
+{{define "magpie-query-result"}}
+{{if .QueryFailure}}
+<div class="error" role="alert">
+<p><b>{{.QueryFailure.Class}}</b>：{{.QueryFailure.Reason}}</p>
+{{if .QueryFailure.NextStep}}<p>下一步：{{.QueryFailure.NextStep}}</p>{{end}}
+<button type="button" data-magpie-retry="query">重试</button>
+</div>
+{{else if .Query}}
+<div class="magpie-query" data-magpie-query-state="success">
+<p class="muted magpie-query-meta">{{text .Query.At}} {{.Query.Status}}</p>
+<p><b>{{.Query.Name}}</b> · 版本 {{.Query.Version}}{{if .Query.ReadOnly}} <span class="tag">只读</span>{{end}}</p>
+{{if .Query.ReadOnly}}<p class="muted">只读密钥只能查看信息和用量，不能用于同步</p>{{end}}
+<div class="magpie-usage">
+{{range .Query.Usage}}
+<div class="magpie-usage-period" data-magpie-period="{{.Key}}">
+<p><b>{{.Label}}</b>　{{.Calls}} 次　{{.Total}} tokens　{{.Cost}}</p>
+<p class="muted">输入 {{.Input}}　输出 {{.Output}}　缓存读取 {{.CacheRead}}　缓存写入 {{.CacheWrite}}</p>
+<p class="muted">错误 {{.Errors}}</p>
+</div>
+{{end}}
+</div>
+<div class="magpie-top-models">
+<h4>近 30 天常用</h4>
+{{if .Query.Top}}
+<ul class="plain-list">
+{{range .Query.Top}}<li><code>{{.ID}}</code> · {{.Tokens}} tokens</li>{{end}}
+</ul>
+{{else}}<p class="muted">近 30 天暂无模型使用记录。</p>{{end}}
+</div>
+<div class="magpie-limits">
+<h4>额度</h4>
+{{if .Query.Limits}}
+{{range .Query.Limits}}
+<div class="magpie-limit item">
+<p><b>{{.Period}}</b>{{if .Model}} · {{.Model}}{{end}} · {{.Exhausted}}</p>
+<p class="muted">tokens {{.Tokens}} / {{.TokenLimit}}　费用 {{.Cost}} / {{.CostLimit}}　账户已用 {{.AccountUse}}　停止线 {{.UsedPct}}{{if not .Total}}　重置时间 {{text .ResetAt}}{{end}}</p>
+</div>
+{{end}}
+{{else}}<p class="muted">未设额度限制</p>{{end}}
+</div>
+<div class="magpie-key-models">
+<p><b>密钥模型 {{len .Query.Models}} 个</b>{{if .Query.Tiers}} · Claude 档位：{{range .Query.Tiers}}{{.Tier}} → {{.Model}}　{{end}}{{else}} · Claude 档位未设置{{end}}</p>
+{{if .Query.Models}}
+<ul class="plain-list">
+{{range .Query.Models}}<li><code>{{.ID}}</code> · {{.Label}}</li>{{end}}
+</ul>
+{{else}}<p class="muted">这组密钥没有可用模型。</p>{{end}}
+{{if not .Query.Tiers}}<p class="muted">网关未返回 Claude 档位配置。</p>{{end}}
+</div>
+</div>
+{{else if .KeyConfigured}}
+<p class="muted">已配置密钥，尚未查询。点击「查询密钥」查看名称、用量与额度。</p>
+{{else}}
+<p class="muted">还没有配置 Magpie 密钥。请先在上方填写服务根地址和密钥，并保存连接。</p>
+{{end}}
+{{end}}
+
+{{define "magpie-models-result"}}
+{{if .ModelsFailure}}
+<div class="error" role="alert">
+<p><b>{{.ModelsFailure.Class}}</b>：{{.ModelsFailure.Reason}}</p>
+{{if .ModelsFailure.NextStep}}<p>下一步：{{.ModelsFailure.NextStep}}</p>{{end}}
+<button type="button" data-magpie-retry="models">重试</button>
+</div>
+{{else if .Models}}
+<div class="magpie-models" data-magpie-models-state="success">
+<p class="muted magpie-query-meta">{{text .Models.At}} {{.Models.Status}}</p>
+{{if .Models.Models}}
+<div class="magpie-model-list">
+{{range .Models.Models}}
+<div class="item magpie-model-row">
+<p><b><code>{{.ID}}</code></b> {{.Label}}</p>
+<p class="muted">上下文 {{.Context}}　最大输出 {{.MaxOutput}}　{{.Modalities}}</p>
+</div>
+{{end}}
+</div>
+{{else}}<p class="muted">网关没有返回任何模型。</p>{{end}}
+</div>
+{{else if .KeyConfigured}}
+<p class="muted">已配置密钥，尚未刷新模型目录。点击「刷新模型」查看可用模型、上下文窗口与输出上限。</p>
+{{else}}
+<p class="muted">还没有配置 Magpie 密钥。保存连接后即可刷新模型目录。</p>
+{{end}}
+{{end}}
