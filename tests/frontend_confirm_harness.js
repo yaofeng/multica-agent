@@ -2576,6 +2576,105 @@
     assert(env.requestsTo("/api/magpie/startup-render").length === 2, "overview polling continued after completion");
   });
 
+  scenario("magpie query and models restart stopped startup polling when still running", async function () {
+    var env = createEnv({ magpie: true });
+    var body = env.el("magpie-status-body");
+    body.setAttribute("data-startup-render-status", "running");
+    body.textContent = "配置中：正在按环境变量自动配置工具…";
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        return { status: 500, data: { error: "poll failed" } };
+      }
+      if (req.path === "/api/magpie/key/query" && req.method === "POST") {
+        return {
+          status: 200,
+          data: {
+            status_html: "<p>RUNNING_AFTER_QUERY</p>",
+            query_html: "<p>QUERY_RESULT</p>",
+            startup_render: { status: "running", detail: "配置中" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "running" } }
+          }
+        };
+      }
+      if (req.path === "/api/magpie/models/refresh" && req.method === "POST") {
+        return {
+          status: 200,
+          data: {
+            status_html: "<p>RUNNING_AFTER_MODELS</p>",
+            models_html: "<p>MODELS_RESULT</p>",
+            startup_render: { status: "running", detail: "配置中" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "running" } }
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await env.advance(6000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 3, "magpie polling did not stop after three failures");
+    assertContains(body.textContent, "无法连接管理服务，请重试。", "magpie failure notice missing before query");
+    env.el("magpie-query-button").click();
+    await env.flush();
+    assert(body.getAttribute("data-startup-render-status") === "running", "query response did not restore running state");
+    assertContains(body.innerHTML, "RUNNING_AFTER_QUERY", "query response did not replace status panel");
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 4, "query response did not restart startup polling");
+    await env.advance(4000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 6, "restarted startup polling did not stop after three failures");
+    assertContains(body.textContent, "无法连接管理服务，请重试。", "magpie failure notice missing before models refresh");
+    env.el("magpie-models-button").click();
+    await env.flush();
+    assert(body.getAttribute("data-startup-render-status") === "running", "models response did not restore running state");
+    assertContains(body.innerHTML, "RUNNING_AFTER_MODELS", "models response did not replace status panel");
+    await env.advance(2000);
+    assert(env.requestsTo("/api/magpie/startup-render").length === 7, "models response did not restart startup polling");
+  });
+
+  scenario("magpie startup retry timeout marks running and resumes polling from BFCache", async function () {
+    var env = createEnv({ magpie: true });
+    var body = env.el("magpie-status-body");
+    body.setAttribute("data-startup-render-status", "partial");
+    body.textContent = "old partial";
+    var polls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render/retry" && req.method === "POST") {
+        return { hang: true };
+      }
+      if (req.path === "/api/magpie/startup-render" && req.method === "GET") {
+        polls++;
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            startup_render: { status: "success", detail: "已按环境变量自动配置工具，Claude 的密钥未写入。" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, startup_render: { status: "success" } },
+            status_html: "<p>RETRY_TIMEOUT_RESUMED</p>"
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var retry = env.document.createElement("button");
+    retry.setAttribute("data-magpie-retry", "startup");
+    env.el("magpie-page").dispatchEvent({ type: "click", target: retry });
+    assert(body.getAttribute("data-startup-render-status") === "running", "magpie retry did not mark startup running");
+    assertContains(body.textContent, "正在重试启动自动配置…", "magpie retry progress text missing");
+    await env.advance(19999);
+    assert(polls === 0, "magpie retry poll started before timeout");
+    await env.advance(1);
+    assert(body.getAttribute("data-startup-render-status") === "running", "magpie retry timeout lost running state");
+    env.window.dispatchEvent({ type: "pagehide", persisted: true });
+    await env.advance(10000);
+    assert(polls === 0, "magpie retry polling continued after pagehide");
+    env.window.dispatchEvent({ type: "pageshow", persisted: true });
+    await env.advance(2000);
+    assert(polls === 1, "magpie retry timeout polling did not resume from BFCache");
+    assertContains(body.innerHTML, "RETRY_TIMEOUT_RESUMED", "magpie retry resumed poll did not apply result");
+    await env.advance(10000);
+    assert(polls === 1, "magpie retry polling continued after completion");
+  });
+
   scenario("multica edit drawer opens, focuses input, closes clean drafts and Esc", async function () {
     var env = createEnv();
     env.load();

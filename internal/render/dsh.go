@@ -1478,7 +1478,12 @@ func (r *Renderer) renderDSH() (bool, error) {
 		locations[cleanPath] = pickDSHWriteLocation(locations[cleanPath], file.location)
 	}
 	if len(final) == 0 {
-		r.stepApplied = true
+		for _, file := range prepared {
+			if file.exists {
+				r.stepApplied = true
+				break
+			}
+		}
 		return false, nil
 	}
 	paths := make([]string, 0, len(final))

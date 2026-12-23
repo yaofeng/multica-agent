@@ -171,9 +171,8 @@ func defaultResolveHost(host string) ([]string, error) {
 	return out, nil
 }
 
-// loopbackTargetRejectedMessage is the shared rejection copy for loopback and
-// unspecified target hosts (literal or resolved), used by page target
-// validation and the pre-login check.
+// loopbackTargetRejectedMessage is the rejection copy for literal loopback and
+// unspecified target hosts used by connection save and preview validation.
 const loopbackTargetRejectedMessage = "回环或未指定地址（127.0.0.1、::1、0.0.0.0、::、localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者改用可经代理访问的地址。"
 
 // validateCredentialTargetForMode applies the shared HTTPS target policy to a

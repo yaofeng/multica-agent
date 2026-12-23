@@ -2706,6 +2706,9 @@
           return;
         }
         applyResult(res.data, "query");
+        if (startupStatus(res.data) === "running") {
+          startStartupPolling();
+        }
       }).catch(function (err) {
         localResultError(queryResult, err && err.requestTimedOut ? "查询超时，请重试。" : "无法连接管理服务，请重试。", "query");
       }).then(function () {
@@ -2739,6 +2742,9 @@
           return;
         }
         applyResult(res.data, "models");
+        if (startupStatus(res.data) === "running") {
+          startStartupPolling();
+        }
       }).catch(function (err) {
         localResultError(modelsResult, err && err.requestTimedOut ? "刷新超时，请重试。" : "无法连接管理服务，请重试。", "models");
       }).then(function () {
@@ -2760,12 +2766,18 @@
         button.disabled = true;
         button.textContent = "重试中…";
       }
+      if (statusBody) {
+        statusBody.setAttribute("data-startup-render-status", "running");
+      }
       setResultProgress(statusBody, "正在重试启动自动配置…");
       requestJSON("/api/magpie/startup-render/retry", {}, 20000).then(function (res) {
         if (!res || res.redirect) {
           return;
         }
         if (!res.ok || !res.data || typeof res.data.status_html !== "string") {
+          if (statusBody) {
+            statusBody.setAttribute("data-startup-render-status", "failed");
+          }
           localResultError(statusBody, firstLineError(res.data, "启动自动配置重试失败，请重试。"), "startup");
           return;
         }
@@ -2777,6 +2789,9 @@
         if (err && err.requestTimedOut) {
           startStartupPolling();
           return;
+        }
+        if (statusBody) {
+          statusBody.setAttribute("data-startup-render-status", "failed");
         }
         localResultError(statusBody, "无法连接管理服务，请重试。", "startup");
       }).then(function () {

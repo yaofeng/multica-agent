@@ -199,3 +199,52 @@ func TestRunDetailedLeavesWrittenFalseForFailedStep(t *testing.T) {
 		t.Fatalf("Codex step = %+v, want failure without written", codex)
 	}
 }
+
+func TestRunDetailedLeavesWrittenFalseWhenSkippedProfileWritesNothing(t *testing.T) {
+	home := setupTest(t)
+	profileDir := filepath.Join(home, ".dsh", "profiles", "multica")
+	if err := os.RemoveAll(profileDir); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside-profile")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "package.json"), []byte(`{"name":"outside-profile"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, profileDir); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	globalPatch := filepath.Join(home, ".dsh", "cordis.patch.yml")
+	if err := os.Remove(globalPatch); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+
+	cfg := LoadConfig()
+	cfg.BaseURL = testServer.URL
+	cfg.SkipClaude = true
+	var stdout, stderr bytes.Buffer
+	cfg.Stdout = &stdout
+	cfg.Stderr = &stderr
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		result := RunDetailed(cfg)
+		if len(result.Steps) != 2 {
+			t.Fatalf("attempt %d steps = %+v", attempt, result.Steps)
+		}
+		dsh := result.Steps[0]
+		if dsh.Success || dsh.Written {
+			t.Fatalf("attempt %d DSH step = %+v, want not success and not written", attempt, dsh)
+		}
+		if !strings.Contains(dsh.Error, "skipping DSH profile") {
+			t.Fatalf("attempt %d DSH error = %q, want skipped profile warning", attempt, dsh.Error)
+		}
+		if !result.Failed() {
+			t.Fatalf("attempt %d result did not fail on skipped profile warning", attempt)
+		}
+		if _, err := os.Lstat(globalPatch); !os.IsNotExist(err) {
+			t.Fatalf("attempt %d created global patch despite skipped profile (err=%v)", attempt, err)
+		}
+	}
+}

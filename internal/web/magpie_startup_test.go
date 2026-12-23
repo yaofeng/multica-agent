@@ -1433,3 +1433,45 @@ func TestRuntimeGateMagpieModeReasonsToStderr(t *testing.T) {
 		})
 	}
 }
+
+func TestMagpieRenderOutcomeSkippedProfileWithNoWritesIsNotWrittenIncomplete(t *testing.T) {
+	const skipped = "跳过 DSH profile: symlink"
+	cases := []struct {
+		name     string
+		steps    []render.StepResult
+		want     string
+		wantText string
+	}{
+		{
+			name:     "only skipped step fails",
+			steps:    []render.StepResult{{Name: "dsh", Error: skipped}},
+			want:     "failed",
+			wantText: "DSH 没有配置完成。",
+		},
+		{
+			name:     "skipped step beside configured tool",
+			steps:    []render.StepResult{{Name: "dsh", Error: skipped}, {Name: "Codex", Success: true}},
+			want:     "partial",
+			wantText: "Codex 已配置；DSH 没有配置完成。",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, failure, _ := magpieRenderOutcome(render.RunResult{
+				Ran:           true,
+				ModelsFetched: true,
+				Steps:         tc.steps,
+				Warnings:      []string{skipped},
+			})
+			if status != tc.want {
+				t.Fatalf("status = %q, want %q", status, tc.want)
+			}
+			if !strings.HasPrefix(failure.Reason, tc.wantText) {
+				t.Fatalf("reason = %q, want prefix %q", failure.Reason, tc.wantText)
+			}
+			if strings.Contains(failure.Reason, "已写入配置") {
+				t.Fatalf("reason claimed written configuration with no writes: %q", failure.Reason)
+			}
+		})
+	}
+}
