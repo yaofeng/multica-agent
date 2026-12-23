@@ -7352,6 +7352,9 @@ func TestCleanupProcessGroupAfterReapMissingMemberIdentitySendsNoSignals(t *test
 	if !errors.Is(err, ErrDaemonGroupUnconfirmed) {
 		t.Fatalf("missing member identity cleanup err=%v, want ErrDaemonGroupUnconfirmed", err)
 	}
+	if !strings.Contains(err.Error(), "synthetic pidfd unavailable") {
+		t.Fatalf("missing member identity cleanup dropped underlying error: %v", err)
+	}
 	if groupSignals != 0 || memberSignals != 0 {
 		t.Fatalf("missing identity sent signals: group=%d member=%d, want 0/0", groupSignals, memberSignals)
 	}

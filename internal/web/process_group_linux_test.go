@@ -17,7 +17,11 @@ import (
 func startReapedGroupWithMember(t *testing.T, markerFile *os.File) (int, int) {
 	t.Helper()
 	pidPath := filepath.Join(t.TempDir(), "member.pid")
-	cmd := exec.Command("/bin/sh", "-c", `sleep 30 3<&3 </dev/null >/dev/null 2>&1 & echo $! > "$1"; exit 0`, "sh", pidPath)
+	script := `sleep 30 </dev/null >/dev/null 2>&1 & echo $! > "$1"; exit 0`
+	if markerFile != nil {
+		script = `sleep 30 3<&3 </dev/null >/dev/null 2>&1 & echo $! > "$1"; exit 0`
+	}
+	cmd := exec.Command("/bin/sh", "-c", script, "sh", pidPath)
 	if markerFile != nil {
 		cmd.ExtraFiles = []*os.File{markerFile}
 	}
@@ -29,9 +33,6 @@ func startReapedGroupWithMember(t *testing.T, markerFile *os.File) (int, int) {
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("group leader wait: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = syscall.Kill(-groupPID, syscall.SIGKILL)
-	})
 	raw, err := os.ReadFile(pidPath)
 	if err != nil {
 		t.Fatal(err)
@@ -40,14 +41,21 @@ func startReapedGroupWithMember(t *testing.T, markerFile *os.File) (int, int) {
 	if err != nil || memberPID <= 0 {
 		t.Fatalf("member pid = %q err=%v", raw, err)
 	}
+	t.Cleanup(func() {
+		if pgrp, state, ok := linuxProcessGroupState(memberPID); ok && pgrp == groupPID &&
+			state != 'Z' && state != 'X' && state != 'x' {
+			_ = syscall.Kill(memberPID, syscall.SIGKILL)
+		}
+	})
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if linuxProcessGroup(memberPID) == groupPID {
+		pgrp, state, ok := linuxProcessGroupState(memberPID)
+		if ok && pgrp == groupPID && state != 'Z' && state != 'X' && state != 'x' {
 			return groupPID, memberPID
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("member %d did not join reaped leader group %d", memberPID, groupPID)
+	t.Fatalf("member %d did not join and run in reaped leader group %d", memberPID, groupPID)
 	return 0, 0
 }
 
@@ -90,6 +98,9 @@ func TestCleanupProcessGroupLinuxUnprovenGroupReceivesNoSignalAfterReap(t *testi
 		t.Fatal(err)
 	}
 	groupPID, memberPID := startReapedGroupWithMember(t, nil)
+	if pgrp, state, ok := linuxProcessGroupState(memberPID); !ok || pgrp != groupPID || state == 'Z' || state == 'X' || state == 'x' {
+		t.Fatalf("member %d not running before cleanup: pgrp=%d state=%q ok=%v", memberPID, pgrp, state, ok)
+	}
 	err := cleanupProcessGroup(processGroupIdentity{pid: groupPID, marker: markerPath}, time.Now().Add(200*time.Millisecond), defaultProcessGroupOps())
 	if !errors.Is(err, ErrDaemonGroupUnconfirmed) {
 		t.Fatalf("unproven group cleanup err=%v, want ErrDaemonGroupUnconfirmed", err)

@@ -154,7 +154,7 @@ func cleanupProcessGroup(identity processGroupIdentity, deadline time.Time, ops 
 		}
 		members, err := ops.listMembers(identity.pid)
 		if err != nil {
-			return ErrDaemonGroupUnconfirmed
+			return fmt.Errorf("%w: list members: %w", ErrDaemonGroupUnconfirmed, err)
 		}
 		if len(members) > 0 {
 			identities := make([]processGroupMemberIdentity, 0, len(members))
@@ -166,7 +166,7 @@ func cleanupProcessGroup(identity processGroupIdentity, deadline time.Time, ops 
 			for _, member := range members {
 				if member <= 0 {
 					closeAll()
-					return ErrDaemonGroupUnconfirmed
+					return fmt.Errorf("%w: invalid member pid %d", ErrDaemonGroupUnconfirmed, member)
 				}
 				id, err := ops.openIdentity(member)
 				if err != nil {
@@ -174,7 +174,7 @@ func cleanupProcessGroup(identity processGroupIdentity, deadline time.Time, ops 
 						continue
 					}
 					closeAll()
-					return ErrDaemonGroupUnconfirmed
+					return fmt.Errorf("%w: open member %d identity: %w", ErrDaemonGroupUnconfirmed, member, err)
 				}
 				identities = append(identities, id)
 			}
@@ -194,8 +194,8 @@ func cleanupProcessGroup(identity processGroupIdentity, deadline time.Time, ops 
 				if !liveChecked {
 					current, listErr := ops.listMembers(identity.pid)
 					if listErr != nil {
-						unproven = true
-						break
+						closeAll()
+						return fmt.Errorf("%w: verify member list: %w", ErrDaemonGroupUnconfirmed, listErr)
 					}
 					liveMembers = make(map[int]bool, len(current))
 					for _, member := range current {
@@ -221,7 +221,7 @@ func cleanupProcessGroup(identity processGroupIdentity, deadline time.Time, ops 
 					continue
 				}
 				closeAll()
-				return ErrDaemonGroupUnconfirmed
+				return fmt.Errorf("%w: signal member %d: %w", ErrDaemonGroupUnconfirmed, id.pid, err)
 			}
 			closeAll()
 		}
