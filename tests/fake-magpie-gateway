@@ -25,9 +25,11 @@ tests exercise the Magpie page without another server:
   /models-fail/v1/models          -> 500 JSON with a synthetic raw-body marker
 
 Optional --tls-cert/--tls-key serve HTTPS so the Web client can be tested with
-a private CA.  Every request is appended to the log file as "<METHOD> <PATH>"
-only.  Request headers, query strings, and bodies are never logged, so
-credentials cannot leak.
+a private CA. Optional --fail-models-file PATH makes GET /v1/models return a
+500 with the models-fail raw-body marker while that file exists, allowing the
+Web startup renderer retry flow to be tested against one gateway. Every request
+is appended to the log file as "<METHOD> <PATH>" only. Request headers, query
+strings, and bodies are never logged, so credentials cannot leak.
 """
 
 import argparse
@@ -70,9 +72,10 @@ class GatewayServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, fixtures, log_path, tls_cert=None, tls_key=None):
+    def __init__(self, address, fixtures, log_path, tls_cert=None, tls_key=None, fail_models_file=""):
         self.fixtures = fixtures
         self.log_lock = threading.Lock()
+        self.fail_models_file = fail_models_file
         self.log_file = open(log_path, "a", encoding="utf-8", buffering=1)
         super().__init__(address, GatewayHandler)
         if tls_cert or tls_key:
@@ -128,6 +131,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
         scenario, endpoint = split_route(path)
         if scenario is None:
             self._send_bytes(404, b'{"error":"not found"}\n')
+            return
+        if (
+            endpoint == "/v1/models"
+            and self.server.fail_models_file
+            and os.path.exists(self.server.fail_models_file)
+        ):
+            self._send_bytes(500, RAW_BODY_MARKERS["models-fail"])
             return
         if scenario in RAW_BODY_MARKERS:
             status = {
@@ -265,6 +275,12 @@ def main():
         metavar="FILE",
         help="PEM private key for HTTPS mode (requires --tls-cert)",
     )
+    parser.add_argument(
+        "--fail-models-file",
+        default="",
+        metavar="FILE",
+        help="return a synthetic 500 for /v1/models while FILE exists",
+    )
     args = parser.parse_args()
     if bool(args.tls_cert) != bool(args.tls_key):
         parser.error("--tls-cert and --tls-key must be supplied together")
@@ -276,6 +292,7 @@ def main():
             args.log,
             tls_cert=args.tls_cert or None,
             tls_key=args.tls_key or None,
+            fail_models_file=args.fail_models_file or "",
         )
     except (OSError, ValueError, ssl.SSLError) as exc:
         parser.error("cannot listen on %s:%s: %s" % (args.listen[0], args.listen[1], exc))

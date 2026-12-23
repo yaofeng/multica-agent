@@ -94,6 +94,17 @@
 {{if .Status.Reason}}<p class="muted">{{.Status.Reason}}</p>{{end}}
 {{if .NoSyncScopeText}}<p class="muted">{{.NoSyncScopeText}}</p>{{end}}
 {{if .ClaudeStartupSkipped}}<div class="warn">{{.ClaudeStartupText}} <a href="/sync">工具同步</a></div>{{end}}
+{{if .StartupRender}}
+{{if eq .StartupRender.Status "failed"}}
+<div class="error" data-magpie-startup="failed" role="alert">
+<p><b>{{if .StartupRender.Failure}}{{.StartupRender.Failure.Class}}{{else}}渲染失败{{end}}</b>：{{if .StartupRender.Failure}}{{.StartupRender.Failure.Reason}}{{else}}启动自动配置失败。{{end}}</p>
+{{if .StartupRender.Failure}}{{if .StartupRender.Failure.NextStep}}<p>下一步：{{.StartupRender.Failure.NextStep}}</p>{{end}}{{end}}
+<button type="button" data-magpie-retry="startup">重试</button>
+</div>
+{{else}}
+<p class="muted" data-magpie-startup="{{.StartupRender.Status}}">{{.StartupRender.Detail}}{{if .StartupRender.At}} · {{text .StartupRender.At}}{{end}}</p>
+{{end}}
+{{end}}
 {{if .Status.NextStep}}<p class="muted">下一步：{{.Status.NextStep}}</p>{{end}}
 {{if .Status.LockHeld}}<div class="warn">{{.Status.LockMessage}}</div>{{end}}
 {{if .Status.ManualRecovery}}<div class="warn">需人工恢复：{{.Status.BlockedReason}}。{{.Status.RecoveryAction}}</div>{{end}}

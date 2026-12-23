@@ -134,6 +134,12 @@ type RuntimeController struct {
 	magpieMu          sync.Mutex
 	magpieQueryCache  *magpieQueryCache
 	magpieModelsCache *magpieModelsCache
+	magpieStartup     *MagpieStartupRenderView
+	// magpieRenderMu serializes Web startup auto-rendering with Magpie mode
+	// change transactions. Mode write handlers acquire opMu first and then this
+	// mutex so one mode transaction holds the single write lock for its whole
+	// duration while startup rendering never takes opMu.
+	magpieRenderMu sync.Mutex
 
 	// stopDaemonOverride is a test seam for deterministic Stop failure tests;
 	// production always uses DaemonRunner.StopContext.

@@ -133,33 +133,16 @@ func magpieRootCAs(cfg Config) (*x509.CertPool, *FailureInfo) {
 	return pool, nil
 }
 
-// fetchMagpieJSON performs one read-only Magpie gateway request. It re-resolves
-// and validates the target for every request, dials only the validated IPs,
-// never uses environment proxies, never follows redirects, verifies TLS >= 1.2,
-// enforces the configured timeout and the 8 MiB response cap, and only accepts
-// an HTTP 200 JSON object. Raw status bodies and gateway messages never leave
-// this function.
-func fetchMagpieJSON(cfg Config, mode string, target CredentialTarget, key string, endpoint string) (map[string]any, *FailureInfo) {
+// newMagpieStrictHTTPClient builds the shared Magpie transport: it dials only
+// the pre-resolved validated IPs, never uses environment proxies, never
+// follows redirects, verifies TLS >= 1.2 with the target hostname and optional
+// private CA, and enforces the bounded timeout. Both JSON queries and the Web
+// startup renderer use this transport.
+func newMagpieStrictHTTPClient(cfg Config, target CredentialTarget, addrs []string, timeout time.Duration, rootCAs *x509.CertPool) *http.Client {
 	cfg = cfg.withDefaults()
-	addrs, resolveFailure := resolveMagpieTargetForMode(cfg, mode, target)
-	if resolveFailure != nil {
-		return nil, resolveFailure
-	}
-	if strings.TrimSpace(key) == "" {
-		f := magpieFailure("未配置密钥", "尚未配置 Magpie 密钥。", "请填写并保存 Magpie 密钥后重试。")
-		return nil, &f
-	}
-	rootCAs, caFailure := magpieRootCAs(cfg)
-	if caFailure != nil {
-		return nil, caFailure
-	}
-	timeout := cfg.MagpieTimeout
 	if timeout <= 0 {
 		timeout = DefaultMagpieTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
 	dial := cfg.DialProxy
 	if dial == nil {
 		dialer := &net.Dialer{Timeout: 5 * time.Second}
@@ -191,13 +174,42 @@ func fetchMagpieJSON(cfg Config, mode string, target CredentialTarget, key strin
 		},
 		DisableKeepAlives: true,
 	}
-	client := &http.Client{
+	return &http.Client{
 		Transport: transport,
 		Timeout:   timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+// fetchMagpieJSON performs one read-only Magpie gateway request. It re-resolves
+// and validates the target for every request, dials only the validated IPs,
+// never uses environment proxies, never follows redirects, verifies TLS >= 1.2,
+// enforces the configured timeout and the 8 MiB response cap, and only accepts
+// an HTTP 200 JSON object. Raw status bodies and gateway messages never leave
+// this function.
+func fetchMagpieJSON(cfg Config, mode string, target CredentialTarget, key string, endpoint string) (map[string]any, *FailureInfo) {
+	cfg = cfg.withDefaults()
+	addrs, resolveFailure := resolveMagpieTargetForMode(cfg, mode, target)
+	if resolveFailure != nil {
+		return nil, resolveFailure
+	}
+	if strings.TrimSpace(key) == "" {
+		f := magpieFailure("未配置密钥", "尚未配置 Magpie 密钥。", "请填写并保存 Magpie 密钥后重试。")
+		return nil, &f
+	}
+	rootCAs, caFailure := magpieRootCAs(cfg)
+	if caFailure != nil {
+		return nil, caFailure
+	}
+	timeout := cfg.MagpieTimeout
+	if timeout <= 0 {
+		timeout = DefaultMagpieTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	client := newMagpieStrictHTTPClient(cfg, target, addrs, timeout, rootCAs)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, MagpieEndpointURL(target, endpoint), nil)
 	if err != nil {
 		f := magpieMalformedFailure()

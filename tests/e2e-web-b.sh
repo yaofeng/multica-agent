@@ -535,6 +535,7 @@ wait_api_ready() {
 }
 
 start_web() {
+    local magpie_base="${1:-}" magpie_key="${2:-}" magpie_model="${3:-}"
     docker exec -u ubuntu "$NAME" rm -f /tmp/e2e/serve.pid >/dev/null 2>&1 || true
     docker exec -d -u ubuntu "$NAME" env \
         HOME=/tmp/e2e/home \
@@ -555,8 +556,9 @@ start_web() {
         MULTICA_TOKEN= \
         MULTICA_WEB_ALLOWED_TARGETS="$TARGET,$MAGPIE_ALLOWED_TARGETS" \
         MULTICA_WEB_MAGPIE_CA_FILE=/tmp/e2e/magpie-certs/ca.crt \
-        MAGPIE_BASE_URL= \
-        MAGPIE_API_KEY= \
+        MAGPIE_BASE_URL="$magpie_base" \
+        MAGPIE_API_KEY="$magpie_key" \
+        MAGPIE_DEFAULT_MODEL="$magpie_model" \
         MULTICA_DEBUG=1 \
         MULTICA_WORKSPACE_ID=should-be-stripped \
         /bin/sh -c 'echo $$ > /tmp/e2e/serve.pid; exec /usr/local/bin/runtime-manager serve >>/tmp/e2e/serve.log 2>&1' \
@@ -699,7 +701,7 @@ generate_magpie_tls() {
 }
 
 start_magpie_gateway() {
-    docker exec -d -u ubuntu "$TARGET_CONTAINER" sh -c "exec python3 /opt/e2e/fake-magpie-gateway --listen 0.0.0.0:${MAGPIE_PORT} --fixtures /opt/e2e/fixtures --log /tmp/e2e/magpie-gateway.log --tls-cert /tmp/e2e/magpie-certs/server.crt --tls-key /tmp/e2e/magpie-certs/server.key > /tmp/e2e/magpie-gateway.out 2> /tmp/e2e/magpie-gateway.err" \
+    docker exec -d -u ubuntu "$TARGET_CONTAINER" sh -c "exec python3 /opt/e2e/fake-magpie-gateway --listen 0.0.0.0:${MAGPIE_PORT} --fixtures /opt/e2e/fixtures --log /tmp/e2e/magpie-gateway.log --tls-cert /tmp/e2e/magpie-certs/server.crt --tls-key /tmp/e2e/magpie-certs/server.key --fail-models-file /tmp/e2e/magpie-fail > /tmp/e2e/magpie-gateway.out 2> /tmp/e2e/magpie-gateway.err" \
         || fail "start fake Magpie gateway"
     local ready=0
     for _ in $(seq 1 100); do
@@ -1117,7 +1119,7 @@ check_query_failure(target + "/oversize", key2, "响应过大", "8 MiB")
 
 code, confirm, _ = client.api("POST", "/api/magpie/connection/clear/confirm", {})
 assert code == 200 and confirm.get("message") == CLEAR and confirm.get("confirm_token"), (code, confirm)
-code, cancelled, _ = client.api("POST", "/api/multica/confirm/cancel", {"confirm_token": confirm["confirm_token"]})
+code, cancelled, _ = client.api("POST", "/api/magpie/confirm/cancel", {"confirm_token": confirm["confirm_token"]})
 assert code == 200, (code, cancelled)
 code, err, _ = client.api("POST", "/api/magpie/connection/clear", {"confirm_token": confirm["confirm_token"]})
 assert code in (403, 409), (code, err)
@@ -1494,5 +1496,177 @@ PY
 then
     fail "profile mode or final token check failed"
 fi
+
+
+# ---- C-2: inherited startup auto-render, Claude skip, failure/retry, takeover restart ----
+docker exec -u ubuntu "$NAME" sh -c '
+set -e
+mkdir -p /tmp/e2e/home/.claude /tmp/e2e/home/.codex /tmp/e2e/home/.dsh
+printf "{\n  \"env\": {\"KEEP_ME\": \"yes\", \"ANTHROPIC_AUTH_TOKEN\": \"keep-plaintext\"}\n}\n" > /tmp/e2e/home/.claude/settings.json
+chmod 600 /tmp/e2e/home/.claude/settings.json
+printf "{\n  \"mcpServers\": {\"user-mcp\": {\"type\": \"stdio\", \"command\": \"user-mcp\"}}\n}\n" > /tmp/e2e/home/.claude.json
+chmod 600 /tmp/e2e/home/.claude.json
+printf "{\n  \"models\": [\n    {\"slug\": \"user/current\", \"display_name\": \"User Current\"}\n  ]\n}\n" > /tmp/e2e/home/.codex/models.json
+rm -f /tmp/e2e/home/.codex/config.toml /tmp/e2e/home/.dsh/cordis.patch.yml /tmp/e2e/c2-before.json
+' || fail "prepare C-2 tool fixtures"
+docker exec -u ubuntu "$NAME" touch /tmp/e2e/magpie-fail || fail "enable fake gateway models failure"
+start_web "$MAGPIE_TARGET" "$FAKE_MAGPIE_KEY" "group/deepseek-v4.1-flash"
+wait_api_ready
+
+if ! docker exec -i -u ubuntu "$NAME" env \
+    WEB_PORT="$WEB_PORT" \
+    MAGPIE_TARGET="$MAGPIE_TARGET" \
+    FAKE_MAGPIE_KEY="$FAKE_MAGPIE_KEY" \
+    python3 - "magpie-c2-retry" <<'PY'
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, "/tmp/e2e")
+import api_lib
+
+target = os.environ["MAGPIE_TARGET"]
+key = os.environ["FAKE_MAGPIE_KEY"]
+CLAUDE_SKIP = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在工具同步中单独确认。"
+settings_before = open("/tmp/e2e/home/.claude/settings.json", "rb").read()
+user_before = open("/tmp/e2e/home/.claude.json", "rb").read()
+
+client = api_lib.login_client()
+
+
+def wait_startup(client, want):
+    last = None
+    for _ in range(200):
+        code, page, _ = client.api("GET", "/api/magpie")
+        assert code == 200, (code, page)
+        last = page
+        sr = page.get("startup_render") or {}
+        if sr.get("status") == want:
+            return page
+        time.sleep(0.1)
+    raise AssertionError(f"startup render never reached {want}: {last.get('startup_render')}")
+
+
+page = wait_startup(client, "failed")
+assert page["status"]["state"] == "inherited" and page["status"]["label"] == "使用环境配置", page["status"]
+assert page.get("claude_startup_skipped") is True and page.get("claude_startup_text") == CLAUDE_SKIP, page
+sr = page["startup_render"]
+assert sr["status"] == "failed" and sr.get("failure"), sr
+assert "SYNTHETIC_GATEWAY_RAW" not in json.dumps(page), page
+code, html = client.request("GET", "/magpie")
+assert code == 200
+for needle in [CLAUDE_SKIP, '<a href="/sync">工具同步</a>', 'data-magpie-retry="startup"', "重试", "启动自动配置失败"]:
+    assert needle in html, (needle, html[:2000])
+assert "SYNTHETIC_GATEWAY_RAW" not in html and key not in html
+
+code, overview = client.request("GET", "/")
+assert code == 200
+for needle in ['data-magpie-card', 'data-magpie-state="inherited"', "使用环境配置", 'data-overview-magpie-retry="startup"', "重试"]:
+    assert needle in overview, (needle, overview[:2000])
+assert "SYNTHETIC_GATEWAY_RAW" not in overview and key not in overview
+assert open("/tmp/e2e/home/.claude/settings.json", "rb").read() == settings_before
+assert open("/tmp/e2e/home/.claude.json", "rb").read() == user_before
+
+os.remove("/tmp/e2e/magpie-fail")
+code, payload, text = client.api("POST", "/api/magpie/startup-render/retry", {})
+assert code == 200 and payload.get("ok") is True and payload.get("failure") is None, (code, payload)
+assert payload["startup_render"]["status"] == "success", payload
+assert "已按环境变量自动配置工具" in payload["card_html"], payload["card_html"]
+assert "data-overview-magpie-retry" not in payload["card_html"], payload["card_html"]
+assert "data-magpie-retry" not in payload["status_html"], payload["status_html"]
+assert key not in text and "SYNTHETIC_GATEWAY_RAW" not in text
+
+page = client.api("GET", "/api/magpie")[1]
+assert page["startup_render"]["status"] == "success" and not page["startup_render"].get("failure"), page
+html = client.request("GET", "/magpie")[1]
+for needle in [CLAUDE_SKIP, "已按环境变量自动配置工具", '<a href="/sync">工具同步</a>']:
+    assert needle in html, needle
+assert 'data-magpie-retry="startup"' not in html
+overview = client.request("GET", "/")[1]
+assert "已按环境变量自动配置工具" in overview and 'data-overview-magpie-retry' not in overview
+assert "SYNTHETIC_GATEWAY_RAW" not in html + overview and key not in html + overview
+
+codex_config = open("/tmp/e2e/home/.codex/config.toml", encoding="utf-8").read()
+assert target in codex_config, codex_config
+dsh_patch = open("/tmp/e2e/home/.dsh/cordis.patch.yml", encoding="utf-8").read()
+assert target in dsh_patch and "magpie-web-search" in dsh_patch, dsh_patch
+settings_after = open("/tmp/e2e/home/.claude/settings.json", "rb").read()
+user_after = open("/tmp/e2e/home/.claude.json", "rb").read()
+assert settings_after == settings_before and user_after == user_before, "startup auto-render touched Claude files"
+
+overview_page = client.request("GET", "/")[1]
+csrf = re.search(r'name="csrf-token" content="([^"]+)"', overview_page).group(1)
+client.csrf = csrf
+code, page, text = client.api("POST", "/api/magpie/connection/save", {"target": target, "api_key": key})
+assert code == 200 and page["status"]["state"] == "takeover", (code, page)
+assert key not in text
+snapshot = {"gateway_lines": len(open("/tmp/e2e/magpie-gateway.log", encoding="utf-8").read().splitlines())}
+for rel in [".codex/config.toml", ".codex/models.json", ".dsh/cordis.patch.yml", ".claude/settings.json", ".claude.json"]:
+    path = "/tmp/e2e/home/" + rel
+    info = os.stat(path)
+    snapshot[rel] = {
+        "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest(),
+        "mtime_ns": info.st_mtime_ns,
+    }
+with open("/tmp/e2e/c2-before.json", "w", encoding="utf-8") as handle:
+    json.dump(snapshot, handle)
+print("PASS: Magpie C-2 startup render failure/retry, Claude skip, and takeover save")
+PY
+then
+    fail "phase magpie-c2 startup retry failed"
+fi
+
+stop_web
+start_web "$MAGPIE_TARGET" "$FAKE_MAGPIE_KEY" "group/deepseek-v4.1-flash"
+wait_api_ready
+
+if ! docker exec -i -u ubuntu "$NAME" env \
+    WEB_PORT="$WEB_PORT" \
+    MAGPIE_TARGET="$MAGPIE_TARGET" \
+    FAKE_MAGPIE_KEY="$FAKE_MAGPIE_KEY" \
+    python3 - "magpie-c2-takeover" <<'PY'
+import hashlib
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, "/tmp/e2e")
+import api_lib
+
+target = os.environ["MAGPIE_TARGET"]
+key = os.environ["FAKE_MAGPIE_KEY"]
+NO_SYNC = "已接管 Magpie。目前还没有已确认的同步范围，工具配置不会被改动。"
+CLAUDE_SKIP = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在工具同步中单独确认。"
+before = json.load(open("/tmp/e2e/c2-before.json", encoding="utf-8"))
+client = api_lib.login_client()
+time.sleep(1.0)
+code, page, _ = client.api("GET", "/api/magpie")
+assert code == 200 and page["status"]["state"] == "takeover" and page["status"]["label"] == "已接管", page
+assert page.get("no_sync_scope_text") == NO_SYNC, page
+assert not page.get("claude_startup_skipped") and not page.get("startup_render"), page
+html = client.request("GET", "/magpie")[1]
+assert NO_SYNC in html and CLAUDE_SKIP not in html, html[:2000]
+overview = client.request("GET", "/")[1]
+for needle in ['data-magpie-card', 'data-magpie-state="takeover"', "已接管", "密钥已配置", NO_SYNC]:
+    assert needle in overview, needle
+assert "已按环境变量自动配置工具" not in overview and "data-overview-magpie-retry" not in overview
+lines = open("/tmp/e2e/magpie-gateway.log", encoding="utf-8").read().splitlines()
+assert len(lines) == before["gateway_lines"], (lines, before["gateway_lines"])
+for rel in [".codex/config.toml", ".codex/models.json", ".dsh/cordis.patch.yml", ".claude/settings.json", ".claude.json"]:
+    path = "/tmp/e2e/home/" + rel
+    info = os.stat(path)
+    assert hashlib.sha256(open(path, "rb").read()).hexdigest() == before[rel]["sha256"], rel
+    assert info.st_mtime_ns == before[rel]["mtime_ns"], rel
+assert key not in html + overview and key not in "\n".join(lines)
+print("PASS: Magpie C-2 takeover restart skipped gateway and tool writes")
+PY
+then
+    fail "phase magpie-c2 takeover skip failed"
+fi
+stop_web
 
 echo "PASS: e2e-web-b complete"

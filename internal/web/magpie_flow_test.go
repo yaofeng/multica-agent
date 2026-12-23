@@ -523,7 +523,7 @@ func TestMagpieFrontendStaticChecks(t *testing.T) {
 	for _, want := range []string{
 		`id="magpie-query-button"`, `id="magpie-models-button"`, `id="magpie-query-result"`, `id="magpie-models-result"`,
 		`id="magpie-confirm-dialog"`, `确认 Magpie 操作`, `id="magpie-confirm-cancel" autofocus`,
-		`id="magpie-page"`, `data-magpie-retry="query"`, `data-magpie-retry="models"`,
+		`id="magpie-page"`, `data-magpie-retry="query"`, `data-magpie-retry="models"`, `data-magpie-retry="startup"`,
 		`/sync`, `只读密钥只能查看信息和用量，不能用于同步`,
 	} {
 		if !strings.Contains(page, want) {
@@ -554,8 +554,10 @@ func TestMagpieFrontendStaticChecks(t *testing.T) {
 		`/api/magpie/connection/clear/confirm`, `/api/magpie/connection/clear`,
 		`/api/magpie/connection/restore/confirm`, `/api/magpie/connection/restore`,
 		`/api/magpie/key/query`, `/api/magpie/models/refresh`,
+		`/api/magpie/confirm/cancel`, `/api/magpie/startup-render/retry`,
 		`/api/multica/confirm/cancel`, `window.location.reload()`,
-		`data-magpie-retry`, `"重试"`, `window.location.assign("/")`,
+		`function initOverviewMagpie()`, `initOverviewMagpie();`,
+		`data-overview-magpie-retry`, `data-magpie-retry`, `"重试"`, `window.location.assign("/")`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("app.js missing %q", want)

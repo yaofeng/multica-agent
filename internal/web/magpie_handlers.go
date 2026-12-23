@@ -41,6 +41,17 @@ func (s *Server) renderMagpieFragment(name string, data any) string {
 	return buffer.String()
 }
 
+func (s *Server) renderOverviewMagpieCard(card *OverviewMagpie) string {
+	if s.overviewTmpl == nil || card == nil {
+		return ""
+	}
+	var buffer bytes.Buffer
+	if err := s.overviewTmpl.ExecuteTemplate(&buffer, "overview-magpie-card-body", card); err != nil {
+		return ""
+	}
+	return buffer.String()
+}
+
 func (s *Server) handleMagpiePage(w http.ResponseWriter, r *http.Request) {
 	session, ok := s.sessionFromRequest(r)
 	if !ok {
@@ -125,6 +136,8 @@ func (s *Server) handleMagpieSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	s.runtime.magpieRenderMu.Lock()
+	defer s.runtime.magpieRenderMu.Unlock()
 	snapshot, err := s.runtime.store.Snapshot()
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法保存 Magpie 连接。")
@@ -225,6 +238,8 @@ func (s *Server) handleMagpieClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	s.runtime.magpieRenderMu.Lock()
+	defer s.runtime.magpieRenderMu.Unlock()
 	snapshot, err := s.runtime.store.Snapshot()
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法清除 Magpie 连接。")
@@ -286,6 +301,8 @@ func (s *Server) handleMagpieRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	s.runtime.magpieRenderMu.Lock()
+	defer s.runtime.magpieRenderMu.Unlock()
 	snapshot, err := s.runtime.store.Snapshot()
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法恢复 Magpie 继承配置。")
@@ -378,4 +395,34 @@ func (s *Server) handleMagpieModelsRefresh(w http.ResponseWriter, r *http.Reques
 	models, failure := s.runtime.magpieRefreshModels()
 	view := s.runtime.magpiePageView()
 	s.writeMagpieResult(w, view, nil, nil, models, failure)
+}
+
+func (s *Server) handleMagpieStartupRetry(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	if !requireSessionCSRF(w, r, session) {
+		return
+	}
+	var req struct{}
+	if !decodeRequestJSON(w, r, &req) {
+		return
+	}
+	_, failure, conflict := s.runtime.retryMagpieStartupRender()
+	if conflict != "" {
+		writeJSONError(w, http.StatusConflict, conflict)
+		return
+	}
+	view := s.runtime.magpiePageView()
+	overview := s.collectOverview(false)
+	okResult := failure == nil && view.StartupRender != nil && view.StartupRender.Status == magpieStartupStatusSuccess
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             okResult,
+		"failure":        failure,
+		"startup_render": view.StartupRender,
+		"view":           view,
+		"status_html":    s.renderMagpieFragment("magpie-status-body", view),
+		"card_html":      s.renderOverviewMagpieCard(overview.Magpie),
+	})
 }

@@ -345,6 +345,7 @@ func (c *RuntimeController) saveMagpieConnectionLocked(input MagpieSaveInput) er
 	if clearResults {
 		c.magpieClearResults()
 	}
+	c.setMagpieStartupRender(nil)
 	return nil
 }
 
@@ -371,6 +372,7 @@ func (c *RuntimeController) clearMagpieLocked() error {
 		return err
 	}
 	c.magpieClearResults()
+	c.setMagpieStartupRender(nil)
 	return nil
 }
 
@@ -397,6 +399,7 @@ func (c *RuntimeController) restoreMagpieLocked() error {
 		return err
 	}
 	c.magpieClearResults()
+	c.setMagpieStartupRender(nil)
 	return nil
 }
 
@@ -711,6 +714,8 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 		} else {
 			view.Status.State = MagpieStateInherited
 			view.Status.Label = "使用环境配置"
+			view.ClaudeStartupSkipped = true
+			view.ClaudeStartupText = MagpieClaudeStartupSkipText
 			target, display, ok := magpieInheritedTarget(cfg)
 			if ok {
 				view.Target = display
@@ -726,6 +731,7 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 				view.Status.Reason = "MAGPIE_BASE_URL 不是有效的 HTTPS 服务根地址。"
 				view.Status.NextStep = "请部署者修正环境变量，或在页面保存连接接管配置。"
 			}
+			view.StartupRender = c.magpieStartupRenderForPage(mode, raw)
 		}
 	}
 	if mode == ConnectionModeInherited || mode == ConnectionModeTakeover {

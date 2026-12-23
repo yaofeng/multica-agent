@@ -782,6 +782,14 @@ func runGateRender(options RuntimeGateOptions, marker TakeoverMarker, markerExis
 		return
 	}
 	if mode != RuntimeModeInherited {
+		switch mode {
+		case RuntimeModeTakeover:
+			fmt.Fprintln(stderr, "multica-runtime: Magpie 已由 Web 接管，跳过 Magpie 渲染。")
+		case RuntimeModeDisabled:
+			fmt.Fprintln(stderr, "multica-runtime: Magpie 已在 Web 管理台停用，跳过 Magpie 渲染。")
+		default:
+			fmt.Fprintln(stderr, "multica-runtime: Magpie 模式不是继承配置，跳过 Magpie 渲染。")
+		}
 		return
 	}
 	if options.Stdout != nil {
@@ -823,6 +831,9 @@ func RunRuntimeGate(options RuntimeGateOptions) int {
 			fmt.Fprintln(options.Stderr, "multica-runtime: 另一个入口持有运行锁，跳过 Magpie 渲染；自定义命令继续执行。")
 			return 0
 		}
+		if options.RenderCommand != "" {
+			fmt.Fprintln(options.Stderr, "multica-runtime: 另一个入口持有运行锁，跳过 Magpie 渲染。")
+		}
 		decision := RuntimeStartupDecision{Service: options.Service, RequestedProfile: profile}
 		message, _ := gateBlockedMessage(options, err, decision)
 		fmt.Fprintln(options.Stderr, "multica-runtime: "+message)
@@ -839,6 +850,9 @@ func RunRuntimeGate(options RuntimeGateOptions) int {
 			fmt.Fprintln(options.Stderr, "multica-runtime: 模式切换记录损坏，跳过 Magpie 渲染；自定义命令继续执行。")
 			return 0
 		}
+		if options.RenderCommand != "" {
+			fmt.Fprintln(options.Stderr, "multica-runtime: 模式切换记录损坏，跳过 Magpie 渲染。")
+		}
 		message, _ := gateBlockedMessage(options, ErrRuntimeMarkerCorrupt, RuntimeStartupDecision{Service: options.Service, RequestedProfile: profile})
 		fmt.Fprintln(options.Stderr, "multica-runtime: "+message)
 		return blockedCode
@@ -848,6 +862,9 @@ func RunRuntimeGate(options RuntimeGateOptions) int {
 		if options.RenderOnly {
 			fmt.Fprintln(options.Stderr, "multica-runtime: 运行标记损坏，跳过 Magpie 渲染；自定义命令继续执行。")
 			return 0
+		}
+		if options.RenderCommand != "" {
+			fmt.Fprintln(options.Stderr, "multica-runtime: 运行标记损坏，跳过 Magpie 渲染。")
 		}
 		message, _ := gateBlockedMessage(options, ErrRuntimeMarkerCorrupt, RuntimeStartupDecision{Service: options.Service, RequestedProfile: profile})
 		fmt.Fprintln(options.Stderr, "multica-runtime: "+message)

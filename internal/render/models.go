@@ -86,7 +86,13 @@ func sprintf(format string, args ...any) string {
 // still rendered from the environment.
 func (r *Renderer) fetchModels() []Model {
 	url := r.cfg.BaseURL + "/v1/models"
-	request, err := http.NewRequest(http.MethodGet, url, nil)
+	var request *http.Request
+	var err error
+	if r.cfg.Context != nil {
+		request, err = http.NewRequestWithContext(r.cfg.Context, http.MethodGet, url, nil)
+	} else {
+		request, err = http.NewRequest(http.MethodGet, url, nil)
+	}
 	if err != nil {
 		r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(err.Error()))
 		return nil

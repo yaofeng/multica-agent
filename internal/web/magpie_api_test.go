@@ -520,7 +520,7 @@ func TestMagpieClearRestoreConfirmationsAndTransactions(t *testing.T) {
 		t.Fatalf("clear confirm = code %d payload %v", code, payload)
 	}
 	token := payload["confirm_token"].(string)
-	code, cancelPayload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/confirm/cancel", map[string]any{"confirm_token": token})
+	code, cancelPayload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/confirm/cancel", map[string]any{"confirm_token": token})
 	if code != http.StatusOK || cancelPayload["cancelled"] != true {
 		t.Fatalf("cancel token = code %d payload %v", code, cancelPayload)
 	}

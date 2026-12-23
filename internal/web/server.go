@@ -243,6 +243,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/magpie/connection/restore", s.handleMagpieRestore)
 	mux.HandleFunc("POST /api/magpie/key/query", s.handleMagpieKeyQuery)
 	mux.HandleFunc("POST /api/magpie/models/refresh", s.handleMagpieModelsRefresh)
+	mux.HandleFunc("POST /api/magpie/startup-render/retry", s.handleMagpieStartupRetry)
+	mux.HandleFunc("POST /api/magpie/confirm/cancel", s.handleConfirmCancel)
 	mux.HandleFunc("GET /sync", s.handlePlaceholder("工具同步", "sync"))
 	staticFS, err := fs.Sub(webAssets, "static")
 	if err == nil {
@@ -637,9 +639,13 @@ func (s *Server) handlePlaceholder(title, active string) http.HandlerFunc {
 }
 
 // ServeContext runs the HTTPS listener until ctx is cancelled. Missing or
-// invalid admin material is handled by RunServe (listener closed); Save calls
+// invalid admin material is handled by RunServe (listener closed); callers
 // here always have a validated certificate and digest.
 func (s *Server) ServeContext(ctx context.Context) error {
+	return s.serveContext(ctx, nil)
+}
+
+func (s *Server) serveContext(ctx context.Context, onReady func()) error {
 	listener, err := net.Listen("tcp", s.cfg.ListenAddr)
 	if err != nil {
 		return err
@@ -663,7 +669,16 @@ func (s *Server) ServeContext(ctx context.Context) error {
 		}
 	}()
 	fmt.Fprintf(s.cfg.Stderr, "[web] admin server listening on https://%s\n", listener.Addr().String())
-	err = server.ServeTLS(listener, "", "")
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- server.ServeTLS(listener, "", "")
+	}()
+	if onReady != nil {
+		// The listener is already bound before startup work begins, so the
+		// admin page stays reachable while auto login/daemon/render run.
+		go onReady()
+	}
+	err = <-errCh
 	close(done)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -672,8 +687,9 @@ func (s *Server) ServeContext(ctx context.Context) error {
 }
 
 // serveWithContext runs the admin listener plus Multica connection/login/
-// daemon management (with the shared runtime lock) and bounded daemon
-// shutdown. Magpie rendering and tool sync stay for later segments. When the
+// daemon management (with the shared runtime lock), bounded daemon shutdown
+// and startup Magpie tool rendering (Claude keys skipped). Tool sync stays for
+// a later segment. When the
 // certificate or password digest is missing/invalid the listener stays closed
 // (a log line is written) while the process remains alive so daemon shutdown
 // and retry guidance remain available.
@@ -686,11 +702,11 @@ func serveWithContext(ctx context.Context, cfg Config) int {
 		// startup runs from the runtime lock, marker and state snapshot only.
 		_, runtime, _ := newRuntimeCore(cfg, false)
 		go runtime.startupAuto()
+		go runtime.startupMagpieRender()
 		<-ctx.Done()
 		runtime.close()
 		return 0
 	}
-	go srv.runtime.startupAuto()
 	stopDone := make(chan struct{})
 	go func() {
 		select {
@@ -701,7 +717,14 @@ func serveWithContext(ctx context.Context, cfg Config) int {
 	}()
 	defer close(stopDone)
 	defer srv.Close()
-	if err := srv.ServeContext(ctx); err != nil {
+	// Start supervision only after the listener is bound and accepting. A
+	// bind failure returns before any automatic login/daemon/render work
+	// starts, and the admin page stays reachable while startup rendering runs.
+	onReady := func() {
+		go srv.runtime.startupAuto()
+		go srv.runtime.startupMagpieRender()
+	}
+	if err := srv.serveContext(ctx, onReady); err != nil {
 		fmt.Fprintf(cfg.Stderr, "[web] admin server error: %v\n", err)
 		return 1
 	}

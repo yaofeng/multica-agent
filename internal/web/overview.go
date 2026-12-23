@@ -59,6 +59,7 @@ type Overview struct {
 	TotalMounts      int              `json:"total_mounts"`
 	CLIs             []CLIInfo        `json:"clis"`
 	Multica          *OverviewMultica `json:"multica,omitempty"`
+	Magpie           *OverviewMagpie  `json:"magpie,omitempty"`
 }
 
 type OverviewNotice struct {
@@ -82,6 +83,73 @@ type OverviewMultica struct {
 	EffectiveTarget  string          `json:"effective_target,omitempty"`
 	EffectiveSource  string          `json:"effective_source,omitempty"`
 	Notice           *OverviewNotice `json:"notice,omitempty"`
+}
+
+// OverviewMagpie is the read-only summary card for Magpie. It is rendered in
+// the card grid only; Magpie never contributes to the top overview notice
+// banner, which stays reserved for state-store and Multica login/daemon issues.
+type OverviewMagpie struct {
+	State           string                   `json:"state"`
+	Label           string                   `json:"label"`
+	Source          string                   `json:"source"`
+	Mode            string                   `json:"mode,omitempty"`
+	Target          string                   `json:"target,omitempty"`
+	KeyConfigured   bool                     `json:"key_configured"`
+	KeyLabel        string                   `json:"key_label,omitempty"`
+	Action          string                   `json:"action"`
+	Href            string                   `json:"href"`
+	RecoveryAction  string                   `json:"recovery_action,omitempty"`
+	NoSyncScopeText string                   `json:"no_sync_scope_text,omitempty"`
+	StartupRender   *MagpieStartupRenderView `json:"startup_render,omitempty"`
+}
+
+func overviewMagpieFor(view MagpiePageView) *OverviewMagpie {
+	card := &OverviewMagpie{
+		State:         view.Status.State,
+		Label:         view.Status.Label,
+		Mode:          view.Status.Mode,
+		Target:        view.Target,
+		KeyConfigured: view.KeyConfigured,
+		Href:          "/magpie",
+	}
+	keyLabel := ""
+	if view.KeyConfigured {
+		keyLabel = "密钥已配置"
+	} else {
+		keyLabel = "密钥未配置"
+	}
+	switch view.Status.State {
+	case MagpieStateUnconfigured:
+		card.Source = "未配置"
+		card.Action = "配置"
+		card.KeyLabel = keyLabel
+	case MagpieStateInherited:
+		card.Source = "环境变量"
+		card.Action = "查看 Magpie"
+		card.KeyLabel = keyLabel
+		card.StartupRender = copyMagpieStartupView(view.StartupRender)
+	case MagpieStateTakeover:
+		card.Source = "Web 管理 · 重建后保留"
+		card.Action = "查看 Magpie"
+		card.KeyLabel = keyLabel
+		card.NoSyncScopeText = MagpieTakeoverNoScopeText
+	case MagpieStateDisabled:
+		card.Source = "Web 管理"
+		card.Action = "恢复继承配置"
+		card.KeyLabel = keyLabel
+	case MagpieStateRecovery:
+		card.Source = "运行标记或状态需人工核对"
+		card.Action = "查看处理入口"
+		card.RecoveryAction = view.Status.RecoveryAction
+	default:
+		card.Source = "未知"
+		card.Action = "查看 Magpie"
+	}
+	return card
+}
+
+func applyMagpieOverview(overview *Overview, view MagpiePageView) {
+	overview.Magpie = overviewMagpieFor(view)
 }
 
 // currentLastLoginFailure only surfaces a login failure recorded for the
@@ -152,6 +220,7 @@ func (s *Server) collectOverview(full bool) Overview {
 	}
 	if s.runtime != nil {
 		applyRuntimeOverview(&overview, s.runtime.buildPageView(false))
+		applyMagpieOverview(&overview, s.runtime.magpiePageView())
 	}
 	return overview
 }

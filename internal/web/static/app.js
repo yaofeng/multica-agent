@@ -1704,6 +1704,142 @@
   }
 
 
+  function initOverviewMagpie() {
+    var card = document.getElementById("magpie-card");
+    if (!card) {
+      return;
+    }
+    var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+    var csrf = csrfMeta ? csrfMeta.getAttribute("content") : "";
+    var pending = false;
+    var redirecting = false;
+
+    function startupBox() {
+      return document.getElementById("overview-magpie-startup");
+    }
+
+    function showLocalFailure(message, retryable) {
+      var box = startupBox();
+      if (!box) {
+        return;
+      }
+      box.textContent = "";
+      box.setAttribute("data-overview-magpie-startup", "failed");
+      var wrap = document.createElement("div");
+      wrap.className = "error";
+      wrap.setAttribute("role", "alert");
+      var line = document.createElement("p");
+      line.textContent = message || "启动自动配置失败，请重试。";
+      wrap.appendChild(line);
+      if (retryable) {
+        var retry = document.createElement("button");
+        retry.type = "button";
+        retry.textContent = "重试";
+        retry.setAttribute("data-overview-magpie-retry", "startup");
+        wrap.appendChild(retry);
+      }
+      box.appendChild(wrap);
+    }
+
+    function runRetry() {
+      if (pending) {
+        return;
+      }
+      pending = true;
+      var box = startupBox();
+      if (box) {
+        box.setAttribute("data-overview-magpie-startup", "running");
+        box.textContent = "";
+        var progress = document.createElement("p");
+        progress.className = "muted";
+        progress.textContent = "正在重试启动自动配置…";
+        box.appendChild(progress);
+      }
+      if (typeof fetch !== "function") {
+        showLocalFailure("无法连接管理服务，请重试。", true);
+        pending = false;
+        return;
+      }
+      var controller = window.AbortController ? new window.AbortController() : null;
+      var timer = window.setTimeout(function () {
+        if (controller) {
+          try {
+            controller.abort();
+          } catch (e) {}
+        }
+        showLocalFailure("启动自动配置重试超时，请重试。", true);
+        pending = false;
+      }, 20000);
+      var options = {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Accept": "application/json",
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf
+        },
+        body: "{}"
+      };
+      if (controller) {
+        options.signal = controller.signal;
+      }
+      fetch("/api/magpie/startup-render/retry", options).then(function (response) {
+        if (response.status === 401) {
+          if (!redirecting) {
+            redirecting = true;
+            window.location.assign("/");
+          }
+          return null;
+        }
+        if (!response.ok) {
+          return response.json().then(function (data) {
+            return { failed: true, data: data || {} };
+          }, function () {
+            return { failed: true, data: {} };
+          });
+        }
+        return response.json().then(function (data) {
+          return { failed: false, data: data || {} };
+        }, function () {
+          return { failed: true, data: { error: "响应无法读取，请重试。" } };
+        });
+      }).then(function (result) {
+        window.clearTimeout(timer);
+        if (!result) {
+          return;
+        }
+        if (result.failed) {
+          showLocalFailure(result.data.error || "启动自动配置重试失败，请重试。", true);
+          return;
+        }
+        if (typeof result.data.card_html === "string" && result.data.card_html) {
+          card.innerHTML = result.data.card_html;
+          if (result.data.view && result.data.view.status && result.data.view.status.state) {
+            card.setAttribute("data-magpie-state", result.data.view.status.state);
+          }
+          return;
+        }
+        showLocalFailure("启动自动配置重试失败，请重试。", true);
+      }).catch(function () {
+        window.clearTimeout(timer);
+        showLocalFailure("无法连接管理服务，请重试。", true);
+      }).then(function () {
+        pending = false;
+      });
+    }
+
+    card.addEventListener("click", function (event) {
+      var target = event.target;
+      while (target && target !== card) {
+        if (target.getAttribute && target.getAttribute("data-overview-magpie-retry") === "startup") {
+          runRetry();
+          return;
+        }
+        target = target.parentNode;
+      }
+    });
+  }
+
   function initMagpie() {
     var page = document.getElementById("magpie-page");
     if (!page) {
@@ -1734,6 +1870,7 @@
     var modelsPending = false;
     var savePending = false;
     var actionPending = false;
+    var startupPending = false;
     var redirecting = false;
 
     function showBox(element, message) {
@@ -1893,7 +2030,7 @@
       if (!token) {
         return Promise.resolve();
       }
-      return requestJSON("/api/multica/confirm/cancel", { confirm_token: token }, 10000).then(function () {}, function () {});
+      return requestJSON("/api/magpie/confirm/cancel", { confirm_token: token }, 10000).then(function () {}, function () {});
     }
 
     function firstLineError(data, fallback) {
@@ -2026,6 +2163,36 @@
         if (modelsButton) {
           modelsButton.disabled = false;
           modelsButton.textContent = "刷新模型";
+        }
+      });
+    }
+
+    function runStartupRetry(button) {
+      if (startupPending) {
+        return;
+      }
+      startupPending = true;
+      if (button) {
+        button.disabled = true;
+        button.textContent = "重试中…";
+      }
+      setResultProgress(statusBody, "正在重试启动自动配置…");
+      requestJSON("/api/magpie/startup-render/retry", {}, 20000).then(function (res) {
+        if (!res || res.redirect) {
+          return;
+        }
+        if (!res.ok || !res.data || typeof res.data.status_html !== "string") {
+          localResultError(statusBody, firstLineError(res.data, "启动自动配置重试失败，请重试。"), "startup");
+          return;
+        }
+        applyResult(res.data);
+      }).catch(function (err) {
+        localResultError(statusBody, err && err.requestTimedOut ? "启动自动配置重试超时，请重试。" : "无法连接管理服务，请重试。", "startup");
+      }).then(function () {
+        startupPending = false;
+        if (button) {
+          button.disabled = false;
+          button.textContent = "重试";
         }
       });
     }
@@ -2183,6 +2350,10 @@
             runModels();
             return;
           }
+          if (retry === "startup") {
+            runStartupRetry(target);
+            return;
+          }
         }
         target = target.parentNode;
       }
@@ -2191,6 +2362,7 @@
 
   initLogin();
   initOverview();
+  initOverviewMagpie();
   initMultica();
   initMagpie();
 })();

@@ -188,7 +188,27 @@ cp .env.example .env
 3. 跳过强制 `multica login`，`docker compose up -d` 启动服务并跟随日志。入口在
    Web 模式下只清理空环境变量、初始化 gh，然后由 `tini` 托管
    `runtime-manager serve`；Web 管理台提供概览、Multica 连接/登录/工作区/daemon
-   与运行锁/接管标记，不渲染工具配置；Magpie 渲染与工具同步仍由后续段接入。
+   与运行锁/接管标记。管理监听完成绑定后，启动流程按 Magpie 模式决定是否自动
+   渲染工具配置：继承模式且设置了 `MAGPIE_BASE_URL` 时复用同一渲染器自动配置
+   DSH、Codex，并跳过 Claude 的两个文件（`~/.claude/settings.json` 与
+   `~/.claude.json`，避免明文写入密钥）；接管、停用或需人工恢复时不拉取模型、
+   不写任何工具文件；渲染失败不阻塞管理页、登录或 daemon。工具同步仍由后续段
+   接入。
+
+**Magpie 启动与概览卡片**：Web 启动自动渲染只写 DSH 与 Codex；Claude Code 的
+`~/.claude/settings.json` 与 `~/.claude.json` 保持原样，页面上说明「启动时的自动配置
+没有写入 Claude 的密钥，因为它会以明文保存。需要时请在工具同步中单独确认。」并链接
+到「工具同步」（`/sync`）。接管模式不拉取模型也不写工具文件，页面显示「已接管
+Magpie。目前还没有已确认的同步范围，工具配置不会被改动。」；停用模式不做任何事；
+标记或状态损坏时进入人工恢复且零写入。概览页只在卡片区展示 Magpie（不加入顶部通知
+条），按状态显示「未配置 Magpie」与「配置」、「使用环境配置」与一行启动自动渲染
+结果（失败时改为原因与「重试」）、「已接管」、密钥已配置/未配置及「目前还没有已确认的
+同步范围」说明、「已停用」与「恢复继承配置」、「需人工恢复」与恢复入口。`POST /api/magpie/startup-render/retry`
+（需会话与 CSRF）在继承模式且配置了环境变量地址时重试启动自动渲染；Magpie 确认
+对话框标题为「确认 Magpie 操作」，默认焦点在「取消」，取消令牌使用
+`POST /api/magpie/confirm/cancel`（需会话与 CSRF）。继承模式的 `MAGPIE_BASE_URL`
+不要求列入 `MULTICA_WEB_ALLOWED_TARGETS`，但仍必须是 HTTPS 服务根地址、每次请求重新
+解析并拒绝回环、链路本地、未指定和组播地址。
 
 **运行锁、状态与入口门禁**：Web 启动时先以非阻塞内核 flock 获取
 `~/.multica/web-runtime/runtime.lock`，拿到锁后才执行 pending/标记/状态预检与启动恢复，
@@ -205,9 +225,10 @@ cp .env.example .env
 核对 profile 后删除 `profile.recovery`；render-only 在渲染完成后直接返回 0，不检查
 该记录；Magpie 的 gate 不读取也不受该记录影响。
 Magpie 渲染在锁内且只在 Magpie 模式为继承时、先于 Multica 判定执行（Multica 接管或停用
-且锁空闲时仍先渲染 Magpie 再阻止 Multica）；
-锁被占用时不渲染并告警；自定义命令（包括带参数的 `bash`）通过 render-only 路径在锁忙
-时跳过渲染、告警后仍照常执行。所有运行写操作共享同一写互斥锁，一次只允许一个。
+且锁空闲时仍先渲染 Magpie 再阻止 Multica）；接管、停用、运行标记/状态损坏或锁被占用
+时不渲染并在 stderr 写明原因；重入入口不会重复渲染。所有运行写操作共享同一写互斥锁，
+一次只允许一个，Magpie 模式切换事务在整次持锁期间完成并继续使用同一个
+`mode.pending` 文件。
 
 - 六种入口状态：`待登录`、`运行中`、`待重启`（登录已更新而 daemon 仍在使用旧登录
   运行）、`daemon 异常`（登录与生效记录相符或外部登录可用，但 daemon 未运行/启动

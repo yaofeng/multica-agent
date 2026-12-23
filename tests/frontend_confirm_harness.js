@@ -1515,6 +1515,47 @@
     assertContains(env.el("magpie-query-result").innerHTML, "AFTER_TIMEOUT_QUERY", "timeout retry result not rendered");
   });
 
+  scenario("magpie startup retry shows progress and replaces old failure", async function () {
+    var env = createEnv({ magpie: true });
+    var pending = null;
+    var calls = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render/retry" && req.method === "POST") {
+        calls++;
+        if (calls === 1) {
+          pending = req;
+          return { defer: true };
+        }
+        if (calls === 2) {
+          return { status: 500, data: { error: "启动重试服务失败" } };
+        }
+        return magpieFragmentResponse("<p>Q</p>", "<p>M</p>", "<p>NEW_STARTUP_STATUS</p>");
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var body = env.el("magpie-status-body");
+    body.innerHTML = "<div>OLD_STARTUP_FAILURE</div>";
+    var button = env.document.createElement("button");
+    button.setAttribute("data-magpie-retry", "startup");
+    env.el("magpie-page").dispatchEvent({ type: "click", target: button });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/startup-render/retry").length === 1, "startup retry request missing");
+    assert(button.disabled === true, "startup retry button not disabled while pending");
+    assertContains(body.textContent, "正在重试启动自动配置", "startup retry progress missing");
+    assertNotContains(body.textContent, "OLD_STARTUP_FAILURE", "old startup failure remained during progress");
+    pending.resolve(200, magpieFragmentResponse("<p>Q</p>", "<p>M</p>", "<p>NEW_STARTUP_STATUS</p>").data);
+    await env.flush();
+    assertContains(body.innerHTML, "NEW_STARTUP_STATUS", "startup retry status fragment not applied");
+    assert(button.disabled === false && button.textContent === "重试", "startup retry button not restored");
+    env.el("magpie-page").dispatchEvent({ type: "click", target: button });
+    await env.flush();
+    assertContains(body.textContent, "启动重试服务失败", "startup retry local error missing");
+    assertNotContains(body.textContent, "NEW_STARTUP_STATUS", "old startup status remained after local failure");
+    var retry = body.children[0].children[1];
+    assert(retry && retry.getAttribute("data-magpie-retry") === "startup", "startup retry local button missing");
+  });
+
   scenario("magpie save preview validation and address-change confirmation", async function () {
     var env = createEnv({ magpie: true });
     var previewCount = 0;
@@ -1537,7 +1578,7 @@
           }
         };
       }
-      if (req.path === "/api/multica/confirm/cancel") {
+      if (req.path === "/api/magpie/confirm/cancel") {
         return { status: 200, data: { status: "cancelled", cancelled: true } };
       }
       if (req.path === "/api/magpie/connection/save") {
@@ -1567,7 +1608,7 @@
     assert(env.requestsTo("/api/magpie/connection/save").length === 0, "save sent before address-change confirmation");
     env.el("magpie-confirm-cancel").click();
     await env.flush();
-    var cancels = env.requestsTo("/api/multica/confirm/cancel");
+    var cancels = env.requestsTo("/api/magpie/confirm/cancel");
     assert(cancels.length === 1 && cancels[0].body.confirm_token === "addr-token-2", "address-change cancel did not cancel token");
     assert(env.requestsTo("/api/magpie/connection/save").length === 0, "cancelled address change still saved");
     assert(!env.magpieDialog.open, "address-change cancel left dialog open");
@@ -1613,7 +1654,7 @@
           }
         };
       }
-      if (req.path === "/api/multica/confirm/cancel") {
+      if (req.path === "/api/magpie/confirm/cancel") {
         return { status: 200, data: { status: "cancelled", cancelled: true } };
       }
       if (req.path === "/api/magpie/connection/clear") {
@@ -1632,7 +1673,7 @@
     assert(env.focusedId === "magpie-confirm-cancel", "clear dialog default focus not cancel");
     env.el("magpie-confirm-cancel").click();
     await env.flush();
-    var cancels = env.requestsTo("/api/multica/confirm/cancel");
+    var cancels = env.requestsTo("/api/magpie/confirm/cancel");
     assert(cancels.length === 1 && cancels[0].body.confirm_token === "clear-token-1", "clear cancel token wrong");
     assert(env.requestsTo("/api/magpie/connection/clear").length === 0, "cancelled clear still executed");
     assert(env.el("magpie-clear").disabled === false && env.el("magpie-restore").disabled === false, "action buttons stayed disabled after clear cancel");
@@ -1643,7 +1684,7 @@
     assert(env.focusedId === "magpie-confirm-cancel", "restore dialog default focus not cancel");
     env.magpieDialog.pressEscape();
     await env.flush();
-    cancels = env.requestsTo("/api/multica/confirm/cancel");
+    cancels = env.requestsTo("/api/magpie/confirm/cancel");
     assert(cancels.length === 2 && cancels[1].body.confirm_token === "restore-token-1", "restore Esc did not cancel token");
     assert(!env.magpieDialog.open, "restore Esc left dialog open");
     assert(env.requestsTo("/api/magpie/connection/restore").length === 0, "restore Esc still executed action");
@@ -1654,6 +1695,53 @@
     var clears = env.requestsTo("/api/magpie/connection/clear");
     assert(clears.length === 1 && clears[0].body.confirm_token === "clear-token-2", "clear confirm did not submit token");
     assert(env.reloads === 1, "clear confirm did not reload");
+  });
+
+  scenario("overview magpie startup retry replaces old result and handles conflict failure", async function () {
+    var env = createEnv({});
+    env.el("magpie-card", "ARTICLE");
+    env.el("overview-magpie-startup", "DIV");
+    var attempts = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/startup-render/retry" && req.method === "POST") {
+        attempts++;
+        if (attempts === 1) {
+          return { status: 409, data: { error: "当前不是继承配置模式或没有环境变量 Magpie 地址，无法重试启动自动渲染。" } };
+        }
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            failure: null,
+            startup_render: { status: "success", detail: "已按环境变量自动配置工具，Claude 的密钥未写入。" },
+            view: { status: { state: "inherited", label: "使用环境配置" }, target: "https://magpie.example" },
+            status_html: "<p>SUCCESS_STATUS</p>",
+            card_html: "<small>Magpie</small><strong>使用环境配置</strong><div id=\"overview-magpie-startup\">已按环境变量自动配置工具，Claude 的密钥未写入。</div>"
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var card = env.el("magpie-card");
+    var box = env.el("overview-magpie-startup");
+    box.textContent = "OLD_FAILURE_DETAIL";
+    var button = env.document.createElement("button");
+    button.setAttribute("data-overview-magpie-retry", "startup");
+    box.appendChild(button);
+    card.dispatchEvent({ type: "click", target: button });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/startup-render/retry").length === 1, "overview retry request missing");
+    assertContains(box.textContent, "继承配置", "overview conflict failure reason missing");
+    assertNotContains(box.textContent, "OLD_FAILURE_DETAIL", "overview old failure remained during retry");
+    var localRetry = box.children[0].children[1];
+    assert(localRetry && localRetry.getAttribute("data-overview-magpie-retry") === "startup", "overview local retry button missing");
+    card.dispatchEvent({ type: "click", target: localRetry });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/startup-render/retry").length === 2, "overview retry button did not re-request");
+    assertContains(card.innerHTML, "已按环境变量自动配置工具", "overview card fragment not applied");
+    assertNotContains(card.innerHTML, "data-overview-magpie-retry", "overview success card kept retry button");
+    assert(card.getAttribute("data-magpie-state") === "inherited", "overview card state attribute not updated");
   });
 
   async function main() {

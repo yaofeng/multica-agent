@@ -5,6 +5,7 @@
 package render
 
 import (
+	"context"
 	"crypto/tls"
 	"io"
 	"net/http"
@@ -71,6 +72,12 @@ type Config struct {
 	// Zero means no fixed limit for the legacy entry; the Web handler must
 	// set a hard limit (8 MiB).
 	MaxModelsResponseBytes int64
+	// SkipClaude makes the pass leave both Claude Code files untouched. The
+	// Web startup path enables it because Claude keys are written in plaintext.
+	SkipClaude bool
+	// Context optionally bounds HTTP model discovery. Nil keeps the legacy
+	// background-request behavior.
+	Context context.Context
 }
 
 func envValue(name string) string {
@@ -147,6 +154,7 @@ type Renderer struct {
 	fetched         []Model
 	dshRefusedFiles map[string]bool
 	fileRename      func(oldPath, newPath string) error
+	warnings        []string
 }
 
 func NewRenderer(cfg Config) *Renderer {
@@ -170,5 +178,7 @@ func (r *Renderer) logf(format string, args ...any) {
 }
 
 func (r *Renderer) warnf(format string, args ...any) {
-	_, _ = io.WriteString(r.cfg.Stderr, "[magpie] warning: "+sprintf(format, args...)+"\n")
+	message := sprintf(format, args...)
+	r.warnings = append(r.warnings, message)
+	_, _ = io.WriteString(r.cfg.Stderr, "[magpie] warning: "+message+"\n")
 }

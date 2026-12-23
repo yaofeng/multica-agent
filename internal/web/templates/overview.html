@@ -40,6 +40,7 @@
 <article><small>daemon</small><br><strong>{{if .Overview.Multica}}{{if .Overview.Multica.DaemonRunning}}运行中{{else if eq .Overview.Multica.DaemonState "daemon_error"}}daemon 异常{{else}}未启动{{end}}{{else}}未启动{{end}}</strong><p>设备 {{.Overview.Device}} · profile {{.Overview.Profile}}{{if .Overview.Multica.DaemonDetail}} · {{.Overview.Multica.DaemonDetail}}{{end}}</p></article>
 <article><small>最近登录</small><br><strong>{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.Status}}{{else}}暂无记录{{end}}{{else}}暂无记录{{end}}</strong><p>{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.At}} · {{.Overview.Multica.LastLogin.Detail}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}</p></article>
 <article><small>最近同步</small><br><strong>尚未同步</strong><p>暂无记录 · 未选择工具</p></article>
+{{if .Overview.Magpie}}{{template "overview-magpie-card" .Overview.Magpie}}{{end}}
 </div>
 {{if eq .Overview.State.Status "read_only"}}
 <article id="state-store">
@@ -74,3 +75,29 @@
 </main>
 </body>
 </html>
+{{define "overview-magpie-card"}}
+<article id="magpie-card" data-magpie-card data-magpie-state="{{.State}}">
+{{template "overview-magpie-card-body" .}}
+</article>
+{{end}}
+
+{{define "overview-magpie-card-body"}}
+<small>Magpie</small><br><strong>{{.Label}}</strong>
+<p>来源：{{.Source}}{{if .KeyLabel}} · {{.KeyLabel}}{{end}}{{if .Target}} · <code>{{.Target}}</code>{{end}}</p>
+{{if .NoSyncScopeText}}<p class="muted">{{.NoSyncScopeText}}</p>{{end}}
+{{if .RecoveryAction}}<p class="muted">{{.RecoveryAction}}</p>{{end}}
+{{if .StartupRender}}
+<div id="overview-magpie-startup" data-overview-magpie-startup="{{.StartupRender.Status}}">
+{{if eq .StartupRender.Status "failed"}}
+<div class="error" role="alert">
+<p><b>{{if .StartupRender.Failure}}{{.StartupRender.Failure.Class}}{{else}}渲染失败{{end}}</b>：{{if .StartupRender.Failure}}{{.StartupRender.Failure.Reason}}{{else}}启动自动配置失败。{{end}}</p>
+{{if .StartupRender.Failure}}{{if .StartupRender.Failure.NextStep}}<p class="muted">下一步：{{.StartupRender.Failure.NextStep}}</p>{{end}}{{end}}
+<button type="button" data-overview-magpie-retry="startup">重试</button>
+</div>
+{{else}}
+<p class="muted">{{.StartupRender.Detail}}{{if .StartupRender.At}} · {{text .StartupRender.At}}{{end}}</p>
+{{end}}
+</div>
+{{end}}
+<footer><a href="{{.Href}}">{{.Action}} →</a></footer>
+{{end}}

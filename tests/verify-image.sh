@@ -347,17 +347,26 @@ if docker exec -u ubuntu \
             grep -q "密钥查询" /tmp/multica-web-verify/magpie.html || exit 8
             grep -q "未配置 Magpie" /tmp/multica-web-verify/magpie.html || exit 9
             if grep -q "尚未开放" /tmp/multica-web-verify/magpie.html; then exit 10; fi
+            overview_code="$(curl -sk --max-time 3 -b /tmp/multica-web-verify/cookies.txt -o /tmp/multica-web-verify/overview.html -w "%{http_code}" https://127.0.0.1:18443/)"
+            test "$overview_code" = 200 || exit 15
+            grep -q "data-magpie-card" /tmp/multica-web-verify/overview.html || exit 16
+            grep -q "未配置 Magpie" /tmp/multica-web-verify/overview.html || exit 17
+            grep -q ">配置" /tmp/multica-web-verify/overview.html || exit 18
             js_code="$(curl -sk --max-time 3 -o /tmp/multica-web-verify/app.js -w "%{http_code}" https://127.0.0.1:18443/static/app.js)"
             test "$js_code" = 200 || exit 11
             grep -q "function initMagpie" /tmp/multica-web-verify/app.js || exit 12
             grep -q "initMagpie();" /tmp/multica-web-verify/app.js || exit 13
+            grep -q "function initOverviewMagpie" /tmp/multica-web-verify/app.js || exit 19
+            grep -q "initOverviewMagpie();" /tmp/multica-web-verify/app.js || exit 20
+            grep -q "/api/magpie/confirm/cancel" /tmp/multica-web-verify/app.js || exit 21
+            grep -q "/api/magpie/startup-render/retry" /tmp/multica-web-verify/app.js || exit 22
             if grep -Eq "localStorage|sessionStorage|document.cookie" /tmp/multica-web-verify/app.js; then exit 14; fi
             kill -TERM "$pid" 2>/dev/null || true
             wait "$pid" || true
             test "$(stat -c %a /tmp/multica-web-verify/state/state.json)" = 600 || exit 3
             python3 -c "import json; d=json.load(open(\"/tmp/multica-web-verify/state/state.json\")); assert d[\"version\"] == 1 and d[\"credentials\"] == {} and d[\"connections\"][\"multica\"][\"mode\"] == \"inherited\" and d[\"connections\"][\"magpie\"][\"mode\"] == \"inherited\"" || exit 4
         '; then
-    echo "PASS: serve listens with HTTPS, renders embedded login and real Magpie pages without persistent JS storage, and creates version 1 state.json with mode 600"
+    echo "PASS: serve listens with HTTPS, renders login, real Magpie/overview pages and JS endpoints without persistent storage, and creates version 1 state.json with mode 600"
 else
     fail "serve HTTPS/login/Magpie/state image check failed"
 fi
