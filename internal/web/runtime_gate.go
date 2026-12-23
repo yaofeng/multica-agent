@@ -620,6 +620,12 @@ func setTerminalForegroundPgrp(fd int, pgrp int32) error {
 	return fmt.Errorf("TIOCSPGRP failed after %d attempts: %w", maxTerminalIOCTLAttempts, lastErr)
 }
 
+func restoreGateTerminal(fd int, pgrp int32, stderr io.Writer) {
+	if err := restoreTerminalForeground(fd, pgrp); err != nil {
+		fmt.Fprintln(stderr, "multica-runtime: 无法归还终端前台进程组；继续退出并释放运行锁。")
+	}
+}
+
 func (l *RuntimeLock) Release() error {
 	if l == nil || l.file == nil {
 		return nil
@@ -812,6 +818,9 @@ func RunRuntimeGate(options RuntimeGateOptions) int {
 		command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
 	if err := command.Start(); err != nil {
+		if foregroundFD >= 0 {
+			restoreGateTerminal(foregroundFD, oldForegroundPgrp, options.Stderr)
+		}
 		fmt.Fprintln(options.Stderr, "multica-runtime: 无法启动旧入口命令；请检查命令是否存在。")
 		return 1
 	}
@@ -838,9 +847,7 @@ func RunRuntimeGate(options RuntimeGateOptions) int {
 	close(doneForward)
 	forwardWG.Wait()
 	if foregroundFD >= 0 {
-		if err := restoreTerminalForeground(foregroundFD, oldForegroundPgrp); err != nil {
-			fmt.Fprintln(options.Stderr, "multica-runtime: 无法归还终端前台进程组；继续退出并释放运行锁。")
-		}
+		restoreGateTerminal(foregroundFD, oldForegroundPgrp, options.Stderr)
 	}
 	if waitErr == nil {
 		return 0

@@ -320,9 +320,22 @@ func TestRuntimeGatePTYHelper(t *testing.T) {
 	if os.Getenv("GATE_PTY_HELPER") != "1" {
 		return
 	}
+	if os.Getenv("GATE_PTY_LOCK_ONLY") == "1" {
+		lock, err := AcquireRuntimeLock(os.Getenv("GATE_PTY_HOME"))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "LOCK_FAIL")
+			os.Exit(2)
+		}
+		_ = lock.Release()
+		fmt.Fprintln(os.Stdout, "LOCK_OK")
+		os.Exit(0)
+	}
 	argv := []string{"/bin/sh"}
-	if os.Getenv("GATE_PTY_MODE") == "read" {
+	switch os.Getenv("GATE_PTY_MODE") {
+	case "read":
 		argv = []string{"/bin/sh", "-c", os.Getenv("GATE_PTY_CMD")}
+	case "file":
+		argv = []string{os.Getenv("GATE_PTY_CMD")}
 	}
 	code := RunRuntimeGate(RuntimeGateOptions{
 		Home: os.Getenv("GATE_PTY_HOME"), Service: ServiceMultica, Profile: "main",
@@ -450,6 +463,88 @@ print(out.decode(errors="replace"))
 				t.Fatalf("pty gate run failed: err=%v output=%q", err, string(out))
 			}
 		})
+	}
+}
+
+func TestRuntimeGateRestoresTerminalWhenChildStartFails(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 unavailable for pty test; real TTY coverage runs in the image")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	badCommand := filepath.Join(home, "missing-interpreter.sh")
+	if err := os.WriteFile(badCommand, []byte("#!/nonexistent/multica-gate-test-interpreter\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	py := `
+import os, pty, select, subprocess, sys, time
+home, exe, bad = sys.argv[1], sys.argv[2], sys.argv[3]
+pid, fd = pty.fork()
+if pid == 0:
+    env = os.environ.copy()
+    env["GATE_PTY_HELPER"] = "1"
+    env["GATE_PTY_HOME"] = home
+    env["GATE_PTY_MODE"] = "file"
+    env["GATE_PTY_CMD"] = bad
+    gate = subprocess.run([exe, "-test.run=^TestRuntimeGatePTYHelper$"], env=env, stdin=sys.stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    fg = os.tcgetpgrp(0)
+    pgrp = os.getpgrp()
+    lock_env = os.environ.copy()
+    lock_env["GATE_PTY_HELPER"] = "1"
+    lock_env["GATE_PTY_HOME"] = home
+    lock_env["GATE_PTY_LOCK_ONLY"] = "1"
+    lockp = subprocess.run([exe, "-test.run=^TestRuntimeGatePTYHelper$"], env=lock_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    print("GATE_RC=%d" % gate.returncode)
+    print("FG_MATCH=%d" % (1 if fg == pgrp else 0))
+    print("LOCK_RC=%d" % lockp.returncode)
+    print("LOCK_OUT=%s" % lockp.stdout.decode(errors="replace").strip())
+    print("GATE_OUT=%s" % gate.stdout.decode(errors="replace").strip())
+    sys.stdout.flush()
+    os._exit(0)
+out = b""
+deadline = time.time() + 8
+status = None
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            chunk = b""
+        if chunk:
+            out += chunk
+    got = os.waitpid(pid, os.WNOHANG)
+    if got[0] == pid:
+        status = got[1]
+        break
+if status is None:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+    print("timeout:", out.decode(errors="replace"))
+    sys.exit(1)
+text = out.decode(errors="replace")
+if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+    print("status:", status, text)
+    sys.exit(1)
+print(text)
+`
+	out, err := exec.Command("python3", "-c", py, home, exe, badCommand).CombinedOutput()
+	if err != nil {
+		t.Fatalf("pty failed-start run failed: err=%v output=%q", err, string(out))
+	}
+	for _, want := range []string{
+		"GATE_RC=1",
+		"FG_MATCH=1",
+		"LOCK_RC=0",
+		"LOCK_OUT=LOCK_OK",
+		"无法启动旧入口命令",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("pty failed-start output missing %q: %q", want, string(out))
+		}
 	}
 }
 
