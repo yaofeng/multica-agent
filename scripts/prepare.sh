@@ -748,6 +748,19 @@ if [ "$FORCE" = 1 ] || [ ! -f "$MULTICA_BIN" ] || [ "$cached_multica_version" !=
     if ! install -m 0755 "$MULTICA_STAGE/multica" "$MULTICA_STAGE/multica.install"; then
         die "Could not install Multica CLI ${MULTICA_VERSION} to ${MULTICA_BIN}"
     fi
+    # Re-check the downloaded binary before replacing the staged cache. On
+    # hosts that can execute the linux-amd64 binary this must report the
+    # requested version; a different version aborts and leaves the previous
+    # binary and version stamp untouched. Cross-architecture hosts cannot run
+    # it, so the requested version stamp is the only available check there.
+    downloaded_multica_version="$(multica_bin_version "$MULTICA_STAGE/multica.install" || true)"
+    if [ -n "$downloaded_multica_version" ]; then
+        if [ "$downloaded_multica_version" != "$MULTICA_VERSION" ]; then
+            die "Downloaded Multica CLI reports version ${downloaded_multica_version}, expected ${MULTICA_VERSION}; keeping existing ${MULTICA_BIN} unchanged"
+        fi
+    else
+        warn "Could not execute the downloaded Multica CLI to verify its version on this host; keeping requested ${MULTICA_VERSION}"
+    fi
     if ! mv -f "$MULTICA_STAGE/multica.install" "$MULTICA_BIN"; then
         die "Could not install Multica CLI ${MULTICA_VERSION} to ${MULTICA_BIN}"
     fi

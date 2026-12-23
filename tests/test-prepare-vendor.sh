@@ -1206,6 +1206,36 @@ for stamp_mode in mismatch missing; do
 done
 echo "PASS multica-stamp-redownload: mismatched or missing stamp re-downloads and updates stamp"
 
+# 6b-10. A downloaded binary reporting another version is rejected and the
+#        existing binary and version stamp are preserved byte-for-byte.
+mkdir -p "$WORK/multica-wrong-src"
+printf '#!/bin/sh\necho "multica 9.9.9"\n' > "$WORK/multica-wrong-src/multica"
+chmod +x "$WORK/multica-wrong-src/multica"
+tar -czf "$WORK/multica-wrong.tar.gz" -C "$WORK/multica-wrong-src" multica
+repo="$WORK/multica-download-mismatch"
+make_repo "$repo"
+printf '#!/bin/sh\necho "multica 0.0.0"\n' > "$repo/offline/bin/multica"
+chmod +x "$repo/offline/bin/multica"
+printf '0.0.0\n' > "$repo/offline/bin/multica.version"
+old_binary_sha="$(SHA256 "$repo/offline/bin/multica")"
+old_stamp_sha="$(SHA256 "$repo/offline/bin/multica.version")"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-download-mismatch.log"
+if run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_CURL_LOG="$WORK/multica-download-mismatch.curl.log" \
+    FAKE_MULTICA_TARBALL="$WORK/multica-wrong.tar.gz"; then
+    cat "$log" >&2
+    echo "FAIL multica-download-mismatch: prepare unexpectedly accepted wrong version" >&2
+    exit 1
+fi
+grep -Fq 'reports version 9.9.9' "$log" || { cat "$log" >&2; echo "FAIL multica-download-mismatch: reported version missing from error" >&2; exit 1; }
+grep -Fq "expected ${MULTICA_VERSION}" "$log" || { cat "$log" >&2; echo "FAIL multica-download-mismatch: expected version missing from error" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica")" = "$old_binary_sha" ] || { cat "$log" >&2; echo "FAIL multica-download-mismatch: existing binary was modified" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica.version")" = "$old_stamp_sha" ] || { cat "$log" >&2; echo "FAIL multica-download-mismatch: existing stamp was modified" >&2; exit 1; }
+[ "$("$repo/offline/bin/multica" version)" = "multica 0.0.0" ] || { cat "$log" >&2; echo "FAIL multica-download-mismatch: existing binary no longer runs" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-download-mismatch: wrong downloaded version rejected and original preserved"
+
 # 6c. Node archive download retries transient failures, then verifies and replaces.
 #     The trusted digest is locked locally, so no SHA256SUMS request is made.
 repo="$WORK/node-retry"

@@ -63,7 +63,7 @@ Multica runtime。首次启动时完成 Multica 登录。
 | Ubuntu `.deb` | `offline/debs/` | 在临时 `ubuntu:24.04` 容器里按基础镜像解析依赖，走 USTC 镜像 |
 | Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9；版本、架构和 SHA-256 锁定在 `scripts/versions.env`，缓存命中只做本地校验 |
 | claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制 |
-| Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64`；默认固定 0.17.1（版本锁定在 `scripts/versions.env`），显式设置 `MULTICA_VERSION=<版本>` 可覆盖；暂存二进制仅在报出的版本与本次请求一致时复用；无法执行暂存二进制的主机改为比较同目录 `multica.version` 版本戳。不一致或读不出版本会重新下载，安装成功后写入版本戳 |
+| Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64`；默认固定 0.17.1（版本锁定在 `scripts/versions.env`），显式设置 `MULTICA_VERSION=<版本>` 可覆盖；暂存二进制仅在报出的版本与本次请求一致时复用；无法执行暂存二进制的主机改为比较同目录 `multica.version` 版本戳。不一致或读不出版本会重新下载；下载解压后会再核对一次版本，不一致时报错并保留原有二进制。安装成功后写入版本戳 |
 | GitHub CLI | `offline/gh/gh_*.deb` | 官方 release Debian 包，构建时由 apt 本地安装；默认 2.107.0 的版本、架构和 SHA-256 锁定在 `scripts/versions.env`。自定义 `GH_VERSION` 需提供可信的 `GH_SHA256`，或首次联网取得官方校验清单并在验证成功后按版本和架构原子保存摘要 |
 | DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
 | Go 工具链 1.27.5 | `offline/go/go1.27.5.linux-amd64.tar.gz` | 官方 linux-amd64 tarball，版本、架构与 SHA-256 锁定在 `scripts/versions.env`（复用缓存也校验） |
