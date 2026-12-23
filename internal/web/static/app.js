@@ -303,9 +303,11 @@
       }).then(function (response) {
         if (response.status === 401) {
           window.location.assign("/");
-          return null;
+          return { ok: false, status: 401, data: {} };
         }
-        return response.json();
+        return response.json().catch(function () { return {}; }).then(function (data) {
+          return { ok: response.ok, status: response.status, data: data || {} };
+        });
       });
     }
 
@@ -710,15 +712,36 @@
 
     function pollOperation(id, alreadyDone) {
       var attempts = 0;
+      var maxAttempts = 1200;
+      function stopWithConnectionError() {
+        showBox(actionError, "连接错误：无法获取操作结果，已达到重试上限；已保留当前显示的结果，请稍后手动刷新。");
+      }
       function tick() {
         attempts++;
-        getJSON("/api/multica/operations/" + encodeURIComponent(id)).then(function (op) {
-          if (!op) {
+        getJSON("/api/multica/operations/" + encodeURIComponent(id)).then(function (res) {
+          if (!res || res.status === 401) {
             return;
           }
+          if (res.status === 404) {
+            showBox(actionStatus, "操作已失效");
+            return;
+          }
+          if (!res.ok) {
+            if (attempts < maxAttempts) {
+              window.setTimeout(tick, 1000);
+              return;
+            }
+            stopWithConnectionError();
+            return;
+          }
+          var op = res.data;
           renderOperation(op);
-          if (op.status === "running" && attempts < 1200) {
+          if (op.status === "running" && attempts < maxAttempts) {
             window.setTimeout(tick, 500);
+            return;
+          }
+          if (op.status === "running") {
+            showBox(actionError, "操作仍在进行，已达到轮询上限；已保留当前显示的结果，请稍后手动刷新。");
             return;
           }
           // Reload once so status/cards reflect the completed operation; the
@@ -728,9 +751,11 @@
             window.setTimeout(function () { window.location.reload(); }, 600);
           }
         }).catch(function () {
-          if (attempts < 1200) {
+          if (attempts < maxAttempts) {
             window.setTimeout(tick, 1000);
+            return;
           }
+          stopWithConnectionError();
         });
       }
       tick();

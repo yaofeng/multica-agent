@@ -4925,6 +4925,35 @@ func TestFrontendConfirmTokensAreRequestedAtDisplayAndReconfirmed(t *testing.T) 
 	}
 }
 
+func TestFrontendOperationPollingHandles404AndRetryLimit(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("static", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(raw)
+	for _, want := range []string{
+		`if (res.status === 404) {`,
+		`showBox(actionStatus, "操作已失效");`,
+		"stopWithConnectionError",
+		"已保留当前显示的结果",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("app.js missing operation polling behavior %q", want)
+		}
+	}
+	start := strings.Index(script, "function pollOperation(")
+	end := strings.Index(script[start:], "\n    }")
+	body := script[start:]
+	if end > 0 {
+		body = script[start : start+end]
+	}
+	notFound := strings.Index(body, "res.status === 404")
+	render := strings.Index(body, "renderOperation(op)")
+	if notFound < 0 || render < 0 || notFound > render {
+		t.Errorf("pollOperation must stop on 404 before rendering the response body")
+	}
+}
+
 func TestFrontendConnectionPreviewTracksCurrentInput(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("static", "app.js"))
 	if err != nil {
