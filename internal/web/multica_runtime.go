@@ -354,6 +354,23 @@ func connectionRecordEqual(a, b *ConnectionRecord) bool {
 	return *a == *b
 }
 
+// serviceConnectionBindingEqual compares the fields that bind a confirmed
+// workspace selection: mode, target, profile, credential field and credential
+// version. RecordedAt is ignored so saving the same target with an empty PAT
+// (which only refreshes Saved.RecordedAt) keeps the confirmed workspace.
+func serviceConnectionBindingEqual(a, b ServiceConnectionState) bool {
+	return a.Mode == b.Mode && connectionRecordBindingEqual(a.Saved, b.Saved) &&
+		connectionRecordBindingEqual(a.Effective, b.Effective)
+}
+
+func connectionRecordBindingEqual(a, b *ConnectionRecord) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Target == b.Target && a.Profile == b.Profile &&
+		a.CredentialField == b.CredentialField && a.CredentialVersion == b.CredentialVersion
+}
+
 func stateConnectionForService(state *State, service string) ServiceConnectionState {
 	if service == ServiceMultica {
 		return state.Connections.Multica
@@ -365,7 +382,7 @@ func (c *RuntimeController) applyPendingState(pending RuntimeModePending, expect
 	return c.store.UpdateWithKeyIfRevision(expectedRevision, func(_ []byte, state *State) error {
 		target := copyServiceConnection(pending.Snapshot)
 		if pending.Service == ServiceMultica {
-			if !serviceConnectionEqual(state.Connections.Multica, target) || pending.DeleteCredentials {
+			if !serviceConnectionBindingEqual(state.Connections.Multica, target) || pending.DeleteCredentials {
 				state.Runtime.Workspace = nil
 				state.Runtime.DefaultWorkspace = ""
 			}

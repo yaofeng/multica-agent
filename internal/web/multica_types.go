@@ -320,6 +320,7 @@ func classifyCLIErrorFor(err error, stderr []byte, ctxErr error, cliUnavailable 
 	}
 	lastNon2xx := 0
 	has2xx := false
+	hasNon2xx := false
 	for _, match := range debugHTTPStatusPattern.FindAllSubmatch(stderr, -1) {
 		if len(match) != 2 {
 			continue
@@ -332,6 +333,7 @@ func classifyCLIErrorFor(err error, stderr []byte, ctxErr error, cliUnavailable 
 			has2xx = true
 			continue
 		}
+		hasNon2xx = true
 		lastNon2xx = status
 	}
 	if lastNon2xx != 0 {
@@ -347,9 +349,11 @@ func classifyCLIErrorFor(err error, stderr []byte, ctxErr error, cliUnavailable 
 	if debugNetworkKindPattern.Match(stderr) {
 		return failureForClass(FailureNetwork)
 	}
-	if has2xx {
+	if has2xx && !hasNon2xx {
 		// The CLI only reports an error after a 2xx response when the response
-		// body could not be parsed as JSON.
+		// body could not be parsed as JSON. An unrecognized non-2xx marker
+		// (for example 429) disables this fallback so network markers and the
+		// exit code still decide the classification.
 		return failureForClass(FailureServerError)
 	}
 	text := lowerASCII(string(stderr))

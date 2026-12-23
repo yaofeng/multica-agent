@@ -751,49 +751,64 @@ func workspaceCLIEnv(cfg Config, mode string, target CredentialTarget) []string 
 	return filtered
 }
 
-// parseWorkspaceList extracts workspace objects recursively (the CLI wraps the
-// list in an object) and keeps only id/slug/name fields. Duplicate values are
-// collapsed.
+// parseWorkspaceList accepts exactly the measured 0.17.1 top-level JSON array
+// shape or an object directly wrapping one array (the existing fixture shape).
+// Every element must be an object with a non-empty string id or slug; null,
+// numbers, objects without arrays and non-workspace elements are invalid.
+// Only id/slug/name fields are kept and duplicate values are collapsed.
 func parseWorkspaceList(data []byte) ([]WorkspaceOption, error) {
 	var root any
 	if err := json.Unmarshal(data, &root); err != nil {
 		return nil, errors.New("workspace list JSON invalid")
 	}
+	var items []any
+	switch typed := root.(type) {
+	case []any:
+		items = typed
+	case map[string]any:
+		if len(typed) != 1 {
+			return nil, errors.New("workspace list object must wrap one array")
+		}
+		for _, value := range typed {
+			array, ok := value.([]any)
+			if !ok {
+				return nil, errors.New("workspace list object must wrap one array")
+			}
+			items = array
+		}
+	default:
+		return nil, errors.New("workspace list must be an array or wrapped array")
+	}
 	seen := map[string]bool{}
 	var options []WorkspaceOption
-	var walk func(value any)
-	walk = func(value any) {
-		switch typed := value.(type) {
-		case map[string]any:
-			opt := WorkspaceOption{}
-			if v, ok := typed["id"].(string); ok {
-				opt.ID = sanitizeStatusText(v)
-			}
-			if v, ok := typed["slug"].(string); ok {
-				opt.Slug = sanitizeStatusText(v)
-			}
-			if v, ok := typed["name"].(string); ok {
-				opt.Name = sanitizeStatusText(v)
-			}
-			if opt.Slug != "" {
-				opt.Value = opt.Slug
-			} else if opt.ID != "" {
-				opt.Value = opt.ID
-			}
-			if opt.Value != "" && !seen[opt.Value] {
-				seen[opt.Value] = true
-				options = append(options, opt)
-			}
-			for _, child := range typed {
-				walk(child)
-			}
-		case []any:
-			for _, child := range typed {
-				walk(child)
-			}
+	for _, item := range items {
+		typed, ok := item.(map[string]any)
+		if !ok {
+			return nil, errors.New("workspace entry is not an object")
+		}
+		opt := WorkspaceOption{}
+		if v, ok := typed["id"].(string); ok {
+			opt.ID = sanitizeStatusText(v)
+		}
+		if v, ok := typed["slug"].(string); ok {
+			opt.Slug = sanitizeStatusText(v)
+		}
+		if v, ok := typed["name"].(string); ok {
+			opt.Name = sanitizeStatusText(v)
+		}
+		if opt.ID == "" && opt.Slug == "" {
+			return nil, errors.New("workspace entry lacks non-empty string id or slug")
+		}
+		if opt.Slug != "" {
+			opt.Value = opt.Slug
+		} else {
+			opt.Value = opt.ID
+		}
+		if !seen[opt.Value] {
+			seen[opt.Value] = true
+			options = append(options, opt)
 		}
 	}
-	walk(root)
 	return options, nil
 }
 

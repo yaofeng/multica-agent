@@ -1709,6 +1709,146 @@ func TestWorkspaceSelectionSixCasesAndManualChange(t *testing.T) {
 	}
 }
 
+func TestParseWorkspaceListAcceptsOnlyTopLevelArrayOrSingleWrappedArray(t *testing.T) {
+	valid := []struct {
+		name  string
+		raw   string
+		value []string
+	}{
+		{name: "top level array", raw: `[{"id":"w1","slug":"alpha","name":"Alpha"},{"id":"w2"}]`, value: []string{"alpha", "w2"}},
+		{name: "wrapped array", raw: `{"workspaces":[{"id":"w1","slug":"alpha"},{"slug":"beta"}]}`, value: []string{"alpha", "beta"}},
+		{name: "wrapped other key", raw: `{"items":[{"id":"w1"}]}`, value: []string{"w1"}},
+		{name: "empty top level array", raw: `[]`, value: nil},
+		{name: "empty wrapped array", raw: `{"workspaces":[]}`, value: nil},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			options, err := parseWorkspaceList([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("parse valid list: %v", err)
+			}
+			if len(options) != len(tc.value) {
+				t.Fatalf("options = %+v, want values %v", options, tc.value)
+			}
+			for i, value := range tc.value {
+				if options[i].Value != value {
+					t.Fatalf("option %d = %+v, want value %q", i, options[i], value)
+				}
+			}
+		})
+	}
+	invalid := []struct {
+		name string
+		raw  string
+	}{
+		{name: "null", raw: `null`},
+		{name: "number", raw: `123`},
+		{name: "string", raw: `"alpha"`},
+		{name: "boolean", raw: `true`},
+		{name: "object without array", raw: `{}`},
+		{name: "object with null", raw: `{"workspaces":null}`},
+		{name: "object with number", raw: `{"workspaces":123}`},
+		{name: "object with multiple keys", raw: `{"workspaces":[],"extra":1}`},
+		{name: "two arrays", raw: `{"a":[],"b":[]}`},
+		{name: "nested array", raw: `{"workspaces":{"items":[]}}`},
+		{name: "null element", raw: `{"workspaces":[null]}`},
+		{name: "number element", raw: `[123]`},
+		{name: "string element", raw: `["alpha"]`},
+		{name: "array element", raw: `{"workspaces":[[]]}`},
+		{name: "missing id slug", raw: `{"workspaces":[{"name":"only"}]}`},
+		{name: "numeric id only", raw: `{"workspaces":[{"id":123}]}`},
+		{name: "empty id and slug", raw: `{"workspaces":[{"id":"","slug":""}]}`},
+		{name: "whitespace id only", raw: `{"workspaces":[{"id":"   "}]}`},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if options, err := parseWorkspaceList([]byte(tc.raw)); err == nil {
+				t.Fatalf("parse invalid list accepted: %+v", options)
+			}
+		})
+	}
+}
+
+func TestWorkspaceSelectionSurvivesBlankPATSaveAndPendingTargetBranchKeepsFullSnapshot(t *testing.T) {
+	srv, env := startBEnv(t, nil)
+	target, _ := ParseCredentialTarget("https://example.test")
+	saveTestConnection(t, srv, target.String(), "pat-one")
+	snapshot, _ := srv.runtime.store.Snapshot()
+	beforeSaved := copyConnectionRecord(snapshot.Connections.Multica.Saved)
+	if beforeSaved == nil {
+		t.Fatal("missing saved record")
+	}
+	if err := srv.runtime.store.Update(func(st *State) error {
+		st.Runtime.Workspace = &WorkspaceSelection{
+			Value: "beta", Mode: ConnectionModeTakeover, Target: beforeSaved.Target,
+			Profile: "main", CredentialVersion: beforeSaved.CredentialVersion,
+			ConfirmedAt: "2026-12-23T08:30:00Z",
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env.clock.Advance(time.Minute)
+	if err := srv.runtime.saveConnection(SaveConnectionInput{Target: target.String(), PAT: ""}); err != nil {
+		t.Fatalf("blank PAT save: %v", err)
+	}
+	after, _ := srv.runtime.store.Snapshot()
+	if after.Runtime.Workspace == nil || after.Runtime.Workspace.Value != "beta" {
+		t.Fatalf("blank PAT same-address save cleared confirmed workspace: %+v", after.Runtime.Workspace)
+	}
+	if after.Connections.Multica.Saved == nil || after.Connections.Multica.Saved.RecordedAt == beforeSaved.RecordedAt {
+		t.Fatalf("fixture did not refresh RecordedAt: before=%+v after=%+v", beforeSaved, after.Connections.Multica.Saved)
+	}
+	if got := confirmedWorkspaceSelection(after, ConnectionModeTakeover, target, "main", beforeSaved.CredentialVersion); got != "beta" {
+		t.Fatalf("confirmed workspace after blank PAT save = %q, want beta", got)
+	}
+
+	binding := ServiceConnectionState{
+		Mode:  ConnectionModeTakeover,
+		Saved: &ConnectionRecord{Target: target, Profile: "main", CredentialField: "pat", CredentialVersion: 3, RecordedAt: "2026-12-23T08:30:00Z"},
+	}
+	ignoredTime := *binding.Saved
+	ignoredTime.RecordedAt = "2026-12-23T09:00:00Z"
+	if !serviceConnectionBindingEqual(binding, ServiceConnectionState{Mode: binding.Mode, Saved: &ignoredTime}) {
+		t.Fatal("workspace binding compared RecordedAt")
+	}
+	otherTarget, _ := ParseCredentialTarget("https://other.example")
+	changes := []struct {
+		name    string
+		mutated ServiceConnectionState
+	}{
+		{name: "mode", mutated: ServiceConnectionState{Mode: ConnectionModeInherited, Saved: &ignoredTime}},
+		{name: "target", mutated: ServiceConnectionState{Mode: binding.Mode, Saved: &ConnectionRecord{Target: otherTarget, Profile: "main", CredentialField: "pat", CredentialVersion: 3}}},
+		{name: "profile", mutated: ServiceConnectionState{Mode: binding.Mode, Saved: &ConnectionRecord{Target: target, Profile: "other", CredentialField: "pat", CredentialVersion: 3}}},
+		{name: "credential field", mutated: ServiceConnectionState{Mode: binding.Mode, Saved: &ConnectionRecord{Target: target, Profile: "main", CredentialField: "other", CredentialVersion: 3}}},
+		{name: "credential version", mutated: ServiceConnectionState{Mode: binding.Mode, Saved: &ConnectionRecord{Target: target, Profile: "main", CredentialField: "pat", CredentialVersion: 4}}},
+	}
+	for _, tc := range changes {
+		if serviceConnectionBindingEqual(binding, tc.mutated) {
+			t.Fatalf("workspace binding ignored %s change", tc.name)
+		}
+	}
+
+	// The target-revision pending branch still requires the complete snapshot
+	// equality, including RecordedAt.
+	paths := RuntimeContractForHome(env.cfg.Home)
+	pending := RuntimeModePending{
+		Version: RuntimeModePendingVersion, Service: ServiceMultica,
+		BaselineRevision: after.Revision - 1, TargetRevision: after.Revision,
+		Mode: ConnectionModeTakeover,
+		Snapshot: ServiceConnectionState{
+			Mode: ConnectionModeTakeover, Saved: copyConnectionRecord(after.Connections.Multica.Saved),
+		},
+	}
+	pending.Snapshot.Saved.RecordedAt = "2026-12-23T09:30:00Z"
+	if err := WriteRuntimeModePending(paths.Pending, pending); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.runtime.verifyPendingLocked(pending); !errors.Is(err, ErrRuntimeStateMismatch) {
+		t.Fatalf("target revision snapshot with different RecordedAt err = %v, want ErrRuntimeStateMismatch", err)
+	}
+}
+
 func TestWorkspaceSelectionInvalidatesOnTargetProfileModeOrCredentialVersion(t *testing.T) {
 	listPath := filepath.Join(t.TempDir(), "workspaces.json")
 	switchLog := filepath.Join(t.TempDir(), "switch.log")
@@ -1963,6 +2103,36 @@ func TestWorkspaceQueryClassificationExitOneAndInvalidList(t *testing.T) {
 		{
 			name:   "exit zero unparsable list",
 			script: `echo "synthetic-invalid-json-marker"; exit 0`,
+			want:   FailureServerError,
+			reason: "服务端返回了无效的工作区列表。",
+		},
+		{
+			name:   "null list",
+			script: `echo "null"; exit 0`,
+			want:   FailureServerError,
+			reason: "服务端返回了无效的工作区列表。",
+		},
+		{
+			name:   "number list",
+			script: `echo "123"; exit 0`,
+			want:   FailureServerError,
+			reason: "服务端返回了无效的工作区列表。",
+		},
+		{
+			name:   "object without array",
+			script: `echo '{"workspaces":"none"}'; exit 0`,
+			want:   FailureServerError,
+			reason: "服务端返回了无效的工作区列表。",
+		},
+		{
+			name:   "non workspace element",
+			script: `echo '{"workspaces":[{"name":"missing-id-or-slug"}]}'; exit 0`,
+			want:   FailureServerError,
+			reason: "服务端返回了无效的工作区列表。",
+		},
+		{
+			name:   "null workspace element",
+			script: `echo '{"workspaces":[null]}'; exit 0`,
 			want:   FailureServerError,
 			reason: "服务端返回了无效的工作区列表。",
 		},
@@ -2291,6 +2461,9 @@ func TestClassifyCLIErrorExtractsOnlyDebugMarkersAndFallsBack(t *testing.T) {
 		{name: "200 then 403 uses last non-2xx", err: errors.New("exit status 3"), stderr: "[debug] http: GET /api/me status=200\n[debug] http: GET /api/workspaces status=403 body=SECRET-BODY", want: FailureForbidden},
 		{name: "403 then 200 stays forbidden", err: errors.New("exit status 3"), stderr: "[debug] http: GET /api/workspaces status=403\n[debug] http: GET /api/me status=200", want: FailureForbidden},
 		{name: "200 then network refused", err: errors.New("exit status 2"), stderr: "[debug] http: GET /api/me status=200\n[debug] network: op=\"GET /api/workspaces\" kind=network_refused cause=SECRET-BODY", want: FailureNetwork},
+		{name: "200 then 429 login falls back to server error", err: errors.New("exit status 1"), stderr: "[debug] http: GET /api/me status=200\n[debug] http: GET /api/workspaces status=429 body=SECRET-BODY", want: FailureServerError},
+		{name: "200 then 429 then network marker", err: errors.New("exit status 1"), stderr: "[debug] http: GET /api/me status=200\n[debug] http: GET /api/workspaces status=429\n[debug] network: op=\"GET /api/me\" kind=network_refused cause=SECRET-BODY", want: FailureNetwork},
+		{name: "429 then exit 2 tls sentence", err: errors.New("exit status 2"), stderr: "[debug] http: GET /api/workspaces status=429\nCould not establish a secure connection to the Multica server (TLS/certificate error).", want: FailureNetwork},
 		{name: "network offline marker", err: errors.New("exit status 2"), stderr: "[debug] network: op=\"GET /api/me\" kind=network_offline cause=SECRET-BODY", want: FailureNetwork},
 		{name: "exit 3 fallback", err: errors.New("exit status 3"), stderr: "Could not sign in", want: FailureCredentialRejected},
 		{name: "exit 1 invalid json fallback", err: errors.New("exit status 1"), stderr: "[debug] me: invalid character 'n'", want: FailureServerError, nextStep: "请稍后重试。"},
@@ -2315,6 +2488,10 @@ func TestClassifyCLIErrorExtractsOnlyDebugMarkersAndFallsBack(t *testing.T) {
 				t.Fatalf("raw CLI output leaked into failure info: %s", raw)
 			}
 		})
+	}
+	queryInfo := classifyCLIQueryError(errors.New("exit status 1"), []byte("[debug] http: GET /api/me status=200\n[debug] http: GET /api/workspaces status=429 body=SECRET-BODY"), nil, false)
+	if queryInfo.Class != FailureUnknown || queryInfo.Reason != "命令未完成，未获得可识别的服务端响应。" {
+		t.Fatalf("query 200 then 429 = %+v, want unknown incomplete response", queryInfo)
 	}
 }
 
