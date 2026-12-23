@@ -762,15 +762,15 @@ func RunRuntimeGate(options RuntimeGateOptions) int {
 		return blockedCode
 	}
 	runGateRender(options, marker, markerExists, pending, pendingExists, options.Stderr)
+	if options.RenderOnly {
+		return 0
+	}
 	if options.Service == ServiceMultica {
 		if _, recoveryExists, recoveryErr := LoadRuntimeProfileRecovery(paths.Recovery); recoveryErr != nil || recoveryExists {
 			message, _ := gateBlockedMessage(options, ErrRuntimeProfileRecovery, RuntimeStartupDecision{Service: options.Service, RequestedProfile: profile})
 			fmt.Fprintln(options.Stderr, "multica-runtime: "+message)
 			return blockedCode
 		}
-	}
-	if options.RenderOnly {
-		return 0
 	}
 	if pendingExists && pending.Service == options.Service {
 		message, _ := gateBlockedMessage(options, ErrRuntimeTransitionPending, RuntimeStartupDecision{Service: options.Service, RequestedProfile: profile})

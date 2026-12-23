@@ -5907,21 +5907,23 @@ func TestRuntimeGateBlocksMulticaForAnyRecoveryReasonButNotMagpie(t *testing.T) 
 				t.Fatalf("Magpie old entry command did not run: %v", err)
 			}
 
-			renderOnlyLog := filepath.Join(home, "render-only.log")
-			renderOnly := filepath.Join(home, "render-only.sh")
-			if err := os.WriteFile(renderOnly, []byte("#!/bin/sh\necho rendered >> "+renderOnlyLog+"\n"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			var roOut, roErr bytes.Buffer
-			roCode := RunRuntimeGate(RuntimeGateOptions{
-				Home: home, Service: ServiceMagpie, Profile: "main", RenderOnly: true,
-				RenderCommand: renderOnly, Stdout: &roOut, Stderr: &roErr,
-			})
-			if roCode != 0 {
-				t.Fatalf("Magpie render-only gate blocked by profile recovery record: code=%d stderr=%s", roCode, roErr.String())
-			}
-			if raw, err := os.ReadFile(renderOnlyLog); err != nil || strings.TrimSpace(string(raw)) != "rendered" {
-				t.Fatalf("Magpie render-only did not render despite recovery record: %v %q", err, raw)
+			for _, service := range []string{ServiceMagpie, ServiceMultica} {
+				renderOnlyLog := filepath.Join(home, "render-only-"+service+".log")
+				renderOnly := filepath.Join(home, "render-only-"+service+".sh")
+				if err := os.WriteFile(renderOnly, []byte("#!/bin/sh\necho rendered >> "+renderOnlyLog+"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				var roOut, roErr bytes.Buffer
+				roCode := RunRuntimeGate(RuntimeGateOptions{
+					Home: home, Service: service, Profile: "main", RenderOnly: true,
+					RenderCommand: renderOnly, Stdout: &roOut, Stderr: &roErr,
+				})
+				if roCode != 0 {
+					t.Fatalf("%s render-only gate blocked by profile recovery record: code=%d stderr=%s", service, roCode, roErr.String())
+				}
+				if raw, err := os.ReadFile(renderOnlyLog); err != nil || strings.TrimSpace(string(raw)) != "rendered" {
+					t.Fatalf("%s render-only did not render despite recovery record: %v %q", service, err, raw)
+				}
 			}
 		})
 	}

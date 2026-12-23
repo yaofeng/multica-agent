@@ -313,13 +313,17 @@ check "custom command with missing-fd marker has no marker variable" grep -qx 'f
 check "custom command with missing-fd marker does not call tini" log_lacks 'tini' "$ENTRY_LOG"
 
 new_case fake-other-file
+mkdir -p "$CASE_HOME/.multica/web-runtime"
+: >"$CASE_HOME/.multica/web-runtime/runtime.lock"
 : >"$TMP/other-runtime-lock"
 rc=0
 9<>"$TMP/other-runtime-lock" run_entrypoint "$TMP/fake-other-file.log" MULTICA_WEB_MODE=0 \
     MULTICA_RUNTIME_GATED_FD=9 \
-    -- sh -c 'if [ "${MULTICA_RUNTIME_GATED_FD+x}" = x ]; then echo fd-env=present; else echo fd-env=absent; fi' || rc=$?
+    -- sh -c 'if [ "${MULTICA_RUNTIME_GATED_FD+x}" = x ]; then echo fd-env=present; else echo fd-env=absent; fi
+if [ -e /dev/fd/9 ] || [ -e /proc/self/fd/9 ]; then echo fd-open; else echo fd-closed; fi' || rc=$?
 check "custom command with other-file marker exits 0" [ "$rc" -eq 0 ]
 check "custom command with other-file marker has no marker variable" grep -qx 'fd-env=absent' "$TMP/fake-other-file.log"
+check "custom command with other-file marker keeps descriptor open" grep -qx 'fd-open' "$TMP/fake-other-file.log"
 check "custom command with other-file marker does not call tini" log_lacks 'tini' "$ENTRY_LOG"
 
 new_case fake-nonnumeric
