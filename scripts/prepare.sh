@@ -140,14 +140,20 @@ sha256_file() {
     sha256sum "$1" | awk '{print $1}'
 }
 
-# Print the version reported by a staged Multica CLI binary, or return non-zero
-# when the binary cannot be executed or does not report a usable version. The
-# caller re-downloads the requested version instead of reusing an unreadable
-# or mismatched cache entry.
+# Print the version reported by a staged Multica CLI binary. Exit status 0 with
+# a version on stdout means it executed and reported a usable version; 126/127
+# means this host cannot execute the binary (missing interpreter/loader, wrong
+# architecture, or similar); any other non-zero status means it executed (or
+# the probe failed) but did not report a usable version. Callers may fall back
+# to the digest-verified stamp only for 126/127.
 multica_bin_version() {
-    local bin="$1" raw version
-    if ! raw="$("$bin" --version 2>/dev/null)"; then
-        return 1
+    local bin="$1" raw status=0 version
+    raw="$("$bin" --version 2>/dev/null)" || status=$?
+    if [ "$status" -ne 0 ]; then
+        case "$status" in
+            126|127) return "$status" ;;
+            *) return 1 ;;
+        esac
     fi
     version="$(printf '%s\n' "$raw" | awk 'NR == 1 { sub(/\r$/, "", $2); print $2 }')" || return 1
     [ -n "$version" ] || return 1
@@ -155,14 +161,29 @@ multica_bin_version() {
 }
 
 # Print the version recorded in the staged Multica CLI version stamp, or return
-# non-zero when the stamp is missing, unreadable or empty. The stamp is the
-# fallback used when this host cannot execute the staged linux-amd64 binary.
+# non-zero when the stamp is missing, unreadable, malformed, or not bound to
+# the staged binary's SHA-256. The stamp is two lines: the version, then the
+# lowercase SHA-256 digest of the staged binary. It is trusted only when this
+# host cannot execute the staged linux-amd64 binary.
 multica_stamp_version() {
-    local stamp="$1" raw version
+    local stamp="$1" binary="$2" line1 line2 version digest actual_digest line_count
     [ -f "$stamp" ] && [ ! -L "$stamp" ] || return 1
-    raw="$(head -n 1 "$stamp" 2>/dev/null)" || return 1
-    version="$(printf '%s' "$raw" | tr -d '\r')"
-    [ -n "$version" ] || return 1
+    [ -f "$binary" ] && [ ! -L "$binary" ] || return 1
+    line_count="$(wc -l < "$stamp" 2>/dev/null | tr -d '[:space:]')" || return 1
+    [ "$line_count" = "2" ] || return 1
+    line1="$(sed -n '1p' "$stamp" 2>/dev/null)" || return 1
+    line2="$(sed -n '2p' "$stamp" 2>/dev/null)" || return 1
+    version="$(printf '%s' "$line1" | tr -d '\r')"
+    digest="$(printf '%s' "$line2" | tr -d '\r')"
+    case "$version" in
+        ''|*[[:space:]]*) return 1 ;;
+    esac
+    case "$digest" in
+        ''|*[!0-9a-f]*) return 1 ;;
+    esac
+    [ "${#digest}" -eq 64 ] || return 1
+    actual_digest="$(sha256_file "$binary")" || return 1
+    [ "$digest" = "$actual_digest" ] || return 1
     printf '%s\n' "$version"
 }
 
@@ -700,8 +721,11 @@ fi
 # overrides the default; there is no implicit latest-release lookup.
 # A cached binary is reused only when its reported version matches the
 # requested version. When this host cannot execute the staged linux-amd64
-# binary, the version stamp written alongside it is compared instead; a
-# mismatch or missing stamp re-downloads it. Installing writes the stamp.
+# binary (no execute bit, or probe exit 126/127), the version stamp written
+# alongside it is compared instead, but only after its second line matches the
+# binary's SHA-256. A binary that executes but reports no usable version never
+# falls back to the stamp. A mismatch, unreadable executed binary, or missing
+# stamp re-downloads it. Installing writes the version and binary digest.
 # ---------------------------------------------------------------------------
 MULTICA_BIN="$OFFLINE/bin/multica"
 MULTICA_VERSION_STAMP="$OFFLINE/bin/multica.version"
@@ -709,15 +733,26 @@ assert_file_target "$MULTICA_BIN"
 assert_file_target "$MULTICA_VERSION_STAMP"
 cached_multica_version=""
 cached_multica_version_source=""
+cached_multica_unreadable=0
 if [ -f "$MULTICA_BIN" ]; then
     if [ -x "$MULTICA_BIN" ]; then
-        cached_multica_version="$(multica_bin_version "$MULTICA_BIN" || true)"
-        if [ -n "$cached_multica_version" ]; then
+        cached_probe_status=0
+        cached_multica_version="$(multica_bin_version "$MULTICA_BIN")" || cached_probe_status=$?
+        if [ "$cached_probe_status" -eq 0 ] && [ -n "$cached_multica_version" ]; then
             cached_multica_version_source="binary"
+        else
+            cached_multica_version=""
+            case "$cached_probe_status" in
+                126|127)
+                    ;;
+                *)
+                    cached_multica_unreadable=1
+                    ;;
+            esac
         fi
     fi
-    if [ -z "$cached_multica_version" ]; then
-        cached_multica_version="$(multica_stamp_version "$MULTICA_VERSION_STAMP" || true)"
+    if [ -z "$cached_multica_version" ] && [ "$cached_multica_unreadable" = 0 ]; then
+        cached_multica_version="$(multica_stamp_version "$MULTICA_VERSION_STAMP" "$MULTICA_BIN" || true)"
         if [ -n "$cached_multica_version" ]; then
             cached_multica_version_source="stamp"
         fi
@@ -727,10 +762,12 @@ if [ "$FORCE" = 1 ] || [ ! -f "$MULTICA_BIN" ] || [ "$cached_multica_version" !=
     if [ "$FORCE" = 0 ] && [ -f "$MULTICA_BIN" ]; then
         if [ -n "$cached_multica_version" ]; then
             info "Cached Multica CLI version ${cached_multica_version} (from ${cached_multica_version_source}) differs from requested ${MULTICA_VERSION}; re-downloading"
+        elif [ "$cached_multica_unreadable" = 1 ]; then
+            warn "Could not read cached Multica CLI version from ${MULTICA_BIN}; re-downloading ${MULTICA_VERSION}"
         elif [ ! -x "$MULTICA_BIN" ]; then
             warn "Cached Multica CLI is not executable and has no matching version stamp; re-downloading ${MULTICA_VERSION}"
         else
-            warn "Could not read cached Multica CLI version from ${MULTICA_BIN}; re-downloading ${MULTICA_VERSION}"
+            warn "Cached Multica CLI cannot execute on this host and has no matching version stamp; re-downloading ${MULTICA_VERSION}"
         fi
     fi
     MULTICA_STAGE="$STAGE_ROOT/multica"
@@ -748,24 +785,30 @@ if [ "$FORCE" = 1 ] || [ ! -f "$MULTICA_BIN" ] || [ "$cached_multica_version" !=
     if ! install -m 0755 "$MULTICA_STAGE/multica" "$MULTICA_STAGE/multica.install"; then
         die "Could not install Multica CLI ${MULTICA_VERSION} to ${MULTICA_BIN}"
     fi
-    # Re-check the downloaded binary before replacing the staged cache. On
-    # hosts that can execute the linux-amd64 binary this must report the
-    # requested version; a different version aborts and leaves the previous
-    # binary and version stamp untouched. Cross-architecture hosts cannot run
-    # it, so the requested version stamp is the only available check there.
-    downloaded_multica_version="$(multica_bin_version "$MULTICA_STAGE/multica.install" || true)"
-    if [ -n "$downloaded_multica_version" ]; then
+    # Re-check the downloaded binary before replacing the staged cache. If it
+    # executes and reports a version, that must be the requested version; a
+    # different version or no usable version aborts and leaves the previous
+    # binary and version stamp untouched. Only exit 126/127 (this host cannot
+    # execute it) warns and proceeds with the requested version stamp.
+    downloaded_probe_status=0
+    downloaded_multica_version="$(multica_bin_version "$MULTICA_STAGE/multica.install")" || downloaded_probe_status=$?
+    if [ "$downloaded_probe_status" -eq 0 ] && [ -n "$downloaded_multica_version" ]; then
         if [ "$downloaded_multica_version" != "$MULTICA_VERSION" ]; then
             die "Downloaded Multica CLI reports version ${downloaded_multica_version}, expected ${MULTICA_VERSION}; keeping existing ${MULTICA_BIN} unchanged"
         fi
-    else
+    elif [ "$downloaded_probe_status" -eq 126 ] || [ "$downloaded_probe_status" -eq 127 ]; then
         warn "Could not execute the downloaded Multica CLI to verify its version on this host; keeping requested ${MULTICA_VERSION}"
+    else
+        die "Downloaded Multica CLI did not report a usable version on this host (expected ${MULTICA_VERSION}); keeping existing ${MULTICA_BIN} unchanged"
+    fi
+    if ! staged_multica_sha="$(sha256_file "$MULTICA_STAGE/multica.install")"; then
+        die "Could not compute SHA-256 for downloaded Multica CLI at ${MULTICA_STAGE}/multica.install"
+    fi
+    if ! printf '%s\n%s\n' "$MULTICA_VERSION" "$staged_multica_sha" > "$MULTICA_STAGE/multica.version"; then
+        die "Could not write the Multica CLI version stamp at ${MULTICA_VERSION_STAMP}"
     fi
     if ! mv -f "$MULTICA_STAGE/multica.install" "$MULTICA_BIN"; then
         die "Could not install Multica CLI ${MULTICA_VERSION} to ${MULTICA_BIN}"
-    fi
-    if ! printf '%s\n' "$MULTICA_VERSION" > "$MULTICA_STAGE/multica.version"; then
-        die "Could not write the Multica CLI version stamp at ${MULTICA_VERSION_STAMP}"
     fi
     if ! mv -f "$MULTICA_STAGE/multica.version" "$MULTICA_VERSION_STAMP"; then
         die "Could not install the Multica CLI version stamp at ${MULTICA_VERSION_STAMP}"
@@ -776,7 +819,11 @@ if [ "$FORCE" = 1 ] || [ ! -f "$MULTICA_BIN" ] || [ "$cached_multica_version" !=
     fi
     ok "Multica CLI ${installed_multica_version}"
 else
-    ok "Multica CLI already present (${cached_multica_version})"
+    if [ "$cached_multica_version_source" = "stamp" ]; then
+        ok "Multica CLI already present (${cached_multica_version}; 来自版本戳，本机未执行)"
+    else
+        ok "Multica CLI already present (${cached_multica_version})"
+    fi
 fi
 
 # ---------------------------------------------------------------------------

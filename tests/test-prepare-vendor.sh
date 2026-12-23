@@ -14,6 +14,37 @@ trap cleanup EXIT
 
 SHA256() { sha256sum "$1" | awk '{print $1}'; }
 
+write_multica_stamp() {
+    local binary="$1" stamp="$2" version="$3"
+    printf '%s\n%s\n' "$version" "$(SHA256 "$binary")" > "$stamp"
+}
+
+assert_multica_stamp() {
+    local binary="$1" stamp="$2" version="$3" label="$4"
+    local expected_sha actual_version actual_sha extra line_count
+    expected_sha="$(SHA256 "$binary")"
+    [ -f "$stamp" ] && [ ! -L "$stamp" ] || {
+        echo "FAIL ${label}: version stamp missing or not a regular file" >&2
+        return 1
+    }
+    actual_version="$(sed -n '1p' "$stamp" | tr -d '\r')"
+    actual_sha="$(sed -n '2p' "$stamp" | tr -d '\r')"
+    extra="$(sed -n '3,$p' "$stamp")"
+    line_count="$(wc -l < "$stamp" | tr -d '[:space:]')"
+    [ "$actual_version" = "$version" ] || {
+        echo "FAIL ${label}: stamp version '${actual_version}' != '${version}'" >&2
+        return 1
+    }
+    [ "$actual_sha" = "$expected_sha" ] || {
+        echo "FAIL ${label}: stamp SHA-256 '${actual_sha}' != '${expected_sha}'" >&2
+        return 1
+    }
+    [ -z "$extra" ] && [ "$line_count" = "2" ] || {
+        echo "FAIL ${label}: stamp must contain exactly two newline-terminated lines" >&2
+        return 1
+    }
+}
+
 TEST_NPM_PACKAGES=(
   "@anthropic-ai/claude-code"
   "@openai/codex"
@@ -952,7 +983,7 @@ if grep -Eq 'curl ([^ ]*I|.*--head)' "$WORK/pinned-retry.curl.log"; then
     exit 1
 fi
 [ "$("$repo/offline/bin/multica" --version)" = "multica ${MULTICA_VERSION}" ] || { cat "$log" >&2; echo "FAIL pinned-retry: pinned binary not installed" >&2; exit 1; }
-[ -f "$repo/offline/bin/multica.version" ] && [ "$(cat "$repo/offline/bin/multica.version")" = "$MULTICA_VERSION" ] || { cat "$log" >&2; echo "FAIL pinned-retry: version stamp not written" >&2; exit 1; }
+assert_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION" "pinned-retry" || { cat "$log" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS pinned-retry: default download used pinned URL and retried without releases/latest"
 
@@ -1142,11 +1173,13 @@ assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS multica-cache-unreadable: unreadable cached version re-downloaded"
 
 # 6b-7. A non-executable cached binary is reused without downloading when its
-#       version stamp matches the requested version (and the stamp is untouched).
+#       version stamp matches the requested version and the binary SHA-256.
 repo="$WORK/multica-stamp-match-nonexec"
 make_repo "$repo"
 chmod 0644 "$repo/offline/bin/multica"
-printf '%s\n' "$MULTICA_VERSION" > "$repo/offline/bin/multica.version"
+write_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION"
+old_binary_sha="$(SHA256 "$repo/offline/bin/multica")"
+old_stamp_sha="$(SHA256 "$repo/offline/bin/multica.version")"
 mkdir -p "$repo/.tmp"
 log="$WORK/multica-stamp-match-nonexec.log"
 run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
@@ -1156,18 +1189,22 @@ run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
     exit 1
 }
 [ ! -e "$WORK/multica-stamp-match-nonexec.curl.log" ] || { cat "$WORK/multica-stamp-match-nonexec.curl.log" >&2; echo "FAIL multica-stamp-match-nonexec: matching stamp invoked download" >&2; exit 1; }
-grep -Fq "Multica CLI already present (${MULTICA_VERSION})" "$log" || { cat "$log" >&2; echo "FAIL multica-stamp-match-nonexec: reuse message missing" >&2; exit 1; }
-[ ! -x "$repo/offline/bin/multica" ] || { echo "FAIL multica-stamp-match-nonexec: cached binary changed" >&2; exit 1; }
-[ "$(cat "$repo/offline/bin/multica.version")" = "$MULTICA_VERSION" ] || { echo "FAIL multica-stamp-match-nonexec: stamp changed" >&2; exit 1; }
+grep -Fq "Multica CLI already present (${MULTICA_VERSION}; 来自版本戳，本机未执行)" "$log" || { cat "$log" >&2; echo "FAIL multica-stamp-match-nonexec: reuse message must state the host did not execute the binary" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica")" = "$old_binary_sha" ] || { echo "FAIL multica-stamp-match-nonexec: cached binary changed" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica.version")" = "$old_stamp_sha" ] || { echo "FAIL multica-stamp-match-nonexec: stamp changed" >&2; exit 1; }
+assert_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION" "multica-stamp-match-nonexec" || exit 1
 assert_no_asset_leftovers "$repo" || exit 1
-echo "PASS multica-stamp-match-nonexec: non-executable cache reused via matching stamp"
+echo "PASS multica-stamp-match-nonexec: non-executable cache reused via matching version-and-digest stamp"
 
-# 6b-8. An executable cached binary that fails to run also falls back to the stamp.
+# 6b-8. An executable cached binary that cannot execute on this host also uses
+#       the matching digest-verified stamp and reports that it was not executed.
 repo="$WORK/multica-stamp-match-unrunnable"
 make_repo "$repo"
-printf '#!/bin/sh\nexit 1\n' > "$repo/offline/bin/multica"
+printf '#!/nonexistent/multica-test-interpreter\n' > "$repo/offline/bin/multica"
 chmod +x "$repo/offline/bin/multica"
-printf '%s\n' "$MULTICA_VERSION" > "$repo/offline/bin/multica.version"
+write_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION"
+old_binary_sha="$(SHA256 "$repo/offline/bin/multica")"
+old_stamp_sha="$(SHA256 "$repo/offline/bin/multica.version")"
 mkdir -p "$repo/.tmp"
 log="$WORK/multica-stamp-match-unrunnable.log"
 run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
@@ -1177,9 +1214,35 @@ run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
     exit 1
 }
 [ ! -e "$WORK/multica-stamp-match-unrunnable.curl.log" ] || { cat "$WORK/multica-stamp-match-unrunnable.curl.log" >&2; echo "FAIL multica-stamp-match-unrunnable: matching stamp invoked download" >&2; exit 1; }
-grep -Fq "Multica CLI already present (${MULTICA_VERSION})" "$log" || { cat "$log" >&2; echo "FAIL multica-stamp-match-unrunnable: reuse message missing" >&2; exit 1; }
+grep -Fq "Multica CLI already present (${MULTICA_VERSION}; 来自版本戳，本机未执行)" "$log" || { cat "$log" >&2; echo "FAIL multica-stamp-match-unrunnable: reuse message must state the host did not execute the binary" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica")" = "$old_binary_sha" ] || { echo "FAIL multica-stamp-match-unrunnable: cached binary changed" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica.version")" = "$old_stamp_sha" ] || { echo "FAIL multica-stamp-match-unrunnable: stamp changed" >&2; exit 1; }
+assert_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION" "multica-stamp-match-unrunnable" || exit 1
 assert_no_asset_leftovers "$repo" || exit 1
-echo "PASS multica-stamp-match-unrunnable: unrunnable cache reused via matching stamp"
+echo "PASS multica-stamp-match-unrunnable: unrunnable executable cache reused via matching version-and-digest stamp"
+
+# 6b-8a. An executable cached binary that runs but does not report a version is
+#        re-downloaded even when a matching digest-verified stamp is present.
+repo="$WORK/multica-stamp-reject-unreadable"
+make_repo "$repo"
+printf '#!/bin/sh\nexit 1\n' > "$repo/offline/bin/multica"
+chmod +x "$repo/offline/bin/multica"
+write_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-stamp-reject-unreadable.log"
+run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_CURL_LOG="$WORK/multica-stamp-reject-unreadable.curl.log" \
+    FAKE_MULTICA_TARBALL="$WORK/multica-test.tar.gz" || {
+    cat "$log" >&2
+    echo "FAIL multica-stamp-reject-unreadable: prepare failed while replacing unreadable executable" >&2
+    exit 1
+}
+grep -Fq "$default_multica_url" "$WORK/multica-stamp-reject-unreadable.curl.log" || { cat "$log" "$WORK/multica-stamp-reject-unreadable.curl.log" >&2; echo "FAIL multica-stamp-reject-unreadable: download not requested" >&2; exit 1; }
+grep -Fq "Could not read cached Multica CLI version from $repo/offline/bin/multica" "$log" || { cat "$log" >&2; echo "FAIL multica-stamp-reject-unreadable: unreadable-executable warning missing" >&2; exit 1; }
+[ "$("$repo/offline/bin/multica" --version)" = "multica ${MULTICA_VERSION}" ] || { cat "$log" >&2; echo "FAIL multica-stamp-reject-unreadable: requested binary not installed" >&2; exit 1; }
+assert_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION" "multica-stamp-reject-unreadable" || exit 1
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-stamp-reject-unreadable: executable with unreadable version ignored matching stamp"
 
 # 6b-8b. The version probe uses the unified --version subcommand.
 repo="$WORK/multica-version-flag"
@@ -1206,14 +1269,16 @@ grep -Fq "Multica CLI already present (${MULTICA_VERSION})" "$log" || { cat "$lo
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS multica-version-flag: prepare probes Multica with --version"
 
-# 6b-9. A non-executable cache with a mismatched or missing stamp re-downloads
-#       and writes the installed version stamp.
-for stamp_mode in mismatch missing; do
+# 6b-9. A non-executable cache with a mismatched version, mismatched digest, or
+#       missing stamp re-downloads and writes the installed version-and-digest stamp.
+for stamp_mode in version-mismatch digest-mismatch missing; do
     repo="$WORK/multica-stamp-redownload-$stamp_mode"
     make_repo "$repo"
     chmod 0644 "$repo/offline/bin/multica"
-    if [ "$stamp_mode" = mismatch ]; then
-        printf '0.0.0\n' > "$repo/offline/bin/multica.version"
+    if [ "$stamp_mode" = version-mismatch ]; then
+        write_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "0.0.0"
+    elif [ "$stamp_mode" = digest-mismatch ]; then
+        printf '%s\n%s\n' "$MULTICA_VERSION" "0000000000000000000000000000000000000000000000000000000000000000" > "$repo/offline/bin/multica.version"
     fi
     mkdir -p "$repo/.tmp"
     log="$WORK/multica-stamp-redownload-$stamp_mode.log"
@@ -1226,10 +1291,10 @@ for stamp_mode in mismatch missing; do
     }
     grep -Fq "$default_multica_url" "$WORK/multica-stamp-redownload-$stamp_mode.curl.log" || { cat "$log" >&2; echo "FAIL multica-stamp-redownload-$stamp_mode: download not requested" >&2; exit 1; }
     [ "$("$repo/offline/bin/multica" --version)" = "multica ${MULTICA_VERSION}" ] || { cat "$log" >&2; echo "FAIL multica-stamp-redownload-$stamp_mode: requested binary not installed" >&2; exit 1; }
-    [ "$(cat "$repo/offline/bin/multica.version")" = "$MULTICA_VERSION" ] || { cat "$log" >&2; echo "FAIL multica-stamp-redownload-$stamp_mode: stamp not updated" >&2; exit 1; }
+    assert_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION" "multica-stamp-redownload-$stamp_mode" || exit 1
     assert_no_asset_leftovers "$repo" || exit 1
 done
-echo "PASS multica-stamp-redownload: mismatched or missing stamp re-downloads and updates stamp"
+echo "PASS multica-stamp-redownload: mismatched version/digest or missing stamp re-downloads and updates stamp"
 
 # 6b-10. A downloaded binary reporting another version is rejected and the
 #        existing binary and version stamp are preserved byte-for-byte.
@@ -1260,6 +1325,62 @@ grep -Fq "expected ${MULTICA_VERSION}" "$log" || { cat "$log" >&2; echo "FAIL mu
 [ "$("$repo/offline/bin/multica" --version)" = "multica 0.0.0" ] || { cat "$log" >&2; echo "FAIL multica-download-mismatch: existing binary no longer runs" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
 echo "PASS multica-download-mismatch: wrong downloaded version rejected and original preserved"
+
+# 6b-10b. A downloaded binary that executes but reports no usable version is an
+#         error, and the original binary and stamp are preserved byte-for-byte.
+mkdir -p "$WORK/multica-unreadable-src"
+printf '#!/bin/sh\nexit 1\n' > "$WORK/multica-unreadable-src/multica"
+chmod +x "$WORK/multica-unreadable-src/multica"
+tar -czf "$WORK/multica-unreadable.tar.gz" -C "$WORK/multica-unreadable-src" multica
+repo="$WORK/multica-download-unreadable"
+make_repo "$repo"
+printf '#!/bin/sh\necho "multica 0.0.0"\n' > "$repo/offline/bin/multica"
+chmod +x "$repo/offline/bin/multica"
+write_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "0.0.0"
+old_binary_sha="$(SHA256 "$repo/offline/bin/multica")"
+old_stamp_sha="$(SHA256 "$repo/offline/bin/multica.version")"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-download-unreadable.log"
+if run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_CURL_LOG="$WORK/multica-download-unreadable.curl.log" \
+    FAKE_MULTICA_TARBALL="$WORK/multica-unreadable.tar.gz"; then
+    cat "$log" >&2
+    echo "FAIL multica-download-unreadable: prepare unexpectedly accepted executable with unreadable version" >&2
+    exit 1
+fi
+grep -Fq 'did not report a usable version' "$log" || { cat "$log" >&2; echo "FAIL multica-download-unreadable: unreadable-version error missing" >&2; exit 1; }
+grep -Fq "expected ${MULTICA_VERSION}" "$log" || { cat "$log" >&2; echo "FAIL multica-download-unreadable: expected version missing from error" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica")" = "$old_binary_sha" ] || { cat "$log" >&2; echo "FAIL multica-download-unreadable: existing binary was modified" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica.version")" = "$old_stamp_sha" ] || { cat "$log" >&2; echo "FAIL multica-download-unreadable: existing stamp was modified" >&2; exit 1; }
+[ "$("$repo/offline/bin/multica" --version)" = "multica 0.0.0" ] || { cat "$log" >&2; echo "FAIL multica-download-unreadable: existing binary no longer runs" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-download-unreadable: executed binary without version rejected and original preserved"
+
+# 6b-10c. A downloaded binary that cannot execute on this host warns, is kept,
+#         and gets a version-and-digest stamp with the requested version.
+mkdir -p "$WORK/multica-unexecutable-src"
+printf '#!/nonexistent/multica-test-interpreter\n' > "$WORK/multica-unexecutable-src/multica"
+chmod +x "$WORK/multica-unexecutable-src/multica"
+tar -czf "$WORK/multica-unexecutable.tar.gz" -C "$WORK/multica-unexecutable-src" multica
+repo="$WORK/multica-download-unexecutable"
+make_repo "$repo"
+rm -f "$repo/offline/bin/multica" "$repo/offline/bin/multica.version"
+mkdir -p "$repo/.tmp"
+log="$WORK/multica-download-unexecutable.log"
+run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" \
+    FAKE_CURL_LOG="$WORK/multica-download-unexecutable.curl.log" \
+    FAKE_MULTICA_TARBALL="$WORK/multica-unexecutable.tar.gz" || {
+    cat "$log" >&2
+    echo "FAIL multica-download-unexecutable: prepare failed for cannot-execute download" >&2
+    exit 1
+}
+grep -Fq 'Could not execute the downloaded Multica CLI' "$log" || { cat "$log" >&2; echo "FAIL multica-download-unexecutable: cannot-execute warning missing" >&2; exit 1; }
+[ -x "$repo/offline/bin/multica" ] || { cat "$log" >&2; echo "FAIL multica-download-unexecutable: installed binary is not executable" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/bin/multica")" = "$(SHA256 "$WORK/multica-unexecutable-src/multica")" ] || { cat "$log" >&2; echo "FAIL multica-download-unexecutable: downloaded binary was not installed" >&2; exit 1; }
+grep -Fq "Multica CLI ${MULTICA_VERSION}" "$log" || { cat "$log" >&2; echo "FAIL multica-download-unexecutable: installed version message missing" >&2; exit 1; }
+assert_multica_stamp "$repo/offline/bin/multica" "$repo/offline/bin/multica.version" "$MULTICA_VERSION" "multica-download-unexecutable" || exit 1
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS multica-download-unexecutable: cannot-execute warning and requested-version stamp"
 
 # 6c. Node archive download retries transient failures, then verifies and replaces.
 #     The trusted digest is locked locally, so no SHA256SUMS request is made.

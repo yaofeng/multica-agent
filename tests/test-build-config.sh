@@ -28,6 +28,54 @@ DOCKERFILE="$ROOT/Dockerfile"
 START="$ROOT/start.sh"
 VERIFY="$ROOT/tests/verify-image.sh"
 
+code_without_comments() {
+    awk '!/^[[:space:]]*#/ { print }' "$1"
+}
+
+legacy_version_usage() {
+    python3 - "$@" <<'PY'
+import re
+import sys
+
+legacy = re.compile(
+    r'(?<![\w./-])(?:multica|"\$(?:\w+|\{[^}]+\})"|\$(?:\w+|\{[^}]+\}))\s+version(?![\w-])'
+)
+standalone_var = re.compile(r'"\$(?:\w+|\{[^}]+\})"')
+double_quoted = re.compile(r'"(?:[^"\\]|\\.)*"')
+single_quoted = re.compile(r"'[^']*'")
+trailing_comment = re.compile(r'(^|\s)#.*$')
+
+matches = []
+for path in sys.argv[1:]:
+    with open(path, encoding="utf-8") as handle:
+        for lineno, raw in enumerate(handle, 1):
+            if raw.lstrip().startswith("#"):
+                continue
+            line = raw.rstrip("\r\n")
+
+            def scrub_quoted(match):
+                text = match.group(0)
+                if standalone_var.fullmatch(text) or "$(" in text:
+                    return text
+                return '""'
+
+            if "$(" in line:
+                # Command substitutions may contain nested quotes; leave the
+                # line intact apart from single-quoted literals and comments.
+                scrubbed = single_quoted.sub("''", line)
+            else:
+                scrubbed = double_quoted.sub(scrub_quoted, line)
+                scrubbed = single_quoted.sub("''", scrubbed)
+            scrubbed = trailing_comment.sub(r"\1", scrubbed)
+            if legacy.search(scrubbed):
+                matches.append(f"{path}:{lineno}: {line.strip()}")
+
+if matches:
+    print("\n".join(matches))
+    sys.exit(1)
+PY
+}
+
 grep -q 'scripts/versions.env' "$PREPARE" || fail "prepare.sh does not load scripts/versions.env"
 grep -q 'MULTICA_VERSION' "$PREPARE" || fail "prepare.sh does not use the pinned MULTICA_VERSION"
 if grep -q 'releases/latest' "$PREPARE"; then
@@ -233,11 +281,12 @@ if grep -Eq '^[[:space:]]*(COPY|ADD)[[:space:]].*(tests/|fake-multica)' "$ROOT/D
     fail "Dockerfile must not copy tests or fake-multica into the image"
 fi
 grep -Fq 'MULTICA_CLI_VERSION' "$VERIFY" || fail "verify-image.sh must report/check the image Multica CLI version"
-grep -Fq '"$bin" --version' "$PREPARE" || fail "prepare.sh must probe Multica with --version"
-grep -Fq 'multica --version' "$DOCKERFILE" || fail "Dockerfile must verify Multica with --version"
-grep -Fq 'multica --version' "$VERIFY" || fail "verify-image.sh must verify Multica with --version"
-if grep -Fq 'multica version' "$PREPARE" "$DOCKERFILE" "$VERIFY"; then
-    fail "Multica version checks must use the unified --version subcommand"
+code_without_comments "$PREPARE" | grep -E '"[^"]+"[[:space:]]+--version' >/dev/null || fail "prepare.sh must probe Multica with --version"
+code_without_comments "$DOCKERFILE" | grep -F 'multica --version' >/dev/null || fail "Dockerfile must verify Multica with --version"
+code_without_comments "$VERIFY" | grep -F 'multica --version' >/dev/null || fail "verify-image.sh must verify Multica with --version"
+legacy_matches=""
+if ! legacy_matches="$(legacy_version_usage "$PREPARE" "$DOCKERFILE" "$VERIFY")"; then
+    fail "Multica version checks must use the unified --version subcommand: ${legacy_matches}"
 fi
 [ "$MULTICA_VERSION" = "0.17.1" ] || fail "MULTICA_VERSION default must stay pinned to 0.17.1"
 VERIFY_MULTICA_VERSIONS="$(sed -n 's/^MULTICA_VERIFIED_VERSIONS="\([^"]*\)"$/\1/p' "$VERIFY")"
