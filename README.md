@@ -322,10 +322,11 @@ Magpie 渲染在锁内且只在 Magpie 模式为继承时、先于 Multica 判�
   或证书错误」），Go 定时器杀掉归「超时」。无 marker 时按文本与退出码回退：`not
   authenticated: run 'multica login' first` 先归「凭据被拒」；登录保持实测回退：退出
   码 3 → 凭据被拒、1 → 服务端错误、2 且 TLS 句子 → 网络不可达或证书错误、其余两句
-  连接/网络句子 → 网络不可达；工作区查询的无 marker 退出 1 仅在 stderr 是 Go JSON
-  解码失败（例如 `list workspaces: json: cannot unmarshal number|object into Go value
-  of type []main.workspaceSummary`，真实 CLI 0.17.1 对返回数字或不含数组对象的 200
-  响应即如此）时归「服务端错误」（下一步「请稍后重试。」），其余无 marker 退出 1 不归
+  连接/网络句子 → 网络不可达；工作区查询的无 marker 退出 1 仅在 stderr 中存在带命令名
+  前缀的 Go JSON 解码诊断行（例如 `list workspaces: json: cannot unmarshal number|object
+  into Go value of type []main.workspaceSummary`，可带 `[debug] ` 前缀；真实 CLI 0.17.1
+  对返回数字或不含数组对象的 200 响应即如此）时归「服务端错误」（下一步「请稍后重试。」），
+  其余无 marker 退出 1 不归
   「服务端错误」：命中固定句 `No server configured` 归「未识别」，原因「CLI 未配置服务
   地址。」、下一步「请检查服务地址与 profile 配置。」，其余归「未识别」、原因「命令未完
   成，未获得可识别的服务端响应。」；O1 实测结论（真实 CLI）：登录请求返回 200 后

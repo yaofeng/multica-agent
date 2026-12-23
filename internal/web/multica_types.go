@@ -311,12 +311,44 @@ func goJSONDecodeFailure(text string) bool {
 	return false
 }
 
+var cliDecodeDiagnosticCommands = []string{
+	"list workspaces",
+	"workspace list",
+	"workspace switch",
+	"switch workspace",
+	"me",
+	"login",
+	"daemon start",
+	"daemon status",
+	"daemon stop",
+	"version",
+}
+
+// goJSONDecodeFailureLine recognizes one lowercased CLI decode diagnostic line:
+// an optional [debug] prefix and a known command-name prefix must directly
+// precede the Go JSON error, so response-body text and HTTP debug lines do not
+// match.
 func goJSONDecodeFailureLine(text string) bool {
-	if strings.Contains(text, "json: cannot unmarshal ") ||
-		strings.Contains(text, "unexpected end of json input") {
+	trimmed := strings.TrimSpace(text)
+	if strings.HasPrefix(trimmed, "[debug] ") {
+		trimmed = strings.TrimPrefix(trimmed, "[debug] ")
+	}
+	diagnostic := ""
+	for _, command := range cliDecodeDiagnosticCommands {
+		prefix := command + ":"
+		if strings.HasPrefix(trimmed, prefix) {
+			diagnostic = strings.TrimSpace(trimmed[len(prefix):])
+			break
+		}
+	}
+	if diagnostic == "" {
+		return false
+	}
+	if strings.HasPrefix(diagnostic, "json: cannot unmarshal ") ||
+		strings.HasPrefix(diagnostic, "unexpected end of json input") {
 		return true
 	}
-	if strings.Contains(text, "invalid character ") {
+	if strings.HasPrefix(diagnostic, "invalid character ") {
 		for _, phrase := range []string{
 			"looking for beginning of",
 			"after top-level value",
@@ -327,7 +359,7 @@ func goJSONDecodeFailureLine(text string) bool {
 			"in string escape code",
 			"in object key",
 		} {
-			if strings.Contains(text, phrase) {
+			if strings.Contains(diagnostic, phrase) {
 				return true
 			}
 		}

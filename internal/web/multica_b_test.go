@@ -2760,6 +2760,79 @@ func TestClassifyCLIErrorExtractsOnlyDebugMarkersAndFallsBack(t *testing.T) {
 	}
 }
 
+func TestGoJSONDecodeFailureRequiresCLICommandPrefix(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		want bool
+	}{
+		{
+			name: "real list workspaces unmarshal sample",
+			line: "list workspaces: json: cannot unmarshal number into Go value of type []main.workspaceSummary",
+			want: true,
+		},
+		{
+			name: "debug list workspaces unmarshal sample",
+			line: "[debug] list workspaces: json: cannot unmarshal object into Go value of type []main.workspaceSummary",
+			want: true,
+		},
+		{
+			name: "list workspaces invalid character sample",
+			line: "list workspaces: invalid character 'n' looking for beginning of value",
+			want: true,
+		},
+		{
+			name: "list workspaces unexpected end sample",
+			line: "list workspaces: unexpected end of json input",
+			want: true,
+		},
+		{
+			name: "real debug me invalid character sample",
+			line: "[debug] me: invalid character 'n' looking for beginning of object key string",
+			want: true,
+		},
+		{
+			name: "unprefixed unmarshal diagnostic",
+			line: "json: cannot unmarshal number into Go value of type []main.workspaceSummary",
+		},
+		{
+			name: "unprefixed invalid character diagnostic",
+			line: "invalid character 'n' looking for beginning of value",
+		},
+		{
+			name: "unprefixed unexpected end diagnostic",
+			line: "unexpected end of json input",
+		},
+		{
+			name: "non command prefix",
+			line: "server error: json: cannot unmarshal number into Go value of type []main.workspaceSummary",
+		},
+		{
+			name: "body prefix invalid character",
+			line: "body: invalid character 'n' looking for beginning of value",
+		},
+		{
+			name: "command prefix text before diagnostic",
+			line: "list workspaces: failed: invalid character 'n' looking for beginning of value",
+		},
+		{
+			name: "http debug line with decode text",
+			line: `[debug] http: GET /api/workspaces status=302 body={"message":"json: cannot unmarshal number"}`,
+		},
+		{
+			name: "http debug response body without body marker",
+			line: `[debug] list workspaces: GET /api/workspaces returned 429: {"error": "json: cannot unmarshal number"}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := goJSONDecodeFailureLine(tc.line); got != tc.want {
+				t.Fatalf("goJSONDecodeFailureLine(%q) = %v, want %v", tc.line, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMergedLoginProfileAllowlistAndWorkspaceIDStripping(t *testing.T) {
 	env := newTestEnv(t)
 	target, err := ParseCredentialTarget("https://example.test")
