@@ -9,15 +9,14 @@ services:
     container_name: multica-runtime
     hostname: ${MULTICA_DEVICE_NAME:-multica-docker}
 
-    # Use the default bridge, not a compose-managed network: Docker's embedded
-    # DNS (127.0.0.11) on user-defined networks forwards the host resolver's
-    # answers, which may not be routable from the bridge. On the default bridge
-    # the container queries the resolver below directly.
+    # 使用默认 bridge 网络，不使用 Compose 托管网络：自定义网络中的 Docker 内置
+    # DNS（127.0.0.11）会转发宿主机解析结果，可能无法从 bridge 访问；默认 bridge 下
+    # 容器直接向下面的 DNS 解析器查询。
     network_mode: bridge
     dns:
       - ${DNS_RESOLVER:-223.5.5.5}
 
-    # GPU access. Docker Desktop / Linux with nvidia-container-toolkit.
+    # GPU 访问；适用于 Docker Desktop 或安装了 nvidia-container-toolkit 的 Linux。
     gpus: all
     environment:
       TZ: ${TZ:-Asia/Shanghai}
@@ -26,50 +25,47 @@ services:
 
       MULTICA_SERVER_URL: ${MULTICA_SERVER_URL:-https://multica.ai}
       MULTICA_PROFILE: ${MULTICA_PROFILE:-main}
-      # Personal access token: https://multica.ai/settings?tab=tokens
+      # Personal Access Token：https://multica.ai/settings?tab=tokens
       MULTICA_TOKEN: ${MULTICA_TOKEN:-}
-      # Optional override for the third inherited token file source; empty
-      # uses /run/secrets/multica_pat inside the container.
+      # 可选：覆盖继承模式下第三个 token 文件来源；留空时使用容器内
+      # /run/secrets/multica_pat。
       MULTICA_TOKEN_FILE: ${MULTICA_TOKEN_FILE:-}
-      # Optional workspace slug; auto-detected when there is exactly one.
+      # 可选：工作区 slug；只有一个工作区时自动选择。
       MULTICA_WORKSPACE: ${MULTICA_WORKSPACE:-}
       MULTICA_WORKSPACES_ROOT: ${MULTICA_WORKSPACES_ROOT:-/workspace/.multica-runs}
       MULTICA_DAEMON_DEVICE_NAME: ${MULTICA_DEVICE_NAME:-multica-docker}
-      # GitHub CLI token; when set, gh (and git via gh's credential helper)
-      # inside the container is already authenticated.
+      # GitHub CLI token；设置后容器内的 gh 及通过 gh 凭据助手执行的 git 会自动登录。
       GH_TOKEN: ${GH_TOKEN:-}
-      # Bundle baked into the image; the daemon installs it into the mounted
-      # ~/.dsh/profiles/multica on first start. Set to "" to disable.
+      # 镜像内置的 bundle；daemon 首次启动时安装到已挂载的 ~/.dsh/profiles/multica。
+      # 设为 "" 可禁用。
       MULTICA_DSH_PROFILE_BUNDLE: ${MULTICA_DSH_PROFILE_BUNDLE-/opt/dsh-bundle/dsh-runtime.tgz}
-      # DSH's built-in deepseek provider reads this; without it the DSH
-      # runtime has no model catalog. Set it in .env to enable dsh agents.
+      # DSH 内置 deepseek provider 会读取此密钥；未设置时 DSH runtime 没有模型列表。
+      # 在 .env 中设置后可启用 dsh agent。
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-}
 
-      # Magpie gateway. When MAGPIE_BASE_URL is set, the entrypoint renders the
-      # model list and the magpie-web-search / magpie-image-gen / magpie-vision
-      # / magpie-hub MCP tools into dsh, Codex and Claude Code on every start
-      # (idempotently).
+      # Magpie 网关。设置 MAGPIE_BASE_URL 后，entrypoint 会在每次启动时把模型列表
+      # 以及 magpie-web-search / magpie-image-gen / magpie-vision / magpie-hub 四个
+      # MCP 工具写入 dsh、Codex 和 Claude Code（幂等）。
       MAGPIE_BASE_URL: ${MAGPIE_BASE_URL:-}
       MAGPIE_API_KEY: ${MAGPIE_API_KEY:-}
       MAGPIE_DEFAULT_MODEL: ${MAGPIE_DEFAULT_MODEL:-}
 
     volumes:
-      # Host workspace -> /workspace
+      # 宿主工作区 -> /workspace
       - ${WORKSPACE_DIR:-${HOME}/workspace}:/workspace
-      # Multica profile state (token, daemon id, run metadata) lives in ./data
+      # Multica profile 状态（token、daemon id、run 元数据）保存在 ./data
       - ./data/multica:/home/ubuntu/.multica
-      # CLI credentials/config reused from the host (read-write, per request)
+      # 复用宿主机的 CLI 凭据/配置（读写）
       - ${HOME}/.claude:/home/ubuntu/.claude
       - ${HOME}/.codex:/home/ubuntu/.codex
       - ${HOME}/.dsh:/home/ubuntu/.dsh
-      # Uncomment if agents should commit with your identity / use your SSH keys:
+      # 如需让 agent 使用你的 Git 身份或 SSH key，取消以下两行注释：
       # - ${HOME}/.gitconfig:/home/ubuntu/.gitconfig:ro
       # - ${HOME}/.ssh:/home/ubuntu/.ssh:ro
 
     working_dir: /workspace
     stdin_open: true
     tty: true
-    # A clean exit (e.g. not logged in yet) stops the container on purpose;
-    # crashes restart a few times before giving up.
+    # 正常退出（例如尚未登录）会主动停止容器；异常崩溃则重启几次后停止。
     restart: "on-failure:5"

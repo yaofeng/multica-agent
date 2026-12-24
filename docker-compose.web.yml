@@ -1,57 +1,51 @@
-# Web admin overlay. Use together with the base Compose file:
+# Web 管理台覆盖层，与基础 Compose 文件一起使用：
 #   docker compose -f docker-compose.yml -f docker-compose.web.yml up -d
-# The base docker-compose.yml stays valid for users who do not enable Web mode.
+# 不开启 Web 模式时，基础 docker-compose.yml 仍然有效。
 #
-# Host layout (all directories 0700, files 0600, created by start.sh before
-# Compose runs; create_host_path is false so Docker never creates root-owned
-# directories):
-#   ./data/web-host  admin-password.txt (host-only; never mounted)
-#   ./secrets/web    web_admin_digest + web_master + optional multica_pat (whole dir read-only)
-#   ./secrets/web-tls admin.crt + admin.key (whole dir read-only)
-#   ./data/web       state.json + lock (writable state directory)
+# 宿主目录布局（目录均为 0700、文件均为 0600，由 start.sh 在 Compose 运行前创建；
+# create_host_path 为 false，避免 Docker 创建 root 属主目录）：
+#   ./data/web-host  admin-password.txt（仅宿主保管，不挂载）
+#   ./secrets/web    web_admin_digest + web_master + 可选 multica_pat（整目录只读）
+#   ./secrets/web-tls admin.crt + admin.key（整目录只读）
+#   ./data/web       state.json + 锁文件（可写状态目录）
 services:
   runtime:
     environment:
       MULTICA_WEB_MODE: "1"
-      # The product overlay fixes the container listener; only the loopback
-      # host publish port (MULTICA_WEB_PORT) is configurable.
+      # 产品覆盖层固定容器监听地址；只有宿主回环发布端口（MULTICA_WEB_PORT）可配置。
       MULTICA_WEB_LISTEN: ":8443"
-      # Exact/canonical allowlist for non-public HTTPS targets shared by
-      # Multica and Magpie page connections (empty = public only).
+      # 非公网 HTTPS 目标白名单（Multica 与 Magpie 页面连接共用，空 = 仅允许公网），
+      # 按规范化后的精确地址匹配。
       MULTICA_WEB_ALLOWED_TARGETS: "${MULTICA_WEB_ALLOWED_TARGETS:-}"
-      # Optional PEM CA file for Web page Magpie key query/model refresh.
-      # Its certificates are appended to the system root pool, not trusted
-      # alone. Keep it outside ./secrets/web and ./secrets/web-tls (reserved
-      # for web-init/admin files and checked by start.sh): mount a host file
-      # such as ./data/magpie-ca/ca.crt read-only at /run/magpie-ca/ca.crt
-      # with a user Compose override, then set MULTICA_WEB_MAGPIE_CA_FILE to
-      # that container path. No mount is added here so existing deployments
-      # are unaffected; inherited startup auto-render uses the renderer's
-      # default client/system trust instead of this variable.
+      # 可选：Web 页面查询 Magpie 密钥/刷新模型使用的 PEM CA 文件。
+      # 其中的证书会追加到系统根证书池，而不是只信任该文件。
+      # 不要放在 ./secrets/web 或 ./secrets/web-tls（这些目录预留给 web-init/管理文件，
+      # 并由 start.sh 的洁净检查管理）：请通过自定义 Compose 覆盖将宿主文件（例如
+      # ./data/magpie-ca/ca.crt）只读挂载到 /run/magpie-ca/ca.crt，再把
+      # MULTICA_WEB_MAGPIE_CA_FILE 设为该容器路径。此处不默认添加挂载，避免影响已有部署；
+      # 继承模式的启动自动渲染使用渲染器的默认客户端/系统信任，不使用该变量。
       MULTICA_WEB_MAGPIE_CA_FILE: "${MULTICA_WEB_MAGPIE_CA_FILE:-}"
     ports:
-      # Loopback-only host port; it may differ from the fixed container port.
+      # 仅发布到宿主回环端口；宿主端口可与固定的容器端口不同。
       - "127.0.0.1:${MULTICA_WEB_PORT:-18443}:8443"
     volumes:
-      # Encrypted state snapshot and its lock file only.
+      # 只挂载加密状态快照及其锁文件。
       - type: bind
         source: ./data/web
         target: /var/lib/multica-web
         bind:
           create_host_path: false
-      # Entire secrets directory read-only: web_admin_digest, web_master and
-      # the optional business PAT multica_pat (exposed at
-      # /run/secrets/multica_pat). Web never requires, creates or rewrites the
-      # PAT; inherited mode may read it to report configured state and run the
-      # inherited startup login without copying it into state.json. The
-      # password original is never mounted.
+      # 整个 secrets 目录只读挂载：web_admin_digest、web_master 以及可选的业务 PAT
+      # multica_pat（容器内路径 /run/secrets/multica_pat）。Web 不会要求、创建或改写该
+      # PAT；继承模式可读取它以展示已配置状态并执行继承启动登录，但不会复制到
+      # state.json。管理口令原值永不挂载。
       - type: bind
         source: ./secrets/web
         target: /run/secrets
         read_only: true
         bind:
           create_host_path: false
-      # Entire TLS directory, read-only, so data/ backups contain only state.
+      # 整个 TLS 目录只读挂载，保证 data/ 备份中只包含状态数据。
       - type: bind
         source: ./secrets/web-tls
         target: /run/web-tls
@@ -59,14 +53,12 @@ services:
         bind:
           create_host_path: false
 
-  # Dedicated one-shot initialization service. It is independent from the
-  # runtime's secret/certificate/state mounts, is only run automatically by
-  # start.sh on a genuine first initialization (or explicitly by the operator
-  # for recovery/rotation), and never overwrites existing files. Explicit
-  # rotation overrides the service command:
+  # 独立的一次性初始化服务。它不共用 runtime 的密钥/证书/状态挂载，只会在
+  # start.sh 判定为真正首次初始化时自动运行（或由运维显式执行用于恢复/轮换），
+  # 且不会覆盖已有文件。显式轮换时覆盖服务命令：
   #   docker compose ... --profile web-init run --rm --no-deps web-init \
   #     web-init --rotate-admin-password
-  # The optional secrets/web/multica_pat is ignored by web-init and preserved.
+  # web-init 会忽略并保留可选的 secrets/web/multica_pat。
   web-init:
     profiles: ["web-init"]
     image: multica-runtime:latest
