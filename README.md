@@ -99,13 +99,9 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 
 ### 概览
 
-![运行概览](docs/images/web-overview.png)
-
 展示运行状态、daemon、最近登录和最近同步，并列出 Multica、Magpie、容器、命令行工具与状态存储。只读或需人工恢复时，概览会给出原因和恢复步骤。
 
 ### Multica
-
-![Multica 连接](docs/images/web-multica.png)
 
 查看当前生效连接与 daemon 状态，修改/清除连接、执行登录、切换工作区、启动/停止/重启 daemon。修改连接会先在右侧抽屉预览，再确认保存。
 
@@ -145,7 +141,9 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 
 ### 重启自动核对与 Claude MCP 丢失提示
 
-![重启自动核对与 Claude MCP 丢失提示](docs/images/web-sync-reconcile.png)
+![重启自动核对](docs/images/web-sync-reconcile.png)
+
+![Claude Code 容器内 MCP 配置丢失提示](docs/images/web-sync-claude-loss.png)
 
 容器重启后，Magpie 接管模式会在后台核对已确认范围中的 DSH/Codex 配置，结果与时间显示在同步页「来源」卡片。若容器重建导致 Claude Code 的 `~/.claude.json` 丢失或 MCP 条目不一致，同步页会显示黄色提示，勾选 Claude Code 并重新预览确认即可恢复。
 
