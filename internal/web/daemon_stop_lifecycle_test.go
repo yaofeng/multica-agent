@@ -350,8 +350,12 @@ exit 0
 				t.Fatalf("start daemon: %v", err)
 			}
 			waitForTestCondition(t, 2*time.Second, "daemon pid", func() bool {
-				_, err := os.Stat(pidPath)
-				return err == nil
+				pidRaw, err := os.ReadFile(pidPath)
+				if err != nil {
+					return false
+				}
+				pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+				return err == nil && pid > 0
 			})
 			pidRaw, _ := os.ReadFile(pidPath)
 			pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))

@@ -317,7 +317,7 @@ func TestRuntimeGateForwardsSIGTERMToChildProcessGroup(t *testing.T) {
 	home := t.TempDir()
 	ready := filepath.Join(home, "ready")
 	termLog := filepath.Join(home, "term.log")
-	script := fmt.Sprintf("touch %q; trap 'echo term > %q; exit 0' TERM; while :; do sleep 0.05; done", ready, termLog)
+	script := fmt.Sprintf("trap 'echo term > %q; exit 0' TERM; touch %q; while :; do sleep 0.05; done", termLog, ready)
 	done := make(chan int, 1)
 	go func() {
 		done <- RunRuntimeGate(RuntimeGateOptions{
