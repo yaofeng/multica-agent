@@ -83,7 +83,7 @@ MULTICA_WEB_PORT=18443
 
 ## 4. Web 管理台使用说明
 
-以下各主页面截图均为 1440px 宽的真实页面截图（合成数据）。首次登录口令可用同镜像的一次性容器读取（不要把口令放进 shell 变量、命令参数、日志或截图）：
+以下截图均为 1440px 宽的真实页面截图，其中概览与 Multica 来自生产部署，其余为合成数据。首次登录口令可用同镜像的一次性容器读取（不要把口令放进 shell 变量、命令参数、日志或截图）：
 
 ```bash
 docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
@@ -99,9 +99,13 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 
 ### 概览
 
+![运行概览](docs/images/web-overview.png)
+
 展示运行状态、daemon、最近登录和最近同步，并列出 Multica、Magpie、容器、命令行工具与状态存储。只读或需人工恢复时，概览会给出原因和恢复步骤。
 
 ### Multica
+
+![Multica 连接](docs/images/web-multica.png)
 
 查看当前生效连接与 daemon 状态，修改/清除连接、执行登录、切换工作区、启动/停止/重启 daemon。修改连接会先在右侧抽屉预览，再确认保存。
 
