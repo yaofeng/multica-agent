@@ -71,7 +71,7 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 	query, queryFailure := c.magpieCachedQuery(resolved.Binding)
 	modelsSnapshot := c.magpieModelsSnapshot(resolved.Binding)
 	models, renderModels, modelsFailure := modelsSnapshot.View, modelsSnapshot.RenderModels, modelsSnapshot.Failure
-	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, renderModels, modelsFailure, blocked, false)
+	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, renderModels, modelsFailure, blocked)
 	prepared.Entry = entry
 	prepared.Source = source
 	if entry.Failure != nil {

@@ -504,16 +504,12 @@ func syncModeSource(cfg Config, snapshot State, resolved magpieResolvedBinding) 
 	return mode, modeLabel, targetText, keySource, keyConfigured, target, targetValid
 }
 
-func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieResolvedBinding, resolveFailure *FailureInfo, query *MagpieQueryView, queryFailure *FailureInfo, models *MagpieModelsView, renderModels []render.Model, modelsFailure *FailureInfo, blocked *FailureInfo, localAddress bool) (SyncEntryView, SyncSourceView) {
+func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieResolvedBinding, resolveFailure *FailureInfo, query *MagpieQueryView, queryFailure *FailureInfo, models *MagpieModelsView, renderModels []render.Model, modelsFailure *FailureInfo, blocked *FailureInfo) (SyncEntryView, SyncSourceView) {
 	cfg := c.cfg.withDefaults()
 	mode, modeLabel, targetText, keySource, keyConfigured, target, targetValid := syncModeSource(cfg, snapshot, resolved)
 	addressValid := false
 	if (mode == ConnectionModeInherited || mode == ConnectionModeTakeover) && targetValid {
-		if localAddress {
-			addressValid = validateCredentialTargetLocally(cfg, mode, target) == nil
-		} else {
-			addressValid = validateCredentialTargetForMode(cfg, mode, target) == nil
-		}
+		addressValid = validateCredentialTargetLocally(cfg, mode, target) == nil
 	}
 	queryReady := query != nil && queryFailure == nil
 	modelsReady := models != nil && modelsFailure == nil
@@ -1413,7 +1409,7 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 	query, queryFailure := c.magpieCachedQuery(resolved.Binding)
 	modelsSnapshot := c.magpieModelsSnapshot(resolved.Binding)
 	models, renderModels, modelsFailure := modelsSnapshot.View, modelsSnapshot.RenderModels, modelsSnapshot.Failure
-	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, renderModels, modelsFailure, blocked, true)
+	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, renderModels, modelsFailure, blocked)
 	view.Entry = entry
 	view.Source = source
 	if models != nil && modelsFailure == nil {

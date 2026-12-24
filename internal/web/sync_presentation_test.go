@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -345,4 +346,84 @@ func TestMagpieGoSyncAddressValidAvoidsSynchronousDNS(t *testing.T) {
 			t.Error("non-canonical target should fail Validate")
 		}
 	})
+}
+
+func TestSyncPreviewAndApplyUseLocalTargetPolicyWithoutDNS(t *testing.T) {
+	const key = "sk-synthetic-sync-local-policy-key"
+	cases := []struct {
+		name    string
+		resolve func() ([]string, error)
+	}{
+		{name: "private resolution", resolve: func() ([]string, error) {
+			return []string{"10.0.0.8"}, nil
+		}},
+		{name: "resolution error", resolve: func() ([]string, error) {
+			return nil, errors.New("synthetic dns failure")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
+			var localOnly atomic.Bool
+			var dnsCalls atomic.Int64
+			srv, _ := startSyncTestEnv(t, g, func(env *testEnv) {
+				env.cfg.ResolveHostIP = func(string) ([]string, error) {
+					if !localOnly.Load() {
+						return []string{"203.0.113.10"}, nil
+					}
+					dnsCalls.Add(1)
+					return tc.resolve()
+				}
+			})
+			session, csrf := newBAPISession(t, srv)
+			code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/save", map[string]any{
+				"target": g.target, "api_key": key,
+			})
+			if code != http.StatusOK {
+				t.Fatalf("save code=%d payload=%v", code, payload)
+			}
+			syncQueryAndRefresh(t, srv, session, csrf)
+			srv.runtime.cfg.AllowedTargets = nil
+			localOnly.Store(true)
+			dnsCalls.Store(0)
+
+			view := decodeSyncPage(t, apiJSONCallGet(t, srv, session, "/api/sync"))
+			if !view.Entry.Ready || !view.Entry.AddressValid || !view.Source.AddressValid || view.Entry.Failure != nil {
+				t.Fatalf("sync page entry = %+v source=%+v", view.Entry, view.Source)
+			}
+			page := syncPageByPath(t, srv, session, "/sync")
+			if !strings.Contains(page, `data-entry-kind="form"`) || strings.Contains(page, `data-entry-kind="address_invalid"`) {
+				t.Fatalf("sync page did not render the form for a locally valid takeover domain")
+			}
+			if calls := dnsCalls.Load(); calls != 0 {
+				t.Fatalf("sync page rendering called ResolveHostIP %d times, want 0", calls)
+			}
+
+			code, payload = syncPreviewCall(t, srv, session, csrf, syncBody([]string{"dsh"}, []string{"mcp"}, "", ""))
+			if calls := dnsCalls.Load(); calls != 0 {
+				t.Fatalf("sync preview called ResolveHostIP %d times, want 0", calls)
+			}
+			if code != http.StatusOK {
+				t.Fatalf("preview code=%d payload=%v", code, payload)
+			}
+			preview := decodeSyncPreview(t, payload)
+			if preview.ConfirmToken == "" {
+				t.Fatal("preview returned no confirm token")
+			}
+
+			code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{
+				"confirm_token": preview.ConfirmToken,
+			})
+			if calls := dnsCalls.Load(); calls != 0 {
+				t.Fatalf("sync apply called ResolveHostIP %d times, want 0", calls)
+			}
+			if code != http.StatusOK {
+				t.Fatalf("apply code=%d payload=%v", code, payload)
+			}
+			waitSyncOperation(t, srv, session, csrf, payload["operation_id"].(string))
+			if calls := dnsCalls.Load(); calls != 0 {
+				t.Fatalf("sync apply operation called ResolveHostIP %d times, want 0", calls)
+			}
+		})
+	}
 }
