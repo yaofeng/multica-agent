@@ -333,45 +333,51 @@ grep -Fq 'multica_pat' "$ROOT/.env.example" || fail ".env.example must document 
 grep -Fq 'data/web-host/.web-init.lock' "$ROOT/.env.example" || fail ".env.example must list the regular .web-init.lock exemption"
 
 README="$ROOT/README.md"
-grep -Fq 'web-init' "$README" || fail "README must document web-init"
-grep -Fq 'WEB_BROWSER_PASSWORD_READ_CMD' "$README" || fail "README must document the no-sudo password read command"
-grep -Fq -- '--profile web-init run --rm --no-deps web-init' "$README" || fail "README must document explicit web-init recovery"
-grep -Fq 'tests/e2e-web-a.sh' "$README" || fail "README must document e2e-web-a.sh"
-grep -Fq 'tests/web-browser-start.sh' "$README" || fail "README must document web-browser-start.sh"
-grep -Fq 'UID 1000' "$README" || fail "README must document the Linux UID rules"
-grep -Fq 'state.json' "$README" || fail "README must document state.json handling"
-grep -Fq -- '--rotate-admin-password' "$README" || fail "README must document explicit password rotation"
-grep -Fq -- '--force-recreate runtime' "$README" || fail "README must document the concrete restart command after rotation"
-grep -Fq -- '--user 1000:1000' "$README" || fail "README password read command must use image uid 1000"
-grep -Fq -- '--log-driver none' "$README" || fail "README password read command must disable the Docker log driver"
-grep -Fq 'secrets/web/multica_pat' "$README" || fail "README must document the optional host PAT path"
-grep -Fq '/run/secrets/multica_pat' "$README" || fail "README must document the optional container PAT path"
-grep -Fq 'runtime.lock' "$README" || fail "README must document the global runtime lock semantics"
-grep -Fq 'MULTICA_PROFILE' "$README" || fail "README must document marker profile semantics for MULTICA_PROFILE"
-grep -Fq 'takeover.json' "$README" || fail "README must document the per-service takeover marker"
-grep -Fq 'install -d -o 1000 -g 1000 -m 0700' "$README" || fail "README must show how to prepare 1000:1000 0700 directories"
-grep -Fq '421' "$README" || fail "README must document loopback Host restriction (421)"
-grep -Fq 'socat' "$README" || fail "README must document the local loopback forward example"
-grep -Fq 'data/web-host/.web-init.lock' "$README" || fail "README must document the deployment-local web-init lock"
+DOCS_DIR="$ROOT/docs"
+[ -d "$DOCS_DIR" ] || fail "docs/ directory is missing"
+grep -Fq 'web-init' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document web-init"
+grep -Fq 'WEB_BROWSER_PASSWORD_READ_CMD' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the no-sudo password read command"
+grep -Fq -- '--profile web-init run --rm --no-deps web-init' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document explicit web-init recovery"
+grep -Fq 'tests/e2e-web-a.sh' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document e2e-web-a.sh"
+grep -Fq 'tests/web-browser-start.sh' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document web-browser-start.sh"
+grep -Fq 'UID 1000' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the Linux UID rules"
+grep -Fq 'state.json' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document state.json handling"
+grep -Fq -- '--rotate-admin-password' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document explicit password rotation"
+grep -Fq -- '--force-recreate runtime' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the concrete restart command after rotation"
+grep -Fq -- '--user 1000:1000' "$README" "$DOCS_DIR"/*.md || fail "README or docs password read command must use image uid 1000"
+grep -Fq -- '--log-driver none' "$README" "$DOCS_DIR"/*.md || fail "README or docs password read command must disable the Docker log driver"
+grep -Fq 'secrets/web/multica_pat' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the optional host PAT path"
+grep -Fq '/run/secrets/multica_pat' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the optional container PAT path"
+grep -Fq 'runtime.lock' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the global runtime lock semantics"
+grep -Fq 'MULTICA_PROFILE' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document marker profile semantics for MULTICA_PROFILE"
+grep -Fq 'takeover.json' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the per-service takeover marker"
+grep -Fq 'install -d -o 1000 -g 1000 -m 0700' "$README" "$DOCS_DIR"/*.md || fail "README or docs must show how to prepare 1000:1000 0700 directories"
+grep -Fq '421' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document loopback Host restriction (421)"
+grep -Fq 'socat' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the local loopback forward example"
+grep -Fq 'data/web-host/.web-init.lock' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the deployment-local web-init lock"
 grep -Fq -- '--log-driver none' "$ROOT/tests/e2e-web-a.sh" || fail "e2e password readers must use --log-driver none"
 grep -Fq 'multica_pat' "$WEB_COMPOSE" || fail "web overlay comments must document the optional multica_pat injection point"
-if python3 - "$README" <<'PY'
+if python3 - "$README" "$DOCS_DIR" <<'PY'
+import glob
+import os
 import re
 import sys
-text = open(sys.argv[1], encoding="utf-8").read()
-for match in re.finditer(r"```[^\n]*\n(.*?)```", text, re.S):
-    block = match.group(1)
-    if "$(" in block:
-        raise SystemExit("README code block contains $()")
-    if "`" in block:
-        raise SystemExit("README code block contains a shell backtick")
-    if "rm -rf" in block:
-        raise SystemExit("README code block contains rm -rf")
+files = [sys.argv[1]] + sorted(glob.glob(os.path.join(sys.argv[2], "*.md")))
+for path in files:
+    text = open(path, encoding="utf-8").read()
+    for match in re.finditer(r"```[^\n]*\n(.*?)```", text, re.S):
+        block = match.group(1)
+        if "$(" in block:
+            raise SystemExit(f"{os.path.basename(path)} code block contains $()")
+        if "`" in block:
+            raise SystemExit(f"{os.path.basename(path)} code block contains a shell backtick")
+        if "rm -rf" in block:
+            raise SystemExit(f"{os.path.basename(path)} code block contains rm -rf")
 PY
 then
     :
 else
-    fail "README example commands must not contain \$(), shell backticks or rm -rf"
+    fail "README/docs example commands must not contain \$(), shell backticks or rm -rf"
 fi
 
 E2E_WEB="$ROOT/tests/e2e-web-a.sh"
@@ -438,13 +444,13 @@ then
 else
     fail "multica_types.go VerifiedMulticaCLIVersions must include default MULTICA_VERSION ${MULTICA_VERSION}"
 fi
-grep -Fq 'MULTICA_TOKEN_FILE' "$README" || fail "README must document MULTICA_TOKEN_FILE override"
-grep -Fq 'MULTICA_WORKSPACE_ID' "$README" || fail "README must document takeover environment stripping"
-grep -Fq 'MULTICA_DEBUG=1' "$README" || fail "README must document CLI debug marker environment"
-grep -Fq '服务端错误' "$README" || fail "README must document the server error failure class"
-grep -Fq 'mode.pending' "$README" || fail "README must document pending transaction recovery"
-grep -Fq '出口代理' "$README" || fail "README must document the login egress proxy"
-grep -Fq '目标未获核准' "$README" || fail "README must document the target-not-approved class"
+grep -Fq 'MULTICA_TOKEN_FILE' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document MULTICA_TOKEN_FILE override"
+grep -Fq 'MULTICA_WORKSPACE_ID' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document takeover environment stripping"
+grep -Fq 'MULTICA_DEBUG=1' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document CLI debug marker environment"
+grep -Fq '服务端错误' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the server error failure class"
+grep -Fq 'mode.pending' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document pending transaction recovery"
+grep -Fq '出口代理' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the login egress proxy"
+grep -Fq '目标未获核准' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the target-not-approved class"
 grep -Fq 'digest-only-password-missing' "$E2E_WEB" || fail "e2e-web-a.sh must cover digest-only recovery"
 grep -Fq 'password-digest-mismatch' "$E2E_WEB" || fail "e2e-web-a.sh must cover mismatched password/digest"
 grep -Fq 'password-and-digest-missing' "$E2E_WEB" || fail "e2e-web-a.sh must cover both-missing initialized deployment"
