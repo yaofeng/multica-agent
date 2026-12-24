@@ -213,7 +213,7 @@ docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-rec
 ### 为什么 Web 管理台打不开或显示 421？
 
 - 管理台默认只监听容器内 `8443`，Compose 发布到 `127.0.0.1:${MULTICA_WEB_PORT:-18443}`，且只接受回环 Host（`localhost`、`127.0.0.1`、`[::1]`）；内网 IP/域名需列入 `MULTICA_WEB_ALLOWED_HOSTS`，未列出的 Host 返回 421。默认 HTTPS；内网需要明文时显式设置 `MULTICA_WEB_SCHEME=http`（不加载证书，Cookie 去掉 Secure 与 `__Host-` 前缀，Host/Origin 校验仍生效）。
-- 已有部署新增内网 Host 后，普通 `web-init` 不会覆盖旧证书：请显式运行 `docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init web-init --rotate-certificate`，再执行 `docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-recreate runtime` 生效（口令、摘要、主密钥与状态不变）。
+- 已有部署新增内网 Host 后，先把 `MULTICA_WEB_ALLOWED_HOSTS` 写入 `.env`（或从当前 shell 导出），普通 `web-init` 不会覆盖旧证书：请显式运行 `docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init web-init --rotate-certificate`，再执行 `docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-recreate runtime` 生效（口令、摘要、主密钥与状态不变）。
 - 从另一台机器访问时使用 SSH 本地端口转发（`ssh -L 18443:127.0.0.1:18443 <user>@<host>`）；若管理台发布到了非回环地址，可在部署主机用 `socat` 转发回环端口：
 
 ```bash

@@ -598,8 +598,10 @@ daemon 子进程，`docker-compose.web.yml` 也不透传它。
   无效端口或未指定地址的条目），未列出的 Host 仍返回 421，跨源/错误 Origin 仍
   返回 403。
 - 证书 SAN：首次 `web-init` 生成的证书包含这些 Host 对应的 IP/DNS SAN；已有证书
-  不会被普通 `web-init` 静默覆盖，若未覆盖白名单 Host 只会输出警告。已在运行的
-  部署需显式执行下面的重签命令，再重启 `runtime` 服务：
+  不会被普通 `web-init` 静默覆盖，若未覆盖白名单 Host 只会输出警告。`web-init`
+  服务通过 Compose 环境读取 `MULTICA_WEB_ALLOWED_HOSTS`（写入 `.env` 或从当前
+  shell 导出），首次初始化和手动重签命令一致。已在运行的部署需显式执行下面的
+  重签命令，再重启 `runtime` 服务：
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init web-init --rotate-certificate

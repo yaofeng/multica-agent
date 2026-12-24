@@ -71,6 +71,9 @@ services:
   web-init:
     profiles: ["web-init"]
     image: multica-runtime:latest
+    environment:
+      # 首次初始化与 --rotate-certificate 生成证书 SAN 时读取同一份白名单。
+      MULTICA_WEB_ALLOWED_HOSTS: "${MULTICA_WEB_ALLOWED_HOSTS:-}"
     user: "1000:1000"
     entrypoint: ["/usr/local/bin/runtime-manager"]
     command: ["web-init"]

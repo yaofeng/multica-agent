@@ -296,6 +296,14 @@ grep -Fq 'web-init:' "$WEB_COMPOSE" || fail "web overlay must declare a dedicate
 grep -Fq 'profiles: ["web-init"]' "$WEB_COMPOSE" || fail "web-init service must be behind the web-init profile"
 grep -Fq 'entrypoint: ["/usr/local/bin/runtime-manager"]' "$WEB_COMPOSE" || fail "web-init must use runtime-manager as entrypoint"
 grep -Fq 'command: ["web-init"]' "$WEB_COMPOSE" || fail "web-init service must run the web-init subcommand"
+WEB_INIT_BLOCK="$(awk '
+    /^  web-init:[[:space:]]*$/ { inblock = 1; next }
+    inblock && /^  [^[:space:]]/ { exit }
+    inblock { print }
+' "$WEB_COMPOSE")"
+[ -n "$WEB_INIT_BLOCK" ] || fail "web-init service block must be present"
+printf '%s\n' "$WEB_INIT_BLOCK" | grep -Fq 'environment:' || fail "web-init must declare environment"
+printf '%s\n' "$WEB_INIT_BLOCK" | grep -Fq 'MULTICA_WEB_ALLOWED_HOSTS: "${MULTICA_WEB_ALLOWED_HOSTS:-}"' || fail "web-init must receive MULTICA_WEB_ALLOWED_HOSTS for certificate SAN generation"
 grep -Fq 'network_mode: "none"' "$WEB_COMPOSE" || fail "web-init must run without network access"
 grep -Fq 'user: "1000:1000"' "$WEB_COMPOSE" || fail "web-init must run as image user 1000:1000"
 for target in /host-web /host-secrets /host-tls /host-state; do
