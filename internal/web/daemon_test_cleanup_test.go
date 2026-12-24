@@ -19,29 +19,44 @@ func waitForTestProcessGroupGone(pid int) bool {
 	return false
 }
 
-// registerDaemonBusyLoopCleanup adds bounded cleanup for a daemon fixture that
-// intentionally spins forever. Cleanup is independent of the daemon stop path:
-// the test holds the child's os.Process identity (a pidfd on Linux) from its
-// startup and signals only that exact main process through it. Before using
-// the test-owned identity, it verifies that process still holds this
-// generation's ownership marker; otherwise it falls back to the runner's Go
-// process handle. Once Wait has reaped the child, Go refuses the signal, so a
-// reused PID/PGID is never touched. The busy-loop shell is its own
-// process-group leader, so killing the main process ends the fixture; waiting
-// for the group to disappear is bounded.
-func registerDaemonBusyLoopCleanup(t *testing.T, runner *DaemonRunner, pid int) {
+// registerDaemonBusyLoopCleanup registers bounded cleanup immediately after a
+// daemon fixture starts and returns its real numeric pid. Cleanup is
+// independent of the daemon stop path and runner.groupOps stubs: it directly
+// SIGKILLs both the captured main pid and its process group, ignoring ESRCH
+// when the fixture has already exited. The ownership marker is still checked
+// when available, and a missing runner handle is reported only after cleanup
+// has been registered so a failing assertion cannot orphan the fixture.
+func registerDaemonBusyLoopCleanup(t *testing.T, runner *DaemonRunner) int {
 	t.Helper()
 	runner.mu.Lock()
 	marker := runner.groupMarker
+	pid := runner.pid
 	var fallbackProc *os.Process
-	if runner.cmd != nil {
+	if runner.cmd != nil && runner.cmd.Process != nil {
+		pid = runner.cmd.Process.Pid
 		fallbackProc = runner.cmd.Process
 	}
 	runner.mu.Unlock()
 
-	var proc *os.Process
-	ownIdentity := false
-	if marker != "" {
+	var ownedProc *os.Process
+	if pid > 0 {
+		t.Cleanup(func() {
+			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				t.Logf("busy-loop daemon %d main kill: %v", pid, err)
+			}
+			if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				t.Logf("busy-loop daemon process group %d kill: %v", pid, err)
+			}
+			if !waitForTestProcessGroupGone(pid) {
+				t.Logf("busy-loop daemon process group %d still present after bounded cleanup", pid)
+			}
+			if ownedProc != nil {
+				_ = ownedProc.Release()
+			}
+		})
+	}
+
+	if pid > 0 && marker != "" {
 		if candidate, err := os.FindProcess(pid); err == nil {
 			owned := false
 			if candidate.Pid == pid && candidate.WithHandle(func(handle uintptr) {
@@ -50,50 +65,14 @@ func registerDaemonBusyLoopCleanup(t *testing.T, runner *DaemonRunner, pid int) 
 					marker,
 				)
 			}) == nil && owned {
-				proc = candidate
-				ownIdentity = true
+				ownedProc = candidate
 			} else {
 				_ = candidate.Release()
 			}
 		}
 	}
-	if proc == nil {
-		proc = fallbackProc
+	if pid <= 0 || (ownedProc == nil && fallbackProc == nil) {
+		t.Fatalf("daemon runner has no process handle for busy-loop cleanup")
 	}
-
-	fallbackCleanup := func() {
-		if marker == "" {
-			t.Logf("busy-loop daemon %d has no handle or ownership marker for fallback cleanup", pid)
-		} else if err := cleanupProcessGroup(
-			processGroupIdentity{pid: pid, marker: marker},
-			time.Now().Add(2*time.Second),
-			defaultProcessGroupOps(),
-		); err != nil {
-			t.Logf("busy-loop daemon %d fallback cleanup: %v", pid, err)
-		}
-		if !waitForTestProcessGroupGone(pid) {
-			t.Logf("busy-loop daemon process group %d still present after bounded cleanup", pid)
-		}
-	}
-	if proc == nil || proc.Pid != pid {
-		if ownIdentity && proc != nil {
-			_ = proc.Release()
-		}
-		// Register fallback cleanup before failing so a fixture process is not
-		// left behind solely because no safe handle was available.
-		t.Cleanup(fallbackCleanup)
-		t.Fatalf("daemon runner has no process handle for busy-loop pid %d", pid)
-	}
-	t.Cleanup(func() {
-		if err := proc.Signal(syscall.SIGKILL); err != nil &&
-			!errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
-			t.Logf("busy-loop daemon %d identity cleanup: %v", pid, err)
-		}
-		if !waitForTestProcessGroupGone(pid) {
-			t.Logf("busy-loop daemon process group %d still present after bounded cleanup", pid)
-		}
-		if ownIdentity {
-			_ = proc.Release()
-		}
-	})
+	return pid
 }

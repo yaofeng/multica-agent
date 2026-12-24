@@ -68,7 +68,7 @@ Multica runtime。首次启动时完成 Multica 登录。
 | GitHub CLI | `offline/gh/gh_*.deb` | 官方 release Debian 包，构建时由 apt 本地安装；默认 2.107.0 的版本、架构和 SHA-256 锁定在 `scripts/versions.env`。自定义 `GH_VERSION` 需提供可信的 `GH_SHA256`，或首次联网取得官方校验清单并在验证成功后按版本和架构原子保存摘要 |
 | DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
 | Go 工具链 1.27.5 | `offline/go/go1.27.5.linux-amd64.tar.gz` | 官方 linux-amd64 tarball，版本、架构与 SHA-256 锁定在 `scripts/versions.env`（复用缓存也校验） |
-| Go vendor | `offline/vendor/` | 在临时 `ubuntu:24.04` 容器里按 go.mod/go.sum 执行 `go mod download && go mod verify && go mod vendor`；依赖或 `cmd/`、`internal/` 下 Go 源码变化会自动重建 |
+| Go vendor | `offline/vendor/` | 在临时 `ubuntu:24.04` 容器里按 go.mod/go.sum 执行 `go mod download && go mod verify && go mod vendor`；缓存键由 Go 版本、`go.mod`/`go.sum` 与 `cmd/`、`internal/` 下所有 `.go` 文件（含 `_test.go`）的静态 import 路径集合决定，函数体或测试内容变化不重建，依赖或 import 变化自动重建 |
 
 Go、Node 与默认 gh 的版本、架构和 SHA-256 统一锁定在 `scripts/versions.env`，由
 `scripts/prepare.sh`、`Dockerfile`、`start.sh` 和 `tests/verify-image.sh` 共用；不能用
@@ -1328,6 +1328,9 @@ go test ./...   # 需要 Go 1.27.5
 # 构建脚本/版本锁静态检查（不需要 Docker 或离线素材）
 tests/test-build-config.sh
 
+# 前端确认/同步页面 fake-DOM harness（优先 Node，缺失时回退 JSC；--self-test 验证失败场景返回非零）
+tests/test-frontend-harness.sh
+
 # entrypoint 的 GH_TOKEN -> ~/.config/gh/hosts.yml：隔离 HOME + stub gh，无需网络
 tests/test-entrypoint-gh-auth.sh
 
@@ -1361,9 +1364,13 @@ tests/verify-image.sh
 `offline/vendor/` 来通过 Dockerfile 构建阶段导出 helper（脚本会在启动容器前检查
 并在缺失时提示先运行 `./scripts/prepare.sh`）；`--no-build` 只是复用已有的运行镜像。
 
-> 修改 Go 依赖（`go.mod`/`go.sum`）或 Go 源码后，请重新执行
-> `./scripts/prepare.sh` 以重建 `offline/vendor/`（脚本会自动检测变化）；
-> `packages.txt` 变化会自动触发 `.deb` 重新下载。之后重新 `docker compose build`。
+> vendor 缓存键只由 Go 版本、`go.mod`/`go.sum` 以及 `cmd/`、`internal/` 下所有
+> `.go` 文件（含 `_test.go`）的静态 import 路径集合决定：`go mod vendor` 的输出
+> 不依赖函数体、测试内容或复制顺序，所以这些改动会命中缓存而不重建；修改依赖、
+> Go 版本或 import 集合时，`./scripts/prepare.sh` 会自动重建 `offline/vendor/`。
+> 若遗漏了必需的 vendored 包，构建阶段会在 `--network=none` 下执行
+> `go build -mod=vendor` 时明确失败，不会静默联网。`packages.txt` 变化仍会自动
+> 触发 `.deb` 重新下载；之后重新 `docker compose build`。
 
 DSH 只读挂载端到端验证（需要可用的 Docker 守护进程与 Compose 插件；缺少 Docker
 时输出 `SKIP` 并以非零退出）。使用已构建镜像，脚本不会构建：

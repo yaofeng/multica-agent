@@ -541,8 +541,12 @@ ok "Go ${GO_VERSION} tarball verified"
 # ---------------------------------------------------------------------------
 # 2b. Vendor tree for the Go binaries. A throwaway Ubuntu 24.04 container
 #     unpacks the toolchain outside the source tree, mounts the system CA and
-#     the repository read-only, and writes only offline/vendor. Regenerated
-#     when go.mod, go.sum or any Go source changes; --force always regenerates.
+#     the repository read-only, and writes only offline/vendor. The cache key
+#     covers GO_VERSION, go.mod/go.sum and the deduplicated static import-path
+#     set from cmd/ and internal/ Go files (including _test.go): vendor output
+#     depends only on those inputs, so body/test/copy changes hit the cache.
+#     Missing vendored imports fail explicitly in go build -mod=vendor under
+#     --network=none. --force always regenerates.
 # ---------------------------------------------------------------------------
 VENDOR_DIR="$OFFLINE/vendor"
 VENDOR_STAMP="$OFFLINE/.vendor.sha256"
@@ -551,10 +555,55 @@ go_source_hash() {
     (
         cd "$ROOT"
         printf 'go-version=%s\n' "$GO_VERSION"
+        sha256sum go.mod go.sum
         find cmd internal -type f -name '*.go' -print0 \
             | LC_ALL=C sort -z \
-            | xargs -0 sha256sum
-        sha256sum go.mod go.sum
+            | xargs -0 awk '
+                FNR == 1 { in_block = 0 }
+                {
+                    line = $0
+                    sub(/\r$/, "", line)
+                    sub(/^[[:space:]]+/, "", line)
+                    if (line == "" || line ~ /^\/\// || line ~ /^#/) next
+                    if (in_block) {
+                        if (line ~ /^\)/) { in_block = 0; next }
+                        if (line ~ /^"/ || line ~ /^[._A-Za-z][A-Za-z0-9_]*[[:space:]]+"/) {
+                            if (match(line, /"[^"]*"/)) {
+                                path = substr(line, RSTART + 1, RLENGTH - 2)
+                                if (path != "") print path
+                            }
+                        }
+                        next
+                    }
+                    if (line ~ /^import[[:space:]]*\(/) {
+                        rest = line
+                        sub(/^import[[:space:]]*\(/, "", rest)
+                        closed = (rest ~ /\)/)
+                        sub(/\).*$/, "", rest)
+                        sub(/^[[:space:]]+/, "", rest)
+                        if (rest !~ /^\/\// && (rest ~ /^"/ || rest ~ /^[._A-Za-z][A-Za-z0-9_]*[[:space:]]+"/)) {
+                            if (match(rest, /"[^"]*"/)) {
+                                path = substr(rest, RSTART + 1, RLENGTH - 2)
+                                if (path != "") print path
+                            }
+                        }
+                        if (!closed) in_block = 1
+                        next
+                    }
+                    if (line ~ /^import[[:space:]]+"/ || line ~ /^import[[:space:]]+[._A-Za-z][A-Za-z0-9_]*[[:space:]]+"/) {
+                        rest = line
+                        sub(/^import[[:space:]]+/, "", rest)
+                        if (match(rest, /"[^"]*"/)) {
+                            path = substr(rest, RSTART + 1, RLENGTH - 2)
+                            if (path != "") print path
+                        }
+                        next
+                    }
+                }
+            ' \
+            | LC_ALL=C sort -u \
+            | sha256sum \
+            | awk '{print "imports=" $1}'
     ) | sha256sum | awk '{print $1}'
 }
 VENDOR_HASH="$(go_source_hash)"

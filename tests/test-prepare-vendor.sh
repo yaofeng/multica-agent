@@ -688,8 +688,8 @@ make_repo() {
     chmod +x "$root/scripts/prepare.sh"
     printf 'module example.test/demo\n\ngo 1.22\n' > "$root/go.mod"
     : > "$root/go.sum"
-    printf 'package demo\n' > "$root/cmd/demo/main.go"
-    printf 'package demo\n' > "$root/internal/demo/demo.go"
+    printf 'package demo\n\nimport "fmt"\n\nfunc main() { fmt.Println("demo") }\n' > "$root/cmd/demo/main.go"
+    printf 'package demo\n\nimport (\n\t// import comments must be ignored\n\t"fmt"\n)\n\nfunc helper() string { return fmt.Sprint("demo") }\n' > "$root/internal/demo/demo.go"
 
     # Dummy cached assets satisfy every stage without network, with the locked
     # digests in this throwaway repository rewritten to match the fixtures.
@@ -737,10 +737,55 @@ vendor_source_hash() {
     (
         cd "$root"
         printf 'go-version=%s\n' "$GO_VERSION"
+        sha256sum go.mod go.sum
         find cmd internal -type f -name '*.go' -print0 \
             | LC_ALL=C sort -z \
-            | xargs -0 sha256sum
-        sha256sum go.mod go.sum
+            | xargs -0 awk '
+                FNR == 1 { in_block = 0 }
+                {
+                    line = $0
+                    sub(/\r$/, "", line)
+                    sub(/^[[:space:]]+/, "", line)
+                    if (line == "" || line ~ /^\/\// || line ~ /^#/) next
+                    if (in_block) {
+                        if (line ~ /^\)/) { in_block = 0; next }
+                        if (line ~ /^"/ || line ~ /^[._A-Za-z][A-Za-z0-9_]*[[:space:]]+"/) {
+                            if (match(line, /"[^"]*"/)) {
+                                path = substr(line, RSTART + 1, RLENGTH - 2)
+                                if (path != "") print path
+                            }
+                        }
+                        next
+                    }
+                    if (line ~ /^import[[:space:]]*\(/) {
+                        rest = line
+                        sub(/^import[[:space:]]*\(/, "", rest)
+                        closed = (rest ~ /\)/)
+                        sub(/\).*$/, "", rest)
+                        sub(/^[[:space:]]+/, "", rest)
+                        if (rest !~ /^\/\// && (rest ~ /^"/ || rest ~ /^[._A-Za-z][A-Za-z0-9_]*[[:space:]]+"/)) {
+                            if (match(rest, /"[^"]*"/)) {
+                                path = substr(rest, RSTART + 1, RLENGTH - 2)
+                                if (path != "") print path
+                            }
+                        }
+                        if (!closed) in_block = 1
+                        next
+                    }
+                    if (line ~ /^import[[:space:]]+"/ || line ~ /^import[[:space:]]+[._A-Za-z][A-Za-z0-9_]*[[:space:]]+"/) {
+                        rest = line
+                        sub(/^import[[:space:]]+/, "", rest)
+                        if (match(rest, /"[^"]*"/)) {
+                            path = substr(rest, RSTART + 1, RLENGTH - 2)
+                            if (path != "") print path
+                        }
+                        next
+                    }
+                }
+            ' \
+            | LC_ALL=C sort -u \
+            | sha256sum \
+            | awk '{print "imports=" $1}'
     ) | sha256sum | awk '{print $1}'
 }
 
@@ -857,6 +902,49 @@ if grep -q ':/offline' "$WORK/success-second.docker.log" 2>/dev/null; then
     exit 1
 fi
 echo "PASS success: vendor replaced and stamp verified"
+
+# 1b. Import-aware vendor key: body edits and an import-free _test.go file (or
+#     a comment containing a quoted path) keep the cache hit without Docker.
+repo="$WORK/vendor-import-hit"
+make_repo "$repo"
+printf 'package demo\n\nimport "fmt"\n\nfunc main() { fmt.Println("edited body") }\n' > "$repo/cmd/demo/main.go"
+printf 'package demo\n\n// "example.test/comment/not-an-import" must be ignored\nfunc helperForTest() int { return 7 }\n' > "$repo/internal/demo/demo_test.go"
+log="$WORK/vendor-import-hit.log"
+run_prepare "$repo" "$log" FAKE_DOCKER_MODE=success FAKE_DOCKER_LOG="$WORK/vendor-import-hit.docker.log" || {
+    cat "$log" >&2
+    echo "FAIL vendor-import-hit: prepare failed" >&2
+    exit 1
+}
+if grep -q ':/offline' "$WORK/vendor-import-hit.docker.log" 2>/dev/null; then
+    cat "$WORK/vendor-import-hit.docker.log" >&2
+    echo "FAIL vendor-import-hit: body/test edits without new imports rebuilt vendor" >&2
+    exit 1
+fi
+[ "$(cat "$repo/offline/vendor/modules.txt")" = "cached-vendor" ] || { echo "FAIL vendor-import-hit: cached vendor was not reused" >&2; exit 1; }
+[ "$(cat "$repo/offline/.vendor.sha256")" = "$(vendor_source_hash "$repo")" ] || { echo "FAIL vendor-import-hit: stamp does not match import-aware source hash" >&2; exit 1; }
+assert_no_vendor_leftovers "$repo" || exit 1
+echo "PASS vendor-import-hit: body and import-free test edits reuse cached vendor"
+
+# 1c. Adding a new external import changes the static import set, misses the
+#     cache and regenerates the vendor tree.
+repo="$WORK/vendor-import-miss"
+make_repo "$repo"
+printf 'package demo\n\nimport (\n\t// import comments must be ignored\n\t"fmt"\n\t_ "example.test/thirdparty/pkg"\n)\n\nfunc helper() string { return fmt.Sprint("demo") }\n' > "$repo/internal/demo/demo.go"
+log="$WORK/vendor-import-miss.log"
+run_prepare "$repo" "$log" FAKE_DOCKER_MODE=success FAKE_DOCKER_LOG="$WORK/vendor-import-miss.docker.log" || {
+    cat "$log" >&2
+    echo "FAIL vendor-import-miss: prepare failed" >&2
+    exit 1
+}
+if ! grep -q ':/offline' "$WORK/vendor-import-miss.docker.log" 2>/dev/null; then
+    cat "$log" >&2
+    echo "FAIL vendor-import-miss: new external import did not rebuild vendor" >&2
+    exit 1
+fi
+[ "$(cat "$repo/offline/vendor/modules.txt")" = "new-vendor" ] || { echo "FAIL vendor-import-miss: regenerated vendor not installed" >&2; exit 1; }
+[ ! -e "$repo/offline/vendor/extra.txt" ] || { echo "FAIL vendor-import-miss: old vendor file survived rebuild" >&2; exit 1; }
+assert_no_vendor_leftovers "$repo" || exit 1
+echo "PASS vendor-import-miss: new external import rebuilds vendor cache"
 
 # 2. Container failure: old tree and stamp are kept; a later run recovers.
 repo="$WORK/container-fail"

@@ -317,7 +317,14 @@ func TestRuntimeGateForwardsSIGTERMToChildProcessGroup(t *testing.T) {
 	home := t.TempDir()
 	ready := filepath.Join(home, "ready")
 	termLog := filepath.Join(home, "term.log")
-	script := fmt.Sprintf("trap 'echo term > %q; exit 0' TERM; touch %q; while :; do sleep 0.05; done", termLog, ready)
+	script := fmt.Sprintf(`START_PPID="$(ps -o ppid= -p $$ | tr -d ' ')"
+trap 'echo term > %q; exit 0' TERM
+touch %q
+while :; do
+  [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$START_PPID" ] || exit 1
+  sleep 0.05
+done
+`, termLog, ready)
 	done := make(chan int, 1)
 	go func() {
 		done <- RunRuntimeGate(RuntimeGateOptions{
@@ -4299,11 +4306,15 @@ func TestShutdownOverlapsDaemonRestartWithBoundedBudget(t *testing.T) {
 	startsPath := filepath.Join(env.dir, "starts.log")
 	termsPath := filepath.Join(env.dir, "terms.log")
 	pidPath := filepath.Join(env.dir, "daemon.pid")
-	body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
+	body := fmt.Sprintf(`START_PPID="$(ps -o ppid= -p $$ | tr -d ' ')"
+if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   echo start >> %q
   trap 'echo term >> %q; trap "" TERM' TERM
   echo $$ > %q
-  while :; do :; done
+  while :; do
+    [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$START_PPID" ] || exit 1
+    sleep 0.05
+  done
 fi
 exit 0
 `, startsPath, termsPath, pidPath)
@@ -4336,6 +4347,7 @@ exit 0
 	if err := srv.runtime.startDaemonOwned(); err != nil {
 		t.Fatalf("start daemon: %v", err)
 	}
+	pid := registerDaemonBusyLoopCleanup(t, srv.runtime.daemon)
 	waitForTestCondition(t, 2*time.Second, "daemon pid", func() bool {
 		_, err := os.Stat(pidPath)
 		return err == nil
@@ -4344,11 +4356,13 @@ exit 0
 	if err != nil {
 		t.Fatal(err)
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
-	if err != nil || pid <= 0 {
+	recordedPID, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+	if err != nil || recordedPID <= 0 {
 		t.Fatalf("pid=%q err=%v", pidRaw, err)
 	}
-	registerDaemonBusyLoopCleanup(t, srv.runtime.daemon, pid)
+	if recordedPID != pid {
+		t.Fatalf("daemon pid file=%d does not match started process=%d", recordedPID, pid)
+	}
 	restartDone := make(chan error, 1)
 	go func() { restartDone <- srv.runtime.restartDaemonOwned() }()
 	waitForTestCondition(t, 2*time.Second, "restart stop phase TERM", func() bool {
@@ -4622,10 +4636,14 @@ func TestStopUntilPastDeadlineKillsGroupWithoutWaiting(t *testing.T) {
 	env := newTestEnv(t)
 	pidPath := filepath.Join(env.dir, "daemon.pid")
 	script := filepath.Join(env.dir, "fake-multica")
-	body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
+	body := fmt.Sprintf(`START_PPID="$(ps -o ppid= -p $$ | tr -d ' ')"
+if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   echo $$ > %q
   trap '' TERM
-  while :; do :; done
+  while :; do
+    [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$START_PPID" ] || exit 1
+    sleep 0.05
+  done
 fi
 exit 0
 `, pidPath)
@@ -4640,16 +4658,19 @@ exit 0
 	if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
+	pid := registerDaemonBusyLoopCleanup(t, runner)
 	waitForTestCondition(t, 2*time.Second, "daemon pid", func() bool {
 		_, err := os.Stat(pidPath)
 		return err == nil
 	})
 	pidRaw, _ := os.ReadFile(pidPath)
-	pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
-	if err != nil || pid <= 0 {
+	recordedPID, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+	if err != nil || recordedPID <= 0 {
 		t.Fatalf("pid=%q err=%v", pidRaw, err)
 	}
-	registerDaemonBusyLoopCleanup(t, runner, pid)
+	if recordedPID != pid {
+		t.Fatalf("daemon pid file=%d does not match started process=%d", recordedPID, pid)
+	}
 	started := time.Now()
 	err = runner.StopUntil(time.Now().Add(-time.Millisecond))
 	elapsed := time.Since(started)

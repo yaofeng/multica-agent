@@ -7,7 +7,7 @@
 # Supported env hooks:
 #   FAKE_LOGIN_FAIL / FAKE_LOGIN_MODE: 401|403 (exit 3), 500|invalid-json
 #     (exit 1), tls|cert (exit 2 + kind=network_tls), refused / offline
-#     (exit 2), hang (never exits on its own).
+#     (exit 2), hang (runs until killed or its parent process disappears).
 #   FAKE_LOGIN_REDIRECT / FAKE_REDIRECT: other-host|other-port|http, or one
 #     of those values read from FAKE_LOGIN_MODE_FILE for a single invocation.
 #   FAKE_WORKSPACE_LIST: JSON array returned by `workspace list` (default []).
@@ -18,6 +18,7 @@
 #     file exists, daemon start fails without starting the loop).
 # Failures and redirects never write or modify the profile.
 set -u
+START_PPID="$(ps -o ppid= -p $$ | tr -d ' ')"
 
 log() {
     if [ -n "${FAKE_MULTICA_LOG:-}" ]; then
@@ -143,7 +144,12 @@ if [ "$sub" = "login" ]; then
             ;;
         hang)
             # No CLI-side timeout: the Web Go timer must kill the whole group.
-            while :; do sleep 1; done
+            # Low-frequency polling plus a parent watchdog avoids an orphaned
+            # busy process if the test runner exits unexpectedly.
+            while :; do
+                [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$START_PPID" ] || exit 1
+                sleep 0.05
+            done
             ;;
         [0-9][0-9][0-9])
             printf '%s\n' 'Could not sign in with that token — make sure it is valid and not expired, then run `multica login --token <token>` again.' >&2
@@ -334,7 +340,13 @@ if [ "$sub" = "daemon" ]; then
             fi
             touch "${FAKE_DAEMON_RUNNING:-/tmp/fake-multica.running}"
             trap 'rm -f "${FAKE_DAEMON_RUNNING:-/tmp/fake-multica.running}"; exit 0' TERM INT
-            while :; do sleep 1; done
+            while :; do
+                [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$START_PPID" ] || {
+                    rm -f "${FAKE_DAEMON_RUNNING:-/tmp/fake-multica.running}"
+                    exit 1
+                }
+                sleep 0.05
+            done
             ;;
         status)
             if [ -f "${FAKE_DAEMON_RUNNING:-/tmp/fake-multica.running}" ]; then

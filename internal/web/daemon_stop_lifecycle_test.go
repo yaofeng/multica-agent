@@ -198,11 +198,15 @@ func TestStopUntilNumericGroupSignalRequiresUnreapedMainIdentity(t *testing.T) {
 		readyPath := filepath.Join(env.dir, "ready")
 		termPath := filepath.Join(env.dir, "term.log")
 		script := filepath.Join(env.dir, "fake-multica")
-		body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
+		body := fmt.Sprintf(`START_PPID="$(ps -o ppid= -p $$ | tr -d ' ')"
+if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   echo $$ > %q
   trap 'echo term >> %q; trap "" TERM' TERM
   touch %q
-  while :; do :; done
+  while :; do
+    [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$START_PPID" ] || exit 1
+    sleep 0.05
+  done
 fi
 exit 0
 `, pidPath, termPath, readyPath)
@@ -240,16 +244,19 @@ exit 0
 		if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
 			t.Fatalf("start daemon: %v", err)
 		}
+		pid := registerDaemonBusyLoopCleanup(t, runner)
 		waitForTestCondition(t, 2*time.Second, "daemon pid", func() bool {
 			_, err := os.Stat(pidPath)
 			return err == nil
 		})
 		pidRaw, _ := os.ReadFile(pidPath)
-		pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
-		if err != nil || pid <= 0 {
+		recordedPID, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+		if err != nil || recordedPID <= 0 {
 			t.Fatalf("daemon pid=%q err=%v", pidRaw, err)
 		}
-		registerDaemonBusyLoopCleanup(t, runner, pid)
+		if recordedPID != pid {
+			t.Fatalf("daemon pid file=%d does not match started process=%d", recordedPID, pid)
+		}
 		waitForTestCondition(t, 2*time.Second, "daemon ready", func() bool {
 			_, err := os.Stat(readyPath)
 			return err == nil
@@ -290,11 +297,15 @@ func TestStopUntilWaitFailureDisablesNumericGroupSignals(t *testing.T) {
 			readyPath := filepath.Join(env.dir, "ready")
 			termPath := filepath.Join(env.dir, "term.log")
 			script := filepath.Join(env.dir, "fake-multica")
-			body := fmt.Sprintf(`if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
+			body := fmt.Sprintf(`START_PPID="$(ps -o ppid= -p $$ | tr -d ' ')"
+if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   echo $$ > %q
   trap 'echo term >> %q; trap "" TERM' TERM
   touch %q
-  while :; do :; done
+  while :; do
+    [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$START_PPID" ] || exit 1
+    sleep 0.05
+  done
 fi
 exit 0
 `, pidPath, termPath, readyPath)
@@ -349,6 +360,7 @@ exit 0
 			if err := runner.Start(ConnectionModeTakeover, target, "fp"); err != nil {
 				t.Fatalf("start daemon: %v", err)
 			}
+			pid := registerDaemonBusyLoopCleanup(t, runner)
 			waitForTestCondition(t, 2*time.Second, "daemon pid", func() bool {
 				pidRaw, err := os.ReadFile(pidPath)
 				if err != nil {
@@ -358,11 +370,13 @@ exit 0
 				return err == nil && pid > 0
 			})
 			pidRaw, _ := os.ReadFile(pidPath)
-			pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
-			if err != nil || pid <= 0 {
+			recordedPID, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+			if err != nil || recordedPID <= 0 {
 				t.Fatalf("daemon pid=%q err=%v", pidRaw, err)
 			}
-			registerDaemonBusyLoopCleanup(t, runner, pid)
+			if recordedPID != pid {
+				t.Fatalf("daemon pid file=%d does not match started process=%d", recordedPID, pid)
+			}
 			waitForTestCondition(t, 2*time.Second, "daemon ready", func() bool {
 				_, err := os.Stat(readyPath)
 				return err == nil
