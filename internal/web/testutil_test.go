@@ -170,7 +170,7 @@ func performRequest(s *Server, method, path string, form url.Values, headers map
 	if form != nil {
 		body = strings.NewReader(form.Encode())
 	}
-	target := "https://127.0.0.1:18443" + path
+	target := s.scheme() + "://127.0.0.1:18443" + path
 	req := httptest.NewRequest(method, target, body)
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -226,7 +226,7 @@ func getLoginPreSession(t *testing.T, s *Server) (*http.Cookie, string) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET / status = %d", rec.Code)
 	}
-	pre := cookieByName(rec, preSessionCookieName)
+	pre := cookieByName(rec, s.preSessionCookieName())
 	if pre == nil {
 		t.Fatal("pre-session cookie missing")
 	}
@@ -239,11 +239,11 @@ func loginSession(t *testing.T, s *Server) (*http.Cookie, string) {
 	rec := performRequest(s, http.MethodPost, "/login", url.Values{
 		"csrf_token": {csrf},
 		"password":   {testAdminPassword},
-	}, map[string]string{"Origin": "https://127.0.0.1:18443"}, pre)
+	}, map[string]string{"Origin": s.scheme() + "://127.0.0.1:18443"}, pre)
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST /login status = %d body=%s", rec.Code, rec.Body.String())
 	}
-	session := cookieByName(rec, sessionCookieName)
+	session := cookieByName(rec, s.sessionCookieName())
 	if session == nil {
 		t.Fatal("session cookie missing")
 	}

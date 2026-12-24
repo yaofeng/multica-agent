@@ -19,6 +19,9 @@ import (
 
 const (
 	DefaultListenAddr       = ":8443"
+	DefaultScheme           = "https"
+	SchemeHTTP              = "http"
+	SchemeHTTPS             = "https"
 	DefaultDataDir          = "/var/lib/multica-web"
 	DefaultDigestFile       = "/run/secrets/web_admin_digest"
 	DefaultMasterKeyFile    = "/run/secrets/web_master"
@@ -47,6 +50,7 @@ const (
 // service. LoadConfig builds it from the process environment.
 type Config struct {
 	ListenAddr       string
+	Scheme           string
 	DataDir          string
 	CertFile         string
 	KeyFile          string
@@ -60,6 +64,7 @@ type Config struct {
 	WorkspacesRoot   string
 	ServerURL        string
 	AllowedTargets   []string
+	AllowedHosts     []string
 	MagpieCAFile     string
 	MagpieRootCAs    *x509.CertPool
 	// MagpieSystemRootCAs overrides x509.SystemCertPool for tests; nil in
@@ -198,9 +203,22 @@ func LoadConfig() Config {
 			}
 		}
 	}
+	var allowedHosts []string
+	if raw := envValue("MULTICA_WEB_ALLOWED_HOSTS"); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				allowedHosts = append(allowedHosts, trimmed)
+			}
+		}
+	}
+	scheme := strings.ToLower(envValue("MULTICA_WEB_SCHEME"))
+	if scheme == "" {
+		scheme = DefaultScheme
+	}
 	now := time.Now
 	return Config{
 		ListenAddr:       listen,
+		Scheme:           scheme,
 		DataDir:          dataDir,
 		CertFile:         certFile,
 		KeyFile:          keyFile,
@@ -214,6 +232,7 @@ func LoadConfig() Config {
 		WorkspacesRoot:   workspacesRoot,
 		ServerURL:        serverURL,
 		AllowedTargets:   allowedTargets,
+		AllowedHosts:     allowedHosts,
 		MagpieCAFile:     envValue("MULTICA_WEB_MAGPIE_CA_FILE"),
 		MulticaCLI:       cliPath,
 		PATSecretFile:    patSecret,
@@ -241,6 +260,10 @@ func LoadConfig() Config {
 func (c Config) withDefaults() Config {
 	if c.ListenAddr == "" {
 		c.ListenAddr = DefaultListenAddr
+	}
+	c.Scheme = strings.ToLower(strings.TrimSpace(c.Scheme))
+	if c.Scheme == "" {
+		c.Scheme = DefaultScheme
 	}
 	if c.DataDir == "" {
 		c.DataDir = DefaultDataDir

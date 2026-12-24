@@ -102,8 +102,8 @@ Magpie 渲染在锁内且只在 Magpie 模式为继承时、先于 Multica 判�
   （继承模式按旧入口顺序：profile → `MULTICA_TOKEN` → token 文件；接管模式仅当实际
   profile 的 token 与 server_url 和已存不可变版本匹配时才视为生效并自动启动
   daemon，否则待登录；停用模式不登录不启动）以及工作区选择、daemon 启动，都由独立
-  于管理监听的运行时内核完成：缺少证书或管理摘要时监听关闭（进程保持存活）但运行时
-  仍启动并按模式运行。这类未登记启动在确实没有运行写活动时不改写既有状态快照（不推进
+  于管理监听的运行时内核完成：HTTPS 模式下缺少证书或管理摘要、HTTP 模式下缺少管理
+  摘要时监听关闭（进程保持存活）但运行时仍启动并按模式运行。这类未登记启动在确实没有运行写活动时不改写既有状态快照（不推进
   修订号、不更新启动时间）；缺少快照时仍会创建，已有 pending 仍按规则恢复。锁占用/
   标记损坏/状态只读时不登录不启动并保留管理页供重试；管理监听端口绑定失败时服务以
   退出码 1 结束，并关闭运行时、取消启动自动流程并释放运行锁。
@@ -348,6 +348,13 @@ base64url（占位/损坏的非空内容不会用来推导摘要）；口令与�
   的自签名证书/私钥（不覆盖、不修改任何其他文件，属于文档化的证书丢失恢复
   路径）；只缺证书或只缺私钥时仍拒绝半对。没有 `state.json` 快照时，显式
   `web-init` 可生成缺失的主密钥；存在快照而缺主密钥时拒绝生成；
+- 证书 SAN：新生成的管理证书除回环 `localhost`、`127.0.0.1`、`::1` 外，还包含
+  `MULTICA_WEB_ALLOWED_HOSTS` 中显式列出的 IP/DNS SAN（去重；条目必须是 IP 或
+  合法主机名，可带端口但 SAN 忽略端口）。已有证书不会被普通 `web-init` 或
+  `serve` 静默覆盖或改写；如果已有证书未覆盖某个允许的 Host，`web-init` 会先
+  校验现有证书并通过后仅输出警告、返回成功，`serve` 启动时也输出警告并继续
+  加载现有证书。需要让证书覆盖新 Host 时，显式运行 `--rotate-certificate`
+  （别名 `--reissue-certificate`）；
 - 再次运行普通 `web-init` 是幂等的：不修改已有口令、摘要、证书、主密钥、状态或
   可选 `multica_pat`；`web-init` 只打印路径与恢复提示，不打印口令、摘要或密钥
   内容。
@@ -370,7 +377,17 @@ base64url（占位/损坏的非空内容不会用来推导摘要）；口令与�
 docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init
 # 显式轮换管理口令与摘要（仅替换这两个文件，保留证书、私钥、主密钥、状态和可选 multica_pat）
 docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init web-init --rotate-admin-password
+# 显式重签管理证书与私钥（仅替换这两个文件，SAN 覆盖回环与当前 MULTICA_WEB_ALLOWED_HOSTS）
+docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init web-init --rotate-certificate
 ```
+
+`--rotate-certificate` 与 `web-init` 共用同一部署本地锁；只替换
+`secrets/web-tls/admin.crt` 与 `secrets/web-tls/admin.key`，先写私钥再写证书，
+写证书失败时回滚旧私钥并删除新私钥，不触碰口令、摘要、主密钥、状态快照或
+`multica_pat`。它会准备并收紧 `secrets/web-tls` 目录（0700），不改写其他目录
+元数据，也拒绝替换符号链接/非普通文件。重签后需重启管理服务才生效，命令输出会
+给出具体重启命令（与轮换口令相同：
+`docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-recreate runtime`）。
 
 普通 `web-init` 与 `--rotate-admin-password` 共用部署本地锁
 `data/web-host/.web-init.lock`（`1000:1000`、0600 普通文件，永不删除；目录
@@ -396,7 +413,7 @@ docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-rec
 | `data/web/` | `/var/lib/multica-web`（读写） | 仅保存 `state.json` 和 `state.json.lock`；状态快照与锁文件 0600 |
 | `data/web-host/admin-password.txt` | 不挂载 | 管理口令原值（独立随机 32 字节），仅宿主机保管，0600 |
 | `secrets/web/` | `/run/secrets`（整目录只读） | `web_admin_digest`（PBKDF2-HMAC-SHA256 摘要）、`web_master`（`state.json` 凭据加密用的 32 字节主密钥）以及可选的业务 PAT `multica_pat`（`/run/secrets/multica_pat`） |
-| `secrets/web-tls/` | `/run/web-tls`（整目录只读） | `admin.crt`（自签名 ECDSA P-256，SAN 含 `localhost`、`127.0.0.1`、`::1`）与 `admin.key` |
+| `secrets/web-tls/` | `/run/web-tls`（整目录只读） | `admin.crt`（自签名 ECDSA P-256，SAN 含 `localhost`、`127.0.0.1`、`::1` 及 `MULTICA_WEB_ALLOWED_HOSTS` 的 IP/DNS）与 `admin.key` |
 | `data/multica/`、宿主 `~/.claude` 等 | 原有挂载 | 与经典模式相同 |
 
 ## Linux UID 规则
@@ -566,11 +583,53 @@ daemon 子进程，`docker-compose.web.yml` 也不透传它。
 
 ## 监听地址与端口访问
 
-管理台只监听容器内 `8443`，Compose 只把宿主机端口发布到 `127.0.0.1`，并允许
+管理台只监听容器内 `8443`，Compose 默认只把宿主机端口发布到 `127.0.0.1`，并允许
 宿主机端口与容器端口不同：产品覆盖层固定 `MULTICA_WEB_LISTEN` 为 `:8443`，
-只把 `MULTICA_WEB_PORT` 作为宿主发布端口配置项。管理台只回应回环 Host（`localhost`、`127.0.0.1`、
-`[::1]` 及其端口形式），其他 Host（包括局域网 IP）一律返回 421；证书也只含
-回环 SAN。`WEB_BIND_ADDR` 只是测试脚本（`tests/e2e-web-a.sh`、
+只把 `MULTICA_WEB_PORT` 作为宿主发布端口配置项。默认协议是 HTTPS
+（`MULTICA_WEB_SCHEME=https`），管理台默认只回应回环 Host（`localhost`、
+`127.0.0.1`、`[::1]` 及其端口形式），其他 Host（包括局域网 IP）一律返回 421；
+默认证书也只含回环 SAN。
+
+内网 HTTPS 部署需同时设置 `MULTICA_WEB_ALLOWED_HOSTS`（逗号分隔 IP/域名，例如
+`172.16.2.73,admin.internal`）：
+
+- Host 白名单：`requireAllowedHost` 与 `sameOrigin` 在回环之外只接受显式列出的
+  Host（忽略端口，按规范化主机名或 IP 精确匹配；拒绝含 scheme、路径、通配符、
+  无效端口或未指定地址的条目），未列出的 Host 仍返回 421，跨源/错误 Origin 仍
+  返回 403。
+- 证书 SAN：首次 `web-init` 生成的证书包含这些 Host 对应的 IP/DNS SAN；已有证书
+  不会被普通 `web-init` 静默覆盖，若未覆盖白名单 Host 只会输出警告。已在运行的
+  部署需显式执行下面的重签命令，再重启 `runtime` 服务：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init web-init --rotate-certificate
+docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-recreate runtime
+```
+
+- 端口发布：`docker-compose.web.yml` 仍默认发布到 `127.0.0.1`；如需从内网其他
+  主机直接访问，由部署者通过自己的 Compose override 或宿主防火墙/反向代理调整
+  端口发布，管理台自身仍按 Host 白名单与证书 SAN 校验。
+
+### 明文 HTTP 模式
+
+显式设置 `MULTICA_WEB_SCHEME=http` 时（默认仍为 `https`，不配置时行为不变）：
+
+- `serve` 不读取也不要求 `secrets/web-tls/admin.crt`/`admin.key`，跳过证书加载，
+  使用 `http.Serve` 监听，仍校验 `web_admin_digest` 管理口令摘要；缺失或损坏摘要
+  时管理监听照常关闭并记录日志。
+- 会话 Cookie 跟随协议：HTTP 下 `Secure=false`，且不能使用浏览器会拒收的
+  `__Host-` 前缀，改为 `multica_session` 与 `multica_pre`（`__Host-` 前缀只用于
+  HTTPS）；`HttpOnly`、`SameSite=Strict`、`Path=/`、空闲 30 分钟/最长 8 小时规则
+  保持不变。HTTPS 下仍为 `__Host-multica_session`/`__Host-multica_pre` 且
+  `Secure=true`。
+- CSRF / Origin 按当前协议匹配：HTTP 模式只接受 `http://<当前Host>` 同源；
+  `https://` Origin、跨源、错误端口或缺失 Origin 的写请求返回 403。HTTP 下同样
+  受 `MULTICA_WEB_ALLOWED_HOSTS`（及默认回环 Host）约束，未列出的 Host 返回 421。
+- 该开关只影响 Web 管理台自身监听与 Cookie；Multica / Magpie 的上游目标仍必须
+  是 HTTPS（回环与未指定地址规则不变）。HTTP 模式会把管理口令与 Cookie 明文传输，
+  只应显式用于隔离内网环境。
+
+`WEB_BIND_ADDR` 只是测试脚本（`tests/e2e-web-a.sh`、
 `tests/web-browser-start.sh`）通过临时 Compose override 使用的测试配置，不是产品
 配置项：产品 `docker-compose.web.yml` 和 `start.sh` 始终只发布到 `127.0.0.1`。
 测试脚本用 `WEB_BIND_ADDR` 把端口发布到其他地址时，客户端仍必须发送回环
@@ -625,10 +684,12 @@ socat TCP-LISTEN:18443,bind=127.0.0.1,reuseaddr,fork TCP:192.168.1.10:18443
 
 口令原值和摘要不会进入日志或页面，验证通过前不返回容器、服务地址或
 配置信息；服务端内存会话使用随机 256 位 ID，登录轮换，空闲 30 分钟或最长 8 小时
-失效，Cookie 为 `__Host-` 前缀、Secure、HttpOnly、SameSite=Strict、Path=/；
-写请求只接受同源 POST，严格核对 Origin/CSRF，响应禁跨域、禁嵌帧、禁缓存
-（CSP `default-src 'self'`、`form-action 'self'`，无内联脚本/样式）。缺摘要或
-证书时管理监听关闭并记录日志，`serve` 保持运行，B 段 daemon 接入后不会被阻断；
+失效；HTTPS 下 Cookie 为 `__Host-` 前缀、Secure、HttpOnly、SameSite=Strict、
+Path=/，HTTP 下为 `multica_session`/`multica_pre`、无 Secure、其余属性相同；
+写请求只接受同源 POST，严格核对 Origin/CSRF（按当前协议与 Host），响应禁跨域、
+禁嵌帧、禁缓存（CSP `default-src 'self'`、`form-action 'self'`，无内联脚本/
+样式）。HTTPS 下缺摘要或证书、HTTP 下缺摘要时管理监听关闭并记录日志，`serve`
+保持运行，B 段 daemon 接入后不会被阻断；
 缺主密钥、错密钥、损坏快照或更高版本快照时状态只读报错、禁止覆盖，也不回退到
 继承凭据。`state.json` 使用内核文件锁、同目录临时文件同步后原子替换。
 凭据存储 v1 只定义信封与 AAD 绑定契约（服务、规范化目标、不可变凭据版本），

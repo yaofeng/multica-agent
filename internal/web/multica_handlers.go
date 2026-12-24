@@ -26,7 +26,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 func (s *Server) requireSessionAPI(w http.ResponseWriter, r *http.Request) (sessionRecord, bool) {
 	session, ok := s.sessionFromRequest(r)
 	if !ok {
-		if _, err := r.Cookie(sessionCookieName); err == nil {
+		if s.hasSessionCookie(r) {
 			s.clearCookie(w, sessionCookieName)
 		}
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -141,7 +141,7 @@ func (s *Server) writeWriteStartFailure(w http.ResponseWriter, err error) {
 func (s *Server) handleMulticaPage(w http.ResponseWriter, r *http.Request) {
 	session, ok := s.sessionFromRequest(r)
 	if !ok {
-		if _, err := r.Cookie(sessionCookieName); err == nil {
+		if s.hasSessionCookie(r) {
 			s.clearCookie(w, sessionCookieName)
 		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)

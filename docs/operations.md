@@ -141,7 +141,7 @@ docker compose exec runtime nvidia-smi
 | `~/.dsh` | `/home/ubuntu/.dsh` | DSH 配置与凭据（读写） |
 | `data/web` | `/var/lib/multica-web` | 仅 Web 模式；状态目录（`state.json` 与锁文件，`docker-compose.web.yml`） |
 | `secrets/web` | `/run/secrets`（整目录只读） | 仅 Web 模式；`web_admin_digest` 与 `web_master` |
-| `secrets/web-tls` | `/run/web-tls`（整目录只读） | 仅 Web 模式；`admin.crt` 与 `admin.key` |
+| `secrets/web-tls` | `/run/web-tls`（整目录只读） | 仅 Web HTTPS 模式；`admin.crt`（SAN 含回环与 `MULTICA_WEB_ALLOWED_HOSTS`）与 `admin.key`；`MULTICA_WEB_SCHEME=http` 时不加载 |
 
 三个 CLI 直接复用宿主机上的登录/配置，镜像本身不含任何密钥。若希望容器完全
 独立，把 compose 里这三个挂载改成 `./data/claude` 等空目录再重新登录即可。

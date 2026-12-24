@@ -8,12 +8,21 @@
 #   ./secrets/web    web_admin_digest + web_master + 可选 multica_pat（整目录只读）
 #   ./secrets/web-tls admin.crt + admin.key（整目录只读）
 #   ./data/web       state.json + 锁文件（可写状态目录）
+#
+# 默认 HTTPS；MULTICA_WEB_SCHEME=http 可显式开启内网明文 HTTP（跳过证书加载，
+# Cookie 自动去掉 Secure 与 __Host- 前缀）。内网 HTTPS 访问需设置
+# MULTICA_WEB_ALLOWED_HOSTS，并让证书 SAN 覆盖这些 IP/域名（--rotate-certificate）。
 services:
   runtime:
     environment:
       MULTICA_WEB_MODE: "1"
       # 产品覆盖层固定容器监听地址；只有宿主回环发布端口（MULTICA_WEB_PORT）可配置。
       MULTICA_WEB_LISTEN: ":8443"
+      # 可选：管理台监听协议，默认 https；内网明文部署时显式设为 http（不加载证书）。
+      MULTICA_WEB_SCHEME: "${MULTICA_WEB_SCHEME:-https}"
+      # 可选：额外允许访问管理台的 Host（逗号分隔 IP/域名，默认仅回环）。
+      # 需与证书 SAN 匹配：首次初始化自动写入，已有部署用 --rotate-certificate 重签。
+      MULTICA_WEB_ALLOWED_HOSTS: "${MULTICA_WEB_ALLOWED_HOSTS:-}"
       # 非公网 HTTPS 目标白名单（Multica 与 Magpie 页面连接共用，空 = 仅允许公网），
       # 按规范化后的精确地址匹配。
       MULTICA_WEB_ALLOWED_TARGETS: "${MULTICA_WEB_ALLOWED_TARGETS:-}"

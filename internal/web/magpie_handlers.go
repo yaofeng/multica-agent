@@ -56,7 +56,7 @@ func (s *Server) renderOverviewMagpieCard(card *OverviewMagpie) string {
 func (s *Server) handleMagpiePage(w http.ResponseWriter, r *http.Request) {
 	session, ok := s.sessionFromRequest(r)
 	if !ok {
-		if _, err := r.Cookie(sessionCookieName); err == nil {
+		if s.hasSessionCookie(r) {
 			s.clearCookie(w, sessionCookieName)
 		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)

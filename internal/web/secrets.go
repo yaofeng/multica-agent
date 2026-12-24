@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -174,9 +173,15 @@ func LoadMasterKey(path string) ([]byte, error) {
 }
 
 // GenerateAdminCertificate creates a self-signed ECDSA P-256 certificate with
-// all loopback names used by the local HTTPS listener. The returned values are
-// PEM-encoded certificate and PKCS#8 private key.
-func GenerateAdminCertificate(now time.Time) (certPEM, keyPEM []byte, err error) {
+// all loopback names used by the local HTTPS listener plus any explicitly
+// configured allowed hosts (IP literals become IP SANs, hostnames become DNS
+// SANs). The returned values are PEM-encoded certificate and PKCS#8 private
+// key.
+func GenerateAdminCertificate(now time.Time, extraHosts ...string) (certPEM, keyPEM []byte, err error) {
+	dnsNames, ipAddresses, err := certificateSANs(extraHosts)
+	if err != nil {
+		return nil, nil, err
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, err
@@ -194,8 +199,8 @@ func GenerateAdminCertificate(now time.Time) (certPEM, keyPEM []byte, err error)
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
-		DNSNames:              []string{"localhost"},
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		DNSNames:              dnsNames,
+		IPAddresses:           ipAddresses,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
@@ -449,6 +454,9 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 	if err := layout.validate(); err != nil {
 		return err
 	}
+	if _, err := parseAllowedHosts(cfg.AllowedHosts); err != nil {
+		return err
+	}
 	lock, err := acquireWebInitLock(layout)
 	if err != nil {
 		return err
@@ -535,6 +543,7 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 		if _, err := tls.LoadX509KeyPair(certPath, keyPath); err != nil {
 			return fmt.Errorf("existing certificate and key do not form a valid pair; restore them from backup instead of overwriting them: %w", err)
 		}
+		warnUncoveredAllowedHosts(cfg, certPEM)
 	}
 
 	var masterKey []byte
@@ -634,7 +643,7 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 	}
 
 	if !certExists && !keyExists {
-		certPEM, keyPEM, genErr := GenerateAdminCertificate(cfg.Now())
+		certPEM, keyPEM, genErr := GenerateAdminCertificate(cfg.Now(), cfg.AllowedHosts...)
 		if genErr != nil {
 			return fmt.Errorf("certificate: %w", genErr)
 		}
@@ -657,6 +666,73 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 		}
 	}
 	for _, path := range []string{passwordPath, digestPath, certPath, keyPath, masterPath} {
+		if err := ensurePrivateFileMode(path); err != nil {
+			return fmt.Errorf("private file mode: %w", err)
+		}
+	}
+	return nil
+}
+
+// RotateAdminCertificate is the explicit certificate reissue path. It replaces
+// only admin.crt and admin.key with a fresh pair whose SANs cover loopback plus
+// the current MULTICA_WEB_ALLOWED_HOSTS entries; password, digest, master key,
+// state and optional PAT files are never touched. Ordinary web-init preserves
+// an existing certificate, so deployments that add intranet hosts must invoke
+// this path explicitly and then restart the admin service.
+func RotateAdminCertificate(cfg Config, layout InitLayout) error {
+	cfg = cfg.withDefaults()
+	if err := layout.validate(); err != nil {
+		return err
+	}
+	if _, err := parseAllowedHosts(cfg.AllowedHosts); err != nil {
+		return err
+	}
+	lock, err := acquireWebInitLock(layout)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+	certPath := filepath.Join(layout.TLSDir, "admin.crt")
+	keyPath := filepath.Join(layout.TLSDir, "admin.key")
+	for _, path := range []string{certPath, keyPath} {
+		if _, err := existingRegularFile(path); err != nil {
+			return fmt.Errorf("checking existing %s: %w", path, err)
+		}
+	}
+	keyExists, err := existingRegularFile(keyPath)
+	if err != nil {
+		return fmt.Errorf("checking existing %s: %w", keyPath, err)
+	}
+	var previousKey []byte
+	if keyExists {
+		previousKey, err = readLimitedFile(keyPath, 1<<20)
+		if err != nil {
+			return fmt.Errorf("reading existing private key %s: %w", keyPath, err)
+		}
+	}
+	if err := ensurePrivateDir(layout.TLSDir); err != nil {
+		return fmt.Errorf("TLS directory: %w", err)
+	}
+	certPEM, keyPEM, err := GenerateAdminCertificate(cfg.Now(), cfg.AllowedHosts...)
+	if err != nil {
+		return fmt.Errorf("certificate: %w", err)
+	}
+	if err := writePrivateFileAtomic(keyPath, keyPEM); err != nil {
+		return fmt.Errorf("private key file: %w", err)
+	}
+	if err := writePrivateFileAtomic(certPath, certPEM); err != nil {
+		var restoreErr error
+		if keyExists {
+			restoreErr = writePrivateFileAtomic(keyPath, previousKey)
+		} else {
+			restoreErr = os.Remove(keyPath)
+		}
+		if restoreErr != nil {
+			return fmt.Errorf("certificate file: %w; additionally failed to restore the previous private key %s: %v", err, keyPath, restoreErr)
+		}
+		return fmt.Errorf("certificate file: %w (previous private key restored)", err)
+	}
+	for _, path := range []string{certPath, keyPath} {
 		if err := ensurePrivateFileMode(path); err != nil {
 			return fmt.Errorf("private file mode: %w", err)
 		}

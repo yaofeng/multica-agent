@@ -195,9 +195,9 @@ stdout 直接经管道交给登录客户端；口令不进入命令参数、宿�
 浏览器地址 `WEB_BROWSER_URL`、端口实际发布地址 `WEB_BROWSER_PUBLISH_URL` /
 `WEB_BROWSER_PUBLISH_ADDR`、口令文件路径、无需 sudo 的口令读取命令
 `WEB_BROWSER_PASSWORD_READ_CMD` 和证书路径。就绪探测连接 `WEB_BIND_ADDR` 上的
-实际发布端口，但携带回环 Host/SNI；管理台只回应回环 Host（其他返回 421），
-非回环发布时从另一台机器访问需先在本机把回环端口转发到发布地址再经 SSH 本地
-端口转发访问（见 [监听地址与端口访问](web-security.md#监听地址与端口访问)）。项目名唯一，停止脚本只清理自己记录的项目和
+实际发布端口，但携带回环 Host/SNI；未配置 `MULTICA_WEB_ALLOWED_HOSTS` 时管理台
+只回应回环 Host（其他返回 421），非回环发布时从另一台机器访问需先在本机把回环
+端口转发到发布地址再经 SSH 本地端口转发访问（见 [监听地址与端口访问](web-security.md#监听地址与端口访问)）。项目名唯一，停止脚本只清理自己记录的项目和
 临时目录，并使用一次性容器清理 UID 1000 属主的 0700 临时树：
 
 ```bash

@@ -24,10 +24,12 @@ import (
 )
 
 const (
-	preSessionCookieName = "__Host-multica_pre"
-	sessionCookieName    = "__Host-multica_session"
-	maximumFormBytes     = 4096
-	maximumPasswordBytes = 1024
+	preSessionCookieName     = "__Host-multica_pre"
+	sessionCookieName        = "__Host-multica_session"
+	httpPreSessionCookieName = "multica_pre"
+	httpSessionCookieName    = "multica_session"
+	maximumFormBytes         = 4096
+	maximumPasswordBytes     = 1024
 )
 
 //go:embed templates/*.html static/*
@@ -35,6 +37,7 @@ var webAssets embed.FS
 
 type Server struct {
 	cfg            Config
+	allowedHosts   allowedHostSet
 	digest         PasswordDigest
 	cert           tls.Certificate
 	verifyPassword func(string) bool
@@ -105,10 +108,25 @@ func parsePageTemplate(name string) (*template.Template, error) {
 	return template.New(name + ".html").Funcs(funcs).Parse(string(data))
 }
 
+func validateWebScheme(scheme string) error {
+	switch scheme {
+	case SchemeHTTP, SchemeHTTPS:
+		return nil
+	default:
+		return fmt.Errorf("unsupported MULTICA_WEB_SCHEME %q (want http or https)", scheme)
+	}
+}
+
 func loadAdminMaterial(cfg Config) (tls.Certificate, PasswordDigest, error) {
+	if err := validateWebScheme(cfg.Scheme); err != nil {
+		return tls.Certificate{}, PasswordDigest{}, err
+	}
 	digest, err := LoadPasswordDigest(cfg.AdminDigestFile)
 	if err != nil {
 		return tls.Certificate{}, PasswordDigest{}, err
+	}
+	if cfg.Scheme == SchemeHTTP {
+		return tls.Certificate{}, digest, nil
 	}
 	certPEM, err := readLimitedFile(cfg.CertFile, 1<<20)
 	if err != nil {
@@ -121,6 +139,7 @@ func loadAdminMaterial(cfg Config) (tls.Certificate, PasswordDigest, error) {
 	if err != nil {
 		return tls.Certificate{}, PasswordDigest{}, fmt.Errorf("admin certificate/key invalid: %w", err)
 	}
+	warnUncoveredAllowedHosts(cfg, certPEM)
 	return cert, digest, nil
 }
 
@@ -130,6 +149,10 @@ func loadAdminMaterial(cfg Config) (tls.Certificate, PasswordDigest, error) {
 // recorded (writes are disabled) but does not prevent admin access.
 func New(cfg Config) (*Server, error) {
 	cfg = cfg.withDefaults()
+	allowedHosts, err := parseAllowedHosts(cfg.AllowedHosts)
+	if err != nil {
+		return nil, err
+	}
 	cert, digest, err := loadAdminMaterial(cfg)
 	if err != nil {
 		return nil, err
@@ -157,6 +180,7 @@ func New(cfg Config) (*Server, error) {
 	store, runtime, stateErr := newRuntimeCore(cfg, true)
 	s := &Server{
 		cfg:            cfg,
+		allowedHosts:   allowedHosts,
 		digest:         digest,
 		cert:           cert,
 		verifyPassword: digest.Verify,
@@ -323,48 +347,9 @@ func validPort(value string) bool {
 	return err == nil && port >= 1 && port <= 65535
 }
 
-// allowedHost accepts only preset loopback host names and ignores the port so
-// the published host port may differ from the container listener port.
-func allowedHost(hostHeader string) bool {
-	if hostHeader == "" || strings.ContainsAny(hostHeader, " \t\r\n/@\\") {
-		return false
-	}
-	if strings.HasPrefix(hostHeader, "[") {
-		end := strings.Index(hostHeader, "]")
-		if end < 0 {
-			return false
-		}
-		ipText := hostHeader[1:end]
-		rest := hostHeader[end+1:]
-		if rest != "" {
-			if !strings.HasPrefix(rest, ":") || !validPort(rest[1:]) {
-				return false
-			}
-		}
-		ip := net.ParseIP(ipText)
-		return ip != nil && ip.Equal(net.ParseIP("::1"))
-	}
-	host := hostHeader
-	if strings.Count(host, ":") > 1 {
-		return false
-	}
-	if index := strings.Index(host, ":"); index >= 0 {
-		if !validPort(host[index+1:]) {
-			return false
-		}
-		host = host[:index]
-	}
-	switch strings.ToLower(host) {
-	case "localhost", "127.0.0.1":
-		return true
-	default:
-		return false
-	}
-}
-
 func (s *Server) requireAllowedHost(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !allowedHost(r.Host) {
+		if !s.allowedHost(r.Host) {
 			writeTextError(w, http.StatusMisdirectedRequest, "misdirected request")
 			return
 		}
@@ -372,16 +357,24 @@ func (s *Server) requireAllowedHost(next http.Handler) http.Handler {
 	})
 }
 
-func sameOrigin(r *http.Request, origin string) bool {
+func sameOriginForScheme(r *http.Request, origin, scheme string) bool {
 	if origin == "" {
 		return false
 	}
 	parsed, err := url.Parse(origin)
-	if err != nil || parsed.Scheme != "https" || parsed.Opaque != "" || parsed.User != nil ||
+	if err != nil || !strings.EqualFold(parsed.Scheme, scheme) || parsed.Opaque != "" || parsed.User != nil ||
 		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return false
 	}
 	return strings.EqualFold(parsed.Host, r.Host)
+}
+
+func sameOrigin(r *http.Request, origin string) bool {
+	return sameOriginForScheme(r, origin, SchemeHTTPS)
+}
+
+func (s *Server) sameOrigin(r *http.Request, origin string) bool {
+	return sameOriginForScheme(r, origin, s.scheme()) && s.allowedHost(r.Host)
 }
 
 // requireStrictOrigin requires an exact same-origin Origin header on every
@@ -392,11 +385,11 @@ func (s *Server) requireStrictOrigin(next http.Handler) http.Handler {
 		unsafe := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
 		origin := r.Header.Get("Origin")
 		if unsafe {
-			if !sameOrigin(r, origin) {
+			if !s.sameOrigin(r, origin) {
 				writeTextError(w, http.StatusForbidden, "forbidden")
 				return
 			}
-		} else if origin != "" && !sameOrigin(r, origin) {
+		} else if origin != "" && !s.sameOrigin(r, origin) {
 			writeTextError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -422,52 +415,74 @@ func writeJSONErrorCode(w http.ResponseWriter, status int, code, message string)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": message, "code": code})
 }
 
+func (s *Server) scheme() string {
+	if s.cfg.Scheme == SchemeHTTP {
+		return SchemeHTTP
+	}
+	return SchemeHTTPS
+}
+
+func (s *Server) wireCookieName(name string) string {
+	if s.scheme() != SchemeHTTP {
+		return name
+	}
+	switch name {
+	case preSessionCookieName, httpPreSessionCookieName:
+		return httpPreSessionCookieName
+	case sessionCookieName, httpSessionCookieName:
+		return httpSessionCookieName
+	default:
+		return name
+	}
+}
+
+func (s *Server) preSessionCookieName() string {
+	return s.wireCookieName(preSessionCookieName)
+}
+
+func (s *Server) sessionCookieName() string {
+	return s.wireCookieName(sessionCookieName)
+}
+
+func (s *Server) hasSessionCookie(r *http.Request) bool {
+	_, err := r.Cookie(s.sessionCookieName())
+	return err == nil
+}
+
 func (s *Server) sessionFromRequest(r *http.Request) (sessionRecord, bool) {
-	cookie, err := r.Cookie(sessionCookieName)
+	cookie, err := r.Cookie(s.sessionCookieName())
 	if err != nil || cookie.Value == "" {
 		return sessionRecord{}, false
 	}
 	return s.sessions.session(cookie.Value)
 }
 
-func setSessionCookie(w http.ResponseWriter, id string, maxAge int) {
+func (s *Server) setCookie(w http.ResponseWriter, name, value string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    id,
+		Name:     s.wireCookieName(name),
+		Value:    value,
 		Path:     "/",
-		Secure:   true,
+		Secure:   s.scheme() != SchemeHTTP,
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   maxAge,
 	})
 }
 
-func setPreSessionCookie(w http.ResponseWriter, id string, maxAge int) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     preSessionCookieName,
-		Value:    id,
-		Path:     "/",
-		Secure:   true,
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		MaxAge:   maxAge,
-	})
+func (s *Server) setSessionCookie(w http.ResponseWriter, id string, maxAge int) {
+	s.setCookie(w, sessionCookieName, id, maxAge)
+}
+
+func (s *Server) setPreSessionCookie(w http.ResponseWriter, id string, maxAge int) {
+	s.setCookie(w, preSessionCookieName, id, maxAge)
 }
 
 func (s *Server) clearCookie(w http.ResponseWriter, name string) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     name,
-		Value:    "",
-		Path:     "/",
-		Secure:   true,
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		MaxAge:   -1,
-	})
+	s.setCookie(w, name, "", -1)
 }
 
 func (s *Server) ensurePreSession(w http.ResponseWriter, r *http.Request) (string, string) {
-	if cookie, err := r.Cookie(preSessionCookieName); err == nil {
+	if cookie, err := r.Cookie(s.preSessionCookieName()); err == nil {
 		if csrf, ok := s.sessions.preSession(cookie.Value); ok {
 			return cookie.Value, csrf
 		}
@@ -476,7 +491,7 @@ func (s *Server) ensurePreSession(w http.ResponseWriter, r *http.Request) (strin
 	if err != nil {
 		return "", ""
 	}
-	setPreSessionCookie(w, id, int(s.cfg.PreSessionTTL/time.Second))
+	s.setPreSessionCookie(w, id, int(s.cfg.PreSessionTTL/time.Second))
 	return id, csrf
 }
 
@@ -510,7 +525,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if _, err := r.Cookie(sessionCookieName); err == nil {
+	if s.hasSessionCookie(r) {
 		s.clearCookie(w, sessionCookieName)
 	}
 	_, csrf := s.ensurePreSession(w, r)
@@ -534,7 +549,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeTextError(w, http.StatusBadRequest, "bad request")
 		return
 	}
-	preCookie, err := r.Cookie(preSessionCookieName)
+	preCookie, err := r.Cookie(s.preSessionCookieName())
 	if err != nil || preCookie.Value == "" {
 		writeTextError(w, http.StatusForbidden, "forbidden")
 		return
@@ -578,12 +593,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	s.sessions.finishLoginSuccess(attempt)
 	// Rotation: a new login always destroys any previous session and issues a
 	// fresh 256-bit session ID plus a new bound CSRF token.
-	if existing, err := r.Cookie(sessionCookieName); err == nil {
+	if existing, err := r.Cookie(s.sessionCookieName()); err == nil {
 		s.sessions.deleteSession(existing.Value)
 		s.confirm.DeleteSession(existing.Value)
 	}
 	_ = csrf
-	setSessionCookie(w, id, int(s.cfg.SessionMax/time.Second))
+	s.setSessionCookie(w, id, int(s.cfg.SessionMax/time.Second))
 	s.clearCookie(w, preSessionCookieName)
 	w.Header().Set("Location", "/")
 	w.WriteHeader(http.StatusSeeOther)
@@ -595,7 +610,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		// A browser submitting the logout form after the session expired is
 		// returned to the management verification page. Expired API requests
 		// keep their 401 response.
-		if _, err := r.Cookie(sessionCookieName); err == nil {
+		if s.hasSessionCookie(r) {
 			s.clearCookie(w, sessionCookieName)
 		}
 		s.clearCookie(w, preSessionCookieName)
@@ -622,7 +637,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleOverviewAPI(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.sessionFromRequest(r); !ok {
-		if _, err := r.Cookie(sessionCookieName); err == nil {
+		if s.hasSessionCookie(r) {
 			s.clearCookie(w, sessionCookieName)
 		}
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -635,7 +650,7 @@ func (s *Server) handleOverviewAPI(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleOverviewCLIAPI(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.sessionFromRequest(r); !ok {
-		if _, err := r.Cookie(sessionCookieName); err == nil {
+		if s.hasSessionCookie(r) {
 			s.clearCookie(w, sessionCookieName)
 		}
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -661,7 +676,7 @@ func (s *Server) handleOverviewCLIAPI(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSyncPage(w http.ResponseWriter, r *http.Request) {
 	session, ok := s.sessionFromRequest(r)
 	if !ok {
-		if _, err := r.Cookie(sessionCookieName); err == nil {
+		if s.hasSessionCookie(r) {
 			s.clearCookie(w, sessionCookieName)
 		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -677,9 +692,10 @@ func (s *Server) handleSyncPage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// ServeContext runs the HTTPS listener until ctx is cancelled. Missing or
-// invalid admin material is handled by RunServe (listener closed); callers
-// here always have a validated certificate and digest.
+// ServeContext runs the configured HTTP or HTTPS listener until ctx is
+// cancelled. Missing or invalid admin material is handled by RunServe (listener
+// closed); callers here always have a validated certificate (HTTPS only) and
+// digest.
 func (s *Server) ServeContext(ctx context.Context) error {
 	return s.serveContext(ctx, nil)
 }
@@ -689,13 +705,16 @@ func (s *Server) serveContext(ctx context.Context, onReady func()) error {
 	if err != nil {
 		return err
 	}
+	scheme := s.scheme()
 	server := &http.Server{
 		Handler:           s.handler,
-		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{s.cert}, MinVersion: tls.VersionTLS12},
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
+	}
+	if scheme == SchemeHTTPS {
+		server.TLSConfig = &tls.Config{Certificates: []tls.Certificate{s.cert}, MinVersion: tls.VersionTLS12}
 	}
 	done := make(chan struct{})
 	go func() {
@@ -707,9 +726,13 @@ func (s *Server) serveContext(ctx context.Context, onReady func()) error {
 		case <-done:
 		}
 	}()
-	fmt.Fprintf(s.cfg.Stderr, "[web] admin server listening on https://%s\n", listener.Addr().String())
+	fmt.Fprintf(s.cfg.Stderr, "[web] admin server listening on %s://%s\n", scheme, listener.Addr().String())
 	errCh := make(chan error, 1)
 	go func() {
+		if scheme == SchemeHTTP {
+			errCh <- server.Serve(listener)
+			return
+		}
 		errCh <- server.ServeTLS(listener, "", "")
 	}()
 	if onReady != nil {
@@ -835,6 +858,7 @@ func RunInit(cfg Config, args []string) int {
 		stateDir = value
 	}
 	rotate := false
+	rotateCert := false
 	for index := 0; index < len(args); index++ {
 		switch args[index] {
 		case "--host-dir", "--secrets-dir", "--tls-dir", "--state-dir":
@@ -856,8 +880,10 @@ func RunInit(cfg Config, args []string) int {
 			}
 		case "--rotate-admin-password":
 			rotate = true
+		case "--rotate-certificate", "--reissue-certificate":
+			rotateCert = true
 		case "-h", "--help":
-			fmt.Fprintln(cfg.Stdout, "usage: runtime-manager web-init [--host-dir DIR] [--secrets-dir DIR] [--tls-dir DIR] [--state-dir DIR] [--rotate-admin-password]")
+			fmt.Fprintln(cfg.Stdout, "usage: runtime-manager web-init [--host-dir DIR] [--secrets-dir DIR] [--tls-dir DIR] [--state-dir DIR] [--rotate-admin-password] [--rotate-certificate]")
 			return 0
 		default:
 			fmt.Fprintf(cfg.Stderr, "web-init: unknown argument %q\n", args[index])
@@ -865,6 +891,15 @@ func RunInit(cfg Config, args []string) int {
 		}
 	}
 	layout := InitLayout{HostDir: hostDir, SecretsDir: secretsDir, TLSDir: tlsDir, StateDir: stateDir}
+	if rotateCert {
+		if err := RotateAdminCertificate(cfg, layout); err != nil {
+			fmt.Fprintf(cfg.Stderr, "web-init: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(cfg.Stdout, "web-init: admin certificate and key rotated with loopback and MULTICA_WEB_ALLOWED_HOSTS SANs\n")
+		fmt.Fprintf(cfg.Stdout, "web-init: restart the admin service to load the new certificate, for example:\n")
+		fmt.Fprintf(cfg.Stdout, "web-init:   docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-recreate runtime\n")
+	}
 	if rotate {
 		if err := RotateAdminPassword(cfg, layout); err != nil {
 			fmt.Fprintf(cfg.Stderr, "web-init: %v\n", err)
@@ -875,7 +910,7 @@ func RunInit(cfg Config, args []string) int {
 		fmt.Fprintf(cfg.Stdout, "web-init: restart the admin service to activate the new password and invalidate existing sessions, for example:\n")
 		fmt.Fprintf(cfg.Stdout, "web-init:   docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-recreate runtime\n")
 		fmt.Fprintf(cfg.Stdout, "web-init: if rotation was interrupted between the password and digest writes, the pair may not match; run web-init --rotate-admin-password again\n")
-	} else {
+	} else if !rotateCert {
 		if err := InitializeSecrets(cfg, layout); err != nil {
 			fmt.Fprintf(cfg.Stderr, "web-init: %v\n", err)
 			return 1

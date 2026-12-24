@@ -290,6 +290,8 @@ grep -Fq 'create_host_path: false' "$WEB_COMPOSE" || fail "web overlay must not 
 if grep -Fq './data/web-host/admin-password.txt' "$WEB_COMPOSE"; then
     fail "web overlay must not mount the host password original"
 fi
+grep -Fq 'MULTICA_WEB_SCHEME' "$WEB_COMPOSE" || fail "web overlay must pass MULTICA_WEB_SCHEME"
+grep -Fq 'MULTICA_WEB_ALLOWED_HOSTS' "$WEB_COMPOSE" || fail "web overlay must pass MULTICA_WEB_ALLOWED_HOSTS"
 grep -Fq 'web-init:' "$WEB_COMPOSE" || fail "web overlay must declare a dedicated web-init service"
 grep -Fq 'profiles: ["web-init"]' "$WEB_COMPOSE" || fail "web-init service must be behind the web-init profile"
 grep -Fq 'entrypoint: ["/usr/local/bin/runtime-manager"]' "$WEB_COMPOSE" || fail "web-init must use runtime-manager as entrypoint"
@@ -331,6 +333,9 @@ grep -Fq 'web-init' "$ROOT/.env.example" || fail ".env.example must document exp
 grep -Fq -- '--rotate-admin-password' "$ROOT/.env.example" || fail ".env.example must document explicit password rotation"
 grep -Fq 'multica_pat' "$ROOT/.env.example" || fail ".env.example must document the optional multica_pat injection point"
 grep -Fq 'data/web-host/.web-init.lock' "$ROOT/.env.example" || fail ".env.example must list the regular .web-init.lock exemption"
+grep -Fq 'MULTICA_WEB_SCHEME' "$ROOT/.env.example" || fail ".env.example must document MULTICA_WEB_SCHEME"
+grep -Fq 'MULTICA_WEB_ALLOWED_HOSTS' "$ROOT/.env.example" || fail ".env.example must document MULTICA_WEB_ALLOWED_HOSTS"
+grep -Fq -- '--rotate-certificate' "$ROOT/.env.example" || fail ".env.example must document explicit certificate rotation"
 
 README="$ROOT/README.md"
 DOCS_DIR="$ROOT/docs"
@@ -343,6 +348,9 @@ grep -Fq 'tests/web-browser-start.sh' "$README" "$DOCS_DIR"/*.md || fail "README
 grep -Fq 'UID 1000' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the Linux UID rules"
 grep -Fq 'state.json' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document state.json handling"
 grep -Fq -- '--rotate-admin-password' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document explicit password rotation"
+grep -Fq -- '--rotate-certificate' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document explicit certificate rotation"
+grep -Fq 'MULTICA_WEB_SCHEME' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document MULTICA_WEB_SCHEME"
+grep -Fq 'MULTICA_WEB_ALLOWED_HOSTS' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document MULTICA_WEB_ALLOWED_HOSTS"
 grep -Fq -- '--force-recreate runtime' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the concrete restart command after rotation"
 grep -Fq -- '--user 1000:1000' "$README" "$DOCS_DIR"/*.md || fail "README or docs password read command must use image uid 1000"
 grep -Fq -- '--log-driver none' "$README" "$DOCS_DIR"/*.md || fail "README or docs password read command must disable the Docker log driver"

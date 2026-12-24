@@ -12,6 +12,8 @@ cp .env.example .env
 # 编辑 .env，设置：
 # MULTICA_WEB_MODE=1
 # MULTICA_WEB_PORT=18443   （可选，宿主机回环端口，默认 18443）
+# MULTICA_WEB_ALLOWED_HOSTS=172.16.2.73,admin.internal   （可选，内网 HTTPS Host 白名单）
+# MULTICA_WEB_SCHEME=http  （可选，显式明文 HTTP；默认 https 且不加载证书）
 ./start.sh
 ```
 

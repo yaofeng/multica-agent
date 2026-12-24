@@ -13,7 +13,7 @@
 | 模式 | 主要能力 |
 | --- | --- |
 | 经典模式（默认） | 离线构建；预装 Multica CLI、Claude Code、Codex、DSH；挂载工作区与宿主 CLI 配置；首次启动登录；可选 `gh` 认证、DSH profile 安装、Magpie 模型/MCP 渲染 |
-| Web 管理台（可选） | 回环 HTTPS 管理入口；概览、Multica、Magpie、工具同步、重启自动核对与 Claude MCP 丢失提示 |
+| Web 管理台（可选） | HTTPS 管理入口（可选内网 Host 白名单 / 明文 HTTP）；概览、Multica、Magpie、工具同步、重启自动核对与 Claude MCP 丢失提示 |
 
 - **概览**：查看运行状态、daemon、最近登录、最近同步、容器、命令行工具与状态存储状态。
 - **Multica**：保存/清除连接、登录、选择工作区、启动/停止/重启 daemon。
@@ -79,7 +79,7 @@ MULTICA_WEB_MODE=1
 MULTICA_WEB_PORT=18443
 ```
 
-然后运行 `./start.sh`，在浏览器打开 `https://127.0.0.1:18443/`。首次启动会自动初始化管理口令并保存在宿主机 `data/web-host/admin-password.txt`；读取与恢复方法见第 4、6 节。
+然后运行 `./start.sh`，在浏览器打开 `https://127.0.0.1:18443/`。首次启动会自动初始化管理口令并保存在宿主机 `data/web-host/admin-password.txt`；读取与恢复方法见第 4、6 节。内网直接访问 `https://<IP或域名>:18443/` 需设置 `MULTICA_WEB_ALLOWED_HOSTS` 并确保证书 SAN 覆盖；仅内网需要明文时可设 `MULTICA_WEB_SCHEME=http`。
 
 ## 4. Web 管理台使用说明
 
@@ -95,7 +95,7 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 
 ![Web 登录页](docs/images/web-login.png)
 
-访问 `https://127.0.0.1:18443/` 进入登录页，输入管理员口令即可。登录成功后进入运行概览；会话空闲 30 分钟或最长 8 小时失效。
+默认访问 `https://127.0.0.1:18443/`（内网白名单 Host 用 `https://<IP或域名>:18443/`，HTTP 模式用 `http://`）进入登录页，输入管理员口令即可。登录成功后进入运行概览；会话空闲 30 分钟或最长 8 小时失效。
 
 ### 概览
 
@@ -160,6 +160,8 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 | `WORKSPACE_DIR` | `$HOME/workspace` | 挂载到 `/workspace` 的宿主目录 |
 | `MULTICA_WEB_MODE` | `0` | 设为 `1` 开启 Web 管理台 |
 | `MULTICA_WEB_PORT` | `18443` | Web 管理台宿主回环端口 |
+| `MULTICA_WEB_SCHEME` | `https` | 监听协议；设为 `http` 显式开启明文 HTTP（不加载证书） |
+| `MULTICA_WEB_ALLOWED_HOSTS` | 空 | 允许访问管理台的额外 Host（逗号分隔 IP/域名，需匹配证书 SAN） |
 | `MULTICA_WEB_ALLOWED_TARGETS` | 空 | 允许的非公网 HTTPS 目标（逗号分隔） |
 | `MULTICA_WEB_MAGPIE_CA_FILE` | 空 | 追加信任的 Magpie 私有 CA PEM 路径（容器内） |
 | `MAGPIE_BASE_URL` | 空 | Magpie 网关根地址；设置后渲染模型与 MCP |
@@ -210,14 +212,15 @@ docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-rec
 
 ### 为什么 Web 管理台打不开或显示 421？
 
-- 管理台只监听容器内 `8443`，Compose 发布到 `127.0.0.1:${MULTICA_WEB_PORT:-18443}`，且只接受回环 Host（`localhost`、`127.0.0.1`、`[::1]`）；使用局域网 IP 或其他 Host 访问会返回 421。
+- 管理台默认只监听容器内 `8443`，Compose 发布到 `127.0.0.1:${MULTICA_WEB_PORT:-18443}`，且只接受回环 Host（`localhost`、`127.0.0.1`、`[::1]`）；内网 IP/域名需列入 `MULTICA_WEB_ALLOWED_HOSTS`，未列出的 Host 返回 421。默认 HTTPS；内网需要明文时显式设置 `MULTICA_WEB_SCHEME=http`（不加载证书，Cookie 去掉 Secure 与 `__Host-` 前缀，Host/Origin 校验仍生效）。
+- 已有部署新增内网 Host 后，普通 `web-init` 不会覆盖旧证书：请显式运行 `docker compose -f docker-compose.yml -f docker-compose.web.yml --profile web-init run --rm --no-deps web-init web-init --rotate-certificate`，再执行 `docker compose -f docker-compose.yml -f docker-compose.web.yml up -d --force-recreate runtime` 生效（口令、摘要、主密钥与状态不变）。
 - 从另一台机器访问时使用 SSH 本地端口转发（`ssh -L 18443:127.0.0.1:18443 <user>@<host>`）；若管理台发布到了非回环地址，可在部署主机用 `socat` 转发回环端口：
 
 ```bash
 socat TCP-LISTEN:18443,bind=127.0.0.1,reuseaddr,fork TCP:192.168.1.10:18443
 ```
 
-证书只含回环 SAN，浏览器首次访问需信任自签名证书；详见 [监听地址与端口访问](docs/web-security.md#监听地址与端口访问)。
+证书默认含回环及 `MULTICA_WEB_ALLOWED_HOSTS` 对应 SAN，浏览器首次访问需信任自签名证书；详见 [监听地址与端口访问](docs/web-security.md#监听地址与端口访问)。
 
 ### Magpie 地址、密钥或模型不生效？
 
