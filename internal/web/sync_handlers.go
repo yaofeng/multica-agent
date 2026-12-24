@@ -69,9 +69,9 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 	resolved, resolveFailure := c.magpieResolveBinding(snapshot)
 	prepared.Resolved = resolved
 	query, queryFailure := c.magpieCachedQuery(resolved.Binding)
-	models, modelsFailure := c.magpieCachedModels(resolved.Binding)
-	renderModels, _ := c.magpieCachedRenderModels(resolved.Binding)
-	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, renderModels, modelsFailure, blocked)
+	modelsSnapshot := c.magpieModelsSnapshot(resolved.Binding)
+	models, renderModels, modelsFailure := modelsSnapshot.View, modelsSnapshot.RenderModels, modelsSnapshot.Failure
+	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, renderModels, modelsFailure, blocked, false)
 	prepared.Entry = entry
 	prepared.Source = source
 	if entry.Failure != nil {
@@ -87,7 +87,7 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 			prepared.Failure = &copied
 			return prepared
 		}
-		if models == nil {
+		if modelsSnapshot.RenderModels == nil {
 			info := magpieFailure("尚未刷新模型", "尚未刷新模型目录，无法写入模型配置。", "请先在本页点击「刷新模型」。")
 			prepared.Failure = &info
 			return prepared

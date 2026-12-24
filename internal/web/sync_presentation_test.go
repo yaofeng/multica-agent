@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -182,6 +183,166 @@ func TestMagpieGoSyncRequiresValidInheritedAddress(t *testing.T) {
 		rawMagpie, _ := overview["magpie"].(map[string]any)
 		if rawMagpie == nil || rawMagpie["go_sync"] != true {
 			t.Fatalf("valid overview magpie go_sync = %v", overview["magpie"])
+		}
+	})
+}
+
+func TestMagpieGoSyncAddressValidAvoidsSynchronousDNS(t *testing.T) {
+	const domain = "https://public.example"
+	const key = "sk-synthetic-local-policy-key"
+
+	t.Run("takeover domain target renders entries without DNS", func(t *testing.T) {
+		var dnsCalls atomic.Int64
+		srv, _ := startMagpieBEnv(t, nil, func(env *testEnv) {
+			env.cfg.AllowedTargets = []string{domain}
+			env.cfg.ResolveHostIP = func(string) ([]string, error) {
+				dnsCalls.Add(1)
+				return []string{"10.0.0.8"}, nil
+			}
+		})
+		session, csrf := newBAPISession(t, srv)
+		code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/save", map[string]any{
+			"target": domain, "api_key": key,
+		})
+		if code != http.StatusOK {
+			t.Fatalf("save code=%d payload=%v", code, payload)
+		}
+		srv.runtime.cfg.AllowedTargets = nil
+		dnsCalls.Store(0)
+
+		magpieView := decodeMagpieView(t, apiJSONCallGet(t, srv, session, "/api/magpie"))
+		if magpieView.Status.State != MagpieStateTakeover || !magpieView.GoSync {
+			t.Fatalf("takeover view state=%s go_sync=%v", magpieView.Status.State, magpieView.GoSync)
+		}
+		magpiePage := syncPageByPath(t, srv, session, "/magpie")
+		overviewPage := syncPageByPath(t, srv, session, "/")
+		if !strings.Contains(magpiePage, `id="magpie-go-sync"`) {
+			t.Error("takeover Magpie page missing go-sync entry")
+		}
+		if !strings.Contains(overviewPage, `id="overview-go-sync"`) {
+			t.Error("takeover overview missing go-sync entry")
+		}
+		overview := apiJSONCallGet(t, srv, session, "/api/overview")
+		if rawMagpie, _ := overview["magpie"].(map[string]any); rawMagpie == nil || rawMagpie["go_sync"] != true {
+			t.Fatalf("takeover overview magpie go_sync = %v", overview["magpie"])
+		}
+		if calls := dnsCalls.Load(); calls != 0 {
+			t.Fatalf("takeover page rendering called ResolveHostIP %d times, want 0", calls)
+		}
+	})
+
+	t.Run("inherited domain target renders entries without DNS", func(t *testing.T) {
+		var dnsCalls atomic.Int64
+		srv, _ := startMagpieBEnv(t, nil, func(env *testEnv) {
+			env.cfg.AllowedTargets = nil
+			env.cfg.Env = func(name string) string {
+				switch name {
+				case "MAGPIE_BASE_URL":
+					return domain
+				case "MAGPIE_API_KEY":
+					return key
+				}
+				return ""
+			}
+			env.cfg.Environ = func() []string {
+				return []string{"PATH=/usr/bin:/bin", "MAGPIE_BASE_URL=" + domain, "MAGPIE_API_KEY=" + key}
+			}
+			env.cfg.ResolveHostIP = func(string) ([]string, error) {
+				dnsCalls.Add(1)
+				return []string{"10.0.0.8"}, nil
+			}
+		})
+		session, _ := newBAPISession(t, srv)
+		magpieView := decodeMagpieView(t, apiJSONCallGet(t, srv, session, "/api/magpie"))
+		if magpieView.Status.State != MagpieStateInherited || !magpieView.GoSync {
+			t.Fatalf("inherited view state=%s go_sync=%v", magpieView.Status.State, magpieView.GoSync)
+		}
+		magpiePage := syncPageByPath(t, srv, session, "/magpie")
+		overviewPage := syncPageByPath(t, srv, session, "/")
+		if !strings.Contains(magpiePage, `id="magpie-go-sync"`) {
+			t.Error("inherited Magpie page missing go-sync entry")
+		}
+		if !strings.Contains(overviewPage, `id="overview-go-sync"`) {
+			t.Error("inherited overview missing go-sync entry")
+		}
+		if calls := dnsCalls.Load(); calls != 0 {
+			t.Fatalf("inherited page rendering called ResolveHostIP %d times, want 0", calls)
+		}
+	})
+
+	t.Run("loopback targets still rejected without DNS", func(t *testing.T) {
+		for _, target := range []string{"https://127.0.0.1:18443", "https://localhost:18443", "https://[::1]:18443"} {
+			t.Run(target, func(t *testing.T) {
+				var dnsCalls atomic.Int64
+				srv, _ := startMagpieBEnv(t, nil, func(env *testEnv) {
+					env.cfg.AllowedTargets = nil
+					env.cfg.Env = func(name string) string {
+						switch name {
+						case "MAGPIE_BASE_URL":
+							return target
+						case "MAGPIE_API_KEY":
+							return key
+						}
+						return ""
+					}
+					env.cfg.Environ = func() []string {
+						return []string{"PATH=/usr/bin:/bin", "MAGPIE_BASE_URL=" + target, "MAGPIE_API_KEY=" + key}
+					}
+					env.cfg.ResolveHostIP = func(string) ([]string, error) {
+						dnsCalls.Add(1)
+						return []string{"93.184.216.34"}, nil
+					}
+				})
+				session, _ := newBAPISession(t, srv)
+				if magpieView := decodeMagpieView(t, apiJSONCallGet(t, srv, session, "/api/magpie")); magpieView.GoSync {
+					t.Fatalf("loopback %s offered go-sync in API view", target)
+				}
+				if strings.Contains(syncPageByPath(t, srv, session, "/magpie"), `id="magpie-go-sync"`) {
+					t.Errorf("loopback %s Magpie page offered go-sync", target)
+				}
+				if strings.Contains(syncPageByPath(t, srv, session, "/"), `id="overview-go-sync"`) {
+					t.Errorf("loopback %s overview offered go-sync", target)
+				}
+				if calls := dnsCalls.Load(); calls != 0 {
+					t.Fatalf("loopback %s page rendering called ResolveHostIP %d times", target, calls)
+				}
+			})
+		}
+	})
+
+	t.Run("takeover private literals use local policy only", func(t *testing.T) {
+		controller := &RuntimeController{cfg: Config{AllowedTargets: []string{"https://10.0.0.5:8443"}}}
+		snapshot := func(raw string) State {
+			target, err := ParseCredentialTarget(raw)
+			if err != nil {
+				t.Fatalf("ParseCredentialTarget(%q): %v", raw, err)
+			}
+			return State{Connections: ConnectionsState{Magpie: ServiceConnectionState{
+				Mode:  ConnectionModeTakeover,
+				Saved: &ConnectionRecord{Target: target},
+			}}}
+		}
+		if !controller.magpieGoSyncAddressValid(snapshot("https://10.0.0.5:8443"), ConnectionModeTakeover) {
+			t.Error("allowlisted private literal takeover should be valid")
+		}
+		if !controller.magpieGoSyncAddressValid(snapshot("https://public.example"), ConnectionModeTakeover) {
+			t.Error("public domain takeover should be valid without DNS")
+		}
+		if controller.magpieGoSyncAddressValid(snapshot("https://10.0.0.9:8443"), ConnectionModeTakeover) {
+			t.Error("unallowlisted private literal takeover should be invalid")
+		}
+		if controller.magpieGoSyncAddressValid(snapshot("https://box.internal:8443"), ConnectionModeTakeover) {
+			t.Error("local suffix takeover should be invalid without DNS")
+		}
+		for _, raw := range []string{"https://127.0.0.1:8443", "https://localhost:8443", "https://[::1]:8443"} {
+			if controller.magpieGoSyncAddressValid(snapshot(raw), ConnectionModeTakeover) {
+				t.Errorf("loopback takeover %s should be invalid", raw)
+			}
+		}
+		invalid := snapshot("https://public.example")
+		invalid.Connections.Magpie.Saved.Target.Scheme = "http"
+		if controller.magpieGoSyncAddressValid(invalid, ConnectionModeTakeover) {
+			t.Error("non-canonical target should fail Validate")
 		}
 	})
 }

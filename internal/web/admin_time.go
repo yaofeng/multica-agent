@@ -109,7 +109,7 @@ func formatSyncTime(value string, now time.Time) adminTimeParts {
 	}
 	parsed, ok := parseSyncTime(value)
 	if !ok {
-		return adminTimeParts{Display: value, Title: value, Datetime: value}
+		return adminTimeParts{Display: value, Title: value}
 	}
 	if now.IsZero() {
 		now = time.Now()

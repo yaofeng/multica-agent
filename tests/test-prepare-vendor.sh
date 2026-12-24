@@ -741,45 +741,172 @@ vendor_source_hash() {
         find cmd internal -type f -name '*.go' -print0 \
             | LC_ALL=C sort -z \
             | xargs -0 awk '
-                FNR == 1 { in_block = 0 }
+                FNR == 1 {
+                    in_comment = 0
+                    in_raw = 0
+                    in_import_block = 0
+                    expect_import = 0
+                    expect_spec = 0
+                    after_spec = 0
+                }
+                function go_str(path) {
+                    if (path == "") return
+                    if (in_import_block) {
+                        if (expect_spec) {
+                            print path
+                            expect_spec = 0
+                            after_spec = 1
+                        }
+                    } else if (expect_import) {
+                        print path
+                        expect_import = 0
+                        after_spec = 1
+                    }
+                }
+                function go_word(word) {
+                    if (in_import_block) return
+                    if (!after_spec && word == "import") {
+                        expect_import = 1
+                    }
+                }
+                function go_lparen() {
+                    if (!in_import_block && expect_import) {
+                        in_import_block = 1
+                        expect_import = 0
+                        expect_spec = 1
+                        after_spec = 0
+                    }
+                }
+                function go_rparen() {
+                    if (in_import_block) {
+                        in_import_block = 0
+                        expect_spec = 0
+                        after_spec = 1
+                    }
+                }
+                function go_semi() {
+                    if (in_import_block) {
+                        expect_spec = 1
+                        after_spec = 0
+                    } else {
+                        expect_import = 0
+                        after_spec = 0
+                    }
+                }
                 {
                     line = $0
                     sub(/\r$/, "", line)
-                    sub(/^[[:space:]]+/, "", line)
-                    if (line == "" || line ~ /^\/\// || line ~ /^#/) next
-                    if (in_block) {
-                        if (line ~ /^\)/) { in_block = 0; next }
-                        if (line ~ /^"/ || line ~ /^[._A-Za-z][A-Za-z0-9_]*[[:space:]]+"/) {
-                            if (match(line, /"[^"]*"/)) {
-                                path = substr(line, RSTART + 1, RLENGTH - 2)
-                                if (path != "") print path
-                            }
-                        }
-                        next
+                    n = length(line)
+                    if (in_import_block) {
+                        expect_spec = 1
+                        after_spec = 0
+                    } else {
+                        after_spec = 0
                     }
-                    if (line ~ /^import[[:space:]]*\(/) {
-                        rest = line
-                        sub(/^import[[:space:]]*\(/, "", rest)
-                        closed = (rest ~ /\)/)
-                        sub(/\).*$/, "", rest)
-                        sub(/^[[:space:]]+/, "", rest)
-                        if (rest !~ /^\/\// && (rest ~ /^"/ || rest ~ /^[._A-Za-z][A-Za-z0-9_]*[[:space:]]+"/)) {
-                            if (match(rest, /"[^"]*"/)) {
-                                path = substr(rest, RSTART + 1, RLENGTH - 2)
-                                if (path != "") print path
+                    i = 1
+                    while (i <= n) {
+                        c = substr(line, i, 1)
+                        if (in_comment) {
+                            if (c == "*" && substr(line, i + 1, 1) == "/") {
+                                in_comment = 0
+                                i += 2
+                            } else {
+                                i++
                             }
+                            continue
                         }
-                        if (!closed) in_block = 1
-                        next
-                    }
-                    if (line ~ /^import[[:space:]]+"/ || line ~ /^import[[:space:]]+[._A-Za-z][A-Za-z0-9_]*[[:space:]]+"/) {
-                        rest = line
-                        sub(/^import[[:space:]]+/, "", rest)
-                        if (match(rest, /"[^"]*"/)) {
-                            path = substr(rest, RSTART + 1, RLENGTH - 2)
-                            if (path != "") print path
+                        if (in_raw) {
+                            if (c == "`") {
+                                in_raw = 0
+                            }
+                            i++
+                            continue
                         }
-                        next
+                        if (c == "/" && substr(line, i + 1, 1) == "/") {
+                            break
+                        }
+                        if (c == "/" && substr(line, i + 1, 1) == "*") {
+                            in_comment = 1
+                            i += 2
+                            continue
+                        }
+                        if (c == "\"") {
+                            j = i + 1
+                            val = ""
+                            closed = 0
+                            while (j <= n) {
+                                cj = substr(line, j, 1)
+                                if (cj == "\\") {
+                                    val = val substr(line, j, 2)
+                                    j += 2
+                                    continue
+                                }
+                                if (cj == "\"") {
+                                    closed = 1
+                                    break
+                                }
+                                val = val cj
+                                j++
+                            }
+                            if (closed) {
+                                go_str(val)
+                                i = j + 1
+                            } else {
+                                i = n + 1
+                            }
+                            continue
+                        }
+                        if (c == "`") {
+                            j = i + 1
+                            val = ""
+                            closed = 0
+                            while (j <= n) {
+                                cj = substr(line, j, 1)
+                                if (cj == "`") {
+                                    closed = 1
+                                    break
+                                }
+                                val = val cj
+                                j++
+                            }
+                            if (closed) {
+                                go_str(val)
+                                i = j + 1
+                            } else {
+                                in_raw = 1
+                                i = n + 1
+                            }
+                            continue
+                        }
+                        if (c == ";") {
+                            go_semi()
+                            i++
+                            continue
+                        }
+                        if (c == "(") {
+                            go_lparen()
+                            i++
+                            continue
+                        }
+                        if (c == ")") {
+                            go_rparen()
+                            i++
+                            continue
+                        }
+                        if (c == ".") {
+                            i++
+                            continue
+                        }
+                        if (c ~ /[A-Za-z_]/) {
+                            j = i + 1
+                            while (j <= n && substr(line, j, 1) ~ /[A-Za-z0-9_]/) {
+                                j++
+                            }
+                            go_word(substr(line, i, j - i))
+                            i = j
+                            continue
+                        }
+                        i++
                     }
                 }
             ' \
@@ -945,6 +1072,71 @@ fi
 [ ! -e "$repo/offline/vendor/extra.txt" ] || { echo "FAIL vendor-import-miss: old vendor file survived rebuild" >&2; exit 1; }
 assert_no_vendor_leftovers "$repo" || exit 1
 echo "PASS vendor-import-miss: new external import rebuilds vendor cache"
+
+# 1d. Backtick raw-string imports (single-line and block with an alias) are
+#     part of the static import set, so a new one misses the cache.
+repo="$WORK/vendor-import-backtick-miss"
+make_repo "$repo"
+printf 'package demo\n\nimport `fmt`\nimport (\n\t_ `example.test/rawthirdparty/pkg`\n)\n\nfunc helper() string { return fmt.Sprint("demo") }\n' > "$repo/internal/demo/demo.go"
+log="$WORK/vendor-import-backtick-miss.log"
+run_prepare "$repo" "$log" FAKE_DOCKER_MODE=success FAKE_DOCKER_LOG="$WORK/vendor-import-backtick-miss.docker.log" || {
+    cat "$log" >&2
+    echo "FAIL vendor-import-backtick-miss: prepare failed" >&2
+    exit 1
+}
+if ! grep -q ':/offline' "$WORK/vendor-import-backtick-miss.docker.log" 2>/dev/null; then
+    cat "$log" >&2
+    echo "FAIL vendor-import-backtick-miss: new backtick import did not rebuild vendor" >&2
+    exit 1
+fi
+[ "$(cat "$repo/offline/vendor/modules.txt")" = "new-vendor" ] || { echo "FAIL vendor-import-backtick-miss: regenerated vendor not installed" >&2; exit 1; }
+[ ! -e "$repo/offline/vendor/extra.txt" ] || { echo "FAIL vendor-import-backtick-miss: old vendor file survived rebuild" >&2; exit 1; }
+assert_no_vendor_leftovers "$repo" || exit 1
+echo "PASS vendor-import-backtick-miss: new backtick import rebuilds vendor cache"
+
+# 1e. Semicolon-separated imports (inside a block and across two import
+#     declarations on one line) are extracted, so a new one misses the cache.
+repo="$WORK/vendor-import-semicolon-miss"
+make_repo "$repo"
+printf 'package demo\n\nimport "fmt"; import _ "example.test/semithirdparty/single"\n\nfunc main() { fmt.Println("demo") }\n' > "$repo/cmd/demo/main.go"
+printf 'package demo\n\nimport (\n\t// "example.test/comment/not-an-import"\n\t"fmt"; _ "example.test/semithirdparty/block"\n)\n\nfunc helper() string { return fmt.Sprint("demo") }\n' > "$repo/internal/demo/demo.go"
+log="$WORK/vendor-import-semicolon-miss.log"
+run_prepare "$repo" "$log" FAKE_DOCKER_MODE=success FAKE_DOCKER_LOG="$WORK/vendor-import-semicolon-miss.docker.log" || {
+    cat "$log" >&2
+    echo "FAIL vendor-import-semicolon-miss: prepare failed" >&2
+    exit 1
+}
+if ! grep -q ':/offline' "$WORK/vendor-import-semicolon-miss.docker.log" 2>/dev/null; then
+    cat "$log" >&2
+    echo "FAIL vendor-import-semicolon-miss: new semicolon import did not rebuild vendor" >&2
+    exit 1
+fi
+[ "$(cat "$repo/offline/vendor/modules.txt")" = "new-vendor" ] || { echo "FAIL vendor-import-semicolon-miss: regenerated vendor not installed" >&2; exit 1; }
+[ ! -e "$repo/offline/vendor/extra.txt" ] || { echo "FAIL vendor-import-semicolon-miss: old vendor file survived rebuild" >&2; exit 1; }
+assert_no_vendor_leftovers "$repo" || exit 1
+echo "PASS vendor-import-semicolon-miss: new semicolon import rebuilds vendor cache"
+
+# 1f. Body-only edits still hit even when the unchanged import set is written
+#     with semicolons, comments, and raw strings that mention import-like text.
+repo="$WORK/vendor-import-syntax-body-hit"
+make_repo "$repo"
+printf 'package demo\n\nimport ("fmt")\n\nfunc main() { fmt.Println("body edit only") }\n' > "$repo/cmd/demo/main.go"
+printf 'package demo\n\nimport (\n\t"fmt"; // trailing "example.test/comment/not-an-import"\n)\n\nfunc helper() string { return fmt.Sprint(`raw "import" text`) }\n' > "$repo/internal/demo/demo.go"
+log="$WORK/vendor-import-syntax-body-hit.log"
+run_prepare "$repo" "$log" FAKE_DOCKER_MODE=success FAKE_DOCKER_LOG="$WORK/vendor-import-syntax-body-hit.docker.log" || {
+    cat "$log" >&2
+    echo "FAIL vendor-import-syntax-body-hit: prepare failed" >&2
+    exit 1
+}
+if grep -q ':/offline' "$WORK/vendor-import-syntax-body-hit.docker.log" 2>/dev/null; then
+    cat "$log" >&2
+    echo "FAIL vendor-import-syntax-body-hit: body-only edit rebuilt vendor" >&2
+    exit 1
+fi
+[ "$(cat "$repo/offline/vendor/modules.txt")" = "cached-vendor" ] || { echo "FAIL vendor-import-syntax-body-hit: cached vendor was not reused" >&2; exit 1; }
+[ "$(cat "$repo/offline/.vendor.sha256")" = "$(vendor_source_hash "$repo")" ] || { echo "FAIL vendor-import-syntax-body-hit: stamp does not match source hash" >&2; exit 1; }
+assert_no_vendor_leftovers "$repo" || exit 1
+echo "PASS vendor-import-syntax-body-hit: body-only edit reuses cached vendor"
 
 # 2. Container failure: old tree and stamp are kept; a later run recovers.
 repo="$WORK/container-fail"

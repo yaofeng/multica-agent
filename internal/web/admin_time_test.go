@@ -170,7 +170,7 @@ func TestFormatSyncTime(t *testing.T) {
 			now:      utcNow,
 			display:  "刚刚",
 			title:    "刚刚",
-			datetime: "刚刚",
+			datetime: "",
 		},
 		{
 			name: "empty",

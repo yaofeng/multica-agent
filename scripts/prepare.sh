@@ -559,45 +559,172 @@ go_source_hash() {
         find cmd internal -type f -name '*.go' -print0 \
             | LC_ALL=C sort -z \
             | xargs -0 awk '
-                FNR == 1 { in_block = 0 }
+                FNR == 1 {
+                    in_comment = 0
+                    in_raw = 0
+                    in_import_block = 0
+                    expect_import = 0
+                    expect_spec = 0
+                    after_spec = 0
+                }
+                function go_str(path) {
+                    if (path == "") return
+                    if (in_import_block) {
+                        if (expect_spec) {
+                            print path
+                            expect_spec = 0
+                            after_spec = 1
+                        }
+                    } else if (expect_import) {
+                        print path
+                        expect_import = 0
+                        after_spec = 1
+                    }
+                }
+                function go_word(word) {
+                    if (in_import_block) return
+                    if (!after_spec && word == "import") {
+                        expect_import = 1
+                    }
+                }
+                function go_lparen() {
+                    if (!in_import_block && expect_import) {
+                        in_import_block = 1
+                        expect_import = 0
+                        expect_spec = 1
+                        after_spec = 0
+                    }
+                }
+                function go_rparen() {
+                    if (in_import_block) {
+                        in_import_block = 0
+                        expect_spec = 0
+                        after_spec = 1
+                    }
+                }
+                function go_semi() {
+                    if (in_import_block) {
+                        expect_spec = 1
+                        after_spec = 0
+                    } else {
+                        expect_import = 0
+                        after_spec = 0
+                    }
+                }
                 {
                     line = $0
                     sub(/\r$/, "", line)
-                    sub(/^[[:space:]]+/, "", line)
-                    if (line == "" || line ~ /^\/\// || line ~ /^#/) next
-                    if (in_block) {
-                        if (line ~ /^\)/) { in_block = 0; next }
-                        if (line ~ /^"/ || line ~ /^[._A-Za-z][A-Za-z0-9_]*[[:space:]]+"/) {
-                            if (match(line, /"[^"]*"/)) {
-                                path = substr(line, RSTART + 1, RLENGTH - 2)
-                                if (path != "") print path
-                            }
-                        }
-                        next
+                    n = length(line)
+                    if (in_import_block) {
+                        expect_spec = 1
+                        after_spec = 0
+                    } else {
+                        after_spec = 0
                     }
-                    if (line ~ /^import[[:space:]]*\(/) {
-                        rest = line
-                        sub(/^import[[:space:]]*\(/, "", rest)
-                        closed = (rest ~ /\)/)
-                        sub(/\).*$/, "", rest)
-                        sub(/^[[:space:]]+/, "", rest)
-                        if (rest !~ /^\/\// && (rest ~ /^"/ || rest ~ /^[._A-Za-z][A-Za-z0-9_]*[[:space:]]+"/)) {
-                            if (match(rest, /"[^"]*"/)) {
-                                path = substr(rest, RSTART + 1, RLENGTH - 2)
-                                if (path != "") print path
+                    i = 1
+                    while (i <= n) {
+                        c = substr(line, i, 1)
+                        if (in_comment) {
+                            if (c == "*" && substr(line, i + 1, 1) == "/") {
+                                in_comment = 0
+                                i += 2
+                            } else {
+                                i++
                             }
+                            continue
                         }
-                        if (!closed) in_block = 1
-                        next
-                    }
-                    if (line ~ /^import[[:space:]]+"/ || line ~ /^import[[:space:]]+[._A-Za-z][A-Za-z0-9_]*[[:space:]]+"/) {
-                        rest = line
-                        sub(/^import[[:space:]]+/, "", rest)
-                        if (match(rest, /"[^"]*"/)) {
-                            path = substr(rest, RSTART + 1, RLENGTH - 2)
-                            if (path != "") print path
+                        if (in_raw) {
+                            if (c == "`") {
+                                in_raw = 0
+                            }
+                            i++
+                            continue
                         }
-                        next
+                        if (c == "/" && substr(line, i + 1, 1) == "/") {
+                            break
+                        }
+                        if (c == "/" && substr(line, i + 1, 1) == "*") {
+                            in_comment = 1
+                            i += 2
+                            continue
+                        }
+                        if (c == "\"") {
+                            j = i + 1
+                            val = ""
+                            closed = 0
+                            while (j <= n) {
+                                cj = substr(line, j, 1)
+                                if (cj == "\\") {
+                                    val = val substr(line, j, 2)
+                                    j += 2
+                                    continue
+                                }
+                                if (cj == "\"") {
+                                    closed = 1
+                                    break
+                                }
+                                val = val cj
+                                j++
+                            }
+                            if (closed) {
+                                go_str(val)
+                                i = j + 1
+                            } else {
+                                i = n + 1
+                            }
+                            continue
+                        }
+                        if (c == "`") {
+                            j = i + 1
+                            val = ""
+                            closed = 0
+                            while (j <= n) {
+                                cj = substr(line, j, 1)
+                                if (cj == "`") {
+                                    closed = 1
+                                    break
+                                }
+                                val = val cj
+                                j++
+                            }
+                            if (closed) {
+                                go_str(val)
+                                i = j + 1
+                            } else {
+                                in_raw = 1
+                                i = n + 1
+                            }
+                            continue
+                        }
+                        if (c == ";") {
+                            go_semi()
+                            i++
+                            continue
+                        }
+                        if (c == "(") {
+                            go_lparen()
+                            i++
+                            continue
+                        }
+                        if (c == ")") {
+                            go_rparen()
+                            i++
+                            continue
+                        }
+                        if (c == ".") {
+                            i++
+                            continue
+                        }
+                        if (c ~ /[A-Za-z_]/) {
+                            j = i + 1
+                            while (j <= n && substr(line, j, 1) ~ /[A-Za-z0-9_]/) {
+                                j++
+                            }
+                            go_word(substr(line, i, j - i))
+                            i = j
+                            continue
+                        }
+                        i++
                     }
                 }
             ' \

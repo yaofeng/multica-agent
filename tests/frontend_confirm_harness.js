@@ -4781,9 +4781,27 @@
         items: [syncItemResult("dsh", "written"), syncItemResult("codex", "written")]
       }
     });
+    var fallbackPendingView = syncBaseView({
+      scope_confirmed: true,
+      pending_sync: false,
+      last_sync: {
+        at: "2026-12-23T08:31:00Z",
+        at_text: "12-23 08:31",
+        at_title: "2026-12-23 08:31:00 UTC",
+        at_datetime: "2026-12-23T08:31:00Z",
+        status: "pending",
+        pending: true,
+        targets: ["dsh", "codex"],
+        items: []
+      }
+    });
+    var viewReads = 0;
     var env = syncScriptedEnv({
       previewFixture: function () { return syncTwoToolPreview(); },
-      view: function () { return settledView; },
+      view: function () {
+        viewReads++;
+        return viewReads === 1 ? fallbackPendingView : settledView;
+      },
       poll: function (req) {
         polls++;
         var id = req.path.slice("/api/sync/operations/".length);
@@ -4837,6 +4855,19 @@
     env.el("sync-result-refresh").click();
     await env.flush();
     assert(env.requestsTo("/api/sync").length === 1, "refresh did not fetch sync view");
+    var fallbackRows = env.el("sync-result-body").children;
+    assert(fallbackRows.length === 2, "fallback pending rows = " + fallbackRows.length);
+    for (var fr = 0; fr < fallbackRows.length; fr++) {
+      assert(fallbackRows[fr].children.length === 4, "fallback pending row should have four cells");
+      var fallbackDescription = fallbackRows[fr].children[2].textContent;
+      assert(fallbackDescription && fallbackDescription.length > 0, "fallback pending description cell is empty");
+      assert(fallbackDescription === "正在写入，等待结果。", "fallback pending description = " + fallbackDescription);
+    }
+    assert(env.el("sync-result-bar").getAttribute("data-result-pending") === "true", "fallback pending attr");
+    assert(!env.el("sync-result-refresh").hidden, "fallback pending hid refresh");
+    env.el("sync-result-refresh").click();
+    await env.flush();
+    assert(env.requestsTo("/api/sync").length === 2, "second refresh did not fetch sync view");
     var settledText = env.el("sync-result-body").textContent;
     assertContains(settledText, "已写入", "refreshed result not written: " + settledText);
     assertNotContains(settledText, "结果待核实", "refreshed result still pending");

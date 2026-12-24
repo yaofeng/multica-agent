@@ -5500,7 +5500,7 @@
         if (!items.length && pending && last.targets) {
           items = [];
           for (var i = 0; i < last.targets.length; i++) {
-            items.push({ tool: last.targets[i], result: "pending" });
+            items.push({ tool: last.targets[i], result: "pending", description: "正在写入，等待结果。" });
           }
         }
         showResultError("");

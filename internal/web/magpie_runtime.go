@@ -292,6 +292,14 @@ type magpieModelsCache struct {
 	Failure      *FailureInfo
 }
 
+// magpieModelsSnapshot is a single-lock view of the cached model result so
+// callers never mix fields from different refresh outcomes.
+type magpieModelsSnapshot struct {
+	View         *MagpieModelsView
+	RenderModels []render.Model
+	Failure      *FailureInfo
+}
+
 type MagpieSavePreview struct {
 	NormalizedBefore string `json:"normalized_before"`
 	NormalizedAfter  string `json:"normalized_after"`
@@ -358,6 +366,19 @@ func (c *RuntimeController) magpieCachedRenderModels(binding magpieCacheBinding)
 		return nil, nil
 	}
 	return append([]render.Model(nil), c.magpieModelsCache.RenderModels...), c.magpieModelsCache.Failure
+}
+
+func (c *RuntimeController) magpieModelsSnapshot(binding magpieCacheBinding) magpieModelsSnapshot {
+	c.magpieMu.Lock()
+	defer c.magpieMu.Unlock()
+	if c.magpieModelsCache == nil || c.magpieModelsCache.Binding != binding {
+		return magpieModelsSnapshot{}
+	}
+	return magpieModelsSnapshot{
+		View:         c.magpieModelsCache.View,
+		RenderModels: append([]render.Model(nil), c.magpieModelsCache.RenderModels...),
+		Failure:      c.magpieModelsCache.Failure,
+	}
 }
 
 func (c *RuntimeController) magpieSetQueryResult(binding magpieCacheBinding, view *MagpieQueryView, failure *FailureInfo) {
@@ -1051,22 +1072,33 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 
 func (c *RuntimeController) magpieGoSyncAddressValid(snapshot State, mode string) bool {
 	cfg := c.cfg.withDefaults()
+	var target CredentialTarget
 	switch mode {
 	case ConnectionModeInherited:
-		target, _, ok := magpieInheritedTarget(cfg)
+		inherited, _, ok := magpieInheritedTarget(cfg)
 		if !ok {
 			return false
 		}
-		return validateCredentialTargetForMode(cfg, ConnectionModeInherited, target) == nil
+		target = inherited
 	case ConnectionModeTakeover:
 		saved := snapshot.Connections.Magpie.Saved
 		if saved == nil {
 			return false
 		}
-		return validateCredentialTargetForMode(cfg, ConnectionModeTakeover, saved.Target) == nil
+		target = saved.Target
 	default:
 		return false
 	}
+	if target.Validate() != nil {
+		return false
+	}
+	if isLoopbackTargetHost(target.Host) {
+		return false
+	}
+	if mode == ConnectionModeTakeover && isPrivateOrLocalHost(target.Host, nil) && !targetAllowlisted(target, cfg.AllowedTargets) {
+		return false
+	}
+	return true
 }
 
 func (c *RuntimeController) magpieGoSync(snapshot State, view MagpiePageView, snapErr error) bool {

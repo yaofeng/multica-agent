@@ -855,6 +855,66 @@ func TestSyncResultTemplateStates(t *testing.T) {
 	})
 }
 
+func TestSyncResultReasonSkippingClassificationAndPathlessDetail(t *testing.T) {
+	t.Run("skipping path refusal uses structured class", func(t *testing.T) {
+		got := SyncResultRowDescription(SyncItemResult{
+			Tool: "codex", Result: SyncResultBlocked, Class: "path",
+			Reason: "skipping Codex configuration /home/ubuntu/.codex/config.toml: is a symlink",
+		})
+		for _, want := range []string{
+			"~/.codex/config.toml 路径不在允许的目录内（is a symlink）",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("skipping path description missing %q: %s", want, got)
+			}
+		}
+		for _, unwanted := range []string{"凭据冲突", "/home/ubuntu"} {
+			if strings.Contains(got, unwanted) {
+				t.Errorf("skipping path description leaked %q: %s", unwanted, got)
+			}
+		}
+	})
+
+	t.Run("skipping pathless reason keeps detail", func(t *testing.T) {
+		got := SyncResultRowDescription(SyncItemResult{
+			Tool: "dsh", Result: SyncResultBlocked, Class: "unwritable",
+			Reason: "skipping DSH configuration: invalid YAML",
+		})
+		if !strings.Contains(got, "目录不可写（invalid YAML）") {
+			t.Errorf("pathless skipping description missing category/detail: %s", got)
+		}
+		if strings.Contains(got, "凭据冲突") || strings.Contains(got, "DSH configuration 目录不可写") {
+			t.Errorf("pathless skipping description misclassified: %s", got)
+		}
+	})
+
+	t.Run("cannot write pathless prefix keeps detail", func(t *testing.T) {
+		got := SyncResultRowDescription(SyncItemResult{
+			Tool: "dsh", Result: SyncResultUnwritten, Class: "unwritable",
+			Reason: "cannot write DSH configuration: disk full",
+		})
+		if !strings.Contains(got, "目录不可写（disk full）") {
+			t.Errorf("pathless cannot-write description missing category/detail: %s", got)
+		}
+		if strings.Contains(got, "DSH configuration 目录不可写") {
+			t.Errorf("pathless cannot-write treated label as path: %s", got)
+		}
+	})
+
+	t.Run("credential update skip keeps conflict label and detail", func(t *testing.T) {
+		got := SyncResultRowDescription(SyncItemResult{
+			Tool: "codex", Result: SyncResultBlocked, Class: "credential_conflict",
+			Reason: "skipping Codex update: changing base URL would send existing credential key(s) [ANTHROPIC_AUTH_TOKEN] to the new address; remove or update these keys (or set MAGPIE_API_KEY) and rerun",
+		})
+		if !strings.Contains(got, "Codex 凭据冲突（已有凭据会发送到新地址）") {
+			t.Errorf("credential conflict description missing path/category/detail: %s", got)
+		}
+		if strings.Contains(got, "skipping") || strings.Contains(got, "changing base URL") {
+			t.Errorf("credential conflict description kept raw English: %s", got)
+		}
+	})
+}
+
 func TestSyncViewHeaderPendingSyncAndScopeReasons(t *testing.T) {
 	view := SyncPageView{
 		PendingSync: true,

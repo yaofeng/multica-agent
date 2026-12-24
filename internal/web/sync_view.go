@@ -504,12 +504,16 @@ func syncModeSource(cfg Config, snapshot State, resolved magpieResolvedBinding) 
 	return mode, modeLabel, targetText, keySource, keyConfigured, target, targetValid
 }
 
-func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieResolvedBinding, resolveFailure *FailureInfo, query *MagpieQueryView, queryFailure *FailureInfo, models *MagpieModelsView, renderModels []render.Model, modelsFailure *FailureInfo, blocked *FailureInfo) (SyncEntryView, SyncSourceView) {
+func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieResolvedBinding, resolveFailure *FailureInfo, query *MagpieQueryView, queryFailure *FailureInfo, models *MagpieModelsView, renderModels []render.Model, modelsFailure *FailureInfo, blocked *FailureInfo, localAddress bool) (SyncEntryView, SyncSourceView) {
 	cfg := c.cfg.withDefaults()
 	mode, modeLabel, targetText, keySource, keyConfigured, target, targetValid := syncModeSource(cfg, snapshot, resolved)
 	addressValid := false
 	if (mode == ConnectionModeInherited || mode == ConnectionModeTakeover) && targetValid {
-		addressValid = validateCredentialTargetForMode(cfg, mode, target) == nil
+		if localAddress {
+			addressValid = validateCredentialTargetLocally(cfg, mode, target) == nil
+		} else {
+			addressValid = validateCredentialTargetForMode(cfg, mode, target) == nil
+		}
 	}
 	queryReady := query != nil && queryFailure == nil
 	modelsReady := models != nil && modelsFailure == nil
@@ -1034,12 +1038,14 @@ func syncReasonDisplay(item SyncItemResult) string {
 			detail = strings.TrimSpace(rest[index+len(" update:"):])
 		} else if index := strings.Index(rest, ":"); index >= 0 {
 			first := strings.TrimSpace(rest[:index])
+			detail = strings.TrimSpace(rest[index+1:])
 			if candidate := syncExtractPath(first); candidate != "" {
 				path = candidate
-				detail = strings.TrimSpace(rest[index+1:])
+			} else if strings.Contains(first, "/") {
+				path = first
 			}
 		}
-		category = "凭据冲突"
+		category = syncReasonCategory(item, raw)
 	case strings.Contains(lower, "not writable") || strings.HasPrefix(raw, "mkdir"):
 		path = syncExtractPath(raw)
 		if index := strings.Index(raw, ":"); index >= 0 {
@@ -1086,10 +1092,20 @@ func syncReasonDisplay(item SyncItemResult) string {
 func splitSyncReasonPath(rest string) (string, string) {
 	rest = strings.TrimSpace(rest)
 	if index := strings.Index(rest, ": "); index >= 0 {
-		return strings.TrimSpace(rest[:index]), strings.TrimSpace(rest[index+2:])
+		prefix := strings.TrimSpace(rest[:index])
+		detail := strings.TrimSpace(rest[index+2:])
+		if strings.Contains(prefix, "/") {
+			return prefix, detail
+		}
+		return syncExtractPath(rest), detail
 	}
 	if index := strings.Index(rest, ":"); index >= 0 {
-		return strings.TrimSpace(rest[:index]), strings.TrimSpace(rest[index+1:])
+		prefix := strings.TrimSpace(rest[:index])
+		detail := strings.TrimSpace(rest[index+1:])
+		if strings.Contains(prefix, "/") {
+			return prefix, detail
+		}
+		return syncExtractPath(rest), detail
 	}
 	return syncExtractPath(rest), ""
 }
@@ -1395,9 +1411,9 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 	}
 	resolved, resolveFailure := c.magpieResolveBinding(snapshot)
 	query, queryFailure := c.magpieCachedQuery(resolved.Binding)
-	models, modelsFailure := c.magpieCachedModels(resolved.Binding)
-	renderModels, _ := c.magpieCachedRenderModels(resolved.Binding)
-	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, renderModels, modelsFailure, blocked)
+	modelsSnapshot := c.magpieModelsSnapshot(resolved.Binding)
+	models, renderModels, modelsFailure := modelsSnapshot.View, modelsSnapshot.RenderModels, modelsSnapshot.Failure
+	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, renderModels, modelsFailure, blocked, true)
 	view.Entry = entry
 	view.Source = source
 	if models != nil && modelsFailure == nil {

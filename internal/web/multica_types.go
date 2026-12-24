@@ -199,6 +199,23 @@ func validateCredentialTargetForMode(cfg Config, mode string, target CredentialT
 	return nil
 }
 
+// validateCredentialTargetLocally applies the shared target policy without
+// DNS: loopback/unspecified hosts are always rejected, and takeover targets
+// reject local suffixes and non-public IP literals unless allowlisted.
+func validateCredentialTargetLocally(cfg Config, mode string, target CredentialTarget) error {
+	cfg = cfg.withDefaults()
+	if err := target.Validate(); err != nil {
+		return err
+	}
+	if isLoopbackTargetHost(target.Host) {
+		return errors.New(loopbackTargetRejectedMessage)
+	}
+	if mode == ConnectionModeTakeover && isPrivateOrLocalHost(target.Host, nil) && !targetAllowlisted(target, cfg.AllowedTargets) {
+		return errors.New("目标不受信任：默认只允许公网 HTTPS 地址；如确需此目标，请部署者在核准名单中逐字列出。")
+	}
+	return nil
+}
+
 // ValidateMulticaTarget applies the HTTPS credential-target parser plus the
 // shared public-target allowlist policy.
 func ValidateMulticaTarget(cfg Config, raw string) (CredentialTarget, error) {
