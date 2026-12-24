@@ -764,10 +764,20 @@ def snapshot_paths(paths):
     return out
 
 
+def _normalize_json(obj):
+    if isinstance(obj, tuple):
+        return [_normalize_json(item) for item in obj]
+    if isinstance(obj, list):
+        return [_normalize_json(item) for item in obj]
+    if isinstance(obj, dict):
+        return {key: _normalize_json(value) for key, value in obj.items()}
+    return obj
+
+
 def save_json(name, value):
     path = os.path.join(PAGES, name)
     with open(path, "w", encoding="utf-8") as handle:
-        json.dump(value, handle, ensure_ascii=False, sort_keys=True)
+        json.dump(_normalize_json(value), handle, ensure_ascii=False, sort_keys=True)
         handle.write("\n")
     os.chmod(path, 0o644)
 
@@ -785,8 +795,18 @@ def save_previous_reconcile_at(value):
     save_json("previous-reconcile.json", {"at": value})
 
 
+def _as_jsonable(obj):
+    if isinstance(obj, tuple):
+        return [_as_jsonable(item) for item in obj]
+    if isinstance(obj, list):
+        return [_as_jsonable(item) for item in obj]
+    if isinstance(obj, dict):
+        return {key: _as_jsonable(value) for key, value in obj.items()}
+    return obj
+
+
 def assert_claude_files_unchanged(before, label):
-    after = snapshot_paths([".claude", ".claude.json"])
+    after = _as_jsonable(snapshot_paths([".claude", ".claude.json"]))
     assert before == after, f"{label}: Claude files changed"
 
 
@@ -1338,6 +1358,12 @@ NEXT = "勾选 Claude Code 的 MCP 并重新预览确认（Claude 每次写入�
 client = api_lib.login_client()
 previous_at = api_lib.load_json_page("previous-reconcile.json")["at"]
 view = api_lib.wait_reconcile(client, previous_at)
+# Container recreation clears the in-memory key query result; the loss flow
+# starts only after the operator explicitly queries the persisted connection.
+code, queried, text = client.api("POST", "/api/magpie/key/query", {})
+assert code == 200 and queried.get("ok") is True, (code, queried, text)
+previous_at = api_lib.load_json_page("previous-reconcile.json")["at"]
+view = api_lib.wait_reconcile(client, previous_at)
 record = view.get("reconcile") or {}
 assert record.get("status") == "unchanged", record
 assert record.get("summary") == "已完成，无需变更", record
@@ -1511,7 +1537,7 @@ preview_button = re.search(r'<button[^>]*id="sync-reconcile-preview"[^>]*>', htm
 assert preview_button and "hidden" not in preview_button.group(0), preview_button.group(0) if preview_button else "missing"
 assert KEY not in html and KEY2 not in html
 before = api_lib.load_json_page("binding-before.json")
-after = api_lib.snapshot_paths([".dsh", ".codex", ".claude", ".claude.json"])
+after = api_lib._as_jsonable(api_lib.snapshot_paths([".dsh", ".codex", ".claude", ".claude.json"]))
 assert before == after, "binding-changed startup reconcile wrote tool files"
 codex_config = api_lib.read_text(os.path.join(HOME, ".codex", "config.toml"))
 assert "binding-changed.invalid" in codex_config, codex_config
