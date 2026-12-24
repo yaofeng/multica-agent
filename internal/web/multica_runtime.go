@@ -144,6 +144,13 @@ type RuntimeController struct {
 	// duration while startup rendering never takes opMu.
 	magpieRenderMu sync.Mutex
 
+	// reconcileMu guards restart reconciliation memory/active state. Startup
+	// and retry reconciliation follow the same opMu -> magpieRenderMu lock order
+	// as page sync writes; reconcileMu is never held while waiting on those.
+	reconcileMu     sync.Mutex
+	reconcileActive bool
+	reconcileMemory *SyncReconcileRecord
+
 	// stopDaemonOverride is a test seam for deterministic Stop failure tests;
 	// production always uses DaemonRunner.StopContext.
 	stopDaemonOverride func(context.Context, time.Duration) error

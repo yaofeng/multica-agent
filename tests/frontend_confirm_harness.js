@@ -499,6 +499,12 @@
       syncPage.setAttribute("data-dsh-profiles-available", syncOptions.dshProfilesAvailable === false ? "false" : "true");
       syncPage.setAttribute("data-operation-id", syncOptions.operationId || "");
       syncPage.setAttribute("data-operation-running", syncOptions.operationRunning ? "true" : "false");
+      var ssrReconcile = syncOptions.reconcile || null;
+      var ssrClaude = syncOptions.claudeMCP || null;
+      syncPage.setAttribute("data-reconcile-status", ssrReconcile ? (ssrReconcile.status || "") : "");
+      syncPage.setAttribute("data-reconcile-action", ssrReconcile ? (ssrReconcile.action || "") : "");
+      syncPage.setAttribute("data-reconcile-running", ssrReconcile && (ssrReconcile.running || ssrReconcile.status === "running") ? "true" : "false");
+      syncPage.setAttribute("data-claude-mcp-lost", ssrClaude && ssrClaude.lost ? "true" : "false");
       env.el("sync-title-line", "P").textContent = "尚未同步";
       env.el("sync-step-tab-scope", "LI").className = "on";
       env.el("sync-step-tab-preview", "LI");
@@ -514,6 +520,45 @@
       env.el("sync-source-error").hidden = true;
       env.el("sync-query-link", "BUTTON");
       env.el("sync-models-link", "BUTTON");
+      var reconcileBlock = env.el("sync-reconcile", "DIV");
+      env.el("sync-reconcile-label", "SPAN").textContent = "重启自动核对";
+      reconcileBlock.setAttribute("data-sync-reconcile", "");
+      reconcileBlock.setAttribute("data-reconcile-status", ssrReconcile ? (ssrReconcile.status || "") : "");
+      reconcileBlock.setAttribute("data-reconcile-action", ssrReconcile ? (ssrReconcile.action || "") : "");
+      reconcileBlock.setAttribute("data-reconcile-running", ssrReconcile && (ssrReconcile.running || ssrReconcile.status === "running") ? "true" : "false");
+      env.el("sync-reconcile-summary", "SPAN").textContent = ssrReconcile ? (ssrReconcile.summary || "") : "";
+      var reconcileNext = env.el("sync-reconcile-next", "SPAN");
+      reconcileNext.textContent = ssrReconcile ? (ssrReconcile.next_step || "") : "";
+      reconcileNext.hidden = !(ssrReconcile && ssrReconcile.next_step);
+      var reconcileError = env.el("sync-reconcile-error", "SPAN");
+      reconcileError.textContent = "";
+      reconcileError.hidden = true;
+      var reconcileWarnings = env.el("sync-reconcile-warnings", "DIV");
+      if (ssrReconcile && ssrReconcile.warnings && ssrReconcile.warnings.length) {
+        ssrReconcile.warnings.forEach(function (warning) {
+          var item = env.document.createElement("p");
+          item.textContent = warning;
+          reconcileWarnings.appendChild(item);
+        });
+      }
+      var reconcileRetry = env.el("sync-reconcile-retry", "BUTTON");
+      reconcileRetry.hidden = !(ssrReconcile && ssrReconcile.action === "retry");
+      reconcileRetry.disabled = !ssrReconcile || ssrReconcile.action !== "retry" || !!(ssrReconcile.running || ssrReconcile.status === "running");
+      reconcileRetry.textContent = ssrReconcile && (ssrReconcile.running || ssrReconcile.status === "running") ? "核对中…" : "重试核对";
+      var reconcilePreview = env.el("sync-reconcile-preview", "BUTTON");
+      reconcilePreview.hidden = !(ssrReconcile && ssrReconcile.action === "preview");
+      reconcilePreview.disabled = !ssrReconcile || ssrReconcile.action !== "preview";
+      reconcilePreview.textContent = "去预览";
+      var claudeWarningTop = env.el("sync-claude-warning-top", "DIV");
+      claudeWarningTop.hidden = !(ssrClaude && ssrClaude.lost);
+      env.el("sync-claude-warning-message-top", "SPAN").textContent = ssrClaude && ssrClaude.lost ? (ssrClaude.message || "") : "";
+      env.el("sync-claude-warning-next-top", "SPAN").textContent = ssrClaude && ssrClaude.lost ? (ssrClaude.next_step || "") : "";
+      env.el("sync-claude-preview-top", "BUTTON");
+      var claudeWarning = env.el("sync-claude-warning", "DIV");
+      claudeWarning.hidden = !(ssrClaude && ssrClaude.lost);
+      env.el("sync-claude-warning-message", "SPAN").textContent = ssrClaude && ssrClaude.lost ? (ssrClaude.message || "") : "";
+      env.el("sync-claude-warning-next", "SPAN").textContent = ssrClaude && ssrClaude.lost ? (ssrClaude.next_step || "") : "";
+      env.el("sync-claude-preview", "BUTTON");
       var syncTargets = {
         dsh: env.el("sync-target-dsh", "INPUT"),
         codex: env.el("sync-target-codex", "INPUT"),
@@ -3937,6 +3982,42 @@
     return { status: 200, data: data };
   }
 
+  function syncReconcileView(extra) {
+    var view = {
+      at: "2026-12-23T08:30:00Z",
+      at_text: "12-23 08:30",
+      at_title: "2026-12-23 08:30:00 UTC",
+      at_datetime: "2026-12-23T08:30:00Z",
+      trigger: "startup",
+      status: "ok",
+      reason: "",
+      next_step: "",
+      action: "",
+      summary: "已完成，无需变更",
+      items: [],
+      warnings: [],
+      running: false
+    };
+    if (extra) {
+      Object.keys(extra).forEach(function (key) { view[key] = extra[key]; });
+    }
+    return view;
+  }
+
+  function syncClaudeMCPView(extra) {
+    var view = {
+      synced: true,
+      lost: false,
+      message: "",
+      next_step: "",
+      action: ""
+    };
+    if (extra) {
+      Object.keys(extra).forEach(function (key) { view[key] = extra[key]; });
+    }
+    return view;
+  }
+
   function syncSteps(pairs) {
     var steps = [];
     for (var i = 0; i < pairs.length; i++) {
@@ -5205,6 +5286,202 @@
     await env.flush();
     assert(!env.el("sync-step-result").hidden && env.el("sync-step-scope").hidden, "resumed operation result step not shown");
     assertContains(env.el("sync-result-body").textContent, "已写入", "resumed operation result body");
+  });
+
+  scenario("sync source card reconcile states copy retry and preview buttons", async function () {
+    var env = createEnv({ sync: { reconcile: syncReconcileView({
+      status: "partial",
+      action: "retry",
+      summary: "未完成：DSH 文件被写入占用",
+      next_step: "请检查目录权限后重试核对。",
+      warnings: ["默认模型 demo/base 不在已保存模型快照中，本次未切换默认模型。"]
+    }) } });
+    env.respond = function () { return { status: 404, data: {} }; };
+    env.load();
+    assert(env.el("sync-page").getAttribute("data-reconcile-status") === "partial", "page reconcile status attr");
+    assert(env.el("sync-page").getAttribute("data-reconcile-action") === "retry", "page reconcile action attr");
+    assert(env.el("sync-reconcile").getAttribute("data-reconcile-status") === "partial", "block reconcile status attr");
+    assert(env.el("sync-reconcile").getAttribute("data-reconcile-action") === "retry", "block reconcile action attr");
+    assertContains(env.el("sync-reconcile-summary").textContent, "未完成：DSH 文件被写入占用", "reconcile summary");
+    assert(env.el("sync-reconcile-label").textContent === "重启自动核对", "reconcile label");
+    assert(!env.el("sync-reconcile-next").hidden, "reconcile next step hidden");
+    assertContains(env.el("sync-reconcile-next").textContent, "请检查目录权限后重试核对。", "reconcile next step");
+    assert(!env.el("sync-reconcile-retry").hidden, "retry button hidden for retry action");
+    assert(!env.el("sync-reconcile-retry").disabled, "retry button disabled for retry action");
+    assert(env.el("sync-reconcile-retry").textContent === "重试核对", "retry button text");
+    assert(env.el("sync-reconcile-preview").hidden, "preview button shown for retry action");
+    assert(env.el("sync-reconcile-preview").disabled, "preview button enabled for retry action");
+    assertContains(env.el("sync-reconcile-warnings").textContent, "默认模型 demo/base 不在已保存模型快照中，本次未切换默认模型。", "reconcile warning");
+
+    var envPreview = createEnv({ sync: { reconcile: syncReconcileView({
+      at: "",
+      at_text: "",
+      status: "skipped",
+      action: "preview",
+      summary: "已跳过：连接已变更，请到工具同步页重新预览确认。",
+      next_step: "请重新预览并确认范围。"
+    }) } });
+    envPreview.respond = function () { return { status: 404, data: {} }; };
+    envPreview.load();
+    assert(envPreview.el("sync-reconcile-retry").hidden, "retry hidden for preview action");
+    assert(envPreview.el("sync-reconcile-retry").disabled, "retry enabled for preview action");
+    assert(!envPreview.el("sync-reconcile-preview").hidden, "preview hidden for preview action");
+    assert(!envPreview.el("sync-reconcile-preview").disabled, "preview disabled for preview action");
+    envPreview.el("sync-reconcile-preview").click();
+    await envPreview.flush();
+    assert(!envPreview.el("sync-step-scope").hidden, "preview action did not show scope step");
+    assert(envPreview.el("sync-step-preview").hidden, "preview action unexpectedly opened preview step");
+    assert(envPreview.requests.length === 0, "preview action issued requests: " + envPreview.requests.length);
+    ["dsh", "codex", "claude"].forEach(function (tool) {
+      assert(!envPreview.el("sync-target-" + tool).checked, "preview action auto-checked " + tool);
+    });
+    assert(!envPreview.syncDialog.open, "preview action opened confirm dialog");
+
+    var envNonTakeover = createEnv({ sync: { reconcile: syncReconcileView({
+      at: "",
+      at_text: "",
+      status: "skipped",
+      action: "",
+      summary: "仅接管模式自动核对"
+    }) } });
+    envNonTakeover.respond = function () { return { status: 404, data: {} }; };
+    envNonTakeover.load();
+    assert(envNonTakeover.el("sync-reconcile-summary").textContent === "仅接管模式自动核对", "non-takeover reconcile summary");
+    assert(envNonTakeover.el("sync-reconcile-retry").hidden && envNonTakeover.el("sync-reconcile-preview").hidden, "non-takeover action buttons shown");
+  });
+
+  scenario("sync reconcile retry prevents double click and polls to terminal", async function () {
+    var retryPosts = 0;
+    var polls = 0;
+    var runningView = syncReconcileView({
+      status: "running",
+      running: true,
+      trigger: "manual_retry",
+      action: "",
+      summary: "正在核对…"
+    });
+    var terminalView = syncReconcileView({
+      status: "ok",
+      trigger: "manual_retry",
+      action: "",
+      summary: "DSH 已补齐变更，Codex 已是最新"
+    });
+    var env = syncScriptedEnv({
+      sync: { reconcile: syncReconcileView({ status: "partial", action: "retry", summary: "未完成：DSH 写入失败", next_step: "重试核对" }) },
+      view: function () {
+        polls++;
+        return syncBaseView({ reconcile: polls === 1 ? runningView : terminalView });
+      },
+      other: function (req) {
+        if (req.path === "/api/sync/reconcile-retry" && req.method === "POST") {
+          retryPosts++;
+          return { status: 200, data: { status: "running", reconcile: runningView } };
+        }
+        return null;
+      }
+    });
+    env.load();
+    var button = env.el("sync-reconcile-retry");
+    button.click();
+    button.click();
+    await env.flush();
+    assert(retryPosts === 1, "double click retried " + retryPosts + " times");
+    assert(button.disabled, "retry button not disabled while pending");
+    assert(polls === 1, "reconcile polling did not start immediately: " + polls);
+    assertContains(env.el("sync-reconcile-summary").textContent, "正在核对…", "running reconcile summary");
+    await env.advance(1000);
+    assert(polls === 2, "reconcile polling advanced count = " + polls);
+    assertContains(env.el("sync-reconcile-summary").textContent, "DSH 已补齐变更", "terminal reconcile summary");
+    assert(env.el("sync-reconcile-retry").hidden, "terminal retry button should hide without retry action");
+    assert(env.el("sync-reconcile-retry").disabled, "terminal retry button should disable");
+    await env.advance(5000);
+    assert(polls === 2, "reconcile polling continued after terminal: " + polls);
+  });
+
+  scenario("sync reconcile retry 409 conflict shows copy and re-enables", async function () {
+    var retryPosts = 0;
+    var env = syncScriptedEnv({
+      sync: { reconcile: syncReconcileView({ status: "partial", action: "retry", summary: "未完成：DSH 写入失败" }) },
+      other: function (req) {
+        if (req.path === "/api/sync/reconcile-retry" && req.method === "POST") {
+          retryPosts++;
+          return { status: 409, data: { code: "operation_conflict", error: "另一个操作正在进行，请稍后重试。" } };
+        }
+        return null;
+      }
+    });
+    env.load();
+    var button = env.el("sync-reconcile-retry");
+    button.click();
+    await env.flush();
+    assert(retryPosts === 1, "retry conflict post count = " + retryPosts);
+    assert(!env.el("sync-reconcile-error").hidden, "retry conflict error hidden");
+    assert(env.el("sync-reconcile-error").textContent === "另一个操作正在进行，请稍后重试。", "retry conflict error copy: " + env.el("sync-reconcile-error").textContent);
+    assert(!button.disabled, "retry button stayed disabled after conflict");
+    assert(env.requestsTo("/api/sync").length === 0, "retry conflict unexpectedly started polling");
+  });
+
+  scenario("sync reconcile running polls on refresh and resumes after pageshow", async function () {
+    var polls = 0;
+    var runningView = syncReconcileView({ status: "running", running: true, trigger: "startup", summary: "正在核对…" });
+    var terminalView = syncReconcileView({ status: "unchanged", trigger: "startup", summary: "已完成，无需变更" });
+    var env = syncScriptedEnv({
+      sync: { reconcile: runningView },
+      view: function () {
+        polls++;
+        return syncBaseView({ reconcile: polls === 1 ? runningView : terminalView });
+      }
+    });
+    env.load();
+    assert(polls === 1, "running SSR page did not start immediate poll: " + polls);
+    assert(env.el("sync-page").getAttribute("data-reconcile-running") === "true", "running attr missing");
+    await env.flush();
+    assertContains(env.el("sync-reconcile-summary").textContent, "正在核对…", "running poll summary");
+    env.window.dispatchEvent({ type: "pagehide" });
+    await env.advance(1000);
+    assert(polls === 1, "pagehide did not stop reconcile polling: " + polls);
+    env.window.dispatchEvent({ type: "pageshow", persisted: true });
+    await env.flush();
+    assert(polls === 2, "pageshow did not resume reconcile polling: " + polls);
+    assertContains(env.el("sync-reconcile-summary").textContent, "已完成，无需变更", "terminal reconciled summary");
+    assert(env.el("sync-page").getAttribute("data-reconcile-running") === "false", "running attr not cleared");
+    await env.advance(5000);
+    assert(polls === 2, "reconcile polling continued after terminal: " + polls);
+  });
+
+  scenario("sync Claude MCP loss hint preview does not auto-check or write", async function () {
+    var message = "容器重建后，Claude Code 的容器内 MCP 配置已丢失，需要重新同步。";
+    var nextStep = "勾选 Claude Code 的 MCP 并重新预览确认（Claude 每次写入都需单独授权）。";
+    var env = createEnv({ sync: {
+      claudeMCP: syncClaudeMCPView({ synced: true, lost: true, message: message, next_step: nextStep, action: "preview" }),
+      reconcile: syncReconcileView({ at: "", at_text: "", status: "skipped", action: "preview", summary: "已跳过：连接已变更，请到工具同步页重新预览确认。", next_step: "请重新预览确认。" })
+    } });
+    env.respond = function () { return { status: 404, data: {} }; };
+    env.load();
+    assert(env.el("sync-page").getAttribute("data-claude-mcp-lost") === "true", "page claude mcp lost attr");
+    assert(!env.el("sync-claude-warning-top").hidden, "top claude warning hidden");
+    assert(!env.el("sync-claude-warning").hidden, "source claude warning hidden");
+    assert(env.el("sync-claude-warning-message-top").textContent === message, "top claude warning message");
+    assert(env.el("sync-claude-warning-message").textContent === message, "source claude warning message");
+    assert(env.el("sync-claude-warning-next-top").textContent === nextStep, "top claude warning next step");
+    assert(env.el("sync-claude-warning-next").textContent === nextStep, "source claude warning next step");
+    ["dsh", "codex", "claude"].forEach(function (tool) {
+      assert(!env.el("sync-target-" + tool).checked, "claude loss prechecked " + tool);
+    });
+    var beforeRequests = env.requests.length;
+    env.el("sync-claude-preview").click();
+    env.el("sync-claude-preview-top").click();
+    env.el("sync-reconcile-preview").click();
+    await env.flush();
+    assert(env.requests.length === beforeRequests, "claude loss preview issued requests: " + env.requests.length);
+    assert(env.requestsTo("/api/sync/preview").length === 0, "claude loss preview called preview API");
+    assert(env.requestsTo("/api/sync/apply").length === 0, "claude loss preview called apply API");
+    assert(!env.syncDialog.open, "claude loss preview opened confirm dialog");
+    assert(!env.el("sync-step-scope").hidden, "claude loss preview did not land on scope step");
+    ["dsh", "codex", "claude"].forEach(function (tool) {
+      assert(!env.el("sync-target-" + tool).checked, "claude loss preview auto-checked " + tool);
+    });
+    assert(!env.el("sync-claude-checkbox").checked, "claude consent auto-checked");
   });
 
   async function main() {

@@ -21,6 +21,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/yaofeng/multica-agent/internal/render"
 )
 
 const (
@@ -276,13 +278,30 @@ type SyncConnectionBinding struct {
 }
 
 type SyncState struct {
-	Targets       []string               `json:"targets,omitempty"`
-	Contents      []string               `json:"contents,omitempty"`
-	ChangeDefault bool                   `json:"change_default_model,omitempty"`
-	DefaultModel  string                 `json:"default_model,omitempty"`
-	ManagedFields []string               `json:"managed_fields,omitempty"`
-	Connection    *SyncConnectionBinding `json:"connection,omitempty"`
-	ConfirmedAt   string                 `json:"confirmed_at,omitempty"`
+	Targets          []string               `json:"targets,omitempty"`
+	Contents         []string               `json:"contents,omitempty"`
+	ChangeDefault    bool                   `json:"change_default_model,omitempty"`
+	DefaultModel     string                 `json:"default_model,omitempty"`
+	ManagedFields    []string               `json:"managed_fields,omitempty"`
+	Connection       *SyncConnectionBinding `json:"connection,omitempty"`
+	ConfirmedAt      string                 `json:"confirmed_at,omitempty"`
+	ModelsSnapshot   []render.Model         `json:"models_snapshot,omitempty"`
+	LastReconcile    *SyncReconcileRecord   `json:"last_reconcile,omitempty"`
+	ClaudeMCPSynced  bool                   `json:"claude_mcp_synced,omitempty"`
+	ClaudeMCPBaseURL string                 `json:"claude_mcp_base_url,omitempty"`
+}
+
+// SyncReconcileRecord is the persisted outcome of one offline restart
+// reconciliation pass. It never contains file contents or credentials.
+type SyncReconcileRecord struct {
+	At       string           `json:"at,omitempty"`
+	Trigger  string           `json:"trigger,omitempty"`
+	Status   string           `json:"status,omitempty"`
+	Reason   string           `json:"reason,omitempty"`
+	NextStep string           `json:"next_step,omitempty"`
+	Action   string           `json:"action,omitempty"`
+	Items    []SyncItemResult `json:"items,omitempty"`
+	Warnings []string         `json:"warnings,omitempty"`
 }
 
 // SyncItemResult is the persisted per-tool outcome of one sync write. It never
@@ -793,18 +812,59 @@ func copyState(state *State) State {
 
 func copySyncState(sync SyncState) SyncState {
 	copied := SyncState{
-		Targets:       append([]string(nil), sync.Targets...),
-		Contents:      append([]string(nil), sync.Contents...),
-		ChangeDefault: sync.ChangeDefault,
-		DefaultModel:  sync.DefaultModel,
-		ManagedFields: append([]string(nil), sync.ManagedFields...),
-		ConfirmedAt:   sync.ConfirmedAt,
+		Targets:          append([]string(nil), sync.Targets...),
+		Contents:         append([]string(nil), sync.Contents...),
+		ChangeDefault:    sync.ChangeDefault,
+		DefaultModel:     sync.DefaultModel,
+		ManagedFields:    append([]string(nil), sync.ManagedFields...),
+		ConfirmedAt:      sync.ConfirmedAt,
+		ModelsSnapshot:   copyRenderModels(sync.ModelsSnapshot),
+		ClaudeMCPSynced:  sync.ClaudeMCPSynced,
+		ClaudeMCPBaseURL: sync.ClaudeMCPBaseURL,
 	}
 	if sync.Connection != nil {
 		connection := *sync.Connection
 		copied.Connection = &connection
 	}
+	copied.LastReconcile = copySyncReconcileRecord(sync.LastReconcile)
 	return copied
+}
+
+func copyRenderModels(models []render.Model) []render.Model {
+	if models == nil {
+		return nil
+	}
+	copied := make([]render.Model, len(models))
+	for index, model := range models {
+		var input []string
+		if model.Input != nil {
+			input = append([]string{}, model.Input...)
+		}
+		copied[index] = render.Model{ID: model.ID, Input: input}
+		if model.DisplayName != nil {
+			value := *model.DisplayName
+			copied[index].DisplayName = &value
+		}
+		if model.ContextWindow != nil {
+			value := *model.ContextWindow
+			copied[index].ContextWindow = &value
+		}
+		if model.MaxTokens != nil {
+			value := *model.MaxTokens
+			copied[index].MaxTokens = &value
+		}
+	}
+	return copied
+}
+
+func copySyncReconcileRecord(record *SyncReconcileRecord) *SyncReconcileRecord {
+	if record == nil {
+		return nil
+	}
+	copied := *record
+	copied.Items = cloneSyncItemResults(record.Items)
+	copied.Warnings = append([]string(nil), record.Warnings...)
+	return &copied
 }
 
 func copySyncItemResult(item SyncItemResult) SyncItemResult {
@@ -1013,6 +1073,54 @@ func validateSyncState(sync SyncState) error {
 		if _, err := time.Parse(time.RFC3339Nano, sync.ConfirmedAt); err != nil {
 			return errors.New("sync confirmed timestamp")
 		}
+	}
+	if sync.ClaudeMCPBaseURL != "" {
+		if err := validateClaudeMCPBaseURL(sync.ClaudeMCPBaseURL); err != nil {
+			return err
+		}
+	}
+	if sync.ClaudeMCPSynced && sync.ClaudeMCPBaseURL == "" {
+		return errors.New("claude mcp sync marker missing base url")
+	}
+	if sync.LastReconcile != nil {
+		rec := sync.LastReconcile
+		if rec.At != "" {
+			if _, err := time.Parse(time.RFC3339Nano, rec.At); err != nil {
+				return errors.New("sync reconcile timestamp")
+			}
+		}
+		switch rec.Trigger {
+		case "", "startup", "manual_retry":
+		default:
+			return errors.New("sync reconcile trigger")
+		}
+		switch rec.Status {
+		case "", "running", "ok", "unchanged", "partial", "failed", "skipped":
+		default:
+			return errors.New("sync reconcile status")
+		}
+		switch rec.Action {
+		case "", "retry", "preview":
+		default:
+			return errors.New("sync reconcile action")
+		}
+	}
+	return nil
+}
+
+func validateClaudeMCPBaseURL(raw string) error {
+	if strings.TrimSpace(raw) != raw || strings.HasSuffix(raw, "/") {
+		return errors.New("claude mcp base url is not normalized")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Opaque != "" || parsed.User != nil || parsed.Host == "" || parsed.Hostname() == "" {
+		return errors.New("claude mcp base url is invalid")
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return errors.New("claude mcp base url is invalid")
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return errors.New("claude mcp base url is invalid")
 	}
 	return nil
 }

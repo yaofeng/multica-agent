@@ -67,24 +67,26 @@ type SyncModelOption struct {
 }
 
 type SyncSourceView struct {
-	Mode             string `json:"mode"`
-	ModeLabel        string `json:"mode_label"`
-	Target           string `json:"target,omitempty"`
-	KeyConfigured    bool   `json:"key_configured"`
-	KeySource        string `json:"key_source,omitempty"`
-	KeyReadOnly      bool   `json:"key_read_only"`
-	AddressValid     bool   `json:"address_valid"`
-	QueryReady       bool   `json:"query_ready"`
-	QueryAt          string `json:"query_at,omitempty"`
-	QueryAtText      string `json:"query_at_text,omitempty"`
-	QueryAtTitle     string `json:"query_at_title,omitempty"`
-	QueryAtDatetime  string `json:"query_at_datetime,omitempty"`
-	ModelsReady      bool   `json:"models_ready"`
-	ModelsAt         string `json:"models_at,omitempty"`
-	ModelsAtText     string `json:"models_at_text,omitempty"`
-	ModelsAtTitle    string `json:"models_at_title,omitempty"`
-	ModelsAtDatetime string `json:"models_at_datetime,omitempty"`
-	ModelsCount      int    `json:"models_count"`
+	Mode             string             `json:"mode"`
+	ModeLabel        string             `json:"mode_label"`
+	Target           string             `json:"target,omitempty"`
+	KeyConfigured    bool               `json:"key_configured"`
+	KeySource        string             `json:"key_source,omitempty"`
+	KeyReadOnly      bool               `json:"key_read_only"`
+	AddressValid     bool               `json:"address_valid"`
+	QueryReady       bool               `json:"query_ready"`
+	QueryAt          string             `json:"query_at,omitempty"`
+	QueryAtText      string             `json:"query_at_text,omitempty"`
+	QueryAtTitle     string             `json:"query_at_title,omitempty"`
+	QueryAtDatetime  string             `json:"query_at_datetime,omitempty"`
+	ModelsReady      bool               `json:"models_ready"`
+	ModelsAt         string             `json:"models_at,omitempty"`
+	ModelsAtText     string             `json:"models_at_text,omitempty"`
+	ModelsAtTitle    string             `json:"models_at_title,omitempty"`
+	ModelsAtDatetime string             `json:"models_at_datetime,omitempty"`
+	ModelsCount      int                `json:"models_count"`
+	Reconcile        *SyncReconcileView `json:"reconcile,omitempty"`
+	ClaudeMCP        *SyncClaudeMCPView `json:"claude_mcp,omitempty"`
 }
 
 type SyncScopeView struct {
@@ -115,18 +117,20 @@ type SyncResultView struct {
 }
 
 type SyncPageView struct {
-	Entry                SyncEntryView     `json:"entry"`
-	Source               SyncSourceView    `json:"source"`
-	ConfirmedScope       *SyncScopeView    `json:"confirmed_scope,omitempty"`
-	LastSync             *SyncResultView   `json:"last_sync,omitempty"`
-	Operation            *Operation        `json:"operation,omitempty"`
-	Pending              bool              `json:"pending"`
-	PendingSync          bool              `json:"pending_sync"`
-	PendingSyncText      string            `json:"pending_sync_text,omitempty"`
-	ScopeConfirmed       bool              `json:"scope_confirmed"`
-	Models               []SyncModelOption `json:"models,omitempty"`
-	DSHProfiles          []string          `json:"dsh_profiles,omitempty"`
-	DSHProfilesAvailable bool              `json:"dsh_profiles_available"`
+	Entry                SyncEntryView      `json:"entry"`
+	Source               SyncSourceView     `json:"source"`
+	ConfirmedScope       *SyncScopeView     `json:"confirmed_scope,omitempty"`
+	LastSync             *SyncResultView    `json:"last_sync,omitempty"`
+	Operation            *Operation         `json:"operation,omitempty"`
+	Pending              bool               `json:"pending"`
+	PendingSync          bool               `json:"pending_sync"`
+	PendingSyncText      string             `json:"pending_sync_text,omitempty"`
+	ScopeConfirmed       bool               `json:"scope_confirmed"`
+	Models               []SyncModelOption  `json:"models,omitempty"`
+	DSHProfiles          []string           `json:"dsh_profiles,omitempty"`
+	DSHProfilesAvailable bool               `json:"dsh_profiles_available"`
+	Reconcile            *SyncReconcileView `json:"reconcile,omitempty"`
+	ClaudeMCP            *SyncClaudeMCPView `json:"claude_mcp,omitempty"`
 }
 
 type SyncSelectionView struct {
@@ -541,6 +545,8 @@ func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieRe
 		source.ModelsAtDatetime = formatted.Datetime
 		source.ModelsCount = len(renderModels)
 	}
+	source.Reconcile = c.syncReconcileViewForSnapshot(snapshot)
+	source.ClaudeMCP = c.syncClaudeMCPView(snapshot)
 	entry := SyncEntryView{
 		KeyConfigured: keyConfigured,
 		KeyReadOnly:   keyReadOnly,
@@ -1402,7 +1408,9 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 			failure = &info
 		}
 		view.Entry = SyncEntryView{Blocked: true, Failure: failure}
-		view.Source = SyncSourceView{Mode: magpieModeOf(snapshot), ModeLabel: "状态存储只读", AddressValid: false}
+		reconcileView := c.syncReconcileUnavailableView("状态存储只读，无法读取同步状态。")
+		view.Source = SyncSourceView{Mode: magpieModeOf(snapshot), ModeLabel: "状态存储只读", AddressValid: false, Reconcile: reconcileView}
+		view.Reconcile = reconcileView
 		return view
 	}
 	resolved, resolveFailure := c.magpieResolveBinding(snapshot)
@@ -1412,6 +1420,8 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, renderModels, modelsFailure, blocked)
 	view.Entry = entry
 	view.Source = source
+	view.Reconcile = source.Reconcile
+	view.ClaudeMCP = source.ClaudeMCP
 	if models != nil && modelsFailure == nil {
 		for _, model := range renderModels {
 			option := SyncModelOption{ID: model.ID}

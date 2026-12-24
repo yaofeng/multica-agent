@@ -398,9 +398,49 @@ Claude Code，每个工具写入后回读校验；结果区分「已写入」「
 下一步指向本页「刷新模型」。写入过程中刷新页面会带出运行中的操作 ID，页面显示结果页并
 继续查询 `GET /api/sync/operations/{id}` 直到操作结束；轮询连续 3 次失败才显示「结果
 待核实」与「刷新结果」。
+**重启自动核对**：仅在 Magpie 处于接管模式时，Web 启动会在后台执行一次「同步重启
+核对」；继承模式由既有启动自动配置处理，其他入口在来源卡片显示「仅接管模式自动
+核对」。核对直接使用已确认范围、内容、默认模型与保存的模型快照（`sync.models_snapshot`，
+只含模型标识/显示名与参数，不含 Key、Token 或哈希），离线调用渲染计划，不请求网关。
+本次包含模型但没有已保存的模型快照时跳过并提示「没有已保存的模型快照，请到工具
+同步页预览同步。」与「去预览」；仅 MCP 不需要模型快照。连接绑定（模式、目标、凭据
+版本）与确认时不一致、地址为本机回环/未指定或无效、没有已确认范围或内容时跳过并
+给出原因与下一步；与确认时连接不一致的文案为「连接已变更，请到工具同步页重新预览
+确认。」并显示「去预览」。运行锁或写锁被占用、状态异常、需人工恢复或存在模式切换
+待处理记录时跳过且零写入，原因与下一步显示在来源卡片的「重启自动核对」区域而不是
+红色错误横幅。核对只处理 DSH 与 Codex（固定顺序 DSH、Codex）并始终跳过 Claude
+Code；按工具生成离线计划，无变化记为「已是最新」且不调用写入，有变化时复用单工具
+暂存、回读与反向恢复流程；默认模型不在已保存快照中时只跳过默认模型切换并记录告警
+「默认模型 X 不在已保存模型快照中，本次未切换默认模型。」，其余所选内容照常核对。
+结果单独保存在 `state.json` 的 `sync.last_reconcile`（`at`、`trigger`
+`startup`/`manual_retry`、`status` `ok`/`unchanged`/`partial`/`failed`/`skipped`/`running`、
+`reason`、`next_step`、`action` `retry`/`preview`、`items` 与 `warnings`），不覆盖手动
+同步的 `last_sync`；启动时先写入一条 `running`，结束后覆盖为终态，重启后仍可查看。
+页面汇总显示「DSH 已是最新，Codex 已补齐变更」「已完成，无需变更」「已跳过：<原因>」
+或「未完成：<工具与原因>」等服务端文案，并附服务端 `MM-DD HH:MM` 时间；`action=retry`
+时提供「重试核对」，调用 `POST /api/sync/reconcile-retry`（同样校验会话、CSRF 与同源；
+运行中或其他操作占用时返回 409 `operation_conflict` 与「另一个操作正在进行，请稍后
+重试。」；受理后返回 `status=running`，触发值为 `manual_retry`，不写 Claude、不访问
+网关），`action=preview` 时「去预览」只切回本页「选择范围」步骤，不自动勾选、不额外
+预览或写入。页面在核对运行中每秒查询 `GET /api/sync` 直到终态，连续 3 次失败后停止
+并提示；`pagehide` 停止轮询，`pageshow` 或刷新加载到 `running` 时恢复轮询。
+
+**Claude MCP 丢失提示**：页面确认写入 Claude 的 MCP 且 `~/.claude.json` 实际写入、
+回读成功（未跳过或回滚）后，状态会记录规范化后的地址与标记（`sync.claude_mcp_synced`
+与 `sync.claude_mcp_base_url`，不含 Key、哈希或文件内容）；只改设置、内容已是最新、
+跳过、失败或回滚都不更新标记。页面加载与启动核对时只读检查当前 `HOME`（与渲染器
+相同的 HOME 解析）的 `~/.claude.json`：标记为已同步但文件缺失/无法解析、四个 MCP
+条目有缺失或 URL 与预期 `base + 路径` 不一致时，在选择范围顶部与来源卡片显示黄色
+提示「容器重建后，Claude Code 的容器内 MCP 配置已丢失，需要重新同步。」与下一步
+「勾选 Claude Code 的 MCP 并重新预览确认（Claude 每次写入都需单独授权）。」，并提供
+「去预览」按钮（只回到本页选择范围步骤，不自动勾选、不自动预览、不写入）；检查只看
+条目名与 URL，不读取也不比较 `env` 中的密钥值。重新同步并写入正确的四个条目后，下次
+计算自动清除提示，不清除标记。
+
 确认后的范围、默认模型、连接绑定（模式、目标、凭据版本）与每工具结果摘要持久化到
 `state.json` 的 `sync` 与 `last_sync`，不保存密钥文件内容或密钥本身，旧状态文件可直接
-读取。概览的「最近同步」卡片展示同步结果/待同步状态并可「查看结果」，Magpie 页标题行
+读取。确认写入页保存本次使用的模型元数据到 `sync.models_snapshot` 供页面与重启核对
+使用。概览的「最近同步」卡片展示同步结果/待同步状态并可「查看结果」，Magpie 页标题行
 与概览 Magpie 卡片在满足条件时显示「去同步」，确认范围后「目前还没有已确认的同步范围」
 说明隐藏。
 
@@ -1294,8 +1334,10 @@ Claude 的 token 以字面量写进 `settings.json`（Claude Code 的 `env` 不�
 
 Claude Code 的 user-scope MCP 配置在 `~/.claude.json`，这个文件目前**没有**从宿主
 挂载（compose 只挂载了 `~/.claude` 目录），所以它是容器内的文件：同一容器重启会
-保留，容器重建后需要重新添加用户自己的 MCP 条目；Magpie 的四个条目每次启动都会
-重新渲染。
+保留，容器重建后需要重新添加用户自己的 MCP 条目。Magpie 的四个条目只在工具同步页
+确认写入时更新；启动自动配置与重启自动核对都不写 Claude。若此前已确认写入过 Claude
+的 MCP，容器重建导致该文件丢失或条目 URL 与保存的地址不一致时，工具同步页会显示
+黄色提示并引导重新预览确认（需再次勾选 Claude 的 MCP 与单独授权），不会自动写入。
 
 ### MCP 端点
 
@@ -1345,6 +1387,9 @@ IMAGE=multica-runtime:ppy56-candidate tests/e2e-web-b.sh
 
 # D 段 Web 工具同步：范围选择、预览/写入/结果、只读密钥与运行锁（需要 Docker，临时目录挂载）
 IMAGE=multica-runtime:ppy56-candidate tests/e2e-web-sync.sh
+
+# D-2 重启恢复：重启自动核对修复、容器重建 Claude MCP 丢失提示与重新同步、绑定变化跳过（需要 Docker）
+IMAGE=multica-runtime:ppy56-candidate tests/e2e-web-sync-restart.sh
 ```
 
 Go 测试使用临时 `HOME`、`httptest` 模拟网关和固定夹具，不会读写宿主真实的
@@ -1447,6 +1492,21 @@ DSH/Codex/Claude 文件及 0600 权限/用户条目保留/结果页（含服务�
 用 Node 执行工作副本 `app.js` 与夹具场景，覆盖格式唯一变化、差异行截断、Claude 动态文案、
 拒绝原因与下一步分列、服务端时间、刷新恢复运行中操作等新增状态。`tests/e2e-web-sync.sh --self-test` 不需要
 Docker，只用桩命令验证清理、外部资源检查与错误退出路径。
+
+重启恢复场景使用 `tests/e2e-web-sync-restart.sh`（同样默认
+`IMAGE=multica-runtime:ppy56-candidate`，隔离的项目名/容器名与临时目录，不接触宿主
+真实目录或口令；口令只在容器内读取，日志只记录方法与路径）。脚本先保存接管连接并
+确认写入 DSH/Codex/Claude，核对状态中的 `models_snapshot` 不含密钥；随后破坏 Codex
+受管配置与 `models.json` 并重启容器，验证启动自动核对把 DSH/Codex 修复到读回一致、
+Claude 文件字节与 mtime 不变、网关无新请求且来源卡片显示成功与时间。第二步用
+`docker compose up -d --force-recreate` 重建隔离的 Web 容器（保留数据挂载）以丢失
+`~/.claude.json` 可写层，验证黄色丢失提示与「去预览」不自动勾选/写入，手动勾选
+Claude 的 MCP、授权并确认后四个条目恢复、提示消失。第三步在新凭据版本保存同地址
+（连接绑定变化）并重启，验证核对跳过、显示「连接已变更，请到工具同步页重新预览确认。」
+与「去预览」，且所有工具路径零改动、网关无新请求、`last_reconcile` 记录 `skipped`。
+结束时检查状态、渲染文件、日志与捕获页面中没有合成密钥或管理员口令，也没有外部
+资源请求；`E2E_KEEP_TMP=1` 保留临时目录排查。本地可用 `bash -n` 与
+`tests/e2e-web-sync-restart.sh --self-test`（桩 docker，不需要 Docker）验证脚本自身。
 
 `e2e-web-a.sh` 的夹具说明：镜像以 UID 1000 运行，临时目录里的 Web 叶子目录和
 口令备份目录由一次性 root 容器 `chown 1000:1000` 并设为 0700，因此“目录

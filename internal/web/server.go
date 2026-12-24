@@ -268,6 +268,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/sync", s.handleSyncAPI)
 	mux.HandleFunc("POST /api/sync/preview", s.handleSyncPreview)
 	mux.HandleFunc("POST /api/sync/apply", s.handleSyncApply)
+	mux.HandleFunc("POST /api/sync/reconcile-retry", s.handleSyncReconcileRetry)
 	mux.HandleFunc("GET /api/sync/operations/{id}", s.handleSyncOperationGet)
 	mux.HandleFunc("POST /api/sync/confirm/cancel", s.handleSyncConfirmCancel)
 	mux.HandleFunc("GET /api/magpie/startup-render", s.handleMagpieStartupRenderStatus)
@@ -724,6 +725,39 @@ func (s *Server) serveContext(ctx context.Context, onReady func()) error {
 	return err
 }
 
+// startRuntimeStartup launches supervision, Magpie startup rendering and
+// restart tool sync reconciliation without blocking the admin listener. The
+// reconcile pass waits for startupAuto and startupMagpieRender to finish (or
+// service cancellation) so its own write/render locks cannot collide with the
+// supervised startup work.
+func startRuntimeStartup(runtime *RuntimeController, ctx context.Context) {
+	autoDone := make(chan struct{})
+	go func() {
+		defer close(autoDone)
+		runtime.startupAuto()
+	}()
+	renderDone := make(chan struct{})
+	go func() {
+		defer close(renderDone)
+		runtime.startupMagpieRender()
+	}()
+	go func() {
+		for _, done := range []chan struct{}{autoDone, renderDone} {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return
+			case <-runtime.rootContext().Done():
+				return
+			}
+		}
+		if ctx.Err() != nil || runtime.rootContext().Err() != nil || runtime.shutting.Load() {
+			return
+		}
+		runtime.startupSyncReconcile()
+	}()
+}
+
 // serveWithContext runs the admin listener plus Multica connection/login/
 // daemon management (with the shared runtime lock), bounded daemon shutdown
 // and startup Magpie tool rendering (Claude keys skipped). Tool sync stays for
@@ -739,8 +773,7 @@ func serveWithContext(ctx context.Context, cfg Config) int {
 		// Supervision does not depend on the admin listener: login/daemon
 		// startup runs from the runtime lock, marker and state snapshot only.
 		_, runtime, _ := newRuntimeCore(cfg, false)
-		go runtime.startupAuto()
-		go runtime.startupMagpieRender()
+		startRuntimeStartup(runtime, ctx)
 		<-ctx.Done()
 		runtime.close()
 		return 0
@@ -759,8 +792,7 @@ func serveWithContext(ctx context.Context, cfg Config) int {
 	// bind failure returns before any automatic login/daemon/render work
 	// starts, and the admin page stays reachable while startup rendering runs.
 	onReady := func() {
-		go srv.runtime.startupAuto()
-		go srv.runtime.startupMagpieRender()
+		startRuntimeStartup(srv.runtime, ctx)
 	}
 	if err := srv.serveContext(ctx, onReady); err != nil {
 		fmt.Fprintf(cfg.Stderr, "[web] admin server error: %v\n", err)

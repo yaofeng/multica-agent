@@ -78,7 +78,7 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 		prepared.Failure = entry.Failure
 		return prepared
 	}
-	var planModels []render.Model
+	planModels := []render.Model{}
 	modelHash := ""
 	if syncSelectionHas(selection.Contents, "models") {
 		if modelsFailure != nil {
@@ -92,7 +92,7 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 			prepared.Failure = &info
 			return prepared
 		}
-		planModels = renderModels
+		planModels = copyRenderModels(renderModels)
 		modelHash = syncModelSnapshotHash(planModels)
 	}
 	if err := syncValidateDefaultModel(selection, planModels); err != nil {
@@ -349,6 +349,7 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 		connection := prepared.Connection
 		state.Sync.Connection = &connection
 		state.Sync.ConfirmedAt = now
+		state.Sync.ModelsSnapshot = copyRenderModels(prepared.Plan.Input.Models)
 		copied := copyResultSummary(*pending)
 		state.LastSync = &copied
 		return nil
@@ -451,9 +452,19 @@ func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render
 	now := nowTime.UTC().Format(time.RFC3339Nano)
 	formatted := formatSyncTime(now, nowTime)
 	summary := syncFinalSummary(items, now, selection, binding)
+	home := cfg.Home
+	if strings.TrimSpace(home) == "" {
+		home = syncRuntimeHome(s.runtime.cfg)
+	}
+	markClaudeMCP := claudeMCPMarkerAfterApply(selection, plan, applyResult, home)
+	claudeMCPBaseURL := normalizeClaudeMCPBaseURL(cfg.BaseURL)
 	stateErr := s.runtime.store.Update(func(state *State) error {
 		copied := copyResultSummary(*summary)
 		state.LastSync = &copied
+		if markClaudeMCP && validateClaudeMCPBaseURL(claudeMCPBaseURL) == nil {
+			state.Sync.ClaudeMCPSynced = true
+			state.Sync.ClaudeMCPBaseURL = claudeMCPBaseURL
+		}
 		return nil
 	})
 	operationResult := &SyncOperationResult{

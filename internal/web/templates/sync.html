@@ -43,7 +43,7 @@
 </form>
 </div>
 </header>
-<main class="main" id="sync-page" data-step="{{if .OpenResult}}result{{else}}scope{{end}}" data-entry-kind="{{.View.Entry.Kind}}" data-operation-id="{{if .View.Operation}}{{.View.Operation.ID}}{{end}}" data-operation-running="{{if .View.Pending}}true{{else}}false{{end}}" data-scope-confirmed="{{.View.ScopeConfirmed}}" data-pending-sync="{{.View.PendingSync}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}">
+<main class="main" id="sync-page" data-step="{{if .OpenResult}}result{{else}}scope{{end}}" data-entry-kind="{{.View.Entry.Kind}}" data-operation-id="{{if .View.Operation}}{{.View.Operation.ID}}{{end}}" data-operation-running="{{if .View.Pending}}true{{else}}false{{end}}" data-scope-confirmed="{{.View.ScopeConfirmed}}" data-pending-sync="{{.View.PendingSync}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}" data-reconcile-status="{{with .View.Source.Reconcile}}{{.Status}}{{end}}" data-reconcile-action="{{with .View.Source.Reconcile}}{{.Action}}{{end}}" data-reconcile-running="{{with .View.Source.Reconcile}}{{if .Running}}true{{else}}false{{end}}{{end}}" data-claude-mcp-lost="{{with .View.Source.ClaudeMCP}}{{if .Lost}}true{{else}}false{{end}}{{end}}">
 <section class="page">
 <header class="phead">
 <div><h1>工具同步</h1>
@@ -65,12 +65,14 @@
 <div class="htext"><strong>密钥为只读</strong><span>只读密钥只能查看信息和用量，不能用于同步。</span></div>
 <div class="hact"><a class="btn" href="/magpie">更换密钥 →</a></div>
 </div>
+{{template "syncReconcileCard" .}}
 {{else if eq .View.Entry.Kind "disabled"}}
 <div class="hero" id="sync-entry-card" data-sync-entry="disabled" role="status">
 <span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
 <div class="htext"><strong>Magpie 已停用</strong><span>恢复继承配置后才能同步。</span></div>
 <div class="hact"><a class="btn" href="/magpie">去 Magpie →</a></div>
 </div>
+{{template "syncReconcileCard" .}}
 {{else if eq .View.Entry.Kind "page_readonly"}}
 <div class="hero" id="sync-entry-card" data-sync-entry="page_readonly" role="alert">
 <span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
@@ -80,10 +82,12 @@
 {{else}}<strong>页面只读</strong><span>当前页面只读，不会写入工具配置。</span>{{end}}
 </div>
 </div>
+{{template "syncReconcileCard" .}}
 {{else if eq .View.Entry.Kind "address_invalid"}}
 <article class="card" id="sync-entry-card" data-sync-entry="address_invalid">
 {{if .View.Entry.Failure}}<p class="muted">{{.View.Entry.Failure.Reason}}</p>{{if .View.Entry.Failure.NextStep}}<p class="muted">下一步：{{.View.Entry.Failure.NextStep}}</p>{{end}}{{else}}<p class="muted">当前 Magpie 地址不能用于工具同步。</p>{{end}}
 </article>
+{{template "syncReconcileCard" .}}
 {{else}}
 <ol class="stepper" id="sync-stepper" aria-label="同步步骤">
 <li id="sync-step-tab-scope" data-step="scope" data-n="1" class="on">选择范围</li>
@@ -93,6 +97,11 @@
 </ol>
 
 <section class="sync-step" id="sync-step-scope" data-step-panel="scope"{{if .OpenResult}} hidden{{end}}>
+<div class="hero warn" id="sync-claude-warning-top" role="status"{{if not (and .View.Source.ClaudeMCP .View.Source.ClaudeMCP.Lost)}} hidden{{end}}>
+<span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
+<div class="htext"><strong>Claude Code 容器内 MCP 配置丢失</strong><span id="sync-claude-warning-message-top">{{if .View.Source.ClaudeMCP}}{{.View.Source.ClaudeMCP.Message}}{{end}}</span><span id="sync-claude-warning-next-top">{{if .View.Source.ClaudeMCP}}{{.View.Source.ClaudeMCP.NextStep}}{{end}}</span></div>
+<div class="hact"><button type="button" class="btn" id="sync-claude-preview-top" data-sync-claude-preview>去预览</button></div>
+</div>
 <article class="card" id="sync-source-card">
 <header class="chead"><h2>来源</h2><span class="badge ok" id="sync-source-badge">{{if .View.Source.KeySource}}{{.View.Source.KeySource}}{{else}}未配置{{end}}</span><span class="spacer"></span>
 <button type="button" class="btn lnk" id="sync-query-link" data-sync-source-action="query">查询密钥</button>
@@ -104,6 +113,13 @@
 <div><dt>模型目录</dt><dd id="sync-source-models">{{if .View.Source.ModelsReady}}{{$mt := syncTime .View.Source.ModelsAt .Now}}{{.View.Source.ModelsCount}} 个模型 · <time title="{{$mt.Title}}" datetime="{{$mt.Datetime}}">{{$mt.Display}}</time> 更新{{else}}尚未刷新{{end}}</dd></div>
 </dl>
 {{if eq .View.Source.Mode "inherited"}}<p class="note warn" id="sync-inherited-note">服务每次启动会按环境变量重新配置 DSH 和 Codex，在这里对它们的改动会被覆盖，要保留就在 Magpie 页面保存连接。</p>{{end}}
+<div class="note warn" id="sync-claude-warning" role="status"{{if not (and .View.Source.ClaudeMCP .View.Source.ClaudeMCP.Lost)}} hidden{{end}}>
+<strong>Claude Code 容器内 MCP 配置丢失</strong>
+<span id="sync-claude-warning-message">{{if .View.Source.ClaudeMCP}}{{.View.Source.ClaudeMCP.Message}}{{end}}</span>
+<span id="sync-claude-warning-next">{{if .View.Source.ClaudeMCP}}{{.View.Source.ClaudeMCP.NextStep}}{{end}}</span>
+<button type="button" class="btn sm" id="sync-claude-preview" data-sync-claude-preview>去预览</button>
+</div>
+{{template "syncReconcileBlock" .}}
 <div id="sync-source-error" class="error" role="alert" hidden></div>
 </article>
 
@@ -217,3 +233,26 @@
 {{end}}
 </body>
 </html>
+
+{{define "syncReconcileBlock"}}
+{{with .View.Source.Reconcile}}
+<div class="sync-reconcile" id="sync-reconcile" data-sync-reconcile data-reconcile-status="{{.Status}}" data-reconcile-action="{{.Action}}" data-reconcile-running="{{if .Running}}true{{else}}false{{end}}">
+<span class="sync-reconcile-label">重启自动核对</span>
+<span id="sync-reconcile-summary">{{.Summary}}{{if .At}}{{$rt := syncTime .At $.Now}} <time title="{{$rt.Title}}" datetime="{{$rt.Datetime}}">{{$rt.Display}}</time>{{end}}</span>
+<span class="muted" id="sync-reconcile-next"{{if not .NextStep}} hidden{{end}}>{{.NextStep}}</span>
+<span class="error" id="sync-reconcile-error" role="status" hidden></span>
+<span class="sync-reconcile-actions">
+<button type="button" class="btn sm" id="sync-reconcile-retry" data-sync-reconcile-action="retry"{{if ne .Action "retry"}} hidden{{end}}{{if or .Running $.View.Entry.Blocked}} disabled{{end}}>重试核对</button>
+<button type="button" class="btn sm" id="sync-reconcile-preview" data-sync-reconcile-action="preview"{{if ne .Action "preview"}} hidden{{end}}>去预览</button>
+</span>
+<div id="sync-reconcile-warnings">{{range .Warnings}}<p class="note warn sync-reconcile-warning">{{.}}</p>{{end}}</div>
+</div>
+{{end}}
+{{end}}
+
+{{define "syncReconcileCard"}}
+<article class="card" id="sync-source-card">
+<header class="chead"><h2>来源</h2><span class="badge ok" id="sync-source-badge">{{if .View.Source.KeySource}}{{.View.Source.KeySource}}{{else}}未配置{{end}}</span></header>
+{{template "syncReconcileBlock" .}}
+</article>
+{{end}}

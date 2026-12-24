@@ -3466,6 +3466,21 @@
     var sourceKey = document.getElementById("sync-source-key");
     var sourceModels = document.getElementById("sync-source-models");
     var sourceError = document.getElementById("sync-source-error");
+    var reconcileBlock = document.getElementById("sync-reconcile");
+    var reconcileSummary = document.getElementById("sync-reconcile-summary");
+    var reconcileNext = document.getElementById("sync-reconcile-next");
+    var reconcileError = document.getElementById("sync-reconcile-error");
+    var reconcileWarnings = document.getElementById("sync-reconcile-warnings");
+    var reconcileRetry = document.getElementById("sync-reconcile-retry");
+    var reconcilePreview = document.getElementById("sync-reconcile-preview");
+    var claudeWarningTop = document.getElementById("sync-claude-warning-top");
+    var claudeWarningTopMessage = document.getElementById("sync-claude-warning-message-top");
+    var claudeWarningTopNext = document.getElementById("sync-claude-warning-next-top");
+    var claudePreviewTop = document.getElementById("sync-claude-preview-top");
+    var claudeWarning = document.getElementById("sync-claude-warning");
+    var claudeWarningMessage = document.getElementById("sync-claude-warning-message");
+    var claudeWarningNext = document.getElementById("sync-claude-warning-next");
+    var claudePreview = document.getElementById("sync-claude-preview");
     var queryLink = document.getElementById("sync-query-link");
     var modelsLink = document.getElementById("sync-models-link");
     var defaultRow = document.getElementById("sync-default-row");
@@ -3512,7 +3527,17 @@
       mode: page.getAttribute("data-mode") || "",
       scopeConfirmed: page.getAttribute("data-scope-confirmed") === "true",
       pendingSync: page.getAttribute("data-pending-sync") === "true",
+      entryBlocked: false,
       source: {},
+      reconcile: null,
+      reconcileStatus: page.getAttribute("data-reconcile-status") || "",
+      reconcileAction: page.getAttribute("data-reconcile-action") || "",
+      reconcileRunning: page.getAttribute("data-reconcile-running") === "true",
+      reconcileRetryPending: false,
+      reconcilePollGeneration: 0,
+      reconcilePollTimer: null,
+      reconcilePollActive: false,
+      claudeMCPLost: page.getAttribute("data-claude-mcp-lost") === "true",
       models: [],
       preview: null,
       previewSelection: null,
@@ -3532,6 +3557,15 @@
       pollGeneration: 0,
       pollTimer: null
     };
+    if (state.reconcileStatus || state.reconcileAction || state.reconcileRunning) {
+      state.reconcile = {
+        status: state.reconcileStatus,
+        action: state.reconcileAction,
+        running: state.reconcileRunning,
+        summary: reconcileSummary ? reconcileSummary.textContent : "",
+        next_step: reconcileNext ? reconcileNext.textContent : ""
+      };
+    }
 
     function toolName(tool) {
       if (tool === "dsh") {
@@ -3789,10 +3823,242 @@
       page.setAttribute("data-mode", state.mode || "");
       page.setAttribute("data-scope-confirmed", state.scopeConfirmed ? "true" : "false");
       page.setAttribute("data-pending-sync", state.pendingSync ? "true" : "false");
+      page.setAttribute("data-reconcile-status", state.reconcileStatus || "");
+      page.setAttribute("data-reconcile-action", state.reconcileAction || "");
+      page.setAttribute("data-reconcile-running", state.reconcileRunning ? "true" : "false");
+      page.setAttribute("data-claude-mcp-lost", state.claudeMCPLost ? "true" : "false");
     }
 
     function updateScopeNote() {
       setHidden(scopeNote, !state.scopeConfirmed);
+    }
+
+    function setReconcileError(message) {
+      if (reconcileError) {
+        setMessage(reconcileError, message, !!message);
+        return;
+      }
+      if (message) {
+        showSourceError(message);
+      }
+    }
+
+    function updateReconcileUI(reconcile) {
+      var current = reconcile || state.reconcile || {};
+      state.reconcile = current;
+      var status = current.status || "";
+      var action = current.action || "";
+      var running = !!current.running || status === "running";
+      state.reconcileStatus = status;
+      state.reconcileAction = action;
+      state.reconcileRunning = running;
+      if (reconcileBlock) {
+        if (typeof reconcileBlock.setAttribute === "function") {
+          reconcileBlock.setAttribute("data-reconcile-status", status);
+          reconcileBlock.setAttribute("data-reconcile-action", action);
+          reconcileBlock.setAttribute("data-reconcile-running", running ? "true" : "false");
+        }
+      }
+      if (reconcileSummary) {
+        var summaryText = current.summary || (running ? "正在核对…" : "");
+        var atText = current.at_text || "";
+        var prefix = summaryText;
+        if (prefix && atText) {
+          prefix += " ";
+        }
+        if (atText) {
+          updateSyncTime(reconcileSummary, prefix, atText, current.at_title || "", current.at_datetime || current.at || "", "");
+        } else {
+          reconcileSummary.textContent = summaryText;
+        }
+      }
+      if (reconcileNext) {
+        var nextText = current.next_step || "";
+        reconcileNext.textContent = nextText;
+        reconcileNext.hidden = !nextText;
+      }
+      if (reconcileWarnings) {
+        reconcileWarnings.textContent = "";
+        var warnings = current.warnings || [];
+        for (var wi = 0; wi < warnings.length; wi++) {
+          if (!warnings[wi]) {
+            continue;
+          }
+          reconcileWarnings.appendChild(newEl("p", "note warn sync-reconcile-warning", warnings[wi]));
+        }
+      }
+      if (reconcileRetry) {
+        reconcileRetry.hidden = action !== "retry";
+        reconcileRetry.disabled = action !== "retry" || running || state.reconcileRetryPending || state.entryBlocked;
+        reconcileRetry.textContent = state.reconcileRetryPending || running ? "核对中…" : "重试核对";
+      }
+      if (reconcilePreview) {
+        reconcilePreview.hidden = action !== "preview";
+        reconcilePreview.disabled = action !== "preview" || running;
+        reconcilePreview.textContent = "去预览";
+      }
+      updatePageAttrs();
+    }
+
+    function updateClaudeMCPUI(claude) {
+      var info = claude || {};
+      var lost = !!info.lost;
+      state.claudeMCPLost = lost;
+      var message = info.message || "容器重建后，Claude Code 的容器内 MCP 配置已丢失，需要重新同步。";
+      var nextStep = info.next_step || "勾选 Claude Code 的 MCP 并重新预览确认（Claude 每次写入都需单独授权）。";
+      setHidden(claudeWarningTop, !lost);
+      setHidden(claudeWarning, !lost);
+      if (claudeWarningTopMessage) {
+        claudeWarningTopMessage.textContent = lost ? message : "";
+      }
+      if (claudeWarningTopNext) {
+        claudeWarningTopNext.textContent = lost ? nextStep : "";
+      }
+      if (claudeWarningMessage) {
+        claudeWarningMessage.textContent = lost ? message : "";
+      }
+      if (claudeWarningNext) {
+        claudeWarningNext.textContent = lost ? nextStep : "";
+      }
+      updatePageAttrs();
+    }
+
+    function handleReconcilePreview() {
+      setReconcileError("");
+      showScopeStep();
+    }
+
+    function stopReconcilePolling() {
+      state.reconcilePollGeneration += 1;
+      if (state.reconcilePollTimer) {
+        window.clearTimeout(state.reconcilePollTimer);
+        state.reconcilePollTimer = null;
+      }
+      state.reconcilePollActive = false;
+    }
+
+    function startReconcilePolling() {
+      if (state.reconcilePollActive) {
+        return;
+      }
+      stopReconcilePolling();
+      state.reconcilePollActive = true;
+      var generation = state.reconcilePollGeneration;
+      var failures = 0;
+      function schedule(ms) {
+        if (generation !== state.reconcilePollGeneration) {
+          return;
+        }
+        state.reconcilePollTimer = window.setTimeout(tick, ms || 1000);
+      }
+      function pollFailed() {
+        failures += 1;
+        if (failures >= 3) {
+          stopReconcilePolling();
+          state.reconcileRetryPending = false;
+          updateReconcileUI(state.reconcile);
+          setReconcileError("自动核对状态刷新失败，请稍后重试。");
+          return;
+        }
+        schedule(1000);
+      }
+      function tick() {
+        state.reconcilePollTimer = null;
+        if (generation !== state.reconcilePollGeneration) {
+          return;
+        }
+        syncRequest("GET", "/api/sync", null, 10000, true).then(function (res) {
+          if (generation !== state.reconcilePollGeneration) {
+            return;
+          }
+          if (!res) {
+            pollFailed();
+            return;
+          }
+          if (res.status === 401) {
+            stopReconcilePolling();
+            state.reconcileRetryPending = false;
+            updateReconcileUI(state.reconcile);
+            return;
+          }
+          if (res.ok && res.data && typeof res.data === "object") {
+            failures = 0;
+            applySyncView(res.data);
+            if (state.reconcileRunning) {
+              schedule(1000);
+              return;
+            }
+            stopReconcilePolling();
+            state.reconcileRetryPending = false;
+            updateReconcileUI(state.reconcile);
+            return;
+          }
+          pollFailed();
+        }).catch(function () {
+          if (generation !== state.reconcilePollGeneration) {
+            return;
+          }
+          pollFailed();
+        });
+      }
+      tick();
+    }
+
+    function handleReconcileRetry() {
+      if (state.reconcileRetryPending || state.reconcileRunning || state.entryBlocked) {
+        return;
+      }
+      if (reconcileRetry && reconcileRetry.disabled) {
+        return;
+      }
+      state.reconcileRetryPending = true;
+      setReconcileError("");
+      updateReconcileUI(state.reconcile);
+      syncRequest("POST", "/api/sync/reconcile-retry", {}, 15000, false).then(function (res) {
+        if (!res || res.redirect) {
+          state.reconcileRetryPending = false;
+          updateReconcileUI(state.reconcile);
+          return;
+        }
+        var data = res.data || {};
+        if (res.status === 409) {
+          state.reconcileRetryPending = false;
+          updateReconcileUI(state.reconcile);
+          setReconcileError(data.error || "另一个操作正在进行，请稍后重试。");
+          return;
+        }
+        if (res.ok) {
+          if (data.reconcile && typeof data.reconcile === "object") {
+            updateReconcileUI(data.reconcile);
+          } else {
+            updateReconcileUI({ status: "running", running: true, summary: "正在核对…" });
+          }
+          if (data.status === "running") {
+            state.reconcileStatus = "running";
+            state.reconcileRunning = true;
+            state.reconcile = state.reconcile || {};
+            state.reconcile.status = "running";
+            state.reconcile.running = true;
+            state.reconcile.summary = state.reconcile.summary || "正在核对…";
+            updateReconcileUI(state.reconcile);
+          }
+          if (state.reconcileRunning) {
+            state.reconcileRetryPending = true;
+            startReconcilePolling();
+          } else {
+            state.reconcileRetryPending = false;
+            updateReconcileUI(state.reconcile);
+          }
+          return;
+        }
+        state.reconcileRetryPending = false;
+        updateReconcileUI(state.reconcile);
+        setReconcileError(data.error || "重试核对失败，请稍后重试。");
+      }, function () {
+        state.reconcileRetryPending = false;
+        updateReconcileUI(state.reconcile);
+        setReconcileError("无法连接管理服务，请重试。");
+      });
     }
 
     function updateSourceCard() {
@@ -3956,14 +4222,22 @@
       state.mode = source.mode || state.mode;
       state.scopeConfirmed = !!view.scope_confirmed || !!view.confirmed_scope;
       state.pendingSync = !!view.pending_sync;
+      state.entryBlocked = !!(view.entry && view.entry.blocked);
       if (view.models && typeof view.models.length === "number") {
         applyModelsOptions(view.models, true);
       }
+      var reconcile = view.reconcile || source.reconcile || null;
+      var claudeMCP = view.claude_mcp || source.claude_mcp || null;
+      updateReconcileUI(reconcile);
+      updateClaudeMCPUI(claudeMCP);
       updatePageAttrs();
       updateSourceCard();
       updateScopeNote();
       updateHeader(state.pendingSync, view.last_sync || null);
       updateScopeState();
+      if (state.reconcileRunning && !state.reconcilePollActive) {
+        startReconcilePolling();
+      }
     }
 
     function loadSyncView() {
@@ -5434,6 +5708,9 @@
       showResultError("");
       renderResult(items, { at: at, at_text: atText, at_title: atTitle, at_datetime: atDatetime, pending: pending });
       setActiveStep("result");
+      if (state.claudeMCPLost) {
+        loadSyncView();
+      }
     }
 
     function showPendingResult() {
@@ -5618,6 +5895,18 @@
         backFromConfirm();
       });
     }
+    if (reconcileRetry) {
+      reconcileRetry.addEventListener("click", handleReconcileRetry);
+    }
+    if (reconcilePreview) {
+      reconcilePreview.addEventListener("click", handleReconcilePreview);
+    }
+    if (claudePreviewTop) {
+      claudePreviewTop.addEventListener("click", handleReconcilePreview);
+    }
+    if (claudePreview) {
+      claudePreview.addEventListener("click", handleReconcilePreview);
+    }
     if (resultRefresh) {
       resultRefresh.addEventListener("click", refreshResult);
     }
@@ -5651,6 +5940,11 @@
     });
     window.addEventListener("pagehide", function () {
       stopSyncPolling();
+      stopReconcilePolling();
+      if (state.reconcileRetryPending) {
+        state.reconcileRetryPending = false;
+        updateReconcileUI(state.reconcile);
+      }
       if (claudeCheckbox) {
         claudeCheckbox.checked = false;
       }
@@ -5674,6 +5968,14 @@
       setActiveStep("preview");
     } else {
       setActiveStep("scope");
+    }
+    window.addEventListener("pageshow", function () {
+      if (state.reconcileRunning && !state.reconcilePollActive) {
+        startReconcilePolling();
+      }
+    });
+    if (state.reconcileRunning) {
+      startReconcilePolling();
     }
     var runningOperationId = page.getAttribute("data-operation-id") || "";
     if (runningOperationId && page.getAttribute("data-operation-running") === "true") {

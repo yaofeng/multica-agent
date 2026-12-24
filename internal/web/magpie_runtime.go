@@ -1089,16 +1089,7 @@ func (c *RuntimeController) magpieGoSyncAddressValid(snapshot State, mode string
 	default:
 		return false
 	}
-	if target.Validate() != nil {
-		return false
-	}
-	if isLoopbackTargetHost(target.Host) {
-		return false
-	}
-	if mode == ConnectionModeTakeover && isPrivateOrLocalHost(target.Host, nil) && !targetAllowlisted(target, cfg.AllowedTargets) {
-		return false
-	}
-	return true
+	return validateCredentialTargetLocally(cfg, mode, target) == nil
 }
 
 func (c *RuntimeController) magpieGoSync(snapshot State, view MagpiePageView, snapErr error) bool {
