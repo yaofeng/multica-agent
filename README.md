@@ -83,7 +83,7 @@ MULTICA_WEB_PORT=18443
 
 ## 4. Web 管理台使用说明
 
-以下截图均为 1440px 宽的真实页面截图（合成数据）。首次登录口令可用同镜像的一次性容器读取（不要把口令放进 shell 变量、命令参数、日志或截图）：
+以下各主页面截图均为 1440px 宽的真实页面截图（合成数据）。首次登录口令可用同镜像的一次性容器读取（不要把口令放进 shell 变量、命令参数、日志或截图）：
 
 ```bash
 docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
@@ -113,37 +113,27 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 
 ### 工具同步
 
+![工具同步](docs/images/web-sync-scope.png)
+
 按「选择范围 → 预览差异 → 确认写入 → 同步结果」完成配置同步；需要 Magpie 处于接管或继承连接、密钥已配置且可写。
 
 #### 选择范围
-
-![选择同步范围](docs/images/web-sync-scope.png)
 
 选择工具（DSH、Codex、Claude Code）、内容（模型 / MCP）和默认模型。首次进入不预选；选择 Claude Code 会提示将明文写入 Key，后续需单独授权。
 
 #### 预览差异
 
-![预览同步差异](docs/images/web-sync-preview.png)
-
 按文件列出新增、更新与保留项，预览不会写入文件。无法解析、不可写或凭据冲突的文件标为「暂不能写入」并给出原因，不影响其他工具。
 
 #### 确认写入
-
-![确认同步写入](docs/images/web-sync-confirm.png)
 
 核对写入范围后确认；本次写入明文 Key 的文件会逐一列出。涉及 Claude Code 或 `~/.claude.json` 时有额外提示；来源或文件变化会要求重新预览。
 
 #### 同步结果
 
-![同步结果](docs/images/web-sync-result.png)
-
 结果区分「已写入」「已是最新」「已跳过」「暂不能写入」「未写入」「已恢复原文件」「结果待核实」等，并给出原因与下一步。失败时会恢复原文件，可重新预览或重试。
 
 ### 重启自动核对与 Claude MCP 丢失提示
-
-![重启自动核对](docs/images/web-sync-reconcile.png)
-
-![Claude Code 容器内 MCP 配置丢失提示](docs/images/web-sync-claude-loss.png)
 
 容器重启后，Magpie 接管模式会在后台核对已确认范围中的 DSH/Codex 配置，结果与时间显示在同步页「来源」卡片。若容器重建导致 Claude Code 的 `~/.claude.json` 丢失或 MCP 条目不一致，同步页会显示黄色提示，勾选 Claude Code 并重新预览确认即可恢复。
 
