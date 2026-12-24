@@ -375,12 +375,13 @@ func TestSyncPreviewRecheckTokenAndStaleApply(t *testing.T) {
 		t.Fatalf("recheck code=%d payload=%v", code, payload)
 	}
 	recheck := decodeSyncPreview(t, payload)
-	if !recheck.Unchanged || recheck.ConfirmToken != first.ConfirmToken || recheck.Message != "" || recheck.Preview == nil {
+	if !recheck.Unchanged || recheck.ConfirmToken == "" || recheck.ConfirmToken == first.ConfirmToken || recheck.Message != "" || recheck.Preview == nil {
 		t.Fatalf("recheck = %+v", recheck)
 	}
 	assertSyncHomeUnchanged(t, before, snapshotSyncHome(t, env.cfg.Home))
 
 	// Changing a target file invalidates the preview; the recheck returns a new preview/token.
+	recheckBody["confirm_token"] = recheck.ConfirmToken
 	dshPath := filepath.Join(env.cfg.Home, ".dsh", "profiles", "multica", "cordis.patch.yml")
 	if err := os.MkdirAll(filepath.Dir(dshPath), 0o700); err != nil {
 		t.Fatal(err)
@@ -393,7 +394,7 @@ func TestSyncPreviewRecheckTokenAndStaleApply(t *testing.T) {
 		t.Fatalf("changed recheck code=%d payload=%v", code, payload)
 	}
 	changed := decodeSyncPreview(t, payload)
-	if changed.Unchanged || changed.ConfirmToken == "" || changed.ConfirmToken == first.ConfirmToken || changed.Message != "来源或文件有变化，已重新预览，请核对。" || changed.Preview == nil {
+	if changed.Unchanged || changed.ConfirmToken == "" || changed.ConfirmToken == first.ConfirmToken || changed.ConfirmToken == recheck.ConfirmToken || changed.Message != "来源或文件有变化，已重新预览，请核对。" || changed.Preview == nil {
 		t.Fatalf("changed recheck = %+v", changed)
 	}
 	// Old token is no longer usable, and the changed reply made no writes.
@@ -425,6 +426,47 @@ func TestSyncPreviewRecheckTokenAndStaleApply(t *testing.T) {
 	assertSyncHomeUnchanged(t, beforeApply, snapshotSyncHome(t, env.cfg.Home))
 	if state := mustSyncState(t, srv); state.LastSync != nil {
 		t.Fatalf("stale apply wrote state: %+v", state.LastSync)
+	}
+}
+
+func TestSyncRecheckRotatesTokenWithFreshTTL(t *testing.T) {
+	g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
+	srv, env := startSyncTestEnv(t, g, nil)
+	session, csrf := newBAPISession(t, srv)
+	syncQueryAndRefresh(t, srv, session, csrf)
+	selection := syncBody([]string{"dsh"}, []string{"mcp"}, "", "")
+	code, payload := syncPreviewCall(t, srv, session, csrf, selection)
+	if code != http.StatusOK {
+		t.Fatalf("preview code=%d payload=%v", code, payload)
+	}
+	first := decodeSyncPreview(t, payload)
+	if first.ConfirmToken == "" {
+		t.Fatal("missing first token")
+	}
+	env.clock.Advance(4 * time.Minute)
+	recheckBody := syncBody([]string{"dsh"}, []string{"mcp"}, "", first.ConfirmToken)
+	code, payload = syncPreviewCall(t, srv, session, csrf, recheckBody)
+	if code != http.StatusOK {
+		t.Fatalf("recheck code=%d payload=%v", code, payload)
+	}
+	recheck := decodeSyncPreview(t, payload)
+	if !recheck.Unchanged || recheck.ConfirmToken == "" || recheck.ConfirmToken == first.ConfirmToken {
+		t.Fatalf("recheck did not rotate token: %+v", recheck)
+	}
+	// The previous token is canceled, not merely expired.
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": first.ConfirmToken})
+	if code != http.StatusForbidden || payload["code"] != "confirm_invalid" {
+		t.Fatalf("old token after recheck code=%d payload=%v, want 403 confirm_invalid", code, payload)
+	}
+	// The rotated token has a fresh 5 minute lifetime from the recheck.
+	env.clock.Advance(2 * time.Minute)
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": recheck.ConfirmToken})
+	if code != http.StatusOK {
+		t.Fatalf("rotated token apply code=%d payload=%v", code, payload)
+	}
+	op := waitSyncOperation(t, srv, session, csrf, payload["operation_id"].(string))
+	if op["status"] != "done" {
+		t.Fatalf("operation = %v", op)
 	}
 }
 
@@ -642,6 +684,9 @@ func TestSyncEntryBlocksAndValidation(t *testing.T) {
 		code, payload = syncPreviewCall(t, srv, session, csrf, syncBody([]string{"dsh"}, []string{"models"}, "demo/base", ""))
 		if code != http.StatusConflict || payload["failure"] == nil {
 			t.Fatalf("missing models preview code=%d payload=%v", code, payload)
+		}
+		if failure, _ := payload["failure"].(map[string]any); failure == nil || failure["next_step"] != "请先在本页点击「刷新模型」。" {
+			t.Fatalf("missing models next_step = %v, want in-page refresh copy", payload["failure"])
 		}
 		// Invalid selections are 400.
 		for _, body := range []map[string]any{

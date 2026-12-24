@@ -576,16 +576,19 @@ type MagpieLimit struct {
 }
 
 type MagpieQueryView struct {
-	At       string              `json:"at"`
-	Status   string              `json:"status"`
-	Name     string              `json:"name"`
-	Version  string              `json:"version"`
-	ReadOnly bool                `json:"read_only"`
-	Models   []MagpieModelOption `json:"models"`
-	Tiers    []MagpieTier        `json:"tiers"`
-	Usage    []MagpieUsagePeriod `json:"usage"`
-	Top      []MagpieTopModel    `json:"top_models"`
-	Limits   []MagpieLimit       `json:"limits"`
+	At         string              `json:"at"`
+	AtText     string              `json:"at_text,omitempty"`
+	AtTitle    string              `json:"at_title,omitempty"`
+	AtDatetime string              `json:"at_datetime,omitempty"`
+	Status     string              `json:"status"`
+	Name       string              `json:"name"`
+	Version    string              `json:"version"`
+	ReadOnly   bool                `json:"read_only"`
+	Models     []MagpieModelOption `json:"models"`
+	Tiers      []MagpieTier        `json:"tiers"`
+	Usage      []MagpieUsagePeriod `json:"usage"`
+	Top        []MagpieTopModel    `json:"top_models"`
+	Limits     []MagpieLimit       `json:"limits"`
 }
 
 // MagpieLimitBar is a display-ready limit bar. Missing or unparseable numbers
@@ -750,9 +753,12 @@ type MagpieModelEntry struct {
 }
 
 type MagpieModelsView struct {
-	At     string             `json:"at"`
-	Status string             `json:"status"`
-	Models []MagpieModelEntry `json:"models"`
+	At         string             `json:"at"`
+	AtText     string             `json:"at_text,omitempty"`
+	AtTitle    string             `json:"at_title,omitempty"`
+	AtDatetime string             `json:"at_datetime,omitempty"`
+	Status     string             `json:"status"`
+	Models     []MagpieModelEntry `json:"models"`
 }
 
 func parseMagpieUsagePeriod(raw any) (MagpieUsagePeriod, bool) {
@@ -849,6 +855,8 @@ func parseMagpieQueryResponse(raw map[string]any, now time.Time) (*MagpieQueryVi
 		At: formatMagpieShortTime(now), Status: "查询成功",
 		Name: maskMagpieName(name), Version: version, ReadOnly: readOnly,
 	}
+	formatted := formatSyncTime(view.At, now)
+	view.AtText, view.AtTitle, view.AtDatetime = formatted.Display, formatted.Title, formatted.Datetime
 	if modelsRaw, present := raw["models"]; present && modelsRaw != nil {
 		array, ok := magpieArray(modelsRaw)
 		if !ok {
@@ -1163,6 +1171,8 @@ func parseMagpieModelsResponse(raw map[string]any, now time.Time) (*MagpieModels
 		return nil, &f
 	}
 	view := &MagpieModelsView{At: formatMagpieShortTime(now), Status: "刷新成功"}
+	formatted := formatSyncTime(view.At, now)
+	view.AtText, view.AtTitle, view.AtDatetime = formatted.Display, formatted.Title, formatted.Datetime
 	for _, item := range items {
 		object, ok := magpieObject(item)
 		if !ok {

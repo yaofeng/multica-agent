@@ -83,12 +83,12 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 	if syncSelectionHas(selection.Contents, "models") {
 		if modelsFailure != nil {
 			copied := *modelsFailure
-			copied.NextStep = "请先在 Magpie 页面刷新模型后重试。"
+			copied.NextStep = "请先在本页点击「刷新模型」后重试。"
 			prepared.Failure = &copied
 			return prepared
 		}
 		if models == nil {
-			info := magpieFailure("尚未刷新模型", "尚未刷新模型目录，无法写入模型配置。", "请先在 Magpie 页面刷新模型。")
+			info := magpieFailure("尚未刷新模型", "尚未刷新模型目录，无法写入模型配置。", "请先在本页点击「刷新模型」。")
 			prepared.Failure = &info
 			return prepared
 		}
@@ -203,7 +203,22 @@ func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
 		oldPayload = &decoded
 	}
 	if oldPayload != nil && syncTokenPayloadsEqual(*oldPayload, prepared.Payload) {
-		response.ConfirmToken = req.ConfirmToken
+		// Rechecking unchanged content rotates the confirmation token: the old
+		// token is canceled and the new one gets a full fresh TTL.
+		s.confirm.Cancel(session.id, req.ConfirmToken)
+		if preview.HasChanges {
+			encoded, encodeErr := encodeSyncTokenPayload(prepared.Payload)
+			if encodeErr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "internal error")
+				return
+			}
+			token, issueErr := s.confirm.Issue(syncConfirmBinding(session.id, encoded))
+			if issueErr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "internal error")
+				return
+			}
+			response.ConfirmToken = token
+		}
 		response.Unchanged = true
 		writeJSON(w, http.StatusOK, response)
 		return
@@ -407,16 +422,11 @@ func syncStepFailure(item SyncItemResult) *FailureInfo {
 	if class == "" {
 		class = syncResultLabel(item.Result)
 	}
-	next := ""
-	switch item.Result {
-	case SyncResultBlocked:
-		next = "请按提示修正后重新预览。"
-	case SyncResultUnwritten, SyncResultRecovered:
-		next = "请检查目录权限、磁盘空间或文件占用情况后重试。"
-	case SyncResultRestoreFailed:
-		next = "请根据恢复失败的文件路径手动恢复原文件。"
+	reason := syncReasonDisplay(item)
+	if reason == "" {
+		reason = item.Reason
 	}
-	return &FailureInfo{Class: class, Reason: item.Reason, NextStep: next}
+	return &FailureInfo{Class: class, Reason: reason, NextStep: SyncResultNextStep(item)}
 }
 
 func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render.Config, selection syncSelection, binding SyncConnectionBinding, skipClaude bool, release, unlockRender func()) {
@@ -437,7 +447,9 @@ func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render
 		},
 	})
 	items := syncItemsFromApplyResult(applyResult, cfg.APIKey)
-	now := s.cfg.Now().UTC().Format(time.RFC3339Nano)
+	nowTime := s.cfg.Now()
+	now := nowTime.UTC().Format(time.RFC3339Nano)
+	formatted := formatSyncTime(now, nowTime)
 	summary := syncFinalSummary(items, now, selection, binding)
 	stateErr := s.runtime.store.Update(func(state *State) error {
 		copied := copyResultSummary(*summary)
@@ -445,9 +457,13 @@ func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render
 		return nil
 	})
 	operationResult := &SyncOperationResult{
-		Status:  summary.Status,
-		Detail:  summary.Detail,
-		Targets: cloneSyncItemResults(items),
+		Status:     summary.Status,
+		Detail:     summary.Detail,
+		At:         now,
+		AtText:     formatted.Display,
+		AtTitle:    formatted.Title,
+		AtDatetime: formatted.Datetime,
+		Targets:    cloneSyncItemResults(items),
 	}
 	itemByTool := make(map[string]SyncItemResult, len(items))
 	for _, item := range items {

@@ -75,10 +75,10 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 		`id="sync-source-target"`, `id="sync-source-key"`, `id="sync-source-models"`, `id="sync-inherited-note"`,
 		`服务每次启动会按环境变量重新配置 DSH 和 Codex，在这里对它们的改动会被覆盖，要保留就在 Magpie 页面保存连接。`,
 		`id="sync-targets-card"`, `id="sync-target-dsh"`, `id="sync-target-codex"`, `id="sync-target-claude"`,
-		`没有找到可写入的 profile`, `宿主机共享`, `两处写入明文 Key，确认时单独授权`,
+		`没有找到可写入的 profile`, `宿主机共享`, `以明文写入 Key，确认时单独授权`,
 		`id="sync-scope-note"`, `取消选择只影响之后的同步，不会删除已经写入的配置。`,
 		`id="sync-contents-card"`, `id="sync-content-models"`, `id="sync-content-mcp"`, `id="sync-default-row"`,
-		`模型和网关配置`, `按模型 ID 合并，保留自定义条目`, `固定 4 项，只更新地址和鉴权`, `web-search · image-gen · vision · hub`,
+		`模型和网关配置`, `按模型 ID 合并，保留自定义条目`, `固定 4 项，只更新地址和鉴权`, `magpie-web-search · magpie-image-gen · magpie-vision · magpie-hub`,
 		`id="sync-scope-bar"`, `id="sync-scope-reason"`, `id="sync-preview-button"`, `预览差异 →`,
 		`id="sync-preview-cards"`, `class="grid g2 sync-preview"`, `id="sync-preview-notice"`, `id="sync-preview-bar"`,
 		`id="sync-back-scope"`, `id="sync-check-scope"`, `返回修改`, `核对写入范围 →`,
@@ -87,7 +87,7 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 		`返回选择范围 →`,
 		`id="sync-confirm-dialog"`, `id="sync-confirm-form"`, `确认写入工具配置？`, `id="sync-confirm-range"`,
 		`id="sync-confirm-files"`, `id="sync-confirm-blocked"`, `id="sync-claude-consent"`, `Claude Code · 仅本次授权`,
-		`Key 会以明文写入宿主机共享的 <code>~/.claude/settings.json</code> 和容器内的 <code>~/.claude.json</code>。后者在容器重建后丢失。`,
+		`id="sync-claude-consent-text"`,
 		`id="sync-claude-checkbox"`, `我同意本次明文写入 Claude Code`, `id="sync-confirm-impact"`,
 		`id="sync-confirm-writing"`, `id="sync-write-steps"`, `id="sync-confirm-back" autofocus`, `id="sync-confirm-submit"`,
 		`<meta name="csrf-token" content="{{.CSRF}}">`,
@@ -123,7 +123,10 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 		"确认写入工具配置？", "正在写入…", " 款工具的 ", " 个文件。不中断运行中的任务，重启工具后生效。",
 		"容器环境变量里没有 MAGPIE_API_KEY，新启动的 DSH、Codex 进程取不到密钥。请在启动容器时设置它，值与当前使用的密钥一致。",
 		"容器环境变量里的 MAGPIE_API_KEY 与当前使用的密钥不一致，新启动的 DSH、Codex 进程会用到环境变量里的那个。请更新环境变量后重建容器。",
-		"写入后校验失败，原文件已恢复。", "连接中断，没有收到写入结果。请先核对工具文件，不要立即重试。",
+		"连接中断，没有收到写入结果。请先核对工具文件，不要立即重试。",
+		"将写入明文 Key：", "容器内的 MCP 文件在容器重建后会丢失。",
+		"仅格式变化", "条目内容相同，只统一格式和顺序。",
+		"差异行只列出前 80 项，另有 ", "项未列出；新增、更新的数量是完整的。",
 		"只选择了 Claude Code，勾选授权后才能写入。", "刷新结果", "结果待核实",
 		"暂不能写入，本次不写。",
 	} {
@@ -778,8 +781,10 @@ func TestSyncResultTemplateStates(t *testing.T) {
 		}
 		out := executeTestPage(t, "sync", syncPageData{View: view, Now: now, OpenResult: true})
 		for _, want := range []string{
-			`mkdir: permission denied。文件没有改动。下一步：`,
-			`未写入`, `已恢复原文件`, `写入后校验失败，原文件已恢复。原因：readback mismatch。下一步：`,
+			`目录不可写（permission denied）。文件没有改动。`, `下一步`,
+			`请检查目录权限、磁盘空间或文件占用情况后重试。`,
+			`未写入`, `已恢复原文件`, `写入中途失败，已改动的原文件已恢复。原因：回读不一致。`,
+			`请检查目录权限、磁盘空间或文件占用情况后重试。`,
 			`本次未授权明文写入，文件没有改动。`, `已跳过`,
 		} {
 			if !strings.Contains(out, want) {
@@ -808,11 +813,26 @@ func TestSyncResultTemplateStates(t *testing.T) {
 				t.Errorf("key hint result missing %q", want)
 			}
 		}
-		if got := SyncResultRowDescription(SyncItemResult{Tool: "claude", Result: SyncResultWritten, KeyStatus: "available"}); !strings.Contains(got, "容器内的 MCP 文件在容器重建后会丢失。") {
+		if got := SyncResultRowDescription(SyncItemResult{Tool: "claude", Result: SyncResultWritten, KeyStatus: "available", Files: []string{"/home/ubuntu/.claude/settings.json"}}); strings.Contains(got, "容器内的 MCP 文件在容器重建后会丢失。") || !strings.Contains(got, "~/.claude/settings.json") || !strings.Contains(got, "回读通过 · 生效未验证。") || !strings.Contains(got, "已写入明文 Key：~/.claude/settings.json。") || strings.Contains(got, "新进程可取得 Key") {
 			t.Errorf("claude written description = %q", got)
+		}
+		if got := SyncResultRowDescription(SyncItemResult{Tool: "claude", Result: SyncResultWritten, KeyStatus: "available", Files: []string{"/home/ubuntu/.claude/settings.json", "/home/ubuntu/.claude.json"}}); !strings.Contains(got, "容器内的 MCP 文件在容器重建后会丢失。") || !strings.Contains(got, "已写入明文 Key：~/.claude/settings.json、~/.claude.json。") || strings.Contains(got, "新进程可取得 Key") || !strings.Contains(got, "生效未验证。运行") {
+			t.Errorf("claude written description with config = %q", got)
 		}
 		if got := SyncResultRowDescription(SyncItemResult{Tool: "claude", Result: SyncResultBlocked, Reason: "无法解析"}); !strings.Contains(got, "暂不能写入，文件没有改动。原因：无法解析。") {
 			t.Errorf("blocked description = %q", got)
+		}
+		if got := SyncResultNextStep(SyncItemResult{Tool: "codex", Result: SyncResultBlocked}); got != "修正后重新预览，或取消选择 Codex。" {
+			t.Errorf("blocked next step = %q", got)
+		}
+		if got := SyncResultRowDescription(SyncItemResult{Tool: "codex", Result: SyncResultBlocked, Class: "parse", Reason: "cannot parse /home/ubuntu/.codex/config.toml: array is incomplete"}); !strings.Contains(got, "~/.codex/config.toml 无法解析（array is incomplete）") || strings.Contains(got, "/home/ubuntu") {
+			t.Errorf("blocked raw reason description = %q", got)
+		}
+		if got := SyncResultRowDescription(SyncItemResult{Tool: "dsh", Result: SyncResultUnwritten, Class: "unwritable", Reason: "mkdir /home/ubuntu/.dsh/profiles: permission denied"}); !strings.Contains(got, "~/.dsh/profiles 目录不可写（permission denied）") || strings.Contains(got, "/home/ubuntu") {
+			t.Errorf("unwritten raw reason description = %q", got)
+		}
+		if got := SyncResultRowDescription(SyncItemResult{Tool: "codex", Result: SyncResultRestoreFailed, Reason: "readback failed for /home/ubuntu/.codex/config.toml: readback hash mismatch"}); !strings.Contains(got, "~/.codex/config.toml 回读失败（readback hash mismatch）") || strings.Contains(got, "/home/ubuntu") {
+			t.Errorf("restore failed raw reason description = %q", got)
 		}
 		if got := SyncResultRowDescription(SyncItemResult{Tool: "dsh", Result: SyncResultUnchanged}); got != "内容已是最新，文件没有改动。" {
 			t.Errorf("unchanged description = %q", got)
@@ -822,6 +842,12 @@ func TestSyncResultTemplateStates(t *testing.T) {
 		}
 		if got := SyncResultBadgeClass(SyncResultRecovered); got != "warn" {
 			t.Errorf("recovered badge class = %q", got)
+		}
+		if got := SyncResultBadgeClass(SyncResultBlocked); got != "warn" {
+			t.Errorf("blocked badge class = %q", got)
+		}
+		if got := SyncResultBadgeClass(SyncResultRestoreFailed); got != "err" {
+			t.Errorf("restore failed badge class = %q", got)
 		}
 		if got := SyncResultBadgeClass(SyncResultSkipped); got != "" {
 			t.Errorf("skipped badge class = %q", got)

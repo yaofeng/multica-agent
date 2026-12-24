@@ -113,25 +113,22 @@ func TestMagpieStartupInheritedRendersToolsSkipsClaudeAndShowsNotes(t *testing.T
 	if view.StartupRender == nil || view.StartupRender.Status != "success" || view.StartupRender.Failure != nil {
 		t.Fatalf("startup render view = %+v", view.StartupRender)
 	}
-	if !view.ClaudeStartupSkipped || view.ClaudeStartupText != MagpieClaudeStartupSkipText {
+	if !view.ClaudeStartupSkipped || view.ClaudeStartupText != MagpieClaudeStartupAddressInvalidText || view.GoSync {
 		t.Fatalf("Claude startup note = %+v", view)
 	}
 	session, _ := newBAPISession(t, srv)
 	page := pageHTML(t, srv, session)
 	for _, want := range []string{
-		"使用环境配置", `<a href="/sync">工具同步</a>`,
+		"使用环境配置", `href="/sync"`,
 		"已按环境变量自动配置工具",
+		MagpieClaudeStartupAddressInvalidText + "</div>",
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("Magpie page missing %q", want)
 		}
 	}
-	inlineNote := MagpieClaudeStartupSkipPrefix + `<a href="/sync">工具同步</a>` + MagpieClaudeStartupSkipSuffix
-	if !strings.Contains(page, inlineNote) {
-		t.Fatalf("Magpie page did not render only 工具同步 as an inline link: %s", page)
-	}
-	if strings.Contains(page, MagpieClaudeStartupSkipText) {
-		t.Fatal("Magpie page raw HTML embedded the full skip sentence separately from its inline link")
+	if strings.Contains(page, MagpieClaudeStartupSkipPrefix) || strings.Contains(page, MagpieClaudeStartupSkipText) {
+		t.Fatalf("invalid inherited address kept the linked Claude skip note: %s", page)
 	}
 	overviewPayload := apiJSONCallGet(t, srv, session, "/api/overview")
 	raw, _ := json.Marshal(overviewPayload["magpie"])

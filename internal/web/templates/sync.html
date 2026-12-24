@@ -43,13 +43,13 @@
 </form>
 </div>
 </header>
-<main class="main" id="sync-page" data-step="{{if .OpenResult}}result{{else}}scope{{end}}" data-entry-kind="{{.View.Entry.Kind}}" data-scope-confirmed="{{.View.ScopeConfirmed}}" data-pending-sync="{{.View.PendingSync}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}">
+<main class="main" id="sync-page" data-step="{{if .OpenResult}}result{{else}}scope{{end}}" data-entry-kind="{{.View.Entry.Kind}}" data-operation-id="{{if .View.Operation}}{{.View.Operation.ID}}{{end}}" data-operation-running="{{if .View.Pending}}true{{else}}false{{end}}" data-scope-confirmed="{{.View.ScopeConfirmed}}" data-pending-sync="{{.View.PendingSync}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}">
 <section class="page">
 <header class="phead">
 <div><h1>工具同步</h1>
 <p class="sub" id="sync-title-line">
 {{if .View.PendingSync}}<span class="sync-pending-line" data-sync-pending><i class="led warn"></i><strong>待同步</strong></span>{{end}}
-{{if .View.LastSync}}{{$lastTime := adminTime .View.LastSync.At .Now}}<span class="sync-last-line"><i class="led {{.View.LastSyncTone}}"></i>上次同步 <time title="{{$lastTime.Title}}" datetime="{{$lastTime.Datetime}}">{{$lastTime.Display}}</time> · {{.View.LastSyncLabel}}</span>{{else}}<span class="sync-last-line"><i class="led"></i>尚未同步</span>{{end}}
+{{if .View.LastSync}}{{$lastTime := syncTime .View.LastSync.At .Now}}<span class="sync-last-line"><i class="led {{.View.LastSyncTone}}"></i>上次同步 <time title="{{$lastTime.Title}}" datetime="{{$lastTime.Datetime}}">{{$lastTime.Display}}</time> · {{.View.LastSyncLabel}}</span>{{else}}<span class="sync-last-line"><i class="led"></i>尚未同步</span>{{end}}
 </p></div>
 </header>
 
@@ -100,8 +100,8 @@
 </header>
 <dl class="kv cols3">
 <div><dt>服务根地址</dt><dd><code id="sync-source-target">{{if .View.Source.Target}}{{.View.Source.Target}}{{else}}未设置{{end}}</code></dd></div>
-<div><dt>密钥</dt><dd id="sync-source-key">{{if .View.Source.QueryReady}}{{$qt := adminTime .View.Source.QueryAt .Now}}可调用 · <time title="{{$qt.Title}}" datetime="{{$qt.Datetime}}">{{$qt.Display}}</time> 查询{{else}}尚未查询{{end}}</dd></div>
-<div><dt>模型目录</dt><dd id="sync-source-models">{{if .View.Source.ModelsReady}}{{$mt := adminTime .View.Source.ModelsAt .Now}}{{.View.Source.ModelsCount}} 个模型 · <time title="{{$mt.Title}}" datetime="{{$mt.Datetime}}">{{$mt.Display}}</time> 更新{{else}}尚未刷新{{end}}</dd></div>
+<div><dt>密钥</dt><dd id="sync-source-key">{{if .View.Source.QueryReady}}{{$qt := syncTime .View.Source.QueryAt .Now}}可调用 · <time title="{{$qt.Title}}" datetime="{{$qt.Datetime}}">{{$qt.Display}}</time> 查询{{else}}尚未查询{{end}}</dd></div>
+<div><dt>模型目录</dt><dd id="sync-source-models">{{if .View.Source.ModelsReady}}{{$mt := syncTime .View.Source.ModelsAt .Now}}{{.View.Source.ModelsCount}} 个模型 · <time title="{{$mt.Title}}" datetime="{{$mt.Datetime}}">{{$mt.Display}}</time> 更新{{else}}尚未刷新{{end}}</dd></div>
 </dl>
 {{if eq .View.Source.Mode "inherited"}}<p class="note warn" id="sync-inherited-note">服务每次启动会按环境变量重新配置 DSH 和 Codex，在这里对它们的改动会被覆盖，要保留就在 Magpie 页面保存连接。</p>{{end}}
 <div id="sync-source-error" class="error" role="alert" hidden></div>
@@ -115,7 +115,7 @@
 <label class="choice wrap"><input type="checkbox" id="sync-target-codex" name="sync-target" value="codex" data-sync-target="codex"{{if .View.ScopeTargetChecked "codex"}} checked{{end}}>
 <b>Codex</b><span class="sub">宿主机共享</span></label>
 <label class="choice wrap"><input type="checkbox" id="sync-target-claude" name="sync-target" value="claude" data-sync-target="claude"{{if .View.ScopeTargetChecked "claude"}} checked{{end}}>
-<b>Claude Code</b><span class="sub">两处写入明文 Key，确认时单独授权</span></label>
+<b>Claude Code</b><span class="sub">以明文写入 Key，确认时单独授权</span></label>
 </div>
 <p class="muted" id="sync-scope-note"{{if not .View.ScopeConfirmed}} hidden{{end}}>取消选择只影响之后的同步，不会删除已经写入的配置。</p>
 </article>
@@ -126,7 +126,7 @@
 <label class="choice wrap"><input type="checkbox" id="sync-content-models" name="sync-content" value="models" data-sync-content="models"{{if .View.ScopeContentChecked "models"}} checked{{end}}>
 <b>模型和网关配置</b><span class="sub">按模型 ID 合并，保留自定义条目</span></label>
 <label class="choice wrap"><input type="checkbox" id="sync-content-mcp" name="sync-content" value="mcp" data-sync-content="mcp"{{if .View.ScopeContentChecked "mcp"}} checked{{end}}>
-<b>MCP</b><span class="sub">固定 4 项，只更新地址和鉴权</span><span class="sub">web-search · image-gen · vision · hub</span></label>
+<b>MCP</b><span class="sub">固定 4 项，只更新地址和鉴权</span><span class="sub">magpie-web-search · magpie-image-gen · magpie-vision · magpie-hub</span></label>
 <div class="choice wrap" id="sync-default-row"{{if not .View.ShowDefaultRow}} hidden{{end}}>
 <input type="checkbox" id="sync-change-default" name="sync-change-default"{{if .View.ScopeChangeDefaultChecked}} checked{{end}}>
 <label for="sync-change-default"><b>切换默认模型至</b></label>
@@ -163,12 +163,13 @@
 <div id="sync-result-restore-failed" class="error" role="alert"{{if not .View.ResultRestoreFailedPaths}} hidden{{end}}>{{range .View.ResultRestoreFailedItems}}<p>{{syncRestoreFailureText .}}</p>{{end}}</div>
 <div class="table-wrap" id="sync-result-table-wrap">
 <table class="tbl sync-result-table" id="sync-result-table">
-<thead><tr><th>工具</th><th>结果</th><th>说明</th></tr></thead>
+<thead><tr><th>工具</th><th>结果</th><th>说明</th><th>下一步</th></tr></thead>
 <tbody id="sync-result-body">
 {{range .View.ResultItems}}<tr data-sync-result-tool="{{.Tool}}">
 <td><b>{{syncToolName .Tool}}</b></td>
 <td><span class="badge {{syncResultBadgeClass .Result}}">{{syncResultBadgeLabel .Result}}</span></td>
 <td>{{syncResultDescription .}}{{with syncResultKeyHint .}}<p class="note warn sync-key-hint">{{.}}</p>{{end}}</td>
+<td>{{syncResultNextStep .}}</td>
 </tr>{{end}}
 </tbody>
 </table>
@@ -197,7 +198,7 @@
 <p id="sync-confirm-blocked" class="muted" hidden></p>
 <div id="sync-claude-consent" class="warn" hidden>
 <b>Claude Code · 仅本次授权</b>
-<p>Key 会以明文写入宿主机共享的 <code>~/.claude/settings.json</code> 和容器内的 <code>~/.claude.json</code>。后者在容器重建后丢失。</p>
+<p id="sync-claude-consent-text"></p>
 <label><input type="checkbox" id="sync-claude-checkbox"> 我同意本次明文写入 Claude Code</label>
 </div>
 <p id="sync-confirm-impact" aria-live="polite"></p>

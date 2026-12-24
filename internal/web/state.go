@@ -296,6 +296,8 @@ type SyncItemResult struct {
 	Restored           bool     `json:"restored,omitempty"`
 	RestoreFailedFiles []string `json:"restore_failed_files,omitempty"`
 	KeyStatus          string   `json:"key_status,omitempty"`
+	Description        string   `json:"description,omitempty"`
+	NextStep           string   `json:"next_step,omitempty"`
 }
 
 type ResultSummary struct {

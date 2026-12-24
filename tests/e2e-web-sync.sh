@@ -12,11 +12,13 @@
 #     first sync entry preselects nothing and keeps the scope note hidden
 #   - preview writes nothing (files, mtimes, directories and state.json stay
 #     unchanged), never contacts the gateway and never returns raw file text
-#     or credential values; "核对写入范围" recheck returns the same token while
+#     or credential values; "核对写入范围" recheck rotates the token (old one is canceled) while
 #     files are unchanged
 #   - applying DSH, Codex and Claude Code with explicit Claude consent writes
 #     all selected files and verifies readback, preserved user entries,
-#     environment references, plaintext Claude credentials, modes and state
+#     environment references, plaintext Claude credentials, modes and state;
+#     server-formatted MM-DD HH:MM times, per-row description/next_step and
+#     Claude's plaintext-file result copy are returned by the API and page
 #   - repeating the same selection reports every tool as up to date (no token,
 #     no mtime changes); MCP-only leaves model settings and unselected tools
 #     untouched; default-model validation errors are rejected
@@ -1274,6 +1276,10 @@ assert sync_view["entry"]["go_sync"] is True, sync_view["entry"]
 assert sync_view["source"]["key_configured"] is True and sync_view["source"]["query_ready"] is True, sync_view["source"]
 assert sync_view["source"]["models_ready"] is True and sync_view["source"]["models_count"] == 3, sync_view["source"]
 assert sync_view["source"]["address_valid"] is True and sync_view["source"]["key_read_only"] is False, sync_view["source"]
+for field in ("query_at_text", "models_at_text"):
+    assert re.fullmatch(r"\d{2}-\d{2} \d{2}:\d{2}", sync_view["source"].get(field, "")), sync_view["source"]
+for field in ("query_at_datetime", "models_at_datetime"):
+    assert re.match(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", sync_view["source"].get(field, "")), sync_view["source"]
 assert sync_view["dsh_profiles"] == ["multica"] and sync_view["dsh_profiles_available"] is True, sync_view
 option_ids = [item["id"] for item in sync_view.get("models", [])]
 assert DEFAULT_MODEL in option_ids and "group/deepseek-v4.1-flash" in option_ids, option_ids
@@ -1305,6 +1311,8 @@ for elem_id in ["sync-target-dsh", "sync-target-codex", "sync-target-claude", "s
     assert_checked(sync_ready, elem_id, False)
 assert 'id="sync-preview-button" disabled' in sync_ready, sync_ready[:2000]
 assert '<option value="' + DEFAULT_MODEL + '">' in sync_ready
+assert re.search(r'可调用 · <time [^>]*datetime="[^"]+"[^>]*>\d{2}-\d{2} \d{2}:\d{2}</time> 查询', sync_ready), "sync source rendered server-formatted query time"
+assert re.search(r'3 个模型 · <time [^>]*datetime="[^"]+"[^>]*>\d{2}-\d{2} \d{2}:\d{2}</time> 更新', sync_ready), "sync source rendered server-formatted models time"
 
 overview_before_sync = get_page(client, "/")
 save_page("overview-before-sync.html", overview_before_sync)
@@ -1359,20 +1367,24 @@ assert_snapshot_unchanged(snapshot_before_preview, snapshot_tool_paths(all_roots
 assert state_raw() == before_preview_state, "preview changed state.json"
 assert gateway_lines() == ["GET /v1/magpie/me", "GET /v1/models"], gateway_lines()
 
-# 核对写入范围: recheck with the preview token and unchanged files returns the
-# same token and unchanged: true.
+# 核对写入范围: recheck with the preview token and unchanged files returns
+# unchanged: true and rotates to a fresh token; the old token is canceled.
 recheck_body = dict(full_selection)
 recheck_body["confirm_token"] = token
 code, recheck_payload, _ = client.api("POST", "/api/sync/preview", recheck_body)
 assert code == 200, (code, recheck_payload)
 assert recheck_payload.get("unchanged") is True, recheck_payload
-assert recheck_payload.get("confirm_token") == token, recheck_payload
+recheck_token = recheck_payload.get("confirm_token", "")
+assert recheck_token and recheck_token != token, recheck_payload
 assert recheck_payload["preview"]["has_changes"] is True, recheck_payload["preview"]
 assert_snapshot_unchanged(snapshot_before_preview, snapshot_tool_paths(all_roots), "recheck preview")
 assert state_raw() == before_preview_state, "recheck preview changed state.json"
+code, err, _ = client.api("POST", "/api/sync/apply", {"confirm_token": token})
+assert code == 403 and err.get("code") == "confirm_invalid" and err.get("error") == "确认已失效，请重新预览。", (code, err)
+assert state_raw() == before_preview_state, "canceled token apply changed state.json"
 
-# Apply all three tools with explicit Claude consent.
-op = apply_sync(client, token, consent=True)
+# Apply all three tools with explicit Claude consent using the rotated token.
+op = apply_sync(client, recheck_token, consent=True)
 result = op.get("result") or {}
 assert result.get("status") == "written", result
 result_targets = result.get("targets") or []
@@ -1465,6 +1477,14 @@ items_by_tool = {item["tool"]: item for item in last_sync["items"]}
 for tool in ("dsh", "codex", "claude"):
     item = items_by_tool[tool]
     assert item["result"] == "written" and item.get("files"), item
+    assert item.get("description"), item
+    assert item.get("next_step", "") == "", item
+assert "新进程可取得 Key" in items_by_tool["dsh"]["description"], items_by_tool["dsh"]
+claude_item = items_by_tool["claude"]
+assert "回读通过 · 生效未验证。" in claude_item["description"], claude_item
+assert "已写入明文 Key：~/.claude/settings.json、~/.claude.json。" in claude_item["description"], claude_item
+assert "容器内的 MCP 文件在容器重建后会丢失。" in claude_item["description"], claude_item
+assert "新进程可取得 Key" not in claude_item["description"], claude_item
 dsh_files = " ".join(items_by_tool["dsh"]["files"])
 assert ".dsh/cordis.patch.yml" in dsh_files and ".dsh/profiles/multica/cordis.patch.yml" in dsh_files, dsh_files
 codex_files = " ".join(items_by_tool["codex"]["files"])
@@ -1486,6 +1506,8 @@ assert sync_view["confirmed_scope"]["change_default_model"] is True, sync_view["
 assert sync_view["confirmed_scope"]["default_model"] == DEFAULT_MODEL, sync_view["confirmed_scope"]
 assert sync_view["last_sync"]["status"] == "written" and sync_view["last_sync"]["written_count"] == 3, sync_view["last_sync"]
 assert len(sync_view["last_sync"]["items"]) == 3, sync_view["last_sync"]
+assert re.fullmatch(r"\d{2}-\d{2} \d{2}:\d{2}", sync_view["last_sync"].get("at_text", "")), sync_view["last_sync"]
+assert re.match(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", sync_view["last_sync"].get("at_datetime", "")), sync_view["last_sync"]
 
 overview_after_apply = get_page(client, "/")
 save_page("overview-after-apply.html", overview_after_apply)
@@ -1534,11 +1556,14 @@ for needle in [
     'data-sync-result-tool="claude"',
     'class="badge ok">已写入</span>',
     "回读通过 · 新进程可取得 Key。",
+    "回读通过 · 生效未验证。",
+    "已写入明文 Key：~/.claude/settings.json、~/.claude.json。",
     "容器内的 MCP 文件在容器重建后会丢失。",
     "DSH 已写入；Codex 已写入；Claude Code 已写入",
     'id="sync-result-restore-failed" class="error" role="alert" hidden',
 ]:
     assert needle in sync_result, needle
+assert re.search(r'上次同步 <time [^>]*datetime="[^"]+"[^>]*>\d{2}-\d{2} \d{2}:\d{2}</time>', sync_result), "result page rendered server-formatted last sync time"
 assert KEY not in sync_result and KEY2 not in sync_result
 
 # Repeating the same selection is a no-op: no token, no file or mtime change.

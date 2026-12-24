@@ -708,3 +708,63 @@ func TestPlanDiffRowsLabelsGatewayAndSecrets(t *testing.T) {
 		t.Fatal("preview rows did not mark secrets")
 	}
 }
+
+func TestPlanUnchangedFilesSkipWritePreflight(t *testing.T) {
+	home := setupTest(t)
+	cfg := syncPlanConfig(t, home)
+	input := syncInput([]string{"dsh", "codex", "claude"}, []string{"models", "mcp"}, true)
+	input.Models = syncModels(t)
+	plan, err := Plan(cfg, input)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if result := Apply(cfg, plan, ApplyOptions{}); result.Targets == nil {
+		t.Fatal("Apply returned no targets")
+	}
+	dirs := []string{
+		filepath.Join(home, ".dsh"),
+		filepath.Join(home, ".codex"),
+		filepath.Join(home, ".claude"),
+	}
+	for _, dir := range dirs {
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	}
+	second, err := Plan(cfg, input)
+	if err != nil {
+		t.Fatalf("Plan second: %v", err)
+	}
+	for _, tool := range []string{"dsh", "codex", "claude"} {
+		target := planTarget(second, tool)
+		if target.Blocked || len(target.Refusals) != 0 {
+			t.Fatalf("%s unchanged files were refused in read-only dir: %+v", tool, target)
+		}
+		if target.ChangedFiles != 0 {
+			t.Fatalf("%s changed files = %d, want 0", tool, target.ChangedFiles)
+		}
+	}
+}
+
+func TestComputeDiffRowsReportsUnlistedRows(t *testing.T) {
+	cfg := syncPlanConfig(t, setupTest(t))
+	entries := make(map[string]string, 100)
+	for i := 0; i < 100; i++ {
+		entries[fmt.Sprintf("key%03d", i)] = fmt.Sprintf("value-%d", i)
+	}
+	payload, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, added, updated, retained, unlisted := computeDiffRows(cfg, "claude", "/home/test/.claude/settings.json", "{}", string(payload))
+	if len(rows) != diffRowLimit {
+		t.Fatalf("rows = %d, want %d", len(rows), diffRowLimit)
+	}
+	if added != 100 || updated != 0 || retained != 0 {
+		t.Fatalf("counts = added:%d updated:%d retained:%d", added, updated, retained)
+	}
+	if unlisted != 20 {
+		t.Fatalf("unlisted = %d, want 20", unlisted)
+	}
+}

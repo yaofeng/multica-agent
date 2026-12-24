@@ -497,6 +497,8 @@
       syncPage.setAttribute("data-target", syncOptions.target || "https://magpie.example");
       syncPage.setAttribute("data-mode", syncOptions.mode || "inherited");
       syncPage.setAttribute("data-dsh-profiles-available", syncOptions.dshProfilesAvailable === false ? "false" : "true");
+      syncPage.setAttribute("data-operation-id", syncOptions.operationId || "");
+      syncPage.setAttribute("data-operation-running", syncOptions.operationRunning ? "true" : "false");
       env.el("sync-title-line", "P").textContent = "尚未同步";
       env.el("sync-step-tab-scope", "LI").className = "on";
       env.el("sync-step-tab-preview", "LI");
@@ -570,6 +572,7 @@
       env.el("sync-confirm-files", "P");
       env.el("sync-confirm-blocked", "P").hidden = true;
       env.el("sync-claude-consent", "DIV").hidden = true;
+      env.el("sync-claude-consent-text", "P");
       env.el("sync-claude-checkbox", "INPUT").checked = false;
       env.el("sync-confirm-impact", "P");
       env.el("sync-confirm-error", "P").hidden = true;
@@ -3770,8 +3773,14 @@
       address_valid: true,
       query_ready: true,
       query_at: "2026-12-23T08:00:00Z",
+      query_at_text: "12-23 08:00",
+      query_at_title: "2026-12-23 08:00:00 UTC",
+      query_at_datetime: "2026-12-23T08:00:00Z",
       models_ready: true,
       models_at: "2026-12-23T08:00:00Z",
+      models_at_text: "12-23 08:00",
+      models_at_title: "2026-12-23 08:00:00 UTC",
+      models_at_datetime: "2026-12-23T08:00:00Z",
       models_count: 1
     };
     if (extra) {
@@ -3966,10 +3975,71 @@
     };
   }
 
+  function syncToolLabel(tool) {
+    if (tool === "dsh") { return "DSH"; }
+    if (tool === "codex") { return "Codex"; }
+    if (tool === "claude") { return "Claude Code"; }
+    return tool;
+  }
+
+  function syncItemDescription(item) {
+    var name = syncToolLabel(item.tool);
+    if (item.result === "pending") {
+      return "连接中断，没有收到写入结果。请先核对工具文件，不要立即重试。";
+    }
+    if (item.result === "written") {
+      if (item.tool === "claude") {
+        var desc = "回读通过 · 生效未验证。运行中的任务没有中断，重启 " + name + " 后生效。";
+        if (!item.files || item.files.length) {
+          var files = item.files || ["/home/ubuntu/.claude/settings.json", "/home/ubuntu/.claude.json"];
+          var shown = [];
+          for (var i = 0; i < files.length; i++) {
+            var index = String(files[i]).indexOf("/.claude");
+            if (index !== -1) { shown.push("~" + String(files[i]).slice(index)); }
+          }
+          if (shown.length) { desc += "已写入明文 Key：" + shown.join("、") + "。"; }
+          for (var j = 0; j < shown.length; j++) {
+            if (/\.claude\.json$/.test(shown[j])) { desc += "容器内的 MCP 文件在容器重建后会丢失。"; break; }
+          }
+        }
+        return desc;
+      }
+      return "回读通过 · 新进程可取得 Key。运行中的任务没有中断，重启 " + name + " 后生效。";
+    }
+    if (item.result === "unchanged") { return "内容已是最新，文件没有改动。"; }
+    if (item.result === "skipped") {
+      return item.tool === "claude" ? "本次未授权明文写入，文件没有改动。" : "暂不能写入，文件没有改动。";
+    }
+    if (item.result === "blocked") { return "暂不能写入，文件没有改动。"; }
+    if (item.result === "unwritten") { return "写入失败。文件没有改动。"; }
+    if (item.result === "recovered") { return "写入中途失败，已改动的原文件已恢复。"; }
+    if (item.result === "restore_failed") { return "恢复失败，原文件没能恢复。"; }
+    return "";
+  }
+
+  function syncItemNextStep(item) {
+    if (item.result === "blocked") {
+      return "修正后重新预览，或取消选择 " + syncToolLabel(item.tool) + "。";
+    }
+    if (item.result === "unwritten" || item.result === "recovered") {
+      return "请检查目录权限、磁盘空间或文件占用情况后重试。";
+    }
+    if (item.result === "restore_failed") {
+      return "请根据恢复失败的文件路径手动恢复原文件。";
+    }
+    return "";
+  }
+
   function syncItemResult(tool, result, extra) {
     var item = { tool: tool, result: result, key_status: "available" };
     if (extra) {
       Object.keys(extra).forEach(function (key) { item[key] = extra[key]; });
+    }
+    if (!item.description) {
+      item.description = syncItemDescription(item);
+    }
+    if (!item.next_step) {
+      item.next_step = syncItemNextStep(item);
     }
     return item;
   }
@@ -4207,14 +4277,14 @@
       "新增 1", "新增　gateway", "https://old.example → https://magpie.example",
       "凭据将更新（明文）", "生效未验证。",
       "容器环境变量里没有 MAGPIE_API_KEY，新启动的 DSH、Codex 进程取不到密钥。请在启动容器时设置它，值与当前使用的密钥一致。",
-      "两处将写入明文 Key。容器内的 MCP 文件在容器重建后会丢失。"
+      "将写入明文 Key：~/.claude/settings.json、~/.claude.json。容器内的 MCP 文件在容器重建后会丢失。"
     ];
     for (var j = 0; j < expected.length; j++) {
       assertContains(cardsText, expected[j], "preview card copy[" + j + "]=" + expected[j]);
     }
     assert(syncHasAttr(cards, "data-sync-blocked", "true"), "blocked file row missing data-sync-blocked");
     assert(syncHasAttr(cards, "data-sync-refusal", "parse"), "blocked file row missing refusal tag");
-    assert(env.el("sync-preview-bar-text").textContent === "3 款工具 · 3 个文件有变化。预览不会写入文件。", "preview bar text: " + env.el("sync-preview-bar-text").textContent);
+    assert(env.el("sync-preview-bar-text").textContent === "2 款工具 · 3 个文件有变化；另有 1 款暂不能写入。预览不会写入文件。", "preview bar text: " + env.el("sync-preview-bar-text").textContent);
     assert(!env.el("sync-check-scope").hidden && !env.el("sync-check-scope").disabled, "check scope button not available");
 
     env.el("sync-back-scope").click();
@@ -4284,6 +4354,36 @@
     env.el("sync-back-scope").click();
     await env.flush();
     assert(env.requestsTo("/api/sync/confirm/cancel").length === 0, "no-change preview canceled a token");
+  });
+
+  scenario("sync unchanged recheck rotates token and cancels previous token first", async function () {
+    var env = syncScriptedEnv({
+      preview: function (req) {
+        if (req.path === "/api/sync/preview" && req.method === "POST") {
+          if (!req.body.confirm_token) {
+            return syncPreviewResponse(syncFullPreview(), "sync-token-1");
+          }
+          return syncPreviewResponse(syncFullPreview(), "sync-token-2", { unchanged: true });
+        }
+        return null;
+      }
+    });
+    env.load();
+    syncSelect(env, ["dsh", "codex", "claude"], ["models", "mcp"]);
+    env.el("sync-preview-button").click();
+    await env.flush();
+    env.el("sync-check-scope").click();
+    await env.flush();
+    var checkReqs = env.requestsTo("/api/sync/preview");
+    assert(checkReqs.length === 2 && checkReqs[1].body.confirm_token === "sync-token-1", "check token = " + JSON.stringify(checkReqs));
+    assert(env.syncDialog.open, "rotated unchanged check did not open confirm dialog");
+    var cancels = env.requestsTo("/api/sync/confirm/cancel");
+    assert(cancels.length === 1 && cancels[0].body.confirm_token === "sync-token-1", "old token was not canceled before storing rotated token: " + JSON.stringify(cancels));
+    env.el("sync-confirm-back").click();
+    await env.flush();
+    var afterBack = env.requestsTo("/api/sync/confirm/cancel");
+    assert(afterBack.length === 2 && afterBack[1].body.confirm_token === "sync-token-2", "rotated token not canceled on back: " + JSON.stringify(afterBack));
+    assert(!env.syncDialog.open, "back did not close rotated-token dialog");
   });
 
   scenario("sync 核对写入范围 unchanged opens confirm and changed re-previews", async function () {
@@ -4361,7 +4461,7 @@
     env2.el("sync-confirm-back").click();
     await env2.flush();
     var env2Cancels = env2.requestsTo("/api/sync/confirm/cancel");
-    assert(env2Cancels.length === 1 && env2Cancels[0].body.confirm_token === "sync-token-b", "changed token was not canceled: " + JSON.stringify(env2Cancels));
+    assert(env2Cancels.length === 2 && env2Cancels[0].body.confirm_token === "sync-token-1" && env2Cancels[1].body.confirm_token === "sync-token-b", "changed token was not canceled: " + JSON.stringify(env2Cancels));
     assert(!env2.syncDialog.open && !env2.el("shell").hasAttribute("inert"), "second dialog back did not clean up");
   });
 
@@ -4672,6 +4772,9 @@
       pending_sync: false,
       last_sync: {
         at: "2026-12-23T08:31:00Z",
+        at_text: "12-23 08:31",
+        at_title: "2026-12-23 08:31:00 UTC",
+        at_datetime: "2026-12-23T08:31:00Z",
         status: "written",
         pending: false,
         written_count: 2,
@@ -4740,6 +4843,7 @@
     assert(env.el("sync-result-bar-text").textContent === "DSH 已写入；Codex 已写入", "refreshed bar text: " + env.el("sync-result-bar-text").textContent);
     assert(env.el("sync-result-bar").getAttribute("data-result-pending") === "false", "refreshed pending attr");
     assert(env.el("sync-result-refresh").hidden, "refresh still visible after settled result");
+    assertContains(env.el("sync-title-line").textContent, "上次同步 12-23 08:31 · ", "refreshed header line: " + env.el("sync-title-line").textContent);
     assertContains(env.el("sync-title-line").textContent, "2 款已写入", "refreshed header line: " + env.el("sync-title-line").textContent);
     assert(env.el("sync-page").getAttribute("data-scope-confirmed") === "true", "refresh lost scope confirmation");
     assert(!env.el("sync-scope-note").hidden, "refresh hid scope note");
@@ -4793,6 +4897,283 @@
     assert(env.el("shell").hasAttribute("inert"), "focus loop dropped shell inert");
     assert(env.el("sync-confirm-back").disabled === false, "focus loop left back disabled");
     assert(env.el("sync-confirm-submit").disabled === false, "focus loop left submit disabled");
+  });
+
+  scenario("sync Claude preview and consent list actual changed files", async function () {
+    var onlySettings = syncTargetPlan("claude", [
+      syncFilePlan("/home/ubuntu/.claude/settings.json", true, {
+        updated: 1,
+        rows: [{ kind: "mod", label: "ANTHROPIC_AUTH_TOKEN", secret: true }]
+      }),
+      syncFilePlan("/home/ubuntu/.claude.json", false)
+    ]);
+    var settingsPreview = syncPreviewFixture([onlySettings], {
+      selection: { targets: ["claude"], contents: ["mcp"], default_model: "" }
+    });
+    var env = syncScriptedEnv({ previewFixture: function () { return settingsPreview; } });
+    env.load();
+    syncSelect(env, ["claude"], ["mcp"]);
+    env.el("sync-preview-button").click();
+    await env.flush();
+    var cardText = env.el("sync-preview-cards").textContent;
+    assertContains(cardText, "将写入明文 Key：~/.claude/settings.json。", "Claude settings-only preview list");
+    assertNotContains(cardText, "容器内的 MCP 文件在容器重建后会丢失。", "Claude settings-only preview container note");
+    env.el("sync-check-scope").click();
+    await env.flush();
+    assert(env.syncDialog.open, "Claude settings-only check did not open dialog");
+    assert(env.el("sync-claude-consent-text").textContent === "将写入明文 Key：~/.claude/settings.json。", "Claude settings-only consent text: " + env.el("sync-claude-consent-text").textContent);
+    assertNotContains(env.el("sync-claude-consent-text").textContent, "容器内的 MCP 文件在容器重建后会丢失。", "Claude settings-only consent container note");
+
+    var both = syncClaudeTarget();
+    var bothPreview = syncPreviewFixture([both], {
+      selection: { targets: ["claude"], contents: ["mcp"], default_model: "" }
+    });
+    var env2 = syncScriptedEnv({ previewFixture: function () { return bothPreview; } });
+    env2.load();
+    syncSelect(env2, ["claude"], ["mcp"]);
+    env2.el("sync-preview-button").click();
+    await env2.flush();
+    var bothText = env2.el("sync-preview-cards").textContent;
+    assertContains(bothText, "将写入明文 Key：~/.claude/settings.json、~/.claude.json。", "Claude both-files preview list");
+    assertContains(bothText, "容器内的 MCP 文件在容器重建后会丢失。", "Claude both-files preview container note");
+    env2.el("sync-check-scope").click();
+    await env2.flush();
+    assert(env2.el("sync-claude-consent-text").textContent === "将写入明文 Key：~/.claude/settings.json、~/.claude.json。容器内的 MCP 文件在容器重建后会丢失。", "Claude both-files consent text: " + env2.el("sync-claude-consent-text").textContent);
+  });
+
+  scenario("sync preview format-only and unlisted diff rows", async function () {
+    var formatOnly = syncTargetPlan("dsh", [
+      syncFilePlan("/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", true, {
+        added: 0, updated: 0, retained: 0, rows: []
+      })
+    ]);
+    var unlisted = syncTargetPlan("codex", [
+      syncFilePlan("/home/ubuntu/.codex/config.toml", true, {
+        added: 100, updated: 0, rows: [{ kind: "add", label: "gateway" }], unlisted_rows: 20
+      })
+    ]);
+    var preview = syncPreviewFixture([formatOnly, unlisted], {
+      selection: { targets: ["dsh", "codex"], contents: ["mcp"], default_model: "" }
+    });
+    var env = syncScriptedEnv({ previewFixture: function () { return preview; } });
+    env.load();
+    syncSelect(env, ["dsh", "codex"], ["mcp"]);
+    env.el("sync-preview-button").click();
+    await env.flush();
+    var cards = env.el("sync-preview-cards");
+    var nodes = syncCollect(cards);
+    var formatNode = null;
+    var unlistedNode = null;
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute && nodes[i].getAttribute("data-sync-file") === "/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml") {
+        formatNode = nodes[i];
+      }
+      if (nodes[i].getAttribute && nodes[i].getAttribute("data-sync-file") === "/home/ubuntu/.codex/config.toml") {
+        unlistedNode = nodes[i];
+      }
+    }
+    assert(formatNode !== null && unlistedNode !== null, "preview file nodes missing");
+    assertContains(formatNode.textContent, "仅格式变化", "format-only tag");
+    assertContains(formatNode.textContent, "条目内容相同，只统一格式和顺序。", "format-only note");
+    assertNotContains(formatNode.textContent, "有变化", "format-only generic changed tag");
+    assertContains(unlistedNode.textContent, "差异行只列出前 80 项，另有 20 项未列出；新增、更新的数量是完整的。", "unlisted diff note");
+  });
+
+  scenario("sync preview bar counts writable tools and hides all-blocked check", async function () {
+    var blockedCodex = {
+      tool: "codex",
+      blocked: true,
+      blocked_class: "parse",
+      blocked_path: "/home/ubuntu/.codex/config.toml",
+      blocked_reason: "无法解析",
+      changed_files: 0,
+      files: [{
+        path: "/home/ubuntu/.codex/config.toml", existed: true, changed: false, blocked: true,
+        refusal: { class: "parse", path: "/home/ubuntu/.codex/config.toml", reason: "无法解析" }
+      }]
+    };
+    var unchangedDsh = syncTargetPlan("dsh", [syncFilePlan("/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", false)]);
+    var mixed = syncPreviewFixture([unchangedDsh, blockedCodex], {
+      selection: { targets: ["dsh", "codex"], contents: ["mcp"], default_model: "" }
+    });
+    var env = syncScriptedEnv({ previewFixture: function () { return mixed; } });
+    env.load();
+    syncSelect(env, ["dsh", "codex"], ["mcp"]);
+    env.el("sync-preview-button").click();
+    await env.flush();
+    assert(env.el("sync-preview-bar-text").textContent === "1 款工具已是最新；另有 1 款暂不能写入。", "mixed unchanged and blocked bar: " + env.el("sync-preview-bar-text").textContent);
+    assert(env.el("sync-check-scope").hidden && env.el("sync-check-scope").disabled, "mixed unchanged check button visible");
+
+    var blockedClaude = {
+      tool: "claude",
+      blocked: true,
+      blocked_class: "unwritable",
+      blocked_path: "/home/ubuntu/.claude/settings.json",
+      blocked_reason: "目录不可写",
+      changed_files: 0,
+      files: [{
+        path: "/home/ubuntu/.claude/settings.json", existed: true, changed: false, blocked: true,
+        refusal: { class: "unwritable", path: "/home/ubuntu/.claude/settings.json", reason: "目录不可写" }
+      }]
+    };
+    var blockedDsh = {
+      tool: "dsh",
+      blocked: true,
+      blocked_class: "credential_conflict",
+      blocked_path: "/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml",
+      blocked_reason: "凭据冲突",
+      changed_files: 0,
+      files: [{
+        path: "/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", existed: true, changed: false, blocked: true,
+        refusal: { class: "credential_conflict", path: "/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", reason: "已有凭据会发送到新地址" }
+      }]
+    };
+    var allBlocked = syncPreviewFixture([blockedCodex, blockedClaude, blockedDsh], {
+      selection: { targets: ["codex", "claude", "dsh"], contents: ["mcp"], default_model: "" }
+    });
+    var env2 = syncScriptedEnv({ previewFixture: function () { return allBlocked; } });
+    env2.load();
+    syncSelect(env2, ["codex", "claude", "dsh"], ["mcp"]);
+    env2.el("sync-preview-button").click();
+    await env2.flush();
+    assert(env2.el("sync-preview-bar-text").textContent === "所选工具都暂不能写入，没有可以写入的内容。", "all blocked bar: " + env2.el("sync-preview-bar-text").textContent);
+    assert(env2.el("sync-check-scope").hidden && env2.el("sync-check-scope").disabled, "all blocked check button visible");
+    var nodes = syncCollect(env2.el("sync-preview-cards"));
+    var sawWarn = false;
+    var sawConflict = false;
+    var sawBlockedBadge = false;
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute && nodes[i].getAttribute("data-sync-refusal") === "parse") {
+        assert(nodes[i].className.indexOf("tag warn") !== -1, "parse refusal tag class = " + nodes[i].className);
+        sawWarn = true;
+      }
+      if (nodes[i].getAttribute && nodes[i].getAttribute("data-sync-refusal") === "credential_conflict") {
+        assert(nodes[i].className.indexOf("tag conflict") !== -1, "credential refusal tag class = " + nodes[i].className);
+        sawConflict = true;
+      }
+      if (nodes[i].className === "badge warn" && nodes[i].textContent === "暂不能写入") {
+        sawBlockedBadge = true;
+      }
+    }
+    assert(sawWarn, "parse refusal tag missing");
+    assert(sawConflict, "credential conflict refusal tag missing");
+    assert(sawBlockedBadge, "blocked preview badge should be warn");
+  });
+
+  scenario("sync result badges and server descriptions with separate next step", async function () {
+    var preview = syncPreviewFixture([syncClaudeTarget()], {
+      selection: { targets: ["claude"], contents: ["mcp"], default_model: "" }
+    });
+    var blockedDescription = "暂不能写入，文件没有改动。原因：~/.codex/config.toml 无法解析（array is incomplete）。";
+    var env = syncScriptedEnv({
+      previewFixture: function () { return preview; },
+      poll: function (req) {
+        return syncDoneOperation("op-sync-1", [
+          syncItemResult("dsh", "restore_failed", {
+            description: "恢复失败，原文件没能恢复。原因：~/.dsh/profiles/multica/cordis.patch.yml 回读不一致。",
+            next_step: "请根据恢复失败的文件路径手动恢复原文件。"
+          }),
+          syncItemResult("codex", "blocked", {
+            description: blockedDescription,
+            next_step: "修正后重新预览，或取消选择 Codex。",
+            reason: "cannot parse /home/ubuntu/.codex/config.toml: array is incomplete"
+          }),
+          syncItemResult("claude", "recovered", {
+            description: "写入中途失败，已改动的原文件已恢复。原因：~/.claude/settings.json 回读不一致。",
+            next_step: "请检查目录权限、磁盘空间或文件占用情况后重试。"
+          })
+        ], "partial");
+      }
+    });
+    env.load();
+    syncSelect(env, ["claude"], ["mcp"]);
+    await syncPreviewAndCheck(env);
+    env.el("sync-claude-checkbox").checked = true;
+    env.el("sync-claude-checkbox").dispatchEvent({ type: "change" });
+    env.el("sync-confirm-submit").click();
+    await env.flush();
+    await env.advance(500);
+    var rows = env.el("sync-result-body").children;
+    assert(rows.length === 3, "result rows = " + rows.length);
+    var texts = env.el("sync-result-body").textContent;
+    assertContains(texts, blockedDescription, "server blocked description");
+    assertContains(texts, "修正后重新预览，或取消选择 Codex。", "separate blocked next step");
+    assertContains(texts, "写入中途失败，已改动的原文件已恢复。原因：~/.claude/settings.json 回读不一致。", "server recovered description");
+    assertNotContains(texts, "/home/ubuntu", "absolute path leaked in result");
+    assertNotContains(texts, "cannot parse", "raw English reason rendered in result");
+    var dshRow = rows[0];
+    var codexRow = rows[1];
+    var claudeRow = rows[2];
+    assert(dshRow.children.length === 4 && codexRow.children.length === 4 && claudeRow.children.length === 4, "result rows should have four cells");
+    assert(codexRow.children[1].children[0].className === "badge warn", "blocked result badge class = " + codexRow.children[1].children[0].className);
+    assert(claudeRow.children[1].children[0].className === "badge warn", "recovered result badge class = " + claudeRow.children[1].children[0].className);
+    assert(dshRow.children[1].children[0].className === "badge err", "restore_failed result badge class = " + dshRow.children[1].children[0].className);
+    assert(codexRow.children[3].textContent === "修正后重新预览，或取消选择 Codex。", "codex next step cell: " + codexRow.children[3].textContent);
+    assert(claudeRow.children[2].textContent === "写入中途失败，已改动的原文件已恢复。原因：~/.claude/settings.json 回读不一致。", "claude recovered description cell: " + claudeRow.children[2].textContent);
+    assert(claudeRow.children[3].textContent === "请检查目录权限、磁盘空间或文件占用情况后重试。", "claude recovered next step cell: " + claudeRow.children[3].textContent);
+  });
+
+  scenario("sync time display uses server text before and after refresh", async function () {
+    var view = syncBaseView({
+      source: {
+        query_ready: true,
+        query_at: "2026-12-24T01:15:00Z",
+        query_at_text: "12-24 01:15",
+        query_at_title: "2026-12-24 01:15:00 UTC",
+        query_at_datetime: "2026-12-24T01:15:00Z",
+        models_ready: true,
+        models_at: "2026-12-24T01:15:00Z",
+        models_at_text: "12-24 01:15",
+        models_at_title: "2026-12-24 01:15:00 UTC",
+        models_at_datetime: "2026-12-24T01:15:00Z",
+        models_count: 1
+      },
+      last_sync: {
+        status: "written",
+        at: "2026-12-24T01:15:00Z",
+        at_text: "12-24 01:15",
+        at_title: "2026-12-24 01:15:00 UTC",
+        at_datetime: "2026-12-24T01:15:00Z"
+      }
+    });
+    var env = syncScriptedEnv({
+      view: function () { return view; },
+      other: function (req) {
+        if (req.path === "/api/magpie/key/query" && req.method === "POST") {
+          return { status: 200, data: { ok: true, query: { at: "2026-12-24 09:15 UTC+8", at_text: "12-24 01:15", at_title: "2026-12-24 01:15:00 UTC", at_datetime: "2026-12-24T01:15:00Z" } } };
+        }
+        return null;
+      }
+    });
+    env.load();
+    env.el("sync-source-key").textContent = "可调用 · 12-24 01:15 查询";
+    var before = env.el("sync-source-key").textContent;
+    env.el("sync-query-link").click();
+    await env.flush();
+    var after = env.el("sync-source-key").textContent;
+    assert(before === "可调用 · 12-24 01:15 查询" && after === before, "source time changed after refresh: before=" + before + " after=" + after);
+    var times = syncCollect(env.el("sync-source-key")).filter(function (node) { return node.tagName === "TIME"; });
+    assert(times.length === 1 && times[0].getAttribute("datetime") === "2026-12-24T01:15:00Z", "source time datetime preserved: " + (times.length ? times[0].getAttribute("datetime") : "missing"));
+    var header = env.el("sync-title-line");
+    assertContains(header.textContent, "上次同步 12-24 01:15", "header last sync text: " + header.textContent);
+    var headerTimes = syncCollect(header).filter(function (node) { return node.tagName === "TIME"; });
+    assert(headerTimes.length === 1 && headerTimes[0].getAttribute("datetime") === "2026-12-24T01:15:00Z", "header last sync datetime: " + (headerTimes.length ? headerTimes[0].getAttribute("datetime") : "missing"));
+    assert(env.el("sync-title-line").textContent.indexOf("上次同步 12-24 01:15") !== -1, "header text changed after query refresh");
+  });
+
+  scenario("sync page resumes polling a running operation on load", async function () {
+    var env = createEnv({ sync: { operationId: "op-resume", operationRunning: true } });
+    env.respond = function (req) {
+      if (req.path === "/api/sync/operations/op-resume" && req.method === "GET") {
+        return syncDoneOperation("op-resume", [syncItemResult("dsh", "written")]);
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    assert(env.requestsTo("/api/sync/operations/op-resume").length === 1, "resumed poll request count = " + env.requestsTo("/api/sync/operations/op-resume").length);
+    await env.flush();
+    assert(!env.el("sync-step-result").hidden && env.el("sync-step-scope").hidden, "resumed operation result step not shown");
+    assertContains(env.el("sync-result-body").textContent, "已写入", "resumed operation result body");
   });
 
   async function main() {

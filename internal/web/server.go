@@ -92,14 +92,15 @@ func parsePageTemplate(name string) (*template.Template, error) {
 			return template.HTML(template.HTMLEscapeString(value))
 		},
 		"adminTime":              formatAdminTime,
+		"syncTime":               formatSyncTime,
 		"syncResultDescription":  SyncResultRowDescription,
+		"syncResultNextStep":     SyncResultNextStep,
 		"syncRestoreFailureText": syncResultRestoreFailureText,
 		"syncResultBadgeClass":   SyncResultBadgeClass,
 		"syncResultBadgeLabel":   SyncResultBadgeLabel,
 		"syncResultKeyHint":      SyncResultKeyHint,
 		"syncRefusalLabel":       syncRefusalLabel,
 		"syncToolName":           SyncToolDisplayNameTemplate,
-		"syncResultNextStep":     syncResultNextStep,
 	}
 	return template.New(name + ".html").Funcs(funcs).Parse(string(data))
 }

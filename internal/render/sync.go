@@ -75,6 +75,7 @@ type FilePlan struct {
 	Refusal         *Refusal  `json:"refusal,omitempty"`
 	GenerateOnWrite bool      `json:"generate_on_write,omitempty"`
 	Note            string    `json:"note,omitempty"`
+	UnlistedRows    int       `json:"unlisted_rows,omitempty"`
 }
 
 // TargetPlan summarizes one selected tool in a sync preview.
@@ -424,13 +425,6 @@ func NewProcessKeyStatus(cfg Config) string {
 	return "mismatch"
 }
 
-// KeyFingerprint returns the SHA-256 hex digest of a credential; state stores
-// only this digest, never the key itself.
-func KeyFingerprint(key string) string {
-	sum := sha256.Sum256([]byte(key))
-	return hex.EncodeToString(sum[:])
-}
-
 func lookupEnvValue(env []string, name string) (string, bool) {
 	found := false
 	value := ""
@@ -646,31 +640,36 @@ func (r *Renderer) capturePlanFileGroup(entries []fileTransactionEntry) (bool, e
 			r.recordRefusal(classifyWriteCause(err), path, fmt.Sprintf("cannot inspect %s: %v", path, err))
 			return false, newFileGroupWriteError(entry.path, err)
 		}
-		if preflightErr := checkSyncWritePreflight(path); preflightErr != nil {
-			cause := preflightErr
-			r.recordRefusal(classifyWriteCause(cause), path, fmt.Sprintf("cannot write %s: %v", path, cause))
-			return false, newFileGroupWriteError(entry.path, cause)
-		}
 		oldHash := ""
 		if existed {
 			sum := sha256.Sum256([]byte(oldText))
 			oldHash = hex.EncodeToString(sum[:])
+		}
+		if existed && oldText == entry.text {
+			if !data.hasOrder(path) {
+				data.order = append(data.order, path)
+			}
+			data.existed[path] = existed
+			data.oldHashes[path] = oldHash
+			if _, exists := data.files[path]; !exists {
+				data.files[path] = &FilePlan{Path: path, Existed: true, Changed: false}
+			}
+			continue
+		}
+		if preflightErr := checkSyncWritePreflight(path); preflightErr != nil {
+			cause := preflightErr
+			r.recordRefusal(classifyWriteCause(cause), path, fmt.Sprintf("cannot write %s: %v", path, cause))
+			return false, newFileGroupWriteError(entry.path, cause)
 		}
 		if !data.hasOrder(path) {
 			data.order = append(data.order, path)
 		}
 		data.existed[path] = existed
 		data.oldHashes[path] = oldHash
-		if existed && oldText == entry.text {
-			if _, exists := data.files[path]; !exists {
-				data.files[path] = &FilePlan{Path: path, Existed: true, Changed: false}
-			}
-			continue
-		}
-		rows, added, updated, retained := computeDiffRows(r.cfg, r.tool, path, oldText, entry.text)
+		rows, added, updated, retained, unlisted := computeDiffRows(r.cfg, r.tool, path, oldText, entry.text)
 		data.files[path] = &FilePlan{
 			Path: path, Existed: existed, Changed: true,
-			Added: added, Updated: updated, Retained: retained, Rows: rows,
+			Added: added, Updated: updated, Retained: retained, Rows: rows, UnlistedRows: unlisted,
 		}
 		if _, exists := data.desired[path]; !exists {
 			data.desiredOrder = append(data.desiredOrder, path)
@@ -934,6 +933,7 @@ type diffAcc struct {
 	added    int
 	updated  int
 	retained int
+	total    int
 	cfg      Config
 	tool     string
 	limit    int
@@ -941,7 +941,7 @@ type diffAcc struct {
 
 const diffRowLimit = 80
 
-func computeDiffRows(cfg Config, tool, path, oldText, newText string) ([]DiffRow, int, int, int) {
+func computeDiffRows(cfg Config, tool, path, oldText, newText string) ([]DiffRow, int, int, int, int) {
 	var oldValue, newValue any
 	switch {
 	case strings.HasSuffix(path, ".toml"):
@@ -956,7 +956,11 @@ func computeDiffRows(cfg Config, tool, path, oldText, newText string) ([]DiffRow
 	}
 	acc := &diffAcc{cfg: cfg, tool: tool, limit: diffRowLimit}
 	diffValues(oldValue, newValue, nil, "", acc)
-	return acc.rows, acc.added, acc.updated, acc.retained
+	unlisted := acc.total - len(acc.rows)
+	if unlisted < 0 {
+		unlisted = 0
+	}
+	return acc.rows, acc.added, acc.updated, acc.retained, unlisted
 }
 
 func parseTOMLForDiff(text string) any {
@@ -1231,6 +1235,7 @@ func sortedMapKeys(values map[string]any) []string {
 
 func (acc *diffAcc) addRow(row DiffRow) {
 	acc.added++
+	acc.total++
 	if len(acc.rows) < acc.limit {
 		acc.rows = append(acc.rows, row)
 	}
@@ -1255,6 +1260,7 @@ func (acc *diffAcc) modRow(oldItem, newItem any, path []string, prefix, key stri
 		}
 	}
 	acc.updated++
+	acc.total++
 	if len(acc.rows) < acc.limit {
 		acc.rows = append(acc.rows, row)
 	}

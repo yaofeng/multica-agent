@@ -99,3 +99,89 @@ func TestFormatAdminTime(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatSyncTime(t *testing.T) {
+	utcNow := time.Date(2026, 12, 24, 8, 30, 0, 0, time.UTC)
+	shanghai := time.FixedZone("UTC+8", 8*60*60)
+	shanghaiNow := utcNow.In(shanghai)
+	newYork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("load DST timezone: %v", err)
+	}
+	tests := []struct {
+		name     string
+		value    string
+		now      time.Time
+		display  string
+		title    string
+		datetime string
+	}{
+		{
+			name:     "rfc3339 converted to container timezone",
+			value:    "2026-12-24T01:15:00Z",
+			now:      shanghaiNow,
+			display:  "12-24 09:15",
+			title:    "2026-12-24 09:15:00 UTC+8",
+			datetime: "2026-12-24T09:15:00+08:00",
+		},
+		{
+			name:     "short magpie timestamp UTC+8",
+			value:    "2026-12-24 09:15 UTC+8",
+			now:      utcNow,
+			display:  "12-24 01:15",
+			title:    "2026-12-24 01:15:00 UTC",
+			datetime: "2026-12-24T01:15:00Z",
+		},
+		{
+			name:     "short magpie timestamp same container timezone",
+			value:    "2026-12-24 09:15 UTC+8",
+			now:      shanghaiNow,
+			display:  "12-24 09:15",
+			title:    "2026-12-24 09:15:00 UTC+8",
+			datetime: "2026-12-24T09:15:00+08:00",
+		},
+		{
+			name:     "negative fractional offset converted to UTC",
+			value:    "2026-12-23 20:45 UTC-5:30",
+			now:      utcNow,
+			display:  "12-24 02:15",
+			title:    "2026-12-24 02:15:00 UTC",
+			datetime: "2026-12-24T02:15:00Z",
+		},
+		{
+			name:     "DST container timezone",
+			value:    "2026-07-01T12:30:00Z",
+			now:      time.Date(2026, 12, 23, 3, 30, 0, 0, newYork),
+			display:  "07-01 08:30",
+			title:    "2026-07-01 08:30:00 EDT",
+			datetime: "2026-07-01T08:30:00-04:00",
+		},
+		{
+			name:     "fractional seconds and offset input",
+			value:    "2026-01-02T03:04:05.123456789+08:00",
+			now:      utcNow,
+			display:  "01-01 19:04",
+			title:    "2026-01-01 19:04:05 UTC",
+			datetime: "2026-01-01T19:04:05Z",
+		},
+		{
+			name:     "unparseable shown verbatim",
+			value:    "刚刚",
+			now:      utcNow,
+			display:  "刚刚",
+			title:    "刚刚",
+			datetime: "刚刚",
+		},
+		{
+			name: "empty",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatSyncTime(tc.value, tc.now)
+			if got.Display != tc.display || got.Title != tc.title || got.Datetime != tc.datetime {
+				t.Fatalf("formatSyncTime(%q, %v) = %+v, want display=%q title=%q datetime=%q", tc.value, tc.now, got, tc.display, tc.title, tc.datetime)
+			}
+		})
+	}
+}

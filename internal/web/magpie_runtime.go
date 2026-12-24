@@ -16,17 +16,18 @@ const (
 	MagpieStateDisabled     = "disabled"
 	MagpieStateRecovery     = "manual_recovery"
 
-	MagpieTakeoverNoScopeText     = "已接管 Magpie。目前还没有已确认的同步范围，工具配置不会被改动。"
-	MagpieClaudeStartupSkipText   = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在工具同步中单独确认。"
-	MagpieClaudeStartupSkipPrefix = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在"
-	MagpieClaudeStartupSkipSuffix = "中单独确认。"
-	MagpieClearImpactText         = "删除页面保存的 Magpie 地址和密钥，并停止管理 Magpie。已经写入工具配置的内容不会被改动，之后启动时不再自动配置工具。"
-	MagpieRestoreImpactText       = "改回使用容器环境变量里的 Magpie 地址和密钥。恢复后会立即按环境变量自动配置工具，Claude 的密钥除外。"
-	MagpieAddressChangeText       = "保存后，原来的密钥不再使用，查询结果和模型列表会被清除。"
-	MagpieReadOnlyTag             = "只读"
-	MagpieReadOnlyNote            = "只读密钥只能查看信息和用量，不能用于同步"
-	MagpieNoLimitsText            = "未设额度限制"
-	MagpieUnknownText             = "未知"
+	MagpieTakeoverNoScopeText             = "已接管 Magpie。目前还没有已确认的同步范围，工具配置不会被改动。"
+	MagpieClaudeStartupSkipText           = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在工具同步中单独确认。"
+	MagpieClaudeStartupSkipPrefix         = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在"
+	MagpieClaudeStartupSkipSuffix         = "中单独确认。"
+	MagpieClaudeStartupAddressInvalidText = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要写入时，请部署者修改 MAGPIE_BASE_URL，改用可经代理访问的地址后再同步。"
+	MagpieClearImpactText                 = "删除页面保存的 Magpie 地址和密钥，并停止管理 Magpie。已经写入工具配置的内容不会被改动，之后启动时不再自动配置工具。"
+	MagpieRestoreImpactText               = "改回使用容器环境变量里的 Magpie 地址和密钥。恢复后会立即按环境变量自动配置工具，Claude 的密钥除外。"
+	MagpieAddressChangeText               = "保存后，原来的密钥不再使用，查询结果和模型列表会被清除。"
+	MagpieReadOnlyTag                     = "只读"
+	MagpieReadOnlyNote                    = "只读密钥只能查看信息和用量，不能用于同步"
+	MagpieNoLimitsText                    = "未设额度限制"
+	MagpieUnknownText                     = "未知"
 )
 
 type MagpieStatusView struct {
@@ -75,6 +76,7 @@ type MagpiePageView struct {
 	ClaudeStartupText    string              `json:"claude_startup_text,omitempty"`
 	ClaudeStartupPrefix  string              `json:"-"`
 	ClaudeStartupSuffix  string              `json:"-"`
+	ClaudeStartupLink    bool                `json:"-"`
 	ReadOnlyTag          string              `json:"read_only_tag,omitempty"`
 	ReadOnlyNote         string              `json:"read_only_note,omitempty"`
 	Query                *MagpieQueryView    `json:"query,omitempty"`
@@ -817,6 +819,8 @@ func magpieModelsResponseHasMissingID(raw map[string]any) bool {
 
 func magpieModelsViewFromRender(models []render.Model, now time.Time) *MagpieModelsView {
 	view := &MagpieModelsView{At: formatMagpieShortTime(now), Status: "刷新成功"}
+	formatted := formatSyncTime(view.At, now)
+	view.AtText, view.AtTitle, view.AtDatetime = formatted.Display, formatted.Title, formatted.Datetime
 	for _, model := range models {
 		label := "未知"
 		if model.DisplayName != nil && strings.TrimSpace(*model.DisplayName) != "" {
@@ -993,7 +997,9 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 			view.ClaudeStartupText = MagpieClaudeStartupSkipText
 			view.ClaudeStartupPrefix = MagpieClaudeStartupSkipPrefix
 			view.ClaudeStartupSuffix = MagpieClaudeStartupSkipSuffix
+			view.ClaudeStartupLink = true
 			target, display, ok := magpieInheritedTarget(cfg)
+			addressValid := false
 			if ok {
 				view.Target = display
 				view.TargetInput = display
@@ -1001,12 +1007,20 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 				if policyErr := validateCredentialTargetForMode(cfg, ConnectionModeInherited, target); policyErr != nil {
 					view.Status.Reason = "MAGPIE_BASE_URL 是回环或未指定地址，页面不能代为查询密钥和刷新模型，工具配置不受影响。"
 					view.Status.NextStep = "需要页面查询时，请部署者修改 MAGPIE_BASE_URL，改用可经代理访问的地址。"
+				} else {
+					addressValid = true
 				}
 			} else {
 				view.Target = raw
 				view.TargetInput = raw
 				view.Status.Reason = "MAGPIE_BASE_URL 不是有效的 HTTPS 服务根地址。"
 				view.Status.NextStep = "请部署者修正环境变量，或在页面保存连接接管配置。"
+			}
+			if !addressValid {
+				view.ClaudeStartupText = MagpieClaudeStartupAddressInvalidText
+				view.ClaudeStartupPrefix = ""
+				view.ClaudeStartupSuffix = ""
+				view.ClaudeStartupLink = false
 			}
 			view.StartupRender = c.magpieStartupRenderForPage(mode, raw)
 		}
@@ -1035,6 +1049,26 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 	return view
 }
 
+func (c *RuntimeController) magpieGoSyncAddressValid(snapshot State, mode string) bool {
+	cfg := c.cfg.withDefaults()
+	switch mode {
+	case ConnectionModeInherited:
+		target, _, ok := magpieInheritedTarget(cfg)
+		if !ok {
+			return false
+		}
+		return validateCredentialTargetForMode(cfg, ConnectionModeInherited, target) == nil
+	case ConnectionModeTakeover:
+		saved := snapshot.Connections.Magpie.Saved
+		if saved == nil {
+			return false
+		}
+		return validateCredentialTargetForMode(cfg, ConnectionModeTakeover, saved.Target) == nil
+	default:
+		return false
+	}
+}
+
 func (c *RuntimeController) magpieGoSync(snapshot State, view MagpiePageView, snapErr error) bool {
 	if snapErr != nil || c.magpieOperationBlocked() != nil {
 		return false
@@ -1043,6 +1077,9 @@ func (c *RuntimeController) magpieGoSync(snapshot State, view MagpiePageView, sn
 		return false
 	}
 	if view.Status.State != MagpieStateTakeover && view.Status.State != MagpieStateInherited {
+		return false
+	}
+	if !c.magpieGoSyncAddressValid(snapshot, magpieModeOf(snapshot)) {
 		return false
 	}
 	if !view.KeyConfigured {

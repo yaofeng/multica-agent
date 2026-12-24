@@ -3480,6 +3480,7 @@
     var confirmFiles = document.getElementById("sync-confirm-files");
     var confirmBlocked = document.getElementById("sync-confirm-blocked");
     var claudeConsent = document.getElementById("sync-claude-consent");
+    var claudeConsentText = document.getElementById("sync-claude-consent-text");
     var claudeCheckbox = document.getElementById("sync-claude-checkbox");
     var confirmImpact = document.getElementById("sync-confirm-impact");
     var confirmError = document.getElementById("sync-confirm-error");
@@ -3604,24 +3605,26 @@
       setMessage(resultError, message, !!message);
     }
 
-    function formatSyncTime(raw) {
-      if (!raw) {
-        return "";
+    function updateSyncTime(container, prefix, text, title, datetime, suffix) {
+      if (!container) {
+        return;
       }
-      try {
-        if (typeof Date !== "function") {
-          return String(raw);
+      container.textContent = "";
+      if (prefix) {
+        appendText(container, prefix);
+      }
+      if (text) {
+        var timeEl = newEl("time", "", text);
+        if (title) {
+          timeEl.setAttribute("title", title);
         }
-        var date = new Date(raw);
-        if (!date || typeof date.getTime !== "function" || isNaN(date.getTime())) {
-          return String(raw);
+        if (datetime) {
+          timeEl.setAttribute("datetime", datetime);
         }
-        function pad(value) {
-          return value < 10 ? "0" + value : "" + value;
-        }
-        return pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
-      } catch (e) {
-        return String(raw);
+        container.appendChild(timeEl);
+      }
+      if (suffix) {
+        appendText(container, suffix);
       }
     }
 
@@ -3630,7 +3633,7 @@
         return "";
       }
       var text = String(path);
-      var markers = ["/.claude.json", "/.claude/", "/.codex/", "/.dsh/"];
+      var markers = ["/.claude.json", "/.claude/", "/.codex/", "/.dsh/", "/.claude", "/.codex", "/.dsh"];
       for (var i = 0; i < markers.length; i++) {
         var index = text.indexOf(markers[i]);
         if (index >= 0) {
@@ -3657,10 +3660,6 @@
         return "凭据冲突";
       }
       return "无法安全修改";
-    }
-
-    function keyStatusText(status) {
-      return status === "available" ? "新进程可取得 Key" : "生效未验证";
     }
 
     function keyStatusHint(status) {
@@ -3806,14 +3805,14 @@
       }
       if (sourceKey) {
         if (source.query_ready) {
-          sourceKey.textContent = "可调用 · " + (formatSyncTime(source.query_at) || "") + " 查询";
+          updateSyncTime(sourceKey, "可调用 · ", source.query_at_text || "", source.query_at_title || "", source.query_at_datetime || "", " 查询");
         } else {
           sourceKey.textContent = "尚未查询";
         }
       }
       if (sourceModels) {
         if (source.models_ready) {
-          sourceModels.textContent = (typeof source.models_count === "number" ? source.models_count : 0) + " 个模型 · " + (formatSyncTime(source.models_at) || "") + " 更新";
+          updateSyncTime(sourceModels, (typeof source.models_count === "number" ? source.models_count : 0) + " 个模型 · ", source.models_at_text || "", source.models_at_title || "", source.models_at_datetime || "", " 更新");
         } else {
           sourceModels.textContent = "尚未刷新";
         }
@@ -3930,9 +3929,12 @@
         var tone = headerTone(lastSync);
         lastLine.appendChild(newEl("i", "led" + (tone ? " " + tone : "")));
         appendText(lastLine, "上次同步 ");
-        var timeEl = newEl("time", "", formatSyncTime(lastSync.at));
-        if (lastSync.at) {
-          timeEl.setAttribute("datetime", lastSync.at);
+        var timeEl = newEl("time", "", lastSync.at_text || "");
+        if (lastSync.at_title) {
+          timeEl.setAttribute("title", lastSync.at_title);
+        }
+        if (lastSync.at_datetime || lastSync.at) {
+          timeEl.setAttribute("datetime", lastSync.at_datetime || lastSync.at);
         }
         lastLine.appendChild(timeEl);
         appendText(lastLine, " · " + headerLabel(lastSync));
@@ -3987,6 +3989,9 @@
           state.source = state.source || {};
           state.source.query_ready = true;
           state.source.query_at = view.query.at || "";
+          state.source.query_at_text = view.query.at_text || "";
+          state.source.query_at_title = view.query.at_title || "";
+          state.source.query_at_datetime = view.query.at_datetime || "";
           if (typeof view.key_source === "string" && view.key_source) {
             state.source.key_source = view.key_source;
           }
@@ -4004,6 +4009,9 @@
           state.source = state.source || {};
           state.source.models_ready = true;
           state.source.models_at = view.models.at || "";
+          state.source.models_at_text = view.models.at_text || "";
+          state.source.models_at_title = view.models.at_title || "";
+          state.source.models_at_datetime = view.models.at_datetime || "";
           var entries = view.models.models || [];
           var options = [];
           for (var i = 0; i < entries.length; i++) {
@@ -4221,7 +4229,7 @@
 
     function previewCardBadge(target) {
       if (target.blocked) {
-        return { label: "暂不能写入", className: "badge err" };
+        return { label: "暂不能写入", className: "badge warn" };
       }
       var changed = target.changed_files || 0;
       if (target.tool === "claude" && changed > 0) {
@@ -4268,7 +4276,41 @@
         more.appendChild(newEl("summary", "", "保留 " + file.retained + " 项"));
         diff.appendChild(more);
       }
+      if ((file.unlisted_rows || 0) > 0) {
+        diff.appendChild(newEl("p", "muted sync-diff-note", "差异行只列出前 80 项，另有 " + file.unlisted_rows + " 项未列出；新增、更新的数量是完整的。"));
+      }
       container.appendChild(diff);
+    }
+
+    function claudeWritePaths(target) {
+      var files = (target && target.files) || [];
+      var paths = [];
+      for (var i = 0; i < files.length; i++) {
+        var file = files[i];
+        if (!file || !file.changed || file.blocked || file.refusal) {
+          continue;
+        }
+        var display = shortSyncPath(file.path || "");
+        if (display && paths.indexOf(display) === -1) {
+          paths.push(display);
+        }
+      }
+      return paths;
+    }
+
+    function claudeWriteText(target) {
+      var paths = claudeWritePaths(target);
+      if (!paths.length) {
+        return "";
+      }
+      var text = "将写入明文 Key：" + paths.join("、") + "。";
+      for (var i = 0; i < paths.length; i++) {
+        if (/\.claude\.json$/.test(paths[i])) {
+          text += "容器内的 MCP 文件在容器重建后会丢失。";
+          break;
+        }
+      }
+      return text;
     }
 
     function renderPreviewCards(preview) {
@@ -4301,7 +4343,7 @@
           if (file.blocked || file.refusal) {
             details.setAttribute("data-sync-blocked", "true");
             var refusalClass = (file.refusal && file.refusal.class) || target.blocked_class || "";
-            var refusalTag = newEl("span", "tag conflict", refusalLabel(refusalClass));
+            var refusalTag = newEl("span", refusalClass === "credential_conflict" ? "tag conflict" : "tag warn", refusalLabel(refusalClass));
             refusalTag.setAttribute("data-sync-refusal", refusalClass);
             summary.appendChild(refusalTag);
             details.appendChild(summary);
@@ -4319,14 +4361,18 @@
                 summary.appendChild(newEl("span", "tag", "更新 " + file.updated));
               }
               if (!(file.added > 0) && !(file.updated > 0)) {
-                summary.appendChild(newEl("span", "tag", "有变化"));
+                summary.appendChild(newEl("span", "tag", "仅格式变化"));
               }
             } else {
               summary.appendChild(newEl("span", "tag", "已是最新"));
             }
             details.appendChild(summary);
             if (changed) {
-              appendDiffRows(details, file);
+              if (!(file.added > 0) && !(file.updated > 0)) {
+                details.appendChild(newEl("p", "muted sync-format-note", "条目内容相同，只统一格式和顺序。"));
+              } else {
+                appendDiffRows(details, file);
+              }
             }
           }
           card.appendChild(details);
@@ -4344,7 +4390,10 @@
           }
         }
         if (target.tool === "claude" && !target.blocked && (target.changed_files || 0) > 0) {
-          card.appendChild(newEl("p", "muted sync-claude-note", "两处将写入明文 Key。容器内的 MCP 文件在容器重建后会丢失。"));
+          var claudeNote = claudeWriteText(target);
+          if (claudeNote) {
+            card.appendChild(newEl("p", "muted sync-claude-note", claudeNote));
+          }
         }
         if (!target.blocked && (target.changed_files || 0) === 0) {
           card.appendChild(newEl("p", "muted", "内容已是最新，文件没有改动。"));
@@ -4357,15 +4406,35 @@
       if (!previewBarText) {
         return;
       }
+      var targets = (preview && preview.targets) || [];
+      var writable = 0;
+      var blocked = 0;
+      for (var i = 0; i < targets.length; i++) {
+        if (targets[i] && targets[i].blocked) {
+          blocked++;
+        } else {
+          writable++;
+        }
+      }
       if (preview && preview.has_changes) {
-        var text = (preview.selection && preview.selection.targets ? preview.selection.targets.length : 0) + " 款工具 · " + (preview.changes || 0) + " 个文件有变化。预览不会写入文件。";
+        var text = writable + " 款工具 · " + (preview.changes || 0) + " 个文件有变化";
+        if (blocked > 0) {
+          text += "；另有 " + blocked + " 款暂不能写入";
+        }
+        text += "。预览不会写入文件。";
         previewBarText.textContent = message || text;
         if (checkScopeButton) {
           checkScopeButton.hidden = !state.token;
           checkScopeButton.disabled = !state.token;
         }
       } else {
-        previewBarText.textContent = message || "所选工具都已是最新，没有需要写入的变化。";
+        var emptyText = "所选工具都已是最新，没有需要写入的变化。";
+        if (blocked > 0 && writable === 0) {
+          emptyText = "所选工具都暂不能写入，没有可以写入的内容。";
+        } else if (blocked > 0) {
+          emptyText = writable + " 款工具已是最新；另有 " + blocked + " 款暂不能写入。";
+        }
+        previewBarText.textContent = message || emptyText;
         if (checkScopeButton) {
           checkScopeButton.hidden = true;
           checkScopeButton.disabled = true;
@@ -4470,7 +4539,12 @@
           if (res.ok && data.preview) {
             state.preview = data.preview;
             state.previewSelection = data.preview.selection || selection;
-            state.token = data.confirm_token || "";
+            var previousToken = state.token || options.confirmToken || "";
+            var nextToken = data.confirm_token || "";
+            if (previousToken && nextToken && previousToken !== nextToken) {
+              cancelSyncToken(previousToken);
+            }
+            state.token = nextToken;
             if (options.openIfSignature) {
               if (JSON.stringify(data.preview) === options.openIfSignature && state.token) {
                 renderPreview(data.preview, "");
@@ -4512,7 +4586,12 @@
         if (res.ok && data.preview) {
           state.preview = data.preview;
           state.previewSelection = data.preview.selection || selection;
-          state.token = data.confirm_token || "";
+          var previousPreviewToken = state.token || "";
+          var nextPreviewToken = data.confirm_token || "";
+          if (previousPreviewToken && nextPreviewToken && previousPreviewToken !== nextPreviewToken) {
+            cancelSyncToken(previousPreviewToken);
+          }
+          state.token = nextPreviewToken;
           var text = options.message || data.message || "";
           renderPreview(data.preview, text);
           return;
@@ -4723,6 +4802,9 @@
           confirmBlocked.textContent = "";
           confirmBlocked.hidden = true;
         }
+      }
+      if (claudeConsentText) {
+        claudeConsentText.textContent = claudeWriteText(info.claudeTarget);
       }
       updateConfirmImpact();
     }
@@ -5025,7 +5107,11 @@
       var targets = pendingSelectionTargets();
       var items = [];
       for (var i = 0; i < targets.length; i++) {
-        items.push({ tool: targets[i], result: "pending" });
+        items.push({
+          tool: targets[i],
+          result: "pending",
+          description: "连接中断，没有收到写入结果。请先核对工具文件，不要立即重试。"
+        });
       }
       return items;
     }
@@ -5111,17 +5197,6 @@
       tick();
     }
 
-    function sentence(text) {
-      var value = String(text == null ? "" : text).trim();
-      if (!value) {
-        return "";
-      }
-      if (/[。！？]$/.test(value)) {
-        return value;
-      }
-      return value + "。";
-    }
-
     function resultLabel(result) {
       switch (result) {
         case "pending":
@@ -5149,96 +5224,13 @@
       if (result === "written") {
         return "ok";
       }
-      if (result === "recovered" || result === "unwritten" || result === "pending") {
+      if (result === "recovered" || result === "unwritten" || result === "pending" || result === "blocked") {
         return "warn";
       }
-      if (result === "restore_failed" || result === "blocked") {
+      if (result === "restore_failed") {
         return "err";
       }
       return "";
-    }
-
-    function resultNextStep(item) {
-      if (item.result === "blocked") {
-        return "请按提示修正后重新预览。";
-      }
-      if (item.result === "unwritten" || item.result === "recovered") {
-        return "请检查目录权限、磁盘空间或文件占用情况后重试。";
-      }
-      if (item.result === "restore_failed") {
-        return "请根据恢复失败的文件路径手动恢复原文件。";
-      }
-      return "";
-    }
-
-    function resultDescription(item) {
-      var name = toolName(item.tool);
-      var result = item.result;
-      if (result === "pending") {
-        return "连接中断，没有收到写入结果。请先核对工具文件，不要立即重试。";
-      }
-      if (result === "written") {
-        var desc = "回读通过 · " + keyStatusText(item.key_status) + "。运行中的任务没有中断，重启 " + name + " 后生效。";
-        if (item.tool === "claude") {
-          desc += "容器内的 MCP 文件在容器重建后会丢失。";
-        }
-        return desc;
-      }
-      if (result === "unchanged") {
-        return "内容已是最新，文件没有改动。";
-      }
-      if (result === "skipped") {
-        if (item.tool === "claude") {
-          return "本次未授权明文写入，文件没有改动。";
-        }
-        return "暂不能写入，文件没有改动。";
-      }
-      if (result === "recovered") {
-        var recovered = "写入后校验失败，原文件已恢复。";
-        var recoveredReason = sentence(item.reason);
-        if (recoveredReason) {
-          recovered += "原因：" + recoveredReason;
-        }
-        var recoveredNext = resultNextStep(item);
-        if (recoveredNext) {
-          recovered += "下一步：" + recoveredNext;
-        }
-        return recovered;
-      }
-      if (result === "unwritten") {
-        var unwrittenReason = sentence(item.reason) || "写入失败。";
-        var unwritten = unwrittenReason + "文件没有改动。";
-        var unwrittenNext = resultNextStep(item);
-        if (unwrittenNext) {
-          unwritten += "下一步：" + unwrittenNext;
-        }
-        return unwritten;
-      }
-      if (result === "restore_failed") {
-        var failed = "恢复失败，原文件没能恢复。";
-        var failedReason = sentence(item.reason);
-        if (failedReason) {
-          failed += "原因：" + failedReason;
-        }
-        var failedNext = resultNextStep(item);
-        if (failedNext) {
-          failed += "下一步：" + failedNext;
-        }
-        return failed;
-      }
-      if (result === "blocked") {
-        var blocked = "暂不能写入，文件没有改动。";
-        var blockedReason = sentence(item.reason);
-        if (blockedReason) {
-          blocked += "原因：" + blockedReason;
-        }
-        var blockedNext = resultNextStep(item);
-        if (blockedNext) {
-          blocked += "下一步：" + blockedNext;
-        }
-        return blocked;
-      }
-      return sentence(item.reason);
     }
 
     function resultKeyHint(item) {
@@ -5289,14 +5281,17 @@
       return "unwritten";
     }
 
-    function headerFromItems(items, at, pending) {
+    function headerFromItems(items, at, pending, atText, atTitle, atDatetime) {
       var list = items || [];
       if (pending) {
-        return { at: at || "", status: "pending", pending: true, written_count: 0, items: list };
+        return { at: at || "", at_text: atText || "", at_title: atTitle || "", at_datetime: atDatetime || "", status: "pending", pending: true, written_count: 0, items: list };
       }
       var status = rollupStatus(list);
       return {
         at: at || "",
+        at_text: atText || "",
+        at_title: atTitle || "",
+        at_datetime: atDatetime || "",
         status: status,
         pending: false,
         written_count: countWritten(list),
@@ -5355,14 +5350,17 @@
           var tdResult = newEl("td");
           tdResult.appendChild(newEl("span", "badge " + resultBadgeClass(item.result), resultLabel(item.result)));
           var tdDesc = newEl("td");
-          appendText(tdDesc, resultDescription(item));
+          appendText(tdDesc, item.description || "");
           var hint = resultKeyHint(item);
           if (hint) {
             tdDesc.appendChild(newEl("p", "note warn sync-key-hint", hint));
           }
+          var tdNext = newEl("td");
+          appendText(tdNext, item.next_step || "");
           tr.appendChild(tdTool);
           tr.appendChild(tdResult);
           tr.appendChild(tdDesc);
+          tr.appendChild(tdNext);
           resultBody.appendChild(tr);
         }
       }
@@ -5372,7 +5370,7 @@
       renderRestoreFailure(list);
       if (resultBarText) {
         if (pending) {
-          var at = options.at ? formatSyncTime(options.at) : "";
+          var at = options.at_text || "";
           resultBarText.textContent = at ? "上次同步 " + at + " · 结果待核实" : "结果待核实";
         } else if (list.length) {
           var parts = [];
@@ -5406,8 +5404,8 @@
         resultBar.setAttribute("data-result-retry-tool", retryTool);
         resultBar.setAttribute("data-result-pending", pending ? "true" : "false");
       }
-      state.lastResult = { items: list, pending: pending, at: options.at || "" };
-      updateHeader(state.pendingSync, headerFromItems(list, options.at || "", pending));
+      state.lastResult = { items: list, pending: pending, at: options.at || "", at_text: options.at_text || "", at_title: options.at_title || "", at_datetime: options.at_datetime || "" };
+      updateHeader(state.pendingSync, headerFromItems(list, options.at || "", pending, options.at_text || "", options.at_title || "", options.at_datetime || ""));
     }
 
     function finishOperation(op) {
@@ -5424,13 +5422,17 @@
       if (pending && items.length === 0) {
         items = pendingItems();
       }
-      var at = (op && (op.updated_at || op.created_at)) || "";
+      var resultInfo = (op && op.result) || {};
+      var at = resultInfo.at || (op && (op.updated_at || op.created_at)) || "";
+      var atText = resultInfo.at_text || "";
+      var atTitle = resultInfo.at_title || "";
+      var atDatetime = resultInfo.at_datetime || "";
       state.scopeConfirmed = true;
       state.pendingSync = false;
       updateScopeNote();
       updatePageAttrs();
       showResultError("");
-      renderResult(items, { at: at, pending: pending });
+      renderResult(items, { at: at, at_text: atText, at_title: atTitle, at_datetime: atDatetime, pending: pending });
       setActiveStep("result");
     }
 
@@ -5502,7 +5504,7 @@
           }
         }
         showResultError("");
-        renderResult(items, { at: last.at || "", pending: pending });
+        renderResult(items, { at: last.at || "", at_text: last.at_text || "", at_title: last.at_title || "", at_datetime: last.at_datetime || "", pending: pending });
         setActiveStep("result");
       }).then(function () {
         state.resultRefreshPending = false;
@@ -5672,6 +5674,15 @@
       setActiveStep("preview");
     } else {
       setActiveStep("scope");
+    }
+    var runningOperationId = page.getAttribute("data-operation-id") || "";
+    if (runningOperationId && page.getAttribute("data-operation-running") === "true") {
+      state.applying = true;
+      state.applyPending = true;
+      state.operationId = runningOperationId;
+      renderResult(pendingItems(), { pending: true });
+      setActiveStep("result");
+      startSyncPolling(runningOperationId);
     }
   }
 

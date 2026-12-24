@@ -67,18 +67,24 @@ type SyncModelOption struct {
 }
 
 type SyncSourceView struct {
-	Mode          string `json:"mode"`
-	ModeLabel     string `json:"mode_label"`
-	Target        string `json:"target,omitempty"`
-	KeyConfigured bool   `json:"key_configured"`
-	KeySource     string `json:"key_source,omitempty"`
-	KeyReadOnly   bool   `json:"key_read_only"`
-	AddressValid  bool   `json:"address_valid"`
-	QueryReady    bool   `json:"query_ready"`
-	QueryAt       string `json:"query_at,omitempty"`
-	ModelsReady   bool   `json:"models_ready"`
-	ModelsAt      string `json:"models_at,omitempty"`
-	ModelsCount   int    `json:"models_count"`
+	Mode             string `json:"mode"`
+	ModeLabel        string `json:"mode_label"`
+	Target           string `json:"target,omitempty"`
+	KeyConfigured    bool   `json:"key_configured"`
+	KeySource        string `json:"key_source,omitempty"`
+	KeyReadOnly      bool   `json:"key_read_only"`
+	AddressValid     bool   `json:"address_valid"`
+	QueryReady       bool   `json:"query_ready"`
+	QueryAt          string `json:"query_at,omitempty"`
+	QueryAtText      string `json:"query_at_text,omitempty"`
+	QueryAtTitle     string `json:"query_at_title,omitempty"`
+	QueryAtDatetime  string `json:"query_at_datetime,omitempty"`
+	ModelsReady      bool   `json:"models_ready"`
+	ModelsAt         string `json:"models_at,omitempty"`
+	ModelsAtText     string `json:"models_at_text,omitempty"`
+	ModelsAtTitle    string `json:"models_at_title,omitempty"`
+	ModelsAtDatetime string `json:"models_at_datetime,omitempty"`
+	ModelsCount      int    `json:"models_count"`
 }
 
 type SyncScopeView struct {
@@ -92,6 +98,9 @@ type SyncScopeView struct {
 
 type SyncResultView struct {
 	At                 string           `json:"at"`
+	AtText             string           `json:"at_text,omitempty"`
+	AtTitle            string           `json:"at_title,omitempty"`
+	AtDatetime         string           `json:"at_datetime,omitempty"`
 	Status             string           `json:"status"`
 	Label              string           `json:"label,omitempty"`
 	Detail             string           `json:"detail,omitempty"`
@@ -147,9 +156,13 @@ type SyncPreviewResponse struct {
 }
 
 type SyncOperationResult struct {
-	Status  string           `json:"status"`
-	Detail  string           `json:"detail,omitempty"`
-	Targets []SyncItemResult `json:"targets"`
+	Status     string           `json:"status"`
+	Detail     string           `json:"detail,omitempty"`
+	At         string           `json:"at,omitempty"`
+	AtText     string           `json:"at_text,omitempty"`
+	AtTitle    string           `json:"at_title,omitempty"`
+	AtDatetime string           `json:"at_datetime,omitempty"`
+	Targets    []SyncItemResult `json:"targets"`
 }
 
 type syncSelection struct {
@@ -229,7 +242,7 @@ func syncOverallLabel(status string) string {
 func syncItemsFromApplyResult(result render.ApplyResult, key string) []SyncItemResult {
 	items := make([]SyncItemResult, 0, len(result.Targets))
 	for _, target := range result.Targets {
-		items = append(items, SyncItemResult{
+		item := SyncItemResult{
 			Tool:               target.Tool,
 			Result:             target.Status,
 			Class:              string(target.Class),
@@ -238,7 +251,9 @@ func syncItemsFromApplyResult(result render.ApplyResult, key string) []SyncItemR
 			Restored:           target.Status == SyncResultRecovered,
 			RestoreFailedFiles: append([]string(nil), target.RestoreFailedFiles...),
 			KeyStatus:          target.KeyStatus,
-		})
+		}
+		fillSyncItemPresentation(&item)
+		items = append(items, item)
 	}
 	return items
 }
@@ -246,7 +261,9 @@ func syncItemsFromApplyResult(result render.ApplyResult, key string) []SyncItemR
 func syncPendingItems(targets []string) []SyncItemResult {
 	items := make([]SyncItemResult, 0, len(targets))
 	for _, tool := range targets {
-		items = append(items, SyncItemResult{Tool: tool, Result: SyncResultPending})
+		item := SyncItemResult{Tool: tool, Result: SyncResultPending}
+		fillSyncItemPresentation(&item)
+		items = append(items, item)
 	}
 	return items
 }
@@ -356,6 +373,9 @@ func syncLastSyncView(summary *ResultSummary) *SyncResultView {
 		return nil
 	}
 	copied := copyResultSummary(*summary)
+	for index := range copied.Items {
+		fillSyncItemPresentation(&copied.Items[index])
+	}
 	view := &SyncResultView{
 		At:                copied.At,
 		Status:            copied.Status,
@@ -505,11 +525,20 @@ func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieRe
 		QueryReady:    queryReady,
 		ModelsReady:   modelsReady,
 	}
+	now := c.cfg.Now()
 	if queryReady {
 		source.QueryAt = query.At
+		formatted := formatSyncTime(query.At, now)
+		source.QueryAtText = formatted.Display
+		source.QueryAtTitle = formatted.Title
+		source.QueryAtDatetime = formatted.Datetime
 	}
 	if modelsReady {
 		source.ModelsAt = models.At
+		formatted := formatSyncTime(models.At, now)
+		source.ModelsAtText = formatted.Display
+		source.ModelsAtTitle = formatted.Title
+		source.ModelsAtDatetime = formatted.Datetime
 		source.ModelsCount = len(renderModels)
 	}
 	entry := SyncEntryView{
@@ -556,7 +585,7 @@ func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieRe
 	entry.Failure = failure
 	entry.Blocked = failure != nil
 	entry.Ready = failure == nil
-	entry.GoSync = blocked == nil && keyConfigured && !keyReadOnly && !syncScopeConfirmed(snapshot)
+	entry.GoSync = blocked == nil && keyConfigured && !keyReadOnly && addressValid && !syncScopeConfirmed(snapshot)
 	entry.Kind = syncEntryKindFor(cfg, mode, source, entry, blocked)
 	return entry, source
 }
@@ -808,7 +837,7 @@ func syncKeyStatusHint(status string) string {
 func syncResultNextStep(item SyncItemResult) string {
 	switch item.Result {
 	case SyncResultBlocked:
-		return "请按提示修正后重新预览。"
+		return "修正后重新预览，或取消选择 " + syncToolDisplayName(item.Tool) + "。"
 	case SyncResultUnwritten, SyncResultRecovered:
 		return "请检查目录权限、磁盘空间或文件占用情况后重试。"
 	case SyncResultRestoreFailed:
@@ -816,6 +845,15 @@ func syncResultNextStep(item SyncItemResult) string {
 	default:
 		return ""
 	}
+}
+
+// SyncResultNextStep returns the server-generated next-step copy for one
+// result row.
+func SyncResultNextStep(item SyncItemResult) string {
+	if item.NextStep != "" {
+		return item.NextStep
+	}
+	return syncResultNextStep(item)
 }
 
 func syncSentence(text string) string {
@@ -829,17 +867,273 @@ func syncSentence(text string) string {
 	return text + "。"
 }
 
-func SyncResultRowDescription(item SyncItemResult) string {
+var syncChinesePattern = regexp.MustCompile(`[\p{Han}]`)
+
+func syncDisplayPath(path string) string {
+	path = filepath.ToSlash(strings.TrimSpace(path))
+	for _, marker := range []string{"/.claude.json", "/.claude/", "/.codex/", "/.dsh/", "/.claude", "/.codex", "/.dsh"} {
+		if index := strings.Index(path, marker); index >= 0 {
+			return "~" + path[index:]
+		}
+	}
+	return path
+}
+
+func syncPathsIn(text string) []string {
+	var paths []string
+	for index := 0; index < len(text); index++ {
+		if text[index] != '/' {
+			continue
+		}
+		if index > 0 && (text[index-1] == '/' || text[index-1] == ':') {
+			continue
+		}
+		if index+1 >= len(text) {
+			continue
+		}
+		next := text[index+1]
+		if !((next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z') || (next >= '0' && next <= '9') || next == '.' || next == '_') {
+			continue
+		}
+		end := index + 1
+		for end < len(text) {
+			ch := text[end]
+			if ch == ' ' || ch == '\t' || ch == '\n' || ch == ':' || ch == ';' || ch == '(' || ch == ')' || ch == ',' || ch == '"' || ch == '\'' {
+				break
+			}
+			end++
+		}
+		path := strings.TrimRight(text[index:end], ".,")
+		if len(path) > 1 {
+			paths = append(paths, path)
+			index = end - 1
+		}
+	}
+	return paths
+}
+
+func syncExtractPath(text string) string {
+	paths := syncPathsIn(text)
+	for _, candidate := range paths {
+		if syncDisplayPath(candidate) != candidate {
+			return candidate
+		}
+	}
+	if len(paths) > 0 {
+		return paths[0]
+	}
+	return ""
+}
+
+func sanitizeSyncReasonDetail(detail string) string {
+	detail = strings.TrimSpace(detail)
+	for _, suffix := range []string{"; leaving", "; fix the YAML", "; fix the config", "; remove or update"} {
+		if index := strings.Index(detail, suffix); index >= 0 {
+			detail = strings.TrimSpace(detail[:index])
+		}
+	}
+	paths := syncPathsIn(detail)
+	for _, path := range paths {
+		detail = strings.ReplaceAll(detail, path, "")
+	}
+	detail = strings.Join(strings.Fields(detail), " ")
+	detail = strings.Trim(detail, " ;:,，。")
+	return detail
+}
+
+func syncReasonCategory(item SyncItemResult, raw string) string {
+	if item.Class != "" {
+		if label := render.RefusalClass(item.Class).Label(); label != "" {
+			return label
+		}
+	}
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.Contains(lower, "cannot parse"), strings.Contains(lower, "parse yaml"), strings.Contains(lower, "parse toml"), strings.Contains(lower, "parse json"), strings.Contains(lower, "invalid json"), strings.Contains(lower, "invalid toml"), strings.Contains(lower, "invalid yaml"):
+		return "无法解析"
+	case strings.Contains(lower, "would send existing credential"), strings.Contains(lower, "credential"):
+		return "凭据冲突"
+	case strings.Contains(lower, "readback mismatch"):
+		return "回读不一致"
+	case strings.Contains(lower, "readback failed"):
+		return "回读失败"
+	case strings.Contains(lower, "permission denied"), strings.Contains(lower, "not writable"), strings.Contains(lower, "read-only"), strings.Contains(lower, "operation not permitted"), strings.Contains(lower, "mkdir"), strings.Contains(lower, "directory"):
+		return "目录不可写"
+	case strings.Contains(lower, "refusing"), strings.Contains(lower, "unsafe"), strings.Contains(lower, "symlink"), strings.Contains(lower, "non-regular"):
+		return "无法安全修改"
+	default:
+		return "无法写入"
+	}
+}
+
+func syncReasonDisplay(item SyncItemResult) string {
+	raw := strings.TrimSpace(item.Reason)
+	if raw == "" {
+		return ""
+	}
+	if syncChinesePattern.MatchString(raw) {
+		for _, path := range syncPathsIn(raw) {
+			if display := syncDisplayPath(path); display != path {
+				raw = strings.ReplaceAll(raw, path, display)
+			}
+		}
+		return strings.TrimRight(raw, "。")
+	}
+	path := ""
+	detail := ""
+	category := ""
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.HasPrefix(raw, "cannot parse "):
+		path, detail = splitSyncReasonPath(raw[len("cannot parse "):])
+		category = "无法解析"
+	case strings.HasPrefix(raw, "cannot update the Codex model catalog at "):
+		path, detail = splitSyncReasonPath(raw[len("cannot update the Codex model catalog at "):])
+		if strings.Contains(lower, "generated catalog is invalid") || strings.Contains(lower, "not a json object") {
+			category = "无法安全修改"
+		} else {
+			category = "无法写入"
+		}
+	case strings.HasPrefix(raw, "cannot write "):
+		path, detail = splitSyncReasonPath(raw[len("cannot write "):])
+		category = syncReasonCategory(item, raw)
+	case strings.HasPrefix(raw, "cannot read "):
+		path, detail = splitSyncReasonPath(raw[len("cannot read "):])
+		category = syncReasonCategory(item, raw)
+	case strings.HasPrefix(raw, "cannot inspect "):
+		path, detail = splitSyncReasonPath(raw[len("cannot inspect "):])
+		category = syncReasonCategory(item, raw)
+	case strings.HasPrefix(raw, "readback mismatch for "):
+		path = strings.TrimSpace(strings.TrimPrefix(raw, "readback mismatch for "))
+		category = "回读不一致"
+	case strings.HasPrefix(raw, "readback failed for "):
+		path, detail = splitSyncReasonPath(raw[len("readback failed for "):])
+		category = "回读失败"
+	case strings.HasPrefix(raw, "refusing to replace unsafe target "):
+		path = strings.TrimSpace(strings.TrimPrefix(raw, "refusing to replace unsafe target "))
+		category = "无法安全修改"
+	case strings.HasPrefix(raw, "refusing to write "):
+		rest := raw[len("refusing to write "):]
+		if strings.HasPrefix(rest, "non-regular target ") {
+			path = strings.TrimSpace(strings.TrimPrefix(rest, "non-regular target "))
+			category = "无法安全修改"
+		} else if strings.HasPrefix(rest, "non-regular file ") {
+			path = strings.TrimSpace(strings.TrimPrefix(rest, "non-regular file "))
+			category = "无法安全修改"
+		} else if strings.HasPrefix(rest, "under symlink directory ") || strings.HasPrefix(rest, "under non-directory ") {
+			path = strings.TrimSpace(rest[strings.Index(rest, "directory ")+len("directory "):])
+			category = "无法安全修改"
+		} else {
+			path, detail = splitSyncReasonPath(rest)
+			category = syncReasonCategory(item, raw)
+		}
+	case strings.HasPrefix(raw, "skipping "):
+		rest := raw[len("skipping "):]
+		if index := strings.Index(rest, " update:"); index >= 0 {
+			path = strings.TrimSpace(rest[:index])
+			detail = strings.TrimSpace(rest[index+len(" update:"):])
+		} else if index := strings.Index(rest, ":"); index >= 0 {
+			first := strings.TrimSpace(rest[:index])
+			if candidate := syncExtractPath(first); candidate != "" {
+				path = candidate
+				detail = strings.TrimSpace(rest[index+1:])
+			}
+		}
+		category = "凭据冲突"
+	case strings.Contains(lower, "not writable") || strings.HasPrefix(raw, "mkdir"):
+		path = syncExtractPath(raw)
+		if index := strings.Index(raw, ":"); index >= 0 {
+			detail = strings.TrimSpace(raw[index+1:])
+		}
+		category = "目录不可写"
+	case strings.HasPrefix(raw, "readback mismatch"):
+		category = "回读不一致"
+	case strings.HasPrefix(raw, "readback failed"):
+		category = "回读失败"
+	default:
+		path = syncExtractPath(raw)
+		category = syncReasonCategory(item, raw)
+		if index := strings.Index(raw, ": "); index >= 0 {
+			detail = strings.TrimSpace(raw[index+2:])
+		}
+	}
+	if path != "" && detail != "" && syncChinesePattern.MatchString(detail) {
+		detail = strings.TrimRight(detail, "。")
+	}
+	if detail != "" && strings.Contains(lower, "would send existing credential key(s)") {
+		detail = "已有凭据会发送到新地址"
+	}
+	detail = sanitizeSyncReasonDetail(detail)
+	if path != "" {
+		out := syncDisplayPath(path)
+		if category != "" {
+			out += " " + category
+		}
+		if detail != "" {
+			out += "（" + detail + "）"
+		}
+		return out
+	}
+	if category != "" {
+		if detail != "" {
+			return category + "（" + detail + "）"
+		}
+		return category
+	}
+	return strings.TrimRight(raw, "。")
+}
+
+func splitSyncReasonPath(rest string) (string, string) {
+	rest = strings.TrimSpace(rest)
+	if index := strings.Index(rest, ": "); index >= 0 {
+		return strings.TrimSpace(rest[:index]), strings.TrimSpace(rest[index+2:])
+	}
+	if index := strings.Index(rest, ":"); index >= 0 {
+		return strings.TrimSpace(rest[:index]), strings.TrimSpace(rest[index+1:])
+	}
+	return syncExtractPath(rest), ""
+}
+
+func syncClaudeWriteFiles(files []string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, file := range files {
+		if strings.TrimSpace(file) == "" {
+			continue
+		}
+		display := syncDisplayPath(file)
+		if !strings.HasSuffix(display, "/.claude.json") && !strings.HasSuffix(display, "/.claude/settings.json") {
+			continue
+		}
+		if !seen[display] {
+			seen[display] = true
+			out = append(out, display)
+		}
+	}
+	return out
+}
+
+func syncItemPresentation(item SyncItemResult) string {
 	name := syncToolDisplayName(item.Tool)
 	switch item.Result {
 	case SyncResultPending:
 		return "连接中断，没有收到写入结果。请先核对工具文件，不要立即重试。"
 	case SyncResultWritten:
-		desc := "回读通过 · " + syncKeyStatusText(item.KeyStatus) + "。运行中的任务没有中断，重启 " + name + " 后生效。"
 		if item.Tool == "claude" {
-			desc += "容器内的 MCP 文件在容器重建后会丢失。"
+			desc := "回读通过 · 生效未验证。运行中的任务没有中断，重启 " + name + " 后生效。"
+			files := syncClaudeWriteFiles(item.Files)
+			if len(files) > 0 {
+				desc += "已写入明文 Key：" + strings.Join(files, "、") + "。"
+				for _, file := range files {
+					if strings.HasSuffix(file, "/.claude.json") {
+						desc += "容器内的 MCP 文件在容器重建后会丢失。"
+						break
+					}
+				}
+			}
+			return desc
 		}
-		return desc
+		return "回读通过 · " + syncKeyStatusText(item.KeyStatus) + "。运行中的任务没有中断，重启 " + name + " 后生效。"
 	case SyncResultUnchanged:
 		return "内容已是最新，文件没有改动。"
 	case SyncResultSkipped:
@@ -848,47 +1142,51 @@ func SyncResultRowDescription(item SyncItemResult) string {
 		}
 		return "暂不能写入，文件没有改动。"
 	case SyncResultRecovered:
-		reason := syncSentence(item.Reason)
-		desc := "写入后校验失败，原文件已恢复。"
-		if reason != "" {
-			desc += "原因：" + reason
-		}
-		if next := syncResultNextStep(item); next != "" {
-			desc += "下一步：" + next
+		desc := "写入中途失败，已改动的原文件已恢复。"
+		if reason := syncReasonDisplay(item); reason != "" {
+			desc += "原因：" + syncSentence(reason)
 		}
 		return desc
 	case SyncResultUnwritten:
-		reason := syncSentence(item.Reason)
+		reason := syncReasonDisplay(item)
 		if reason == "" {
-			reason = "写入失败。"
+			reason = "写入失败"
 		}
-		desc := reason + "文件没有改动。"
-		if next := syncResultNextStep(item); next != "" {
-			desc += "下一步：" + next
-		}
-		return desc
+		return syncSentence(reason) + "文件没有改动。"
 	case SyncResultRestoreFailed:
 		desc := "恢复失败，原文件没能恢复。"
-		if reason := syncSentence(item.Reason); reason != "" {
-			desc += "原因：" + reason
-		}
-		if next := syncResultNextStep(item); next != "" {
-			desc += "下一步：" + next
+		if reason := syncReasonDisplay(item); reason != "" {
+			desc += "原因：" + syncSentence(reason)
 		}
 		return desc
 	case SyncResultBlocked:
-		reason := syncSentence(item.Reason)
 		desc := "暂不能写入，文件没有改动。"
-		if reason != "" {
-			desc += "原因：" + reason
-		}
-		if next := syncResultNextStep(item); next != "" {
-			desc += "下一步：" + next
+		if reason := syncReasonDisplay(item); reason != "" {
+			desc += "原因：" + syncSentence(reason)
 		}
 		return desc
 	default:
-		return syncSentence(item.Reason)
+		return syncSentence(syncReasonDisplay(item))
 	}
+}
+
+func fillSyncItemPresentation(item *SyncItemResult) {
+	if item.Description == "" {
+		item.Description = syncItemPresentation(*item)
+	}
+	if item.NextStep == "" {
+		item.NextStep = syncResultNextStep(*item)
+	}
+}
+
+// SyncResultRowDescription returns the server-generated description for one
+// result row. The API also includes the same string in each item's
+// description field so the browser never composes this copy itself.
+func SyncResultRowDescription(item SyncItemResult) string {
+	if item.Description != "" {
+		return item.Description
+	}
+	return syncItemPresentation(item)
 }
 
 func SyncResultToolLabel(tool string) string {
@@ -899,9 +1197,9 @@ func SyncResultBadgeClass(result string) string {
 	switch result {
 	case SyncResultWritten:
 		return "ok"
-	case SyncResultRecovered, SyncResultUnwritten, SyncResultPending:
+	case SyncResultRecovered, SyncResultUnwritten, SyncResultPending, SyncResultBlocked:
 		return "warn"
-	case SyncResultRestoreFailed, SyncResultBlocked:
+	case SyncResultRestoreFailed:
 		return "err"
 	default:
 		return ""
@@ -975,7 +1273,7 @@ func (v SyncPageView) ResultSummaryText() string {
 	}
 	if v.LastSync.Pending {
 		timeText := v.LastSync.At
-		if formatted := formatAdminTime(v.LastSync.At, time.Time{}); formatted.Display != "" {
+		if formatted := formatSyncTime(v.LastSync.At, time.Time{}); formatted.Display != "" {
 			timeText = formatted.Display
 		}
 		return "上次同步 " + timeText + " · 结果待核实"
@@ -1114,6 +1412,12 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 	view.ConfirmedScope = syncScopeFromState(snapshot.Sync)
 	view.ScopeConfirmed = syncScopeConfirmed(snapshot)
 	view.LastSync = syncLastSyncView(snapshot.LastSync)
+	if view.LastSync != nil {
+		formatted := formatSyncTime(view.LastSync.At, c.cfg.Now())
+		view.LastSync.AtText = formatted.Display
+		view.LastSync.AtTitle = formatted.Title
+		view.LastSync.AtDatetime = formatted.Datetime
+	}
 	view.PendingSync = c.syncPendingForSnapshot(snapshot)
 	if view.PendingSync {
 		view.PendingSyncText = "待同步"
