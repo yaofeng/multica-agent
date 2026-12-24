@@ -281,6 +281,7 @@ type codexCatalogPlan struct {
 	existed     bool
 	writeTarget bool
 	usable      bool
+	deferred    bool
 	stopCodex   bool
 }
 
@@ -290,6 +291,19 @@ func (r *Renderer) validateCodexCatalogCandidate(catalogPath, rendered string) b
 		return false
 	}
 	return true
+}
+
+// generateCodexCatalog builds a new catalog from the bundled Codex template
+// and merges the fetched models and optional default model into it.
+func (r *Renderer) generateCodexCatalog() (string, error) {
+	data, err := r.codexBuiltinCatalog()
+	if err != nil {
+		return "", err
+	}
+	if err := mergeCodexCatalog(data, r.fetched, r.cfg.DefaultModel); err != nil {
+		return "", err
+	}
+	return formatJSON(data, false), nil
 }
 
 // planCodexCatalog builds and validates the catalog candidate without writing
@@ -342,19 +356,19 @@ func (r *Renderer) planCodexCatalog(config map[string]any) codexCatalogPlan {
 	}
 	if r.plan != nil {
 		// Preview must not create temporary directories or run the codex
-		// binary; a missing catalog degrades to the TOML rendering path.
-		return codexCatalogPlan{path: catalogPath}
+		// binary. List the missing catalog as generated at apply time after
+		// checking the target path offline; apply performs the real generation.
+		if err := checkSyncWritePreflight(catalogPath); err != nil {
+			r.warnRefusal(classifyWriteCause(err), catalogPath, "cannot write %s: %v", catalogPath, err)
+			return codexCatalogPlan{path: catalogPath, stopCodex: true}
+		}
+		return codexCatalogPlan{path: catalogPath, usable: true, deferred: true}
 	}
-	data, err := r.codexBuiltinCatalog()
+	rendered, err := r.generateCodexCatalog()
 	if err != nil {
 		r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
 		return codexCatalogPlan{path: catalogPath}
 	}
-	if err := mergeCodexCatalog(data, r.fetched, r.cfg.DefaultModel); err != nil {
-		r.warnf("cannot update the Codex model catalog at %s: %v", catalogPath, err)
-		return codexCatalogPlan{path: catalogPath}
-	}
-	rendered := formatJSON(data, false)
 	if !r.validateCodexCatalogCandidate(catalogPath, rendered) {
 		return codexCatalogPlan{path: catalogPath, stopCodex: true}
 	}
@@ -590,6 +604,9 @@ func (r *Renderer) renderCodex() (bool, error) {
 	}
 	if !r.selection.Models && !r.selection.MCP {
 		return false, nil
+	}
+	if catalogPlan.deferred {
+		r.noteDeferredPlanFile(catalogPlan.path)
 	}
 	writes = append(writes, fileTransactionEntry{path: path, text: rendered, newMode: 0o600})
 	changed, err := r.writeFileGroup(writes)

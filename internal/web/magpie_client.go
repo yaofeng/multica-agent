@@ -195,13 +195,13 @@ func newMagpieStrictHTTPClient(cfg Config, target CredentialTarget, addrs []stri
 	}
 }
 
-// fetchMagpieJSON performs one read-only Magpie gateway request. It re-resolves
-// and validates the target for every request, dials only the validated IPs,
-// never uses environment proxies, never follows redirects, verifies TLS >= 1.2,
-// enforces the configured timeout and the 8 MiB response cap, and only accepts
-// an HTTP 200 JSON object. Raw status bodies and gateway messages never leave
-// this function.
-func fetchMagpieJSON(cfg Config, mode string, target CredentialTarget, key string, endpoint string) (map[string]any, *FailureInfo) {
+// fetchMagpieRaw performs one read-only Magpie gateway request and returns the
+// validated JSON body bytes. It re-resolves and validates the target for every
+// request, dials only the validated IPs, never uses environment proxies, never
+// follows redirects, verifies TLS >= 1.2, enforces the configured timeout and
+// the 8 MiB response cap, and only accepts an HTTP 200 non-HTML response. Raw
+// status bodies and gateway messages never leave this function.
+func fetchMagpieRaw(cfg Config, mode string, target CredentialTarget, key string, endpoint string) ([]byte, *FailureInfo) {
 	cfg = cfg.withDefaults()
 	if mode != ConnectionModeInherited && mode != ConnectionModeTakeover {
 		f := magpieFailure("已停用", "Magpie 未处于可读取模式。", "请恢复继承配置或保存连接后重试。")
@@ -280,6 +280,10 @@ func fetchMagpieJSON(cfg Config, mode string, target CredentialTarget, key strin
 		f := magpieHTMLFailure()
 		return nil, &f
 	}
+	return body, nil
+}
+
+func decodeMagpieJSONObject(body []byte) (map[string]any, *FailureInfo) {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
 	var decoded any
@@ -298,6 +302,16 @@ func fetchMagpieJSON(cfg Config, mode string, target CredentialTarget, key strin
 		return nil, &f
 	}
 	return object, nil
+}
+
+// fetchMagpieJSON performs one read-only Magpie gateway request and decodes
+// its JSON object body.
+func fetchMagpieJSON(cfg Config, mode string, target CredentialTarget, key string, endpoint string) (map[string]any, *FailureInfo) {
+	body, failure := fetchMagpieRaw(cfg, mode, target, key, endpoint)
+	if failure != nil {
+		return nil, failure
+	}
+	return decodeMagpieJSONObject(body)
 }
 
 func magpieObject(value any) (map[string]any, bool) {

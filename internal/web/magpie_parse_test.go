@@ -134,7 +134,7 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	html := renderMagpieTestTemplate(t, "magpie-query-result", page)
 	for _, want := range []string{
 		"2026-12-23 14:32 UTC+8 查询成功", "示***", "1.2.3", "只读", "只读密钥只能查看信息和用量，不能用于同步",
-		"今天", "2 次", "37 tokens", "US$0.0012", "近 7 天", "近 30 天", "example/model", "示例模型", "claude-opus-x", "已耗尽",
+		"今天", "2 次", "37 tokens", "US$<wbr>0.0012", "近 7 天", "近 30 天", "example/model", "示例模型", "claude-opus-x", "已耗尽",
 		"<div class=\"table-wrap\"><table class=\"tbl\">",
 		"<div class=\"table-wrap\"><table class=\"tbl magpie-usage-breakdown\">",
 		"<thead><tr><th>构成</th><th class=\"num\" data-magpie-period=\"today\">今天</th><th class=\"num\" data-magpie-period=\"7d\">近 7 天</th><th class=\"num\" data-magpie-period=\"30d\">近 30 天</th></tr></thead>",
@@ -479,7 +479,7 @@ func TestMagpieUsageLimitAndTopNumbersAreGrouped(t *testing.T) {
 	}
 	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
 	for _, want := range []string{
-		"1,204 次", "104,857,600 tokens", "US$1,234.5678", "104,863,834 tokens",
+		"1,204 次", "104,857,600 tokens", "US$<wbr>1,234.5678", "104,863,834 tokens",
 		"10,000 tokens", "tokens 104,857,600 / 200,000,000", "US$1,234.5678 / US$2,000",
 	} {
 		if !strings.Contains(html, want) {

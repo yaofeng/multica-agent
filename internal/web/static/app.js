@@ -4305,6 +4305,10 @@
             refusalTag.setAttribute("data-sync-refusal", refusalClass);
             summary.appendChild(refusalTag);
             details.appendChild(summary);
+          } else if (file.generate_on_write) {
+            summary.appendChild(newEl("span", "tag", "新增"));
+            summary.appendChild(newEl("span", "cmute sync-file-note", file.note || "写入时生成"));
+            details.appendChild(summary);
           } else {
             var changed = !!file.changed;
             if (changed) {
@@ -4414,6 +4418,23 @@
       }
     }
 
+    function syncTokenErrorMessage(data, status) {
+      data = data || {};
+      if (data.code === "confirm_expired") {
+        return "确认已过期，已重新预览，请核对。";
+      }
+      if (data.code === "confirm_invalid") {
+        return "确认已失效，已重新预览，请核对。";
+      }
+      if (data.code === "sync_changed") {
+        return "来源或文件有变化，已重新预览，请核对。";
+      }
+      if (status === 403) {
+        return data.error || "确认已失效，请重新预览。";
+      }
+      return data.error || "来源或文件有变化，已重新预览，请核对。";
+    }
+
     function runPreviewRequest(selection, options) {
       options = options || {};
       var isCheck = !!options.confirmToken || !!options.openIfSignature;
@@ -4475,8 +4496,7 @@
               return;
             }
             state.token = "";
-            var reason = data.error || (res.status === 409 ? "确认已过期，请重新预览。" : "确认已失效，请重新预览。");
-            var message = res.status === 409 ? "来源或文件有变化，已重新预览，请核对。" : reason;
+            var message = syncTokenErrorMessage(data, res.status);
             followUp = function () {
               return runPreviewRequest(selection, { message: message });
             };
@@ -4957,14 +4977,14 @@
           state.applying = false;
           state.applyPending = false;
           var selection = state.preview && state.preview.selection ? selectionFromPreview(state.preview.selection) : collectSelection();
-          var reason = data.error || "确认已失效，请重新预览。";
+          var reason = syncTokenErrorMessage(data, 403);
           hideConfirmDialog();
           runPreviewRequest(selection, { message: reason });
           return;
         }
         if (res.status === 409) {
           var conflict = data.error || "";
-          if (!data.failure && conflict.indexOf("另一个操作正在进行") !== -1) {
+          if (data.code === "operation_conflict" || (!data.code && !data.failure && conflict.indexOf("另一个操作正在进行") !== -1)) {
             restoreConfirmAfterError(conflict || "另一个操作正在进行，请稍后重试。");
             return;
           }
@@ -4972,8 +4992,9 @@
           state.applying = false;
           state.applyPending = false;
           var staleSelection = state.preview && state.preview.selection ? selectionFromPreview(state.preview.selection) : collectSelection();
+          var staleMessage = syncTokenErrorMessage(data, 409);
           hideConfirmDialog();
-          runPreviewRequest(staleSelection, { message: "来源或文件有变化，已重新预览，请核对。" });
+          runPreviewRequest(staleSelection, { message: staleMessage });
           return;
         }
         restoreConfirmAfterError(data.error || "写入失败，请重试。");

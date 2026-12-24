@@ -35,12 +35,39 @@ func (c *testClock) Advance(d time.Duration) {
 	c.t = c.t.Add(d)
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func newSyncBuffer() *syncBuffer {
+	return &syncBuffer{}
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
 type testEnv struct {
 	dir      string
 	cfg      Config
 	clock    *testClock
-	stderr   *bytes.Buffer
-	stdout   *bytes.Buffer
+	stderr   *syncBuffer
+	stdout   *syncBuffer
 	password string
 }
 
@@ -89,8 +116,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err := writePrivateFileAtomic(filepath.Join(tlsDir, "admin.key"), keyPEM); err != nil {
 		t.Fatal(err)
 	}
-	stderr := &bytes.Buffer{}
-	stdout := &bytes.Buffer{}
+	stderr := newSyncBuffer()
+	stdout := newSyncBuffer()
 	cfg := Config{
 		ListenAddr:       "127.0.0.1:0",
 		DataDir:          dataDir,

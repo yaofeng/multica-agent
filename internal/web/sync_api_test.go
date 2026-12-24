@@ -34,6 +34,21 @@ func startSyncTestEnv(t *testing.T, g *magpieTestGateway, mutate func(*testEnv))
 		env.cfg.Environ = func() []string {
 			return []string{"PATH=/usr/bin:/bin", "MAGPIE_BASE_URL=" + g.target, "MAGPIE_API_KEY=" + syncTestKey}
 		}
+		fakeCodex := filepath.Join(t.TempDir(), "codex")
+		script := "#!/bin/sh\ncat <<'JSON'\n{\"models\":[{\"slug\":\"user/current\",\"display_name\":\"User Current\"}]}\nJSON\n"
+		if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		previousLookPath := env.cfg.LookPath
+		env.cfg.LookPath = func(name string) (string, error) {
+			if name == "codex" {
+				return fakeCodex, nil
+			}
+			if previousLookPath != nil {
+				return previousLookPath(name)
+			}
+			return "/usr/local/bin/" + name, nil
+		}
 		if mutate != nil {
 			mutate(env)
 		}
@@ -382,9 +397,9 @@ func TestSyncPreviewRecheckTokenAndStaleApply(t *testing.T) {
 		t.Fatalf("changed recheck = %+v", changed)
 	}
 	// Old token is no longer usable, and the changed reply made no writes.
-	code, _ = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": first.ConfirmToken, "claude_consent": true})
-	if code != http.StatusForbidden {
-		t.Fatalf("old token apply code=%d, want 403", code)
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": first.ConfirmToken, "claude_consent": true})
+	if code != http.StatusForbidden || payload["code"] != "confirm_invalid" || payload["error"] != "确认已失效，请重新预览。" {
+		t.Fatalf("old token apply code=%d payload=%v, want 403 confirm_invalid", code, payload)
 	}
 	if raw, _ := os.ReadFile(dshPath); string(raw) != "providers: {}\n" {
 		t.Fatalf("apply with old token wrote files: %q", raw)
@@ -404,8 +419,8 @@ func TestSyncPreviewRecheckTokenAndStaleApply(t *testing.T) {
 	}
 	beforeApply := snapshotSyncHome(t, env.cfg.Home)
 	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": fresh.ConfirmToken})
-	if code != http.StatusConflict {
-		t.Fatalf("stale apply code=%d payload=%v, want 409", code, payload)
+	if code != http.StatusConflict || payload["code"] != "sync_changed" || payload["error"] != "来源或文件有变化，请重新预览。" {
+		t.Fatalf("stale apply code=%d payload=%v, want 409 sync_changed", code, payload)
 	}
 	assertSyncHomeUnchanged(t, beforeApply, snapshotSyncHome(t, env.cfg.Home))
 	if state := mustSyncState(t, srv); state.LastSync != nil {
@@ -435,15 +450,15 @@ func TestSyncApplyTokenRulesConflictConsentAndSessionIsolation(t *testing.T) {
 	}
 	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": token})
 	release()
-	if code != http.StatusConflict || payload["error"] != "另一个操作正在进行，请稍后重试。" {
+	if code != http.StatusConflict || payload["code"] != "operation_conflict" || payload["error"] != "另一个操作正在进行，请稍后重试。" {
 		t.Fatalf("conflict apply code=%d payload=%v", code, payload)
 	}
 
 	// Another session cannot use the token.
 	otherSession, otherCSRF := newBAPISession(t, srv)
-	code, _ = apiJSONCall(t, srv, otherSession, otherCSRF, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": token})
-	if code != http.StatusForbidden {
-		t.Fatalf("other session apply code=%d, want 403", code)
+	code, payload = apiJSONCall(t, srv, otherSession, otherCSRF, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": token})
+	if code != http.StatusForbidden || payload["code"] != "confirm_invalid" || payload["error"] != "确认已失效，请重新预览。" {
+		t.Fatalf("other session apply code=%d payload=%v, want 403 confirm_invalid", code, payload)
 	}
 
 	// Simulate a write in progress to check operation session isolation and pending state.
@@ -503,9 +518,9 @@ func TestSyncApplyTokenRulesConflictConsentAndSessionIsolation(t *testing.T) {
 		t.Fatalf("final last sync = %+v", state.LastSync)
 	}
 	// Reusing the consumed token is forbidden.
-	code, _ = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": token})
-	if code != http.StatusForbidden {
-		t.Fatalf("token reuse code=%d, want 403", code)
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": token})
+	if code != http.StatusForbidden || payload["code"] != "confirm_invalid" || payload["error"] != "确认已失效，请重新预览。" {
+		t.Fatalf("token reuse code=%d payload=%v, want 403 confirm_invalid", code, payload)
 	}
 
 	// Claude-only selection without consent never writes Claude files.
@@ -540,9 +555,24 @@ func TestSyncApplyTokenRulesConflictConsentAndSessionIsolation(t *testing.T) {
 	}
 	expiringToken := decodeSyncPreview(t, payload).ConfirmToken
 	env.clock.Advance(6 * time.Minute)
-	code, _ = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": expiringToken})
-	if code != http.StatusConflict {
-		t.Fatalf("expired apply code=%d, want 409", code)
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": expiringToken})
+	if code != http.StatusConflict || payload["code"] != "confirm_expired" || payload["error"] != "确认已过期，请重新预览。" {
+		t.Fatalf("expired apply code=%d payload=%v, want 409 confirm_expired", code, payload)
+	}
+	// A preview carrying the expired token reports confirm_expired as well.
+	code, payload = syncPreviewCall(t, srv, session, csrf, syncBody([]string{"claude"}, []string{"models", "mcp"}, "demo/base", expiringToken))
+	if code != http.StatusConflict || payload["code"] != "confirm_expired" || payload["error"] != "确认已过期，请重新预览。" {
+		t.Fatalf("expired preview code=%d payload=%v, want 409 confirm_expired", code, payload)
+	}
+	// Unknown tokens are invalid, not expired.
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": "unknown-token"})
+	if code != http.StatusForbidden || payload["code"] != "confirm_invalid" || payload["error"] != "确认已失效，请重新预览。" {
+		t.Fatalf("unknown token apply code=%d payload=%v, want 403 confirm_invalid", code, payload)
+	}
+	// An empty token is invalid.
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": ""})
+	if code != http.StatusForbidden || payload["code"] != "confirm_invalid" || payload["error"] != "确认已失效，请重新预览。" {
+		t.Fatalf("empty token apply code=%d payload=%v, want 403 confirm_invalid", code, payload)
 	}
 }
 

@@ -228,7 +228,7 @@
 <thead><tr><th>周期</th><th class="num">请求</th><th class="num">tokens</th><th class="num">估算费用</th></tr></thead>
 <tbody>
 {{range .Query.Usage}}
-<tr data-magpie-period="{{.Key}}"><td><b>{{.Label}}</b></td><td class="num">{{.Calls}} 次</td><td class="num">{{.Total}} tokens</td><td class="num">{{.Cost}}</td></tr>
+<tr data-magpie-period="{{.Key}}"><td><b>{{.Label}}</b></td><td class="num">{{.Calls}} 次</td><td class="num">{{.Total}} tokens</td><td class="num">{{breakCost .Cost}}</td></tr>
 {{end}}
 </tbody>
 </table></div>

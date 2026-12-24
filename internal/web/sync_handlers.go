@@ -70,7 +70,8 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 	prepared.Resolved = resolved
 	query, queryFailure := c.magpieCachedQuery(resolved.Binding)
 	models, modelsFailure := c.magpieCachedModels(resolved.Binding)
-	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, modelsFailure, blocked)
+	renderModels, _ := c.magpieCachedRenderModels(resolved.Binding)
+	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, renderModels, modelsFailure, blocked)
 	prepared.Entry = entry
 	prepared.Source = source
 	if entry.Failure != nil {
@@ -91,7 +92,7 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 			prepared.Failure = &info
 			return prepared
 		}
-		planModels = syncRenderModels(models)
+		planModels = renderModels
 		modelHash = syncModelSnapshotHash(planModels)
 	}
 	if err := syncValidateDefaultModel(selection, planModels); err != nil {
@@ -188,15 +189,15 @@ func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
 		binding, result := s.confirm.Peek(req.ConfirmToken, session.id, syncConfirmAction)
 		if result != ConfirmOK {
 			if result == ConfirmStale {
-				writeJSONError(w, http.StatusConflict, "确认已过期，请重新预览。")
+				writeJSONErrorCode(w, http.StatusConflict, syncCodeConfirmExpired, "确认已过期，请重新预览。")
 				return
 			}
-			writeJSONError(w, http.StatusForbidden, "确认已失效，请重新预览。")
+			writeJSONErrorCode(w, http.StatusForbidden, syncCodeConfirmInvalid, "确认已失效，请重新预览。")
 			return
 		}
 		decoded, decodeErr := decodeSyncTokenPayload(binding.Payload)
 		if decodeErr != nil {
-			writeJSONError(w, http.StatusForbidden, "确认已失效，请重新预览。")
+			writeJSONErrorCode(w, http.StatusForbidden, syncCodeConfirmInvalid, "确认已失效，请重新预览。")
 			return
 		}
 		oldPayload = &decoded
@@ -245,7 +246,7 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.ConfirmToken == "" {
-		writeJSONError(w, http.StatusForbidden, "确认已失效，请重新预览。")
+		writeJSONErrorCode(w, http.StatusForbidden, syncCodeConfirmInvalid, "确认已失效，请重新预览。")
 		return
 	}
 	if blocked := s.runtime.magpieOperationBlocked(); blocked != nil {
@@ -255,7 +256,7 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 	release, err := s.runtime.beginWrite()
 	if err != nil {
 		if errors.Is(err, ErrOperationConflict) {
-			writeJSONError(w, http.StatusConflict, "另一个操作正在进行，请稍后重试。")
+			writeJSONErrorCode(w, http.StatusConflict, syncCodeOperationConflict, "另一个操作正在进行，请稍后重试。")
 			return
 		}
 		if blocked := s.runtime.magpieOperationBlocked(); blocked != nil {
@@ -285,20 +286,20 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 	binding, result := s.confirm.Take(req.ConfirmToken, session.id, syncConfirmAction)
 	if result != ConfirmOK {
 		if result == ConfirmStale {
-			writeJSONError(w, http.StatusConflict, "来源或文件有变化，请重新预览。")
+			writeJSONErrorCode(w, http.StatusConflict, syncCodeConfirmExpired, "确认已过期，请重新预览。")
 			return
 		}
-		writeJSONError(w, http.StatusForbidden, "确认已失效，请重新预览。")
+		writeJSONErrorCode(w, http.StatusForbidden, syncCodeConfirmInvalid, "确认已失效，请重新预览。")
 		return
 	}
 	payload, decodeErr := decodeSyncTokenPayload(binding.Payload)
 	if decodeErr != nil {
-		writeJSONError(w, http.StatusForbidden, "确认已失效，请重新预览。")
+		writeJSONErrorCode(w, http.StatusForbidden, syncCodeConfirmInvalid, "确认已失效，请重新预览。")
 		return
 	}
 	selection, selectionErr := parseSyncSelection(payload.Targets, payload.Contents, payload.DefaultModel)
 	if selectionErr != nil {
-		writeJSONError(w, http.StatusConflict, "来源或文件有变化，请重新预览。")
+		writeJSONErrorCode(w, http.StatusConflict, syncCodeSyncChanged, "来源或文件有变化，请重新预览。")
 		return
 	}
 	snapshot, snapshotErr := s.runtime.store.Snapshot()
@@ -308,7 +309,7 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 	}
 	prepared := s.runtime.syncPreparePlan(snapshot, selection, nil)
 	if prepared.BadRequest != "" || prepared.Failure != nil || !syncTokenPayloadsEqual(payload, prepared.Payload) {
-		writeJSONError(w, http.StatusConflict, "来源或文件有变化，请重新预览。")
+		writeJSONErrorCode(w, http.StatusConflict, syncCodeSyncChanged, "来源或文件有变化，请重新预览。")
 		return
 	}
 	skipClaude := true

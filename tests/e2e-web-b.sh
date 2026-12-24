@@ -1008,7 +1008,7 @@ assert q["status"] == "查询成功" and re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{
 assert q["usage"][0]["calls"] == "2" and q["usage"][0]["errors"] == "1", q["usage"]
 assert q["usage"][0]["total"] == "37" and q["usage"][1]["total"] == "160" and q["usage"][2]["total"] == "260", q["usage"]
 for needle in [
-    "查询成功", "测***", "v1.0-e2e", "2 次", "37 tokens", "US$0.0012",
+    "查询成功", "测***", "v1.0-e2e", "2 次", "37 tokens", "US$<wbr>0.0012",
     '<div class="table-wrap"><table class="tbl magpie-usage-breakdown">',
     '<thead><tr><th>构成</th><th class="num" data-magpie-period="today">今天</th><th class="num" data-magpie-period="7d">近 7 天</th><th class="num" data-magpie-period="30d">近 30 天</th></tr></thead>',
     '<tr data-magpie-metric="input"><th scope="row">输入</th><td class="num">10</td><td class="num">64</td><td class="num">90</td></tr>',
@@ -1016,7 +1016,7 @@ for needle in [
     '<tr data-magpie-metric="cache_read"><th scope="row">缓存读取</th><td class="num">3</td><td class="num">8</td><td class="num">20</td></tr>',
     '<tr data-magpie-metric="cache_write"><th scope="row">缓存写入</th><td class="num">4</td><td class="num">12</td><td class="num">20</td></tr>',
     '<tr data-magpie-metric="errors"><th scope="row">错误</th><td class="num">1</td><td class="num">0</td><td class="num">2</td></tr>',
-    '<tr data-magpie-period="today"><td><b>今天</b></td><td class="num">2 次</td><td class="num">37 tokens</td><td class="num">US$0.0012</td></tr>',
+    '<tr data-magpie-period="today"><td><b>今天</b></td><td class="num">2 次</td><td class="num">37 tokens</td><td class="num">US$<wbr>0.0012</td></tr>',
     "近 7 天", "160 tokens", "近 30 天", "260 tokens",
     "demo/base", "demo/pro", "账户已用 12.5%", "停止线 80%",
 ]:

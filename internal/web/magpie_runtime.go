@@ -2,8 +2,11 @@ package web
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yaofeng/multica-agent/internal/render"
 )
 
 const (
@@ -281,9 +284,10 @@ type magpieQueryCache struct {
 }
 
 type magpieModelsCache struct {
-	Binding magpieCacheBinding
-	View    *MagpieModelsView
-	Failure *FailureInfo
+	Binding      magpieCacheBinding
+	View         *MagpieModelsView
+	RenderModels []render.Model
+	Failure      *FailureInfo
 }
 
 type MagpieSavePreview struct {
@@ -345,6 +349,15 @@ func (c *RuntimeController) magpieCachedModels(binding magpieCacheBinding) (*Mag
 	return c.magpieModelsCache.View, c.magpieModelsCache.Failure
 }
 
+func (c *RuntimeController) magpieCachedRenderModels(binding magpieCacheBinding) ([]render.Model, *FailureInfo) {
+	c.magpieMu.Lock()
+	defer c.magpieMu.Unlock()
+	if c.magpieModelsCache == nil || c.magpieModelsCache.Binding != binding {
+		return nil, nil
+	}
+	return append([]render.Model(nil), c.magpieModelsCache.RenderModels...), c.magpieModelsCache.Failure
+}
+
 func (c *RuntimeController) magpieSetQueryResult(binding magpieCacheBinding, view *MagpieQueryView, failure *FailureInfo) {
 	c.magpieMu.Lock()
 	defer c.magpieMu.Unlock()
@@ -352,9 +365,18 @@ func (c *RuntimeController) magpieSetQueryResult(binding magpieCacheBinding, vie
 }
 
 func (c *RuntimeController) magpieSetModelsResult(binding magpieCacheBinding, view *MagpieModelsView, failure *FailureInfo) {
+	c.magpieSetModelsResultWithRender(binding, view, nil, failure)
+}
+
+func (c *RuntimeController) magpieSetModelsResultWithRender(binding magpieCacheBinding, view *MagpieModelsView, renderModels []render.Model, failure *FailureInfo) {
 	c.magpieMu.Lock()
 	defer c.magpieMu.Unlock()
-	c.magpieModelsCache = &magpieModelsCache{Binding: binding, View: view, Failure: failure}
+	c.magpieModelsCache = &magpieModelsCache{
+		Binding:      binding,
+		View:         view,
+		RenderModels: append([]render.Model(nil), renderModels...),
+		Failure:      failure,
+	}
 }
 
 func normalizeMagpieKey(raw string) (string, error) {
@@ -726,10 +748,32 @@ func (c *RuntimeController) magpieRefreshModels() (*MagpieModelsView, *FailureIn
 	if failure != nil {
 		return nil, failure
 	}
-	raw, requestFailure := fetchMagpieJSON(cfg, resolved.Mode, resolved.Target, resolved.Key, magpieModelsEndpoint)
+	body, requestFailure := fetchMagpieRaw(cfg, resolved.Mode, resolved.Target, resolved.Key, magpieModelsEndpoint)
 	var view *MagpieModelsView
+	var syncModels []render.Model
 	if requestFailure == nil {
-		view, requestFailure = parseMagpieModelsResponse(raw, cfg.Now())
+		raw, decodeFailure := decodeMagpieJSONObject(body)
+		if decodeFailure != nil {
+			requestFailure = decodeFailure
+		} else {
+			view, requestFailure = parseMagpieModelsResponse(raw, cfg.Now())
+			if parsed, parseErr := render.ParseModelsResponse(body); parseErr == nil {
+				if requestFailure == nil {
+					syncModels = parsed
+				} else if magpieModelsResponseHasMissingID(raw) {
+					// The display parser requires id; the startup parser also
+					// accepts model/slug/name and skips entries without any id.
+					syncModels = parsed
+					view = magpieModelsViewFromRender(parsed, cfg.Now())
+					requestFailure = nil
+				}
+			} else if requestFailure == nil {
+				// The display parser accepts an empty data list; the startup
+				// parser treats it as no models. Keep the display result and
+				// cache an empty renderer model list.
+				syncModels = []render.Model{}
+			}
+		}
 	}
 	current, currentErr := c.store.Snapshot()
 	if currentErr != nil {
@@ -742,11 +786,59 @@ func (c *RuntimeController) magpieRefreshModels() (*MagpieModelsView, *FailureIn
 		return nil, &f
 	}
 	if requestFailure != nil {
-		c.magpieSetModelsResult(resolved.Binding, nil, requestFailure)
+		c.magpieSetModelsResultWithRender(resolved.Binding, nil, nil, requestFailure)
 		return nil, requestFailure
 	}
-	c.magpieSetModelsResult(resolved.Binding, view, nil)
+	c.magpieSetModelsResultWithRender(resolved.Binding, view, syncModels, nil)
 	return view, nil
+}
+
+func magpieModelsResponseHasMissingID(raw map[string]any) bool {
+	data, ok := raw["data"]
+	if !ok {
+		return false
+	}
+	array, ok := magpieArray(data)
+	if !ok {
+		return false
+	}
+	for _, item := range array {
+		object, ok := magpieObject(item)
+		if !ok {
+			continue
+		}
+		id, ok := object["id"].(string)
+		if !ok || strings.TrimSpace(id) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func magpieModelsViewFromRender(models []render.Model, now time.Time) *MagpieModelsView {
+	view := &MagpieModelsView{At: formatMagpieShortTime(now), Status: "刷新成功"}
+	for _, model := range models {
+		label := "未知"
+		if model.DisplayName != nil && strings.TrimSpace(*model.DisplayName) != "" {
+			label = *model.DisplayName
+		}
+		entry := MagpieModelEntry{ID: model.ID, Label: label, Context: "未知", MaxOutput: "未知", Modalities: "未知"}
+		if model.ContextWindow != nil && *model.ContextWindow > 0 {
+			entry.Context = magpieDisplayCount(strconv.Itoa(*model.ContextWindow))
+		}
+		if model.MaxTokens != nil && *model.MaxTokens > 0 {
+			entry.MaxOutput = magpieDisplayCount(strconv.Itoa(*model.MaxTokens))
+		}
+		if len(model.Input) > 0 {
+			parts := make([]string, 0, len(model.Input))
+			for _, input := range model.Input {
+				parts = append(parts, magpieDisplayModality(input))
+			}
+			entry.Modalities = strings.Join(parts, "、")
+		}
+		view.Models = append(view.Models, entry)
+	}
+	return view
 }
 
 func (c *RuntimeController) magpiePageView() MagpiePageView {

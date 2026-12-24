@@ -598,6 +598,10 @@ func TestMagpieTableAndRetryStyles(t *testing.T) {
 		`.magpie-usage-breakdown th,.magpie-usage-breakdown td{white-space:nowrap}`,
 		`.magpie-usage-breakdown tbody th{font-size:13px;color:var(--tx2)}`,
 		`.tbl tbody tr:last-child th{border-bottom:0}`,
+		`.table-wrap::-webkit-scrollbar{height:8px}`,
+		`.table-wrap::-webkit-scrollbar-track{background:transparent}`,
+		`.table-wrap::-webkit-scrollbar-thumb{background:rgba(95,107,122,.38);border-radius:999px}`,
+		`.table-wrap::-webkit-scrollbar-thumb:hover{background:rgba(95,107,122,.6)}`,
 		`.error.card > .btn{align-self:flex-start}`,
 		`.siderow{display:flex;align-items:center;justify-content:space-between;gap:10px}`,
 	} {

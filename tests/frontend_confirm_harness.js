@@ -4226,6 +4226,41 @@
     assert(env.el("sync-preview-cards").textContent === "", "back did not clear preview cards");
   });
 
+  scenario("sync preview marks deferred Codex catalog as generated on write", async function () {
+    var codex = syncTargetPlan("codex", [
+      syncFilePlan("/home/ubuntu/.codex/config.toml", true, {
+        updated: 1,
+        rows: [{ kind: "mod", label: "base_url", old: "https://old.example", new: "https://magpie.example" }]
+      }),
+      syncFilePlan("/home/ubuntu/.codex/models.json", true, {
+        existed: false, added: 0, updated: 0, generate_on_write: true, note: "写入时生成"
+      })
+    ]);
+    var preview = syncPreviewFixture([codex], { selection: { targets: ["codex"], contents: ["models", "mcp"], default_model: "" } });
+    var env = syncScriptedEnv({ previewFixture: function () { return preview; } });
+    env.load();
+    syncSelect(env, ["codex"], ["models", "mcp"]);
+    env.el("sync-preview-button").click();
+    await env.flush();
+    var cards = env.el("sync-preview-cards");
+    var text = cards.textContent;
+    assertContains(text, "~/.codex/models.json", "deferred catalog path");
+    assertContains(text, "新增", "deferred catalog new tag");
+    assertContains(text, "写入时生成", "deferred catalog note");
+    assert(!syncHasAttr(cards, "data-sync-blocked", "true"), "deferred catalog marked blocked");
+    var deferredRow = null;
+    var nodes = syncCollect(cards);
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute && nodes[i].getAttribute("data-sync-file") === "/home/ubuntu/.codex/models.json") {
+        deferredRow = nodes[i];
+      }
+    }
+    assert(deferredRow !== null, "deferred catalog file row missing");
+    assertContains(deferredRow.textContent, "新增", "deferred row tag");
+    assertContains(deferredRow.textContent, "写入时生成", "deferred row note");
+    assert(!deferredRow.textContent || deferredRow.textContent.indexOf("有变化") === -1, "deferred catalog showed generic changed tag");
+  });
+
   scenario("sync preview with no changes hides confirm button", async function () {
     var preview = syncPreviewFixture([
       syncTargetPlan("dsh", [syncFilePlan("/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", false)])
@@ -4336,7 +4371,7 @@
       preview: function (req) {
         if (req.path === "/api/sync/preview" && req.method === "POST") {
           if (req.body.confirm_token) {
-            return { status: 409, data: { error: "确认已过期，请重新预览。" } };
+            return { status: 409, data: { code: "confirm_expired", error: "确认已过期，请重新预览。" } };
           }
           fresh++;
           if (fresh === 2) {
@@ -4361,7 +4396,7 @@
     assert(!env.syncDialog.open, "expired check opened confirm dialog");
     assert(!env.el("shell").hasAttribute("inert"), "expired check left shell inert");
     assert(!env.el("sync-step-preview").hidden && env.el("sync-step-scope").hidden, "expired check left preview step");
-    assert(env.el("sync-preview-bar-text").textContent === "来源或文件有变化，已重新预览，请核对。", "expired check message: " + env.el("sync-preview-bar-text").textContent);
+    assert(env.el("sync-preview-bar-text").textContent === "确认已过期，已重新预览，请核对。", "expired check message: " + env.el("sync-preview-bar-text").textContent);
     assert(env.el("sync-preview-cards").children.length === 2, "fresh preview cards = " + env.el("sync-preview-cards").children.length);
     assert(!env.el("sync-check-scope").hidden && !env.el("sync-check-scope").disabled, "check unavailable after automatic re-preview");
     env.el("sync-back-scope").click();
@@ -4557,7 +4592,7 @@
     ], { selection: { targets: ["dsh", "codex", "claude"], contents: ["mcp"], default_model: "" } });
     var env = syncScriptedEnv({
       apply: function () {
-        return { status: 409, data: { error: "来源或文件有变化，请重新预览。" } };
+        return { status: 409, data: { code: "sync_changed", error: "来源或文件有变化，请重新预览。" } };
       },
       preview: function (req) {
         if (req.path === "/api/sync/preview" && req.method === "POST" && !req.body.confirm_token) {
@@ -4593,7 +4628,7 @@
 
     var env2 = syncScriptedEnv({
       apply: function () {
-        return { status: 403, data: { error: "确认已失效，请重新预览。" } };
+        return { status: 403, data: { code: "confirm_invalid", error: "确认已失效，请重新预览。" } };
       }
     });
     env2.load();
@@ -4605,7 +4640,7 @@
     assert(!env2.syncDialog.open, "403 kept confirm dialog open");
     assert(!env2.el("shell").hasAttribute("inert"), "403 left shell inert");
     assert(!env2.el("sync-step-preview").hidden && env2.el("sync-step-scope").hidden, "403 did not return to preview");
-    assert(env2.el("sync-preview-bar-text").textContent === "确认已失效，请重新预览。", "403 server reason bar text: " + env2.el("sync-preview-bar-text").textContent);
+    assert(env2.el("sync-preview-bar-text").textContent === "确认已失效，已重新预览，请核对。", "403 server reason bar text: " + env2.el("sync-preview-bar-text").textContent);
     var forbiddenReqs = env2.requestsTo("/api/sync/preview");
     assert(forbiddenReqs.length === 3, "403 preview requests = " + forbiddenReqs.length);
     assert(forbiddenReqs[2].body.confirm_token === undefined, "403 re-preview sent token: " + JSON.stringify(forbiddenReqs[2].body));
@@ -4614,6 +4649,20 @@
     await env2.flush();
     var forbiddenCancels = env2.requestsTo("/api/sync/confirm/cancel");
     assert(forbiddenCancels.length === 1 && forbiddenCancels[0].body.confirm_token === "sync-token-2", "403 fresh token not canceled: " + JSON.stringify(forbiddenCancels));
+
+    var env3 = syncScriptedEnv({
+      apply: function () {
+        return { status: 409, data: { code: "confirm_expired", error: "确认已过期，请重新预览。" } };
+      }
+    });
+    env3.load();
+    syncSelect(env3, ["dsh", "codex", "claude"], ["mcp"]);
+    await syncPreviewAndCheck(env3);
+    env3.el("sync-confirm-submit").click();
+    await env3.flush();
+    assert(!env3.syncDialog.open, "expired apply kept confirm dialog open");
+    assert(env3.el("sync-preview-bar-text").textContent === "确认已过期，已重新预览，请核对。", "expired apply bar text: " + env3.el("sync-preview-bar-text").textContent);
+    assert(env3.requestsTo("/api/sync/preview").length === 3, "expired apply re-preview count = " + env3.requestsTo("/api/sync/preview").length);
   });
 
   scenario("sync polling failure retries once then three failures show pending and refresh", async function () {

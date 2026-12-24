@@ -145,7 +145,7 @@ func TestMagpieInheritedEnvPageQueryAndModelRefreshMemoryOnly(t *testing.T) {
 	}
 	html = payload["query_html"].(string)
 	for _, want := range []string{
-		"2026-12-23 16:32 UTC+8 查询成功", "示***", "v1.0", "2 次", "37 tokens", "US$0.0012",
+		"2026-12-23 16:32 UTC+8 查询成功", "示***", "v1.0", "2 次", "37 tokens", "US$<wbr>0.0012",
 		"<thead><tr><th>构成</th><th class=\"num\" data-magpie-period=\"today\">今天</th><th class=\"num\" data-magpie-period=\"7d\">近 7 天</th><th class=\"num\" data-magpie-period=\"30d\">近 30 天</th></tr></thead>",
 		"<tr data-magpie-metric=\"input\"><th scope=\"row\">输入</th><td class=\"num\">10</td><td class=\"num\">64</td><td class=\"num\">90</td></tr>",
 		"<tr data-magpie-metric=\"errors\"><th scope=\"row\">错误</th><td class=\"num\">1</td><td class=\"num\">0</td><td class=\"num\">2</td></tr>",

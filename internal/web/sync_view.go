@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +20,11 @@ const (
 	syncConfirmAction = "sync_apply"
 	syncChangedText   = "来源或文件有变化，已重新预览，请核对。"
 	syncPendingLabel  = "结果待核实"
+
+	syncCodeConfirmExpired    = "confirm_expired"
+	syncCodeConfirmInvalid    = "confirm_invalid"
+	syncCodeSyncChanged       = "sync_changed"
+	syncCodeOperationConflict = "operation_conflict"
 
 	syncEntryKindForm           = "form"
 	syncEntryKindNoKey          = "no_key"
@@ -480,7 +484,7 @@ func syncModeSource(cfg Config, snapshot State, resolved magpieResolvedBinding) 
 	return mode, modeLabel, targetText, keySource, keyConfigured, target, targetValid
 }
 
-func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieResolvedBinding, resolveFailure *FailureInfo, query *MagpieQueryView, queryFailure *FailureInfo, models *MagpieModelsView, modelsFailure *FailureInfo, blocked *FailureInfo) (SyncEntryView, SyncSourceView) {
+func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieResolvedBinding, resolveFailure *FailureInfo, query *MagpieQueryView, queryFailure *FailureInfo, models *MagpieModelsView, renderModels []render.Model, modelsFailure *FailureInfo, blocked *FailureInfo) (SyncEntryView, SyncSourceView) {
 	cfg := c.cfg.withDefaults()
 	mode, modeLabel, targetText, keySource, keyConfigured, target, targetValid := syncModeSource(cfg, snapshot, resolved)
 	addressValid := false
@@ -506,7 +510,7 @@ func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieRe
 	}
 	if modelsReady {
 		source.ModelsAt = models.At
-		source.ModelsCount = len(models.Models)
+		source.ModelsCount = len(renderModels)
 	}
 	entry := SyncEntryView{
 		KeyConfigured: keyConfigured,
@@ -1094,14 +1098,15 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 	resolved, resolveFailure := c.magpieResolveBinding(snapshot)
 	query, queryFailure := c.magpieCachedQuery(resolved.Binding)
 	models, modelsFailure := c.magpieCachedModels(resolved.Binding)
-	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, modelsFailure, blocked)
+	renderModels, _ := c.magpieCachedRenderModels(resolved.Binding)
+	entry, source := c.syncEntryAndSource(snapshot, resolved, resolveFailure, query, queryFailure, models, renderModels, modelsFailure, blocked)
 	view.Entry = entry
 	view.Source = source
 	if models != nil && modelsFailure == nil {
-		for _, model := range models.Models {
+		for _, model := range renderModels {
 			option := SyncModelOption{ID: model.ID}
-			if model.Label != "" && model.Label != "未知" {
-				option.Name = model.Label
+			if model.DisplayName != nil && strings.TrimSpace(*model.DisplayName) != "" {
+				option.Name = strings.TrimSpace(*model.DisplayName)
 			}
 			view.Models = append(view.Models, option)
 		}
@@ -1208,74 +1213,6 @@ func syncValidateDefaultModel(selection syncSelection, models []render.Model) er
 		}
 	}
 	return errors.New("默认模型不在当前模型清单中，请重新选择或刷新模型。")
-}
-
-func parseSyncCount(raw string) (int, bool) {
-	text := strings.TrimSpace(strings.ReplaceAll(raw, ",", ""))
-	if text == "" || text == "未知" {
-		return 0, false
-	}
-	value, err := strconv.Atoi(text)
-	if err != nil {
-		return 0, false
-	}
-	return value, true
-}
-
-func parseSyncModalities(raw string) []string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "未知" {
-		return nil
-	}
-	parts := strings.FieldsFunc(raw, func(r rune) bool { return r == '、' || r == ',' || r == '，' })
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		switch part {
-		case "文本":
-			part = "text"
-		case "图像":
-			part = "image"
-		case "音频":
-			part = "audio"
-		case "视频":
-			part = "video"
-		case "文件":
-			part = "file"
-		}
-		out = append(out, part)
-	}
-	return out
-}
-
-func syncRenderModels(view *MagpieModelsView) []render.Model {
-	if view == nil {
-		return nil
-	}
-	models := make([]render.Model, 0, len(view.Models))
-	for _, entry := range view.Models {
-		model := render.Model{ID: entry.ID}
-		if entry.Label != "" && entry.Label != "未知" {
-			label := entry.Label
-			model.DisplayName = &label
-		}
-		if value, ok := parseSyncCount(entry.Context); ok {
-			context := value
-			model.ContextWindow = &context
-		}
-		if value, ok := parseSyncCount(entry.MaxOutput); ok {
-			maxTokens := value
-			model.MaxTokens = &maxTokens
-		}
-		if inputs := parseSyncModalities(entry.Modalities); len(inputs) > 0 {
-			model.Input = inputs
-		}
-		models = append(models, model)
-	}
-	return models
 }
 
 func syncModelSnapshotHash(models []render.Model) string {

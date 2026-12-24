@@ -126,19 +126,40 @@ func (r *Renderer) fetchModels() ([]Model, bool) {
 		r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(err.Error()))
 		return nil, false
 	}
+	models, parseErr := ParseModelsResponse(body)
+	if parseErr != nil {
+		switch {
+		case errors.Is(parseErr, errModelListNotRecognized):
+			r.warnf("model list from %s is not a recognized list", redactURL(url))
+		case errors.Is(parseErr, errModelListEmpty):
+			r.warnf("model list from %s was empty or in an unknown shape", redactURL(url))
+		default:
+			r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(parseErr.Error()))
+		}
+		return nil, false
+	}
+	return models, true
+}
+
+var (
+	errModelListNotRecognized = errors.New("model list is not a recognized list")
+	errModelListEmpty         = errors.New("model list is empty or in an unknown shape")
+)
+
+// ParseModelsResponse parses a /v1/models response body using the same rules
+// as the legacy startup renderer and CLI. It performs no network I/O.
+func ParseModelsResponse(body []byte) ([]Model, error) {
 	var payload any
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
 	if err := decoder.Decode(&payload); err != nil {
-		r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(err.Error()))
-		return nil, false
+		return nil, err
 	}
 	if _, err := decoder.Token(); err != io.EOF {
 		if err == nil {
 			err = errors.New("extra data after JSON document")
 		}
-		r.warnf("could not fetch the model list from %s: %s", redactURL(url), redactURL(err.Error()))
-		return nil, false
+		return nil, err
 	}
 
 	var items []any
@@ -160,8 +181,7 @@ func (r *Renderer) fetchModels() ([]Model, bool) {
 		}
 	}
 	if items == nil {
-		r.warnf("model list from %s is not a recognized list", redactURL(url))
-		return nil, false
+		return nil, errModelListNotRecognized
 	}
 
 	var models []Model
@@ -195,10 +215,9 @@ func (r *Renderer) fetchModels() ([]Model, bool) {
 		models = append(models, model)
 	}
 	if len(models) == 0 {
-		r.warnf("model list from %s was empty or in an unknown shape", redactURL(url))
-		return models, false
+		return nil, errModelListEmpty
 	}
-	return models, true
+	return models, nil
 }
 
 func firstString(obj map[string]any, paths ...string) string {
