@@ -3592,6 +3592,14 @@
       setMessage(previewError, message, !!message);
     }
 
+    function showPreviewFailure(message) {
+      if (previewPanel && !previewPanel.hidden) {
+        showPreviewError(message);
+      } else {
+        showSourceError(message);
+      }
+    }
+
     function showResultError(message) {
       setMessage(resultError, message, !!message);
     }
@@ -4491,23 +4499,23 @@
         }
         if (res.status === 403 || res.status === 409) {
           if (data.failure) {
-            showSourceError(failureText(data.failure));
+            showPreviewFailure(failureText(data.failure));
           } else {
-            showSourceError(data.error || "当前页面不能同步工具配置。");
+            showPreviewFailure(data.error || "当前页面不能同步工具配置。");
           }
           return;
         }
         if (res.status === 400) {
-          showSourceError(data.error || "选择无效，请检查后重试。");
+          showPreviewFailure(data.error || "选择无效，请检查后重试。");
           return;
         }
-        showSourceError(data.error || "预览失败，请重试。");
+        showPreviewFailure(data.error || "预览失败，请重试。");
       }).catch(function (err) {
         var message = err && err.requestTimedOut ? "请求超时，请重试。" : "无法连接管理服务，请重试。";
         if (isCheck) {
           showPreviewError(message);
         } else {
-          showSourceError(message);
+          showPreviewFailure(message);
         }
       }).then(function () {
         state.previewPending = false;
@@ -4955,18 +4963,8 @@
           return;
         }
         if (res.status === 409) {
-          if (data.failure) {
-            state.token = "";
-            state.applying = false;
-            state.applyPending = false;
-            var blockedSelection = state.preview && state.preview.selection ? selectionFromPreview(state.preview.selection) : collectSelection();
-            var blockedMessage = failureText(data.failure);
-            hideConfirmDialog();
-            runPreviewRequest(blockedSelection, { message: blockedMessage });
-            return;
-          }
           var conflict = data.error || "";
-          if (conflict.indexOf("另一个操作正在进行") !== -1) {
+          if (!data.failure && conflict.indexOf("另一个操作正在进行") !== -1) {
             restoreConfirmAfterError(conflict || "另一个操作正在进行，请稍后重试。");
             return;
           }
@@ -4974,9 +4972,8 @@
           state.applying = false;
           state.applyPending = false;
           var staleSelection = state.preview && state.preview.selection ? selectionFromPreview(state.preview.selection) : collectSelection();
-          var staleMessage = conflict.indexOf("来源或文件有变化") !== -1 ? "来源或文件有变化，已重新预览，请核对。" : (conflict || "来源或文件有变化，已重新预览，请核对。");
           hideConfirmDialog();
-          runPreviewRequest(staleSelection, { message: staleMessage });
+          runPreviewRequest(staleSelection, { message: "来源或文件有变化，已重新预览，请核对。" });
           return;
         }
         restoreConfirmAfterError(data.error || "写入失败，请重试。");
@@ -5244,7 +5241,7 @@
       var restoreFailed = false;
       for (var i = 0; i < list.length; i++) {
         var result = list[i] && list[i].result;
-        if (result === "written" || result === "recovered" || result === "unchanged") {
+        if (result === "written" || result === "unchanged") {
           successes++;
           if (result === "written") {
             written++;
@@ -5417,10 +5414,8 @@
     }
 
     function showPendingResult() {
-      if (state.preview && state.preview.selection) {
-        state.scopeConfirmed = true;
-        updateScopeNote();
-      }
+      state.scopeConfirmed = true;
+      updateScopeNote();
       var items = pendingItems();
       hideConfirmDialog();
       state.applying = false;

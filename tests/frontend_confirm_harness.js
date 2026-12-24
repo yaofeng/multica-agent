@@ -484,6 +484,108 @@
       env.magpieDialog = new FakeDialog(env, "magpie-confirm-dialog");
       env.elements["magpie-confirm-dialog"] = env.magpieDialog;
     }
+    if (options.sync) {
+      var syncOptions = options.sync === true ? {} : options.sync;
+      var syncPage = env.el("sync-page", "MAIN");
+      syncPage.setAttribute("data-entry-kind", syncOptions.entryKind || "form");
+      syncPage.setAttribute("data-scope-confirmed", syncOptions.scopeConfirmed ? "true" : "false");
+      syncPage.setAttribute("data-pending-sync", syncOptions.pendingSync ? "true" : "false");
+      syncPage.setAttribute("data-query-ready", syncOptions.queryReady === false ? "false" : "true");
+      syncPage.setAttribute("data-models-ready", syncOptions.modelsReady === false ? "false" : "true");
+      syncPage.setAttribute("data-key-configured", syncOptions.keyConfigured === false ? "false" : "true");
+      syncPage.setAttribute("data-key-read-only", syncOptions.keyReadOnly ? "true" : "false");
+      syncPage.setAttribute("data-target", syncOptions.target || "https://magpie.example");
+      syncPage.setAttribute("data-mode", syncOptions.mode || "inherited");
+      syncPage.setAttribute("data-dsh-profiles-available", syncOptions.dshProfilesAvailable === false ? "false" : "true");
+      env.el("sync-title-line", "P").textContent = "尚未同步";
+      env.el("sync-step-tab-scope", "LI").className = "on";
+      env.el("sync-step-tab-preview", "LI");
+      env.el("sync-step-tab-confirm", "LI");
+      env.el("sync-step-tab-result", "LI");
+      env.el("sync-step-scope", "SECTION");
+      env.el("sync-step-preview", "SECTION").hidden = true;
+      env.el("sync-step-result", "SECTION").hidden = true;
+      env.el("sync-source-badge").textContent = "环境变量";
+      env.el("sync-source-target", "CODE").textContent = syncOptions.target || "https://magpie.example";
+      env.el("sync-source-key").textContent = syncOptions.queryReady === false ? "尚未查询" : "可调用 · 12-23 08:00 查询";
+      env.el("sync-source-models").textContent = syncOptions.modelsReady === false ? "尚未刷新" : "1 个模型 · 12-23 08:00 更新";
+      env.el("sync-source-error").hidden = true;
+      env.el("sync-query-link", "BUTTON");
+      env.el("sync-models-link", "BUTTON");
+      var syncTargets = {
+        dsh: env.el("sync-target-dsh", "INPUT"),
+        codex: env.el("sync-target-codex", "INPUT"),
+        claude: env.el("sync-target-claude", "INPUT")
+      };
+      Object.keys(syncTargets).forEach(function (tool) {
+        syncTargets[tool].value = tool;
+        syncTargets[tool].checked = false;
+        syncTargets[tool].disabled = false;
+      });
+      if (syncOptions.dshProfilesAvailable === false) {
+        syncTargets.dsh.disabled = true;
+      }
+      var syncContents = {
+        models: env.el("sync-content-models", "INPUT"),
+        mcp: env.el("sync-content-mcp", "INPUT")
+      };
+      Object.keys(syncContents).forEach(function (content) {
+        syncContents[content].value = content;
+        syncContents[content].checked = false;
+      });
+      env.el("sync-default-row", "DIV").hidden = false;
+      env.el("sync-change-default", "INPUT").checked = false;
+      var syncDefaultSelect = env.el("sync-default-model", "SELECT");
+      syncDefaultSelect.value = "";
+      syncDefaultSelect.disabled = true;
+      env.el("sync-scope-note", "P").hidden = true;
+      env.el("sync-scope-bar");
+      env.el("sync-scope-reason");
+      env.el("sync-preview-button", "BUTTON").disabled = true;
+      env.el("sync-preview-summary");
+      env.el("sync-preview-error", "P").hidden = true;
+      env.el("sync-preview-notice", "DIV").hidden = true;
+      env.el("sync-preview-cards", "DIV");
+      env.el("sync-preview-bar-text");
+      env.el("sync-back-scope", "BUTTON");
+      env.el("sync-check-scope", "BUTTON").hidden = true;
+      env.el("sync-result-error", "P").hidden = true;
+      env.el("sync-result-restore-failed", "DIV").hidden = true;
+      env.el("sync-result-table-wrap", "DIV");
+      env.el("sync-result-table", "TABLE");
+      env.el("sync-result-body", "TBODY");
+      env.el("sync-result-empty", "P");
+      env.el("sync-result-bar");
+      env.el("sync-result-bar-text");
+      env.el("sync-result-overview", "A");
+      env.el("sync-result-retry", "BUTTON").hidden = true;
+      env.el("sync-result-refresh", "BUTTON").hidden = true;
+      env.el("sync-result-scope", "BUTTON");
+      env.syncDialog = new FakeDialog(env, "sync-confirm-dialog");
+      env.elements["sync-confirm-dialog"] = env.syncDialog;
+      env.el("sync-confirm-form", "FORM");
+      env.el("sync-confirm-title", "H3").textContent = "确认写入工具配置？";
+      env.el("sync-confirm-static", "DIV");
+      env.el("sync-confirm-range", "P");
+      env.el("sync-confirm-files", "P");
+      env.el("sync-confirm-blocked", "P").hidden = true;
+      env.el("sync-claude-consent", "DIV").hidden = true;
+      env.el("sync-claude-checkbox", "INPUT").checked = false;
+      env.el("sync-confirm-impact", "P");
+      env.el("sync-confirm-error", "P").hidden = true;
+      env.el("sync-confirm-writing", "DIV").hidden = true;
+      env.el("sync-write-steps", "DIV");
+      env.el("sync-write-notice", "P").hidden = true;
+      env.el("sync-confirm-back", "BUTTON");
+      env.el("sync-confirm-submit", "BUTTON");
+      env.attachTo("sync-confirm-dialog", [
+        "sync-confirm-form", "sync-confirm-title", "sync-confirm-static", "sync-confirm-range",
+        "sync-confirm-files", "sync-confirm-blocked", "sync-claude-consent", "sync-claude-checkbox",
+        "sync-confirm-impact", "sync-confirm-error", "sync-confirm-writing", "sync-write-steps",
+        "sync-write-notice", "sync-confirm-back", "sync-confirm-submit"
+      ]);
+      env.el("sync-confirm-dialog").hidden = false;
+    }
 
     env.respond = options.respond || function () {
       return { status: 404, data: { error: "unexpected request" } };
@@ -3648,6 +3750,1002 @@
     assert(env.focusedId === "magpie-query-button" && env.document.activeElement === target, "Shift+Tab with no drawer/dialog open moved focus programmatically");
   });
 
+  // ---- Tools sync (stage D) fixtures and helpers ----
+
+  function syncToolName(tool) {
+    if (tool === "dsh") { return "DSH"; }
+    if (tool === "codex") { return "Codex"; }
+    if (tool === "claude") { return "Claude Code"; }
+    return tool || "";
+  }
+
+  function syncSourceView(extra) {
+    var source = {
+      mode: "inherited",
+      mode_label: "使用环境配置",
+      target: "https://magpie.example",
+      key_configured: true,
+      key_source: "环境变量",
+      key_read_only: false,
+      address_valid: true,
+      query_ready: true,
+      query_at: "2026-12-23T08:00:00Z",
+      models_ready: true,
+      models_at: "2026-12-23T08:00:00Z",
+      models_count: 1
+    };
+    if (extra) {
+      Object.keys(extra).forEach(function (key) { source[key] = extra[key]; });
+    }
+    return source;
+  }
+
+  function syncBaseView(extra) {
+    var view = {
+      entry: {
+        ready: true, blocked: false, kind: "form", key_configured: true, key_read_only: false,
+        query_ready: true, models_ready: true, address_valid: true, go_sync: true
+      },
+      source: syncSourceView(),
+      pending: false,
+      pending_sync: false,
+      scope_confirmed: false,
+      models: [{ id: "demo/base", name: "基础模型" }],
+      dsh_profiles: ["multica"],
+      dsh_profiles_available: true
+    };
+    if (extra) {
+      Object.keys(extra).forEach(function (key) {
+        if (key === "source") {
+          Object.keys(extra.source).forEach(function (sourceKey) {
+            view.source[sourceKey] = extra.source[sourceKey];
+          });
+        } else {
+          view[key] = extra[key];
+        }
+      });
+    }
+    return view;
+  }
+
+  function syncFilePlan(path, changed, extra) {
+    var file = {
+      path: path,
+      existed: true,
+      changed: changed !== false,
+      added: 0,
+      updated: changed === false ? 0 : 1,
+      retained: 0,
+      rows: []
+    };
+    if (extra) {
+      Object.keys(extra).forEach(function (key) { file[key] = extra[key]; });
+    }
+    return file;
+  }
+
+  function syncTargetPlan(tool, files, extra) {
+    var changed = 0;
+    for (var i = 0; i < files.length; i++) {
+      if (files[i].changed) { changed++; }
+    }
+    var target = { tool: tool, files: files, changed_files: changed, key_status: "available" };
+    if (extra) {
+      Object.keys(extra).forEach(function (key) { target[key] = extra[key]; });
+    }
+    return target;
+  }
+
+  function syncPreviewFixture(targets, extra) {
+    var list = targets || [];
+    var changes = 0;
+    var totalFiles = 0;
+    var blocked = false;
+    var toolNames = [];
+    for (var i = 0; i < list.length; i++) {
+      totalFiles += (list[i].files || []).length;
+      changes += list[i].changed_files || 0;
+      if (list[i].blocked) { blocked = true; }
+      toolNames.push(list[i].tool);
+    }
+    var preview = {
+      selection: { targets: toolNames, contents: ["models", "mcp"], default_model: "" },
+      targets: list,
+      warnings: [],
+      key_status: "available",
+      source: syncSourceView(),
+      changes: changes,
+      total_files: totalFiles,
+      has_changes: changes > 0,
+      blocked: blocked
+    };
+    if (extra) {
+      Object.keys(extra).forEach(function (key) {
+        if (key === "selection") {
+          Object.keys(extra.selection).forEach(function (selectionKey) {
+            preview.selection[selectionKey] = extra.selection[selectionKey];
+          });
+        } else {
+          preview[key] = extra[key];
+        }
+      });
+    }
+    return preview;
+  }
+
+  function syncClaudeTarget(extra) {
+    var target = syncTargetPlan("claude", [
+      syncFilePlan("/home/ubuntu/.claude/settings.json", true, {
+        updated: 1,
+        rows: [{ kind: "mod", label: "ANTHROPIC_AUTH_TOKEN", secret: true }]
+      }),
+      syncFilePlan("/home/ubuntu/.claude.json", true, {
+        updated: 1,
+        rows: [{ kind: "mod", label: "mcpServers", new: "4 项" }]
+      })
+    ]);
+    if (extra) {
+      Object.keys(extra).forEach(function (key) { target[key] = extra[key]; });
+    }
+    return target;
+  }
+
+  function syncFullPreview() {
+    return syncPreviewFixture([
+      syncTargetPlan("dsh", [syncFilePlan("/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", true, {
+        added: 1,
+        updated: 0,
+        rows: [{ kind: "add", label: "gateway" }]
+      })]),
+      syncTargetPlan("codex", [syncFilePlan("/home/ubuntu/.codex/config.toml", true, {
+        updated: 1,
+        rows: [{ kind: "mod", label: "base_url", old: "https://old.example", new: "https://magpie.example" }]
+      })]),
+      syncClaudeTarget()
+    ], { selection: { targets: ["dsh", "codex", "claude"], contents: ["mcp"], default_model: "" } });
+  }
+
+  function syncTwoToolPreview() {
+    return syncPreviewFixture([
+      syncTargetPlan("dsh", [syncFilePlan("/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", true, {
+        added: 1,
+        updated: 0,
+        rows: [{ kind: "add", label: "gateway" }]
+      })]),
+      syncTargetPlan("codex", [syncFilePlan("/home/ubuntu/.codex/config.toml", true, {
+        updated: 1,
+        rows: [{ kind: "mod", label: "base_url", old: "https://old.example", new: "https://magpie.example" }]
+      })])
+    ], { selection: { targets: ["dsh", "codex"], contents: ["mcp"], default_model: "" } });
+  }
+
+  function syncPreviewResponse(preview, token, extra) {
+    var data = { preview: preview };
+    if (token) { data.confirm_token = token; }
+    if (extra) {
+      Object.keys(extra).forEach(function (key) { data[key] = extra[key]; });
+    }
+    return { status: 200, data: data };
+  }
+
+  function syncSteps(pairs) {
+    var steps = [];
+    for (var i = 0; i < pairs.length; i++) {
+      steps.push({
+        step: i + 1,
+        tool: pairs[i].tool,
+        name: syncToolName(pairs[i].tool),
+        status: pairs[i].status,
+        detail: pairs[i].detail || ""
+      });
+    }
+    return steps;
+  }
+
+  function syncOperationObject(id, status, steps, result) {
+    var op = {
+      id: id,
+      kind: "sync",
+      status: status,
+      steps: steps || [],
+      created_at: "2026-12-23T08:30:00Z",
+      updated_at: "2026-12-23T08:30:00Z"
+    };
+    if (result) { op.result = result; }
+    return op;
+  }
+
+  function syncApplyRunning(id, tools) {
+    var pairs = [];
+    for (var i = 0; i < tools.length; i++) {
+      pairs.push({ tool: tools[i], status: "pending" });
+    }
+    return {
+      status: 200,
+      data: { operation_id: id, operation: syncOperationObject(id, "running", syncSteps(pairs)) }
+    };
+  }
+
+  function syncItemResult(tool, result, extra) {
+    var item = { tool: tool, result: result, key_status: "available" };
+    if (extra) {
+      Object.keys(extra).forEach(function (key) { item[key] = extra[key]; });
+    }
+    return item;
+  }
+
+  function syncDoneOperation(id, items, status) {
+    var pairs = [];
+    for (var i = 0; i < items.length; i++) {
+      pairs.push({ tool: items[i].tool, status: items[i].result, detail: items[i].reason || "" });
+    }
+    var result = { status: status || "written", targets: items };
+    return {
+      status: 200,
+      data: syncOperationObject(id, "done", syncSteps(pairs), result)
+    };
+  }
+
+  function syncScriptedEnv(options) {
+    options = options || {};
+    var env = createEnv({ sync: options.sync || true });
+    env.syncPreviews = 0;
+    env.currentPreview = null;
+    var fallbackPreview = function () {
+      var preview = options.previewFixture ? options.previewFixture() : syncFullPreview();
+      return preview;
+    };
+    env.respond = function (req) {
+      if (req.path === "/api/sync" && req.method === "GET") {
+        var view = options.view ? options.view(req) : syncBaseView();
+        return { status: 200, data: view };
+      }
+      if (req.path === "/api/sync/preview" && req.method === "POST") {
+        if (options.preview) {
+          var handled = options.preview(req, env);
+          if (handled) { return handled; }
+        }
+        var preview = env.currentPreview || fallbackPreview();
+        if (req.body.confirm_token) {
+          return syncPreviewResponse(preview, req.body.confirm_token, { unchanged: true });
+        }
+        env.currentPreview = preview;
+        env.syncPreviews++;
+        return syncPreviewResponse(preview, "sync-token-" + env.syncPreviews);
+      }
+      if (req.path === "/api/sync/apply" && req.method === "POST") {
+        if (options.apply) { return options.apply(req, env); }
+        return syncApplyRunning("op-sync-1", ["dsh", "codex", "claude"]);
+      }
+      if (req.path.indexOf("/api/sync/operations/") === 0) {
+        if (options.poll) { return options.poll(req, env); }
+        var id = req.path.slice("/api/sync/operations/".length);
+        return syncDoneOperation(id, [syncItemResult("dsh", "written"), syncItemResult("codex", "written")]);
+      }
+      if (req.path === "/api/sync/confirm/cancel" && req.method === "POST") {
+        return { status: 200, data: { cancelled: true } };
+      }
+      if (options.other) {
+        var other = options.other(req, env);
+        if (other) { return other; }
+      }
+      return { status: 404, data: { error: "unexpected " + req.method + " " + req.path } };
+    };
+    return env;
+  }
+
+  function syncSelect(env, targets, contents) {
+    ["dsh", "codex", "claude"].forEach(function (tool) {
+      env.el("sync-target-" + tool).checked = targets.indexOf(tool) !== -1;
+    });
+    ["models", "mcp"].forEach(function (content) {
+      env.el("sync-content-" + content).checked = contents.indexOf(content) !== -1;
+    });
+    env.el("sync-content-models").dispatchEvent({ type: "change" });
+  }
+
+  async function syncPreviewAndCheck(env) {
+    env.el("sync-preview-button").click();
+    await env.flush();
+    env.el("sync-check-scope").click();
+    await env.flush();
+  }
+
+  // ---- Tools sync (stage D) scenarios ----
+
+  function syncCollect(root, out) {
+    out = out || [];
+    if (!root) { return out; }
+    out.push(root);
+    var children = root.children || [];
+    for (var i = 0; i < children.length; i++) {
+      syncCollect(children[i], out);
+    }
+    return out;
+  }
+
+  function syncHasAttr(root, name, value) {
+    var nodes = syncCollect(root);
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute && nodes[i].getAttribute(name) === value) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  scenario("sync first entry preselects nothing and preview reasons follow order", async function () {
+    var env = createEnv({ sync: true });
+    env.respond = function () { return { status: 404, data: {} }; };
+    env.load();
+    var tools = ["dsh", "codex", "claude"];
+    var contents = ["models", "mcp"];
+    var i;
+    for (i = 0; i < tools.length; i++) {
+      assert(!env.el("sync-target-" + tools[i]).checked, "target " + tools[i] + " preselected on first entry");
+    }
+    for (i = 0; i < contents.length; i++) {
+      assert(!env.el("sync-content-" + contents[i]).checked, "content " + contents[i] + " preselected on first entry");
+    }
+    assert(!env.el("sync-change-default").checked, "default model toggle preselected on first entry");
+    assert(env.el("sync-default-model").value === "", "default model preselected on first entry");
+    assert(!env.el("sync-default-row").hidden, "default model row hidden on first entry");
+    assert(env.el("sync-default-model").disabled, "default model select enabled without toggle");
+    assert(env.el("sync-scope-note").hidden, "scope note visible before first confirmation");
+    assert(env.el("sync-preview-button").disabled, "preview button enabled without selection");
+    assert(env.el("sync-scope-reason").textContent === "请至少选择一款工具。", "empty target reason: " + env.el("sync-scope-reason").textContent);
+
+    env.el("sync-target-dsh").checked = true;
+    env.el("sync-target-dsh").dispatchEvent({ type: "change" });
+    assert(env.el("sync-scope-reason").textContent === "请至少选择一类同步内容。", "empty content reason: " + env.el("sync-scope-reason").textContent);
+    assert(env.el("sync-preview-button").disabled, "preview enabled without content");
+
+    env.el("sync-content-mcp").checked = true;
+    env.el("sync-content-mcp").dispatchEvent({ type: "change" });
+    assert(env.el("sync-scope-reason").textContent === "预览不会写入文件。", "ready reason: " + env.el("sync-scope-reason").textContent);
+    assert(!env.el("sync-preview-button").disabled, "preview stayed disabled with MCP only");
+    assert(env.el("sync-default-row").hidden, "MCP-only did not hide the default model row");
+    assert(env.el("sync-default-model").disabled, "MCP-only enabled the default model select");
+
+    env.el("sync-content-mcp").checked = false;
+    env.el("sync-content-models").checked = true;
+    env.el("sync-content-models").dispatchEvent({ type: "change" });
+    assert(!env.el("sync-default-row").hidden, "models content did not show the default model row");
+    assert(env.el("sync-scope-reason").textContent === "预览不会写入文件。", "models ready reason: " + env.el("sync-scope-reason").textContent);
+
+    env.el("sync-change-default").checked = true;
+    env.el("sync-change-default").dispatchEvent({ type: "change" });
+    assert(env.el("sync-scope-reason").textContent === "请选择要切换到的默认模型。", "missing default model reason: " + env.el("sync-scope-reason").textContent);
+    assert(env.el("sync-preview-button").disabled, "preview enabled without chosen default model");
+    assert(!env.el("sync-default-model").disabled, "default model select stayed disabled after toggle");
+
+    env.el("sync-default-model").value = "demo/base";
+    env.el("sync-default-model").dispatchEvent({ type: "change" });
+    assert(env.el("sync-scope-reason").textContent === "预览不会写入文件。", "chosen default model reason: " + env.el("sync-scope-reason").textContent);
+    assert(!env.el("sync-preview-button").disabled, "preview stayed disabled with chosen default model");
+
+    env.el("sync-content-models").checked = false;
+    env.el("sync-content-mcp").checked = true;
+    env.el("sync-content-mcp").dispatchEvent({ type: "change" });
+    assert(env.el("sync-default-row").hidden, "switching back to MCP-only did not hide the default row");
+    assert(env.el("sync-default-model").disabled, "switching back to MCP-only enabled the default select");
+    assert(!env.el("sync-preview-button").disabled, "MCP-only selection disabled preview");
+  });
+
+  scenario("sync preview requires query and models snapshot", async function () {
+    var env = createEnv({ sync: { queryReady: false, modelsReady: false } });
+    env.respond = function () { return { status: 404, data: {} }; };
+    env.load();
+    env.el("sync-target-dsh").checked = true;
+    env.el("sync-content-models").checked = true;
+    env.el("sync-content-models").dispatchEvent({ type: "change" });
+    assert(env.el("sync-scope-reason").textContent === "请先查询密钥，确认密钥可调用。", "no-query reason: " + env.el("sync-scope-reason").textContent);
+    assert(env.el("sync-preview-button").disabled, "preview enabled before query");
+
+    var env2 = createEnv({ sync: { queryReady: true, modelsReady: false } });
+    env2.respond = function () { return { status: 404, data: {} }; };
+    env2.load();
+    env2.el("sync-target-dsh").checked = true;
+    env2.el("sync-content-models").checked = true;
+    env2.el("sync-content-models").dispatchEvent({ type: "change" });
+    assert(env2.el("sync-scope-reason").textContent === "请先刷新模型目录，或只同步 MCP。", "no-models reason: " + env2.el("sync-scope-reason").textContent);
+    assert(env2.el("sync-preview-button").disabled, "preview enabled without models snapshot");
+    env2.el("sync-content-models").checked = false;
+    env2.el("sync-content-mcp").checked = true;
+    env2.el("sync-content-mcp").dispatchEvent({ type: "change" });
+    assert(env2.el("sync-scope-reason").textContent === "预览不会写入文件。", "MCP-only reason without models: " + env2.el("sync-scope-reason").textContent);
+    assert(!env2.el("sync-preview-button").disabled, "MCP-only did not allow preview without models snapshot");
+  });
+
+  scenario("sync preview renders cards, diff rows, blocked notice and back cancels token", async function () {
+    var blockedCodex = {
+      tool: "codex",
+      blocked: true,
+      blocked_class: "parse",
+      blocked_path: "/home/ubuntu/.codex/config.toml",
+      blocked_reason: "无法解析",
+      changed_files: 0,
+      files: [{
+        path: "/home/ubuntu/.codex/config.toml", existed: true, changed: false, blocked: true,
+        refusal: { class: "parse", path: "/home/ubuntu/.codex/config.toml", reason: "无法解析" }
+      }]
+    };
+    var dsh = syncTargetPlan("dsh", [syncFilePlan("/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", true, {
+      added: 1, updated: 0, retained: 2,
+      rows: [
+        { kind: "add", label: "gateway" },
+        { kind: "mod", label: "base_url", old: "https://old.example", new: "https://magpie.example" },
+        { kind: "mod", label: "api_key", secret: true }
+      ]
+    })], { key_status: "missing" });
+    var preview = syncPreviewFixture([dsh, blockedCodex, syncClaudeTarget()], {
+      selection: { targets: ["dsh", "codex", "claude"], contents: ["mcp"], default_model: "" }
+    });
+    var env = syncScriptedEnv({ previewFixture: function () { return preview; } });
+    env.load();
+    syncSelect(env, ["dsh", "codex", "claude"], ["mcp"]);
+    env.el("sync-preview-button").click();
+    await env.flush();
+    var previewReqs = env.requestsTo("/api/sync/preview");
+    assert(previewReqs.length === 1, "preview request count = " + previewReqs.length);
+    assert(previewReqs[0].body.targets.join(",") === "dsh,codex,claude", "preview targets body = " + JSON.stringify(previewReqs[0].body));
+    assert(previewReqs[0].body.contents.join(",") === "mcp", "preview contents body = " + JSON.stringify(previewReqs[0].body));
+    assert(previewReqs[0].body.default_model === "", "preview default model body = " + JSON.stringify(previewReqs[0].body));
+    assert(env.el("sync-step-scope").hidden && !env.el("sync-step-preview").hidden, "preview step not shown");
+    assertContains(env.el("sync-preview-summary").textContent, "https://magpie.example · DSH、Codex、Claude Code · MCP · 保留默认模型", "preview summary");
+    var notice = env.el("sync-preview-notice");
+    assert(!notice.hidden, "blocked notice stayed hidden");
+    assertContains(notice.textContent, "Codex 暂不能写入：~/.codex/config.toml 无法解析。", "blocked notice reason");
+    assertContains(notice.textContent, "可以取消选择 Codex，或修复后重新预览；DSH、Claude Code 不受影响。", "blocked notice unaffected tools");
+    var cards = env.el("sync-preview-cards");
+    var cardsText = cards.textContent;
+    assert(cards.children.length === 3, "preview cards = " + cards.children.length);
+    var expected = [
+      "DSH", "Codex", "Claude Code",
+      "1 个文件有变化", "暂不能写入", "待授权",
+      "~/.dsh/profiles/multica/cordis.patch.yml", "宿主机共享", "仅容器内",
+      "新增 1", "新增　gateway", "https://old.example → https://magpie.example",
+      "凭据将更新（明文）", "生效未验证。",
+      "容器环境变量里没有 MAGPIE_API_KEY，新启动的 DSH、Codex 进程取不到密钥。请在启动容器时设置它，值与当前使用的密钥一致。",
+      "两处将写入明文 Key。容器内的 MCP 文件在容器重建后会丢失。"
+    ];
+    for (var j = 0; j < expected.length; j++) {
+      assertContains(cardsText, expected[j], "preview card copy[" + j + "]=" + expected[j]);
+    }
+    assert(syncHasAttr(cards, "data-sync-blocked", "true"), "blocked file row missing data-sync-blocked");
+    assert(syncHasAttr(cards, "data-sync-refusal", "parse"), "blocked file row missing refusal tag");
+    assert(env.el("sync-preview-bar-text").textContent === "3 款工具 · 3 个文件有变化。预览不会写入文件。", "preview bar text: " + env.el("sync-preview-bar-text").textContent);
+    assert(!env.el("sync-check-scope").hidden && !env.el("sync-check-scope").disabled, "check scope button not available");
+
+    env.el("sync-back-scope").click();
+    await env.flush();
+    assert(!env.el("sync-step-scope").hidden && env.el("sync-step-preview").hidden, "back did not return to scope");
+    var cancels = env.requestsTo("/api/sync/confirm/cancel");
+    assert(cancels.length === 1, "back did not cancel the preview token: " + cancels.length);
+    assert(cancels[0].body.confirm_token === "sync-token-1", "cancel used wrong token: " + JSON.stringify(cancels[0].body));
+    assert(env.el("sync-preview-cards").textContent === "", "back did not clear preview cards");
+  });
+
+  scenario("sync preview with no changes hides confirm button", async function () {
+    var preview = syncPreviewFixture([
+      syncTargetPlan("dsh", [syncFilePlan("/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", false)])
+    ], { selection: { targets: ["dsh"], contents: ["mcp"], default_model: "" } });
+    var env = syncScriptedEnv({
+      preview: function (req) {
+        if (req.path === "/api/sync/preview" && req.method === "POST" && !req.body.confirm_token) {
+          return syncPreviewResponse(preview, "");
+        }
+        return null;
+      }
+    });
+    env.load();
+    syncSelect(env, ["dsh"], ["mcp"]);
+    env.el("sync-preview-button").click();
+    await env.flush();
+    assert(env.el("sync-preview-bar-text").textContent === "所选工具都已是最新，没有需要写入的变化。", "no-change bar text: " + env.el("sync-preview-bar-text").textContent);
+    assert(env.el("sync-check-scope").hidden && env.el("sync-check-scope").disabled, "confirm button visible with no changes");
+    assertContains(env.el("sync-preview-cards").textContent, "已是最新", "no-change card badge");
+    assertContains(env.el("sync-preview-cards").textContent, "内容已是最新，文件没有改动。", "no-change card note");
+    env.el("sync-back-scope").click();
+    await env.flush();
+    assert(env.requestsTo("/api/sync/confirm/cancel").length === 0, "no-change preview canceled a token");
+  });
+
+  scenario("sync 核对写入范围 unchanged opens confirm and changed re-previews", async function () {
+    var env = syncScriptedEnv();
+    env.load();
+    syncSelect(env, ["dsh", "codex", "claude"], ["mcp"]);
+    env.el("sync-preview-button").click();
+    await env.flush();
+    var first = env.requestsTo("/api/sync/preview");
+    assert(first.length === 1, "initial preview requests = " + first.length);
+    assert(first[0].body.confirm_token === undefined, "initial preview unexpectedly sent confirm_token");
+    env.el("sync-check-scope").click();
+    await env.flush();
+    var checked = env.requestsTo("/api/sync/preview");
+    assert(checked.length === 2, "check did not re-post preview: " + checked.length);
+    assert(checked[1].body.confirm_token === "sync-token-1", "check re-post token = " + JSON.stringify(checked[1].body));
+    assert(checked[1].body.targets.join(",") === "dsh,codex,claude", "check targets = " + JSON.stringify(checked[1].body));
+    assert(checked[1].body.contents.join(",") === "mcp", "check contents = " + JSON.stringify(checked[1].body));
+    assert(env.syncDialog.open, "unchanged check did not open confirm dialog");
+    assert(env.el("shell").hasAttribute("inert"), "confirm dialog did not set shell inert");
+    assert(env.focusedId === "sync-confirm-back", "default focus = " + env.focusedId);
+    assert(!env.el("sync-step-preview").hidden, "preview step left visible state behind dialog");
+    assert(env.el("sync-step-result").hidden, "result step shown behind dialog");
+    env.el("sync-confirm-back").click();
+    await env.flush();
+    assert(!env.syncDialog.open, "back did not close confirm dialog");
+    assert(!env.el("shell").hasAttribute("inert"), "back did not release shell inert");
+    var cancels = env.requestsTo("/api/sync/confirm/cancel");
+    assert(cancels.length === 1, "back cancel requests = " + cancels.length);
+    assert(cancels[0].body.confirm_token === "sync-token-1", "back cancel token = " + JSON.stringify(cancels[0].body));
+    assert(!env.el("sync-step-preview").hidden && env.el("sync-step-scope").hidden, "back did not stay on preview");
+
+    var changedMessage = "来源或文件有变化，已重新预览，请核对。";
+    var changedPreview = syncPreviewFixture([
+      syncTargetPlan("dsh", [syncFilePlan("/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", true, {
+        added: 1, updated: 0, retained: 1, rows: [{ kind: "add", label: "gateway" }]
+      })]),
+      syncTargetPlan("codex", [syncFilePlan("/home/ubuntu/.codex/config.toml", false)]),
+      syncTargetPlan("claude", [
+        syncFilePlan("/home/ubuntu/.claude/settings.json", false),
+        syncFilePlan("/home/ubuntu/.claude.json", false)
+      ])
+    ], { selection: { targets: ["dsh", "codex", "claude"], contents: ["mcp"], default_model: "" } });
+    var tokenChecks = 0;
+    var env2 = syncScriptedEnv({
+      preview: function (req) {
+        if (req.path === "/api/sync/preview" && req.method === "POST" && req.body.confirm_token) {
+          tokenChecks++;
+          if (tokenChecks === 1) {
+            return syncPreviewResponse(changedPreview, "sync-token-b", { message: changedMessage });
+          }
+          return syncPreviewResponse(changedPreview, req.body.confirm_token, { unchanged: true });
+        }
+        return null;
+      }
+    });
+    env2.load();
+    syncSelect(env2, ["dsh", "codex", "claude"], ["mcp"]);
+    await syncPreviewAndCheck(env2);
+    assert(!env2.syncDialog.open, "changed check opened confirm dialog");
+    assert(!env2.el("shell").hasAttribute("inert"), "changed check left shell inert");
+    assert(!env2.el("sync-step-preview").hidden && env2.el("sync-step-scope").hidden, "changed check did not stay on preview");
+    assert(env2.el("sync-preview-bar-text").textContent === changedMessage, "changed bar message: " + env2.el("sync-preview-bar-text").textContent);
+    assertContains(env2.el("sync-preview-cards").textContent, "内容已是最新，文件没有改动。", "changed preview did not render new cards");
+    var env2Reqs = env2.requestsTo("/api/sync/preview");
+    assert(env2Reqs.length === 2, "changed preview request count = " + env2Reqs.length);
+    assert(env2Reqs[0].body.confirm_token === undefined && env2Reqs[1].body.confirm_token === "sync-token-1", "changed check tokens = " + JSON.stringify(env2Reqs));
+    assert(!env2.el("sync-check-scope").hidden && !env2.el("sync-check-scope").disabled, "check button unavailable after changed preview");
+    env2.el("sync-check-scope").click();
+    await env2.flush();
+    var env2After = env2.requestsTo("/api/sync/preview");
+    assert(env2After.length === 3, "second check request count = " + env2After.length);
+    assert(env2After[2].body.confirm_token === "sync-token-b", "second check did not use new token: " + JSON.stringify(env2After[2].body));
+    assert(env2.syncDialog.open, "second unchanged check did not open dialog");
+    env2.el("sync-confirm-back").click();
+    await env2.flush();
+    var env2Cancels = env2.requestsTo("/api/sync/confirm/cancel");
+    assert(env2Cancels.length === 1 && env2Cancels[0].body.confirm_token === "sync-token-b", "changed token was not canceled: " + JSON.stringify(env2Cancels));
+    assert(!env2.syncDialog.open && !env2.el("shell").hasAttribute("inert"), "second dialog back did not clean up");
+  });
+
+  scenario("sync preview expired 409 automatically re-previews", async function () {
+    var fresh = 0;
+    var env = syncScriptedEnv({
+      preview: function (req) {
+        if (req.path === "/api/sync/preview" && req.method === "POST") {
+          if (req.body.confirm_token) {
+            return { status: 409, data: { error: "确认已过期，请重新预览。" } };
+          }
+          fresh++;
+          if (fresh === 2) {
+            return syncPreviewResponse(syncTwoToolPreview(), "sync-token-2");
+          }
+        }
+        return null;
+      }
+    });
+    env.load();
+    syncSelect(env, ["dsh", "codex", "claude"], ["mcp"]);
+    env.el("sync-preview-button").click();
+    await env.flush();
+    env.el("sync-check-scope").click();
+    await env.flush();
+    var reqs = env.requestsTo("/api/sync/preview");
+    assert(reqs.length === 3, "expired check preview requests = " + reqs.length + " " + JSON.stringify(reqs));
+    assert(reqs[0].body.confirm_token === undefined, "first request token = " + JSON.stringify(reqs[0].body));
+    assert(reqs[1].body.confirm_token === "sync-token-1", "expired check token = " + JSON.stringify(reqs[1].body));
+    assert(reqs[2].body.confirm_token === undefined, "auto re-preview unexpectedly sent token: " + JSON.stringify(reqs[2].body));
+    assert(reqs[2].body.targets.join(",") === "dsh,codex,claude", "auto re-preview selection = " + JSON.stringify(reqs[2].body));
+    assert(!env.syncDialog.open, "expired check opened confirm dialog");
+    assert(!env.el("shell").hasAttribute("inert"), "expired check left shell inert");
+    assert(!env.el("sync-step-preview").hidden && env.el("sync-step-scope").hidden, "expired check left preview step");
+    assert(env.el("sync-preview-bar-text").textContent === "来源或文件有变化，已重新预览，请核对。", "expired check message: " + env.el("sync-preview-bar-text").textContent);
+    assert(env.el("sync-preview-cards").children.length === 2, "fresh preview cards = " + env.el("sync-preview-cards").children.length);
+    assert(!env.el("sync-check-scope").hidden && !env.el("sync-check-scope").disabled, "check unavailable after automatic re-preview");
+    env.el("sync-back-scope").click();
+    await env.flush();
+    var cancels = env.requestsTo("/api/sync/confirm/cancel");
+    assert(cancels.length === 1 && cancels[0].body.confirm_token === "sync-token-2", "fresh token not canceled: " + JSON.stringify(cancels));
+  });
+
+  scenario("sync consent toggles impact and Claude-only unchecked disables submit", async function () {
+    var env = syncScriptedEnv();
+    env.load();
+    syncSelect(env, ["dsh", "codex", "claude"], ["mcp"]);
+    await syncPreviewAndCheck(env);
+    assert(env.syncDialog.open, "dialog not open for consent test");
+    assert(!env.el("sync-claude-consent").hidden, "Claude consent block hidden with Claude changes");
+    assert(!env.el("sync-claude-checkbox").checked, "Claude consent checkbox checked by default");
+    assertContains(env.el("sync-confirm-range").textContent, "https://magpie.example · DSH、Codex、Claude Code · MCP · 保留默认模型", "confirm range");
+    assert(env.el("sync-confirm-files").textContent === "写入 DSH、Codex、Claude Code 的 4 个文件。不中断运行中的任务，重启工具后生效。", "confirm files: " + env.el("sync-confirm-files").textContent);
+    assert(env.el("sync-confirm-blocked").hidden, "confirm blocked hidden text shown");
+    assert(env.el("sync-confirm-impact").textContent === "不写 Claude Code：写入 DSH、Codex 的 2 个文件。", "unchecked impact: " + env.el("sync-confirm-impact").textContent);
+    assert(env.el("sync-confirm-submit").textContent === "确认写入 2 款工具 →", "unchecked submit: " + env.el("sync-confirm-submit").textContent);
+    assert(!env.el("sync-confirm-submit").disabled, "submit disabled with DSH/Codex writable");
+    env.el("sync-claude-checkbox").checked = true;
+    env.el("sync-claude-checkbox").dispatchEvent({ type: "change" });
+    assert(env.el("sync-confirm-impact").textContent === "写入 3 款工具的 4 个文件。", "checked impact: " + env.el("sync-confirm-impact").textContent);
+    assert(env.el("sync-confirm-submit").textContent === "确认写入 3 款工具 →", "checked submit: " + env.el("sync-confirm-submit").textContent);
+    var prevented = env.syncDialog.pressEscape();
+    assert(prevented, "dialog Esc was not prevented");
+    await env.flush();
+    await env.advance(0);
+    assert(!env.syncDialog.open, "Esc did not close confirm dialog");
+    assert(!env.el("sync-claude-checkbox").checked, "Esc did not clear Claude consent");
+    assert(!env.el("shell").hasAttribute("inert"), "Esc did not release shell inert");
+    assert(!env.el("sync-step-preview").hidden && env.el("sync-step-scope").hidden, "Esc did not return to preview");
+    var cancels = env.requestsTo("/api/sync/confirm/cancel");
+    assert(cancels.length === 1 && cancels[0].body.confirm_token === "sync-token-1", "Esc cancel: " + JSON.stringify(cancels));
+
+    var twoTarget = syncScriptedEnv({ previewFixture: function () { return syncTwoToolPreview(); } });
+    twoTarget.load();
+    syncSelect(twoTarget, ["dsh", "codex"], ["mcp"]);
+    await syncPreviewAndCheck(twoTarget);
+    assert(twoTarget.syncDialog.open, "two-tool dialog not open");
+    assert(twoTarget.el("sync-claude-consent").hidden, "Claude consent block visible without Claude changes");
+    assert(twoTarget.el("sync-confirm-impact").textContent === "写入 2 款工具的 2 个文件。", "two-tool impact: " + twoTarget.el("sync-confirm-impact").textContent);
+    assert(twoTarget.el("sync-confirm-submit").textContent === "确认写入 2 款工具 →", "two-tool submit: " + twoTarget.el("sync-confirm-submit").textContent);
+    assert(!twoTarget.el("sync-confirm-submit").disabled, "two-tool submit disabled");
+    twoTarget.el("sync-claude-checkbox").checked = true;
+    twoTarget.syncDialog.nativeClose();
+    await twoTarget.flush();
+    assert(!twoTarget.syncDialog.open, "native close did not close confirm dialog");
+    assert(!twoTarget.el("sync-claude-checkbox").checked, "native close did not clear consent");
+    assert(!twoTarget.el("shell").hasAttribute("inert"), "native close did not release shell inert");
+    var twoCancels = twoTarget.requestsTo("/api/sync/confirm/cancel");
+    assert(twoCancels.length === 1 && twoCancels[0].body.confirm_token === "sync-token-1", "native close cancel: " + JSON.stringify(twoCancels));
+
+    var claudePreview = syncPreviewFixture([syncClaudeTarget()], {
+      selection: { targets: ["claude"], contents: ["mcp"], default_model: "" }
+    });
+    var claudeEnv = syncScriptedEnv({ previewFixture: function () { return claudePreview; } });
+    claudeEnv.load();
+    syncSelect(claudeEnv, ["claude"], ["mcp"]);
+    await syncPreviewAndCheck(claudeEnv);
+    assert(claudeEnv.syncDialog.open, "Claude-only dialog not open");
+    assert(!claudeEnv.el("sync-claude-consent").hidden, "Claude-only consent block hidden");
+    assert(!claudeEnv.el("sync-claude-checkbox").checked, "Claude-only consent checked by default");
+    assert(claudeEnv.el("sync-confirm-impact").textContent === "只选择了 Claude Code，勾选授权后才能写入。", "Claude-only unchecked impact: " + claudeEnv.el("sync-confirm-impact").textContent);
+    assert(claudeEnv.el("sync-confirm-submit").disabled, "Claude-only submit enabled without consent");
+    assert(claudeEnv.el("sync-confirm-submit").textContent === "确认写入 1 款工具 →", "Claude-only unchecked submit: " + claudeEnv.el("sync-confirm-submit").textContent);
+    claudeEnv.el("sync-claude-checkbox").checked = true;
+    claudeEnv.el("sync-claude-checkbox").dispatchEvent({ type: "change" });
+    assert(claudeEnv.el("sync-confirm-impact").textContent === "写入 1 款工具的 2 个文件。", "Claude-only checked impact: " + claudeEnv.el("sync-confirm-impact").textContent);
+    assert(!claudeEnv.el("sync-confirm-submit").disabled, "Claude-only submit stayed disabled after consent");
+    assert(claudeEnv.el("sync-confirm-submit").textContent === "确认写入 1 款工具 →", "Claude-only checked submit: " + claudeEnv.el("sync-confirm-submit").textContent);
+  });
+
+  scenario("sync apply double click writes once with inert dialog and progress result", async function () {
+    var polls = 0;
+    var env = syncScriptedEnv({
+      poll: function (req) {
+        polls++;
+        var id = req.path.slice("/api/sync/operations/".length);
+        if (polls === 1) {
+          return { status: 200, data: syncOperationObject(id, "running", syncSteps([
+            { tool: "dsh", status: "writing" },
+            { tool: "codex", status: "pending" },
+            { tool: "claude", status: "pending" }
+          ])) };
+        }
+        return syncDoneOperation(id, [
+          syncItemResult("dsh", "written"),
+          syncItemResult("codex", "written"),
+          syncItemResult("claude", "written")
+        ]);
+      }
+    });
+    env.load();
+    syncSelect(env, ["dsh", "codex", "claude"], ["mcp"]);
+    await syncPreviewAndCheck(env);
+    assert(env.syncDialog.open, "dialog not open before apply");
+    env.el("sync-claude-checkbox").checked = true;
+    env.el("sync-claude-checkbox").dispatchEvent({ type: "change" });
+    env.el("sync-confirm-submit").click();
+    env.el("sync-confirm-submit").click();
+    await env.flush();
+    var applies = env.requestsTo("/api/sync/apply");
+    assert(applies.length === 1, "double click issued apply " + applies.length + " times");
+    assert(applies[0].body.confirm_token === "sync-token-1", "apply token = " + JSON.stringify(applies[0].body));
+    assert(applies[0].body.claude_consent === true, "apply consent = " + JSON.stringify(applies[0].body));
+    assert(env.syncDialog.open, "dialog closed while writing");
+    assert(env.el("sync-confirm-title").textContent === "正在写入…", "writing title: " + env.el("sync-confirm-title").textContent);
+    assert(env.el("sync-confirm-static").hidden, "static confirm content visible while writing");
+    assert(!env.el("sync-confirm-writing").hidden, "writing block hidden while writing");
+    assert(!env.el("sync-claude-checkbox").checked, "consent checkbox not cleared after apply started");
+    assert(env.el("sync-confirm-back").disabled, "back enabled while writing");
+    assert(env.el("sync-confirm-submit").disabled, "submit enabled while writing");
+    assert(env.el("shell").hasAttribute("inert"), "shell not inert while writing");
+    assertContains(env.el("sync-write-steps").textContent, "DSH写入中…", "initial write step DSH");
+    assertContains(env.el("sync-write-steps").textContent, "Codex等待", "initial write step Codex");
+    assertContains(env.el("sync-write-steps").textContent, "Claude Code等待", "initial write step Claude");
+    assert(env.requestsTo("/api/sync/operations/op-sync-1").length === 1, "immediate poll count = " + env.requestsTo("/api/sync/operations/op-sync-1").length);
+    env.syncDialog.pressEscape();
+    windowKeydown(env, "Escape", { target: env.el("body") });
+    env.el("sync-confirm-back").click();
+    env.el("sync-confirm-submit").click();
+    await env.flush();
+    assert(env.syncDialog.open, "writing dialog closed from Esc/buttons");
+    assert(env.requestsTo("/api/sync/apply").length === 1, "inert writing dialog issued another apply");
+    assert(env.requestsTo("/api/sync/operations/op-sync-1").length === 1, "inert writing dialog triggered extra poll: " + env.requestsTo("/api/sync/operations/op-sync-1").length);
+    assert(env.el("sync-step-result").hidden, "result shown before polling completed");
+    await env.advance(500);
+    assert(polls === 2, "poll count after advance = " + polls);
+    assert(!env.syncDialog.open, "done operation did not close dialog");
+    assert(!env.el("shell").hasAttribute("inert"), "done operation left shell inert");
+    assert(!env.el("sync-step-result").hidden && env.el("sync-step-scope").hidden && env.el("sync-step-preview").hidden, "result step not shown");
+    assert(env.el("sync-result-body").children.length === 3, "result rows = " + env.el("sync-result-body").children.length);
+    var resultText = env.el("sync-result-body").textContent;
+    assertContains(resultText, "DSH", "result DSH");
+    assertContains(resultText, "Codex", "result Codex");
+    assertContains(resultText, "Claude Code", "result Claude");
+    assertContains(resultText, "已写入", "result written badge");
+    assertContains(resultText, "回读通过", "result readback copy");
+    assertContains(resultText, "容器内的 MCP 文件在容器重建后会丢失。", "result Claude container note");
+    assert(env.el("sync-result-bar-text").textContent === "DSH 已写入；Codex 已写入；Claude Code 已写入", "result bar: " + env.el("sync-result-bar-text").textContent);
+    assert(env.el("sync-result-refresh").hidden, "refresh visible on settled result");
+    assert(env.el("sync-result-retry").hidden, "retry visible on written result");
+    assertContains(env.el("sync-title-line").textContent, "3 款已写入", "header result summary");
+    assert(env.el("sync-page").getAttribute("data-scope-confirmed") === "true", "scope not confirmed after result");
+    assert(!env.el("sync-scope-note").hidden, "scope note hidden after result");
+    assert(env.requestsTo("/api/sync/confirm/cancel").length === 0, "applied token canceled");
+  });
+
+  scenario("sync apply 409 another write keeps dialog open with error", async function () {
+    var env = syncScriptedEnv({
+      apply: function () {
+        return { status: 409, data: { error: "另一个操作正在进行，请稍后重试。" } };
+      }
+    });
+    env.load();
+    syncSelect(env, ["dsh", "codex", "claude"], ["mcp"]);
+    await syncPreviewAndCheck(env);
+    env.el("sync-confirm-submit").click();
+    await env.flush();
+    assert(env.requestsTo("/api/sync/apply").length === 1, "apply count = " + env.requestsTo("/api/sync/apply").length);
+    assert(env.syncDialog.open, "busy 409 closed confirm dialog");
+    assert(env.el("sync-confirm-title").textContent === "确认写入工具配置？", "busy 409 changed title: " + env.el("sync-confirm-title").textContent);
+    assert(!env.el("sync-confirm-static").hidden && env.el("sync-confirm-writing").hidden, "busy 409 did not restore static confirm view");
+    assert(!env.el("sync-confirm-error").hidden, "busy 409 error hidden");
+    assert(env.el("sync-confirm-error").textContent === "另一个操作正在进行，请稍后重试。", "busy 409 error: " + env.el("sync-confirm-error").textContent);
+    assert(!env.el("sync-confirm-back").disabled, "busy 409 left back disabled");
+    assert(!env.el("sync-confirm-submit").disabled, "busy 409 left submit disabled");
+    assert(env.el("sync-confirm-submit").textContent === "确认写入 2 款工具 →", "busy 409 submit text: " + env.el("sync-confirm-submit").textContent);
+    assert(env.el("sync-step-result").hidden, "busy 409 showed result step");
+    assert(env.el("shell").hasAttribute("inert"), "busy 409 dropped shell inert");
+    assert(env.requestsTo("/api/sync/preview").length === 2, "busy 409 unexpectedly re-previewed: " + env.requestsTo("/api/sync/preview").length);
+    env.el("sync-confirm-back").click();
+    await env.flush();
+    var cancels = env.requestsTo("/api/sync/confirm/cancel");
+    assert(cancels.length === 1 && cancels[0].body.confirm_token === "sync-token-1", "busy 409 back did not cancel retained token: " + JSON.stringify(cancels));
+    assert(!env.syncDialog.open && !env.el("shell").hasAttribute("inert"), "busy 409 back did not close dialog");
+  });
+
+  scenario("sync apply stale 409 and 403 re-preview with messages", async function () {
+    var fresh = 0;
+    var previewB = syncPreviewFixture([
+      syncTargetPlan("dsh", [syncFilePlan("/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", true, {
+        added: 1, updated: 0, retained: 1, rows: [{ kind: "add", label: "gateway" }]
+      })]),
+      syncTargetPlan("codex", [syncFilePlan("/home/ubuntu/.codex/config.toml", false)]),
+      syncTargetPlan("claude", [
+        syncFilePlan("/home/ubuntu/.claude/settings.json", false),
+        syncFilePlan("/home/ubuntu/.claude.json", false)
+      ])
+    ], { selection: { targets: ["dsh", "codex", "claude"], contents: ["mcp"], default_model: "" } });
+    var env = syncScriptedEnv({
+      apply: function () {
+        return { status: 409, data: { error: "来源或文件有变化，请重新预览。" } };
+      },
+      preview: function (req) {
+        if (req.path === "/api/sync/preview" && req.method === "POST" && !req.body.confirm_token) {
+          fresh++;
+          if (fresh === 2) {
+            return syncPreviewResponse(previewB, "sync-token-2");
+          }
+        }
+        return null;
+      }
+    });
+    env.load();
+    syncSelect(env, ["dsh", "codex", "claude"], ["mcp"]);
+    await syncPreviewAndCheck(env);
+    env.el("sync-confirm-submit").click();
+    await env.flush();
+    assert(env.requestsTo("/api/sync/apply").length === 1, "stale 409 apply count = " + env.requestsTo("/api/sync/apply").length);
+    assert(!env.syncDialog.open, "stale 409 kept confirm dialog open");
+    assert(!env.el("shell").hasAttribute("inert"), "stale 409 left shell inert");
+    assert(!env.el("sync-step-preview").hidden && env.el("sync-step-scope").hidden, "stale 409 did not return to preview");
+    assert(env.el("sync-preview-bar-text").textContent === "来源或文件有变化，已重新预览，请核对。", "stale 409 bar text: " + env.el("sync-preview-bar-text").textContent);
+    assertContains(env.el("sync-preview-cards").textContent, "已是最新", "stale 409 did not render fresh preview");
+    var staleReqs = env.requestsTo("/api/sync/preview");
+    assert(staleReqs.length === 3, "stale 409 preview requests = " + staleReqs.length);
+    assert(staleReqs[1].body.confirm_token === "sync-token-1", "stale 409 check token = " + JSON.stringify(staleReqs[1].body));
+    assert(staleReqs[2].body.confirm_token === undefined, "stale 409 re-preview sent token: " + JSON.stringify(staleReqs[2].body));
+    assert(staleReqs[2].body.targets.join(",") === "dsh,codex,claude", "stale 409 re-preview selection = " + JSON.stringify(staleReqs[2].body));
+    assert(!env.el("sync-check-scope").hidden && !env.el("sync-check-scope").disabled, "stale 409 check unavailable after re-preview");
+    env.el("sync-back-scope").click();
+    await env.flush();
+    var staleCancels = env.requestsTo("/api/sync/confirm/cancel");
+    assert(staleCancels.length === 1 && staleCancels[0].body.confirm_token === "sync-token-2", "stale 409 fresh token not canceled: " + JSON.stringify(staleCancels));
+
+    var env2 = syncScriptedEnv({
+      apply: function () {
+        return { status: 403, data: { error: "确认已失效，请重新预览。" } };
+      }
+    });
+    env2.load();
+    syncSelect(env2, ["dsh", "codex", "claude"], ["mcp"]);
+    await syncPreviewAndCheck(env2);
+    env2.el("sync-confirm-submit").click();
+    await env2.flush();
+    assert(env2.requestsTo("/api/sync/apply").length === 1, "403 apply count = " + env2.requestsTo("/api/sync/apply").length);
+    assert(!env2.syncDialog.open, "403 kept confirm dialog open");
+    assert(!env2.el("shell").hasAttribute("inert"), "403 left shell inert");
+    assert(!env2.el("sync-step-preview").hidden && env2.el("sync-step-scope").hidden, "403 did not return to preview");
+    assert(env2.el("sync-preview-bar-text").textContent === "确认已失效，请重新预览。", "403 server reason bar text: " + env2.el("sync-preview-bar-text").textContent);
+    var forbiddenReqs = env2.requestsTo("/api/sync/preview");
+    assert(forbiddenReqs.length === 3, "403 preview requests = " + forbiddenReqs.length);
+    assert(forbiddenReqs[2].body.confirm_token === undefined, "403 re-preview sent token: " + JSON.stringify(forbiddenReqs[2].body));
+    assert(!env2.el("sync-check-scope").hidden && !env2.el("sync-check-scope").disabled, "403 check unavailable after re-preview");
+    env2.el("sync-back-scope").click();
+    await env2.flush();
+    var forbiddenCancels = env2.requestsTo("/api/sync/confirm/cancel");
+    assert(forbiddenCancels.length === 1 && forbiddenCancels[0].body.confirm_token === "sync-token-2", "403 fresh token not canceled: " + JSON.stringify(forbiddenCancels));
+  });
+
+  scenario("sync polling failure retries once then three failures show pending and refresh", async function () {
+    var polls = 0;
+    var settledView = syncBaseView({
+      scope_confirmed: true,
+      pending_sync: false,
+      last_sync: {
+        at: "2026-12-23T08:31:00Z",
+        status: "written",
+        pending: false,
+        written_count: 2,
+        items: [syncItemResult("dsh", "written"), syncItemResult("codex", "written")]
+      }
+    });
+    var env = syncScriptedEnv({
+      previewFixture: function () { return syncTwoToolPreview(); },
+      view: function () { return settledView; },
+      poll: function (req) {
+        polls++;
+        var id = req.path.slice("/api/sync/operations/".length);
+        if (polls === 1) {
+          return { status: 500, data: { error: "temporary" } };
+        }
+        if (polls === 2) {
+          return { status: 200, data: syncOperationObject(id, "running", syncSteps([
+            { tool: "dsh", status: "writing" },
+            { tool: "codex", status: "pending" }
+          ])) };
+        }
+        return { status: 500, data: { error: "still unavailable" } };
+      }
+    });
+    env.load();
+    syncSelect(env, ["dsh", "codex"], ["mcp"]);
+    await syncPreviewAndCheck(env);
+    env.el("sync-confirm-submit").click();
+    await env.flush();
+    assert(polls === 1, "initial poll count = " + polls);
+    assert(env.syncDialog.open, "single failure closed confirm dialog");
+    assert(env.el("sync-step-result").hidden, "single failure showed result step");
+    await env.advance(500);
+    assert(polls === 2, "second poll count = " + polls);
+    assert(env.syncDialog.open, "successful running poll closed dialog");
+    assert(env.el("sync-step-result").hidden, "running poll showed result step");
+    await env.advance(500);
+    assert(polls === 3 && env.syncDialog.open && env.el("sync-step-result").hidden, "first consecutive failure after success was not retried: polls=" + polls);
+    await env.advance(500);
+    assert(polls === 4 && env.syncDialog.open && env.el("sync-step-result").hidden, "second consecutive failure was not retried: polls=" + polls);
+    await env.advance(500);
+    assert(polls === 5, "third failure did not stop polling: polls=" + polls);
+    assert(!env.syncDialog.open, "pending result did not close confirm dialog");
+    assert(!env.el("shell").hasAttribute("inert"), "pending result left shell inert");
+    assert(!env.el("sync-step-result").hidden && env.el("sync-step-scope").hidden && env.el("sync-step-preview").hidden, "pending result step not shown");
+    assert(env.el("sync-result-body").children.length === 2, "pending result rows = " + env.el("sync-result-body").children.length);
+    var pendingText = env.el("sync-result-body").textContent;
+    assertContains(pendingText, "结果待核实", "pending result badge");
+    assertContains(pendingText, "连接中断，没有收到写入结果。请先核对工具文件，不要立即重试。", "pending result description");
+    assert(env.el("sync-result-bar-text").textContent === "结果待核实", "pending bar text: " + env.el("sync-result-bar-text").textContent);
+    assert(env.el("sync-result-bar").getAttribute("data-result-pending") === "true", "pending bar attr");
+    assert(!env.el("sync-result-refresh").hidden && !env.el("sync-result-refresh").disabled, "refresh hidden on pending result");
+    assert(env.el("sync-result-refresh").textContent === "刷新结果", "refresh label: " + env.el("sync-result-refresh").textContent);
+    assert(env.el("sync-result-retry").hidden, "retry visible on pending result");
+    assert(env.el("sync-page").getAttribute("data-scope-confirmed") === "true", "pending result did not confirm scope");
+    assert(!env.el("sync-scope-note").hidden, "pending result hid scope note");
+    assertContains(env.el("sync-title-line").textContent, "结果待核实", "pending header line");
+    await env.advance(2000);
+    assert(polls === 5, "polling continued after pending result: " + polls);
+    env.el("sync-result-refresh").click();
+    await env.flush();
+    assert(env.requestsTo("/api/sync").length === 1, "refresh did not fetch sync view");
+    var settledText = env.el("sync-result-body").textContent;
+    assertContains(settledText, "已写入", "refreshed result not written: " + settledText);
+    assertNotContains(settledText, "结果待核实", "refreshed result still pending");
+    assert(env.el("sync-result-bar-text").textContent === "DSH 已写入；Codex 已写入", "refreshed bar text: " + env.el("sync-result-bar-text").textContent);
+    assert(env.el("sync-result-bar").getAttribute("data-result-pending") === "false", "refreshed pending attr");
+    assert(env.el("sync-result-refresh").hidden, "refresh still visible after settled result");
+    assertContains(env.el("sync-title-line").textContent, "2 款已写入", "refreshed header line: " + env.el("sync-title-line").textContent);
+    assert(env.el("sync-page").getAttribute("data-scope-confirmed") === "true", "refresh lost scope confirmation");
+    assert(!env.el("sync-scope-note").hidden, "refresh hid scope note");
+    assert(!env.el("shell").hasAttribute("inert") && !env.syncDialog.open, "refresh left dialog/inert");
+  });
+
+  scenario("sync polling 401 stops without redirect and shows login notice", async function () {
+    var polls = 0;
+    var env = syncScriptedEnv({
+      previewFixture: function () { return syncTwoToolPreview(); },
+      poll: function () {
+        polls++;
+        return { status: 401, data: { error: "unauthorized" } };
+      }
+    });
+    env.load();
+    syncSelect(env, ["dsh", "codex"], ["mcp"]);
+    await syncPreviewAndCheck(env);
+    env.el("sync-confirm-submit").click();
+    await env.flush();
+    assert(polls === 1, "401 poll count = " + polls + " requests=" + env.requests.map(function (r) { return r.method + " " + r.path; }).join(","));
+    assert(env.assigns.length === 0 && env.reloads === 0, "polling 401 redirected: assigns=" + JSON.stringify(env.assigns) + " reloads=" + env.reloads);
+    assert(env.syncDialog.open, "polling 401 closed confirm dialog");
+    assert(!env.el("sync-confirm-writing").hidden, "polling 401 hid writing block");
+    assert(!env.el("sync-write-notice").hidden, "polling 401 notice hidden");
+    assert(env.el("sync-write-notice").textContent === "登录已失效，已停止自动刷新；请重新登录后查看结果。", "polling 401 notice: " + env.el("sync-write-notice").textContent);
+    assert(!env.el("sync-confirm-back").disabled, "polling 401 left back disabled");
+    assert(env.el("sync-confirm-submit").disabled, "polling 401 enabled submit");
+    assert(env.el("sync-step-result").hidden, "polling 401 showed result step");
+    await env.advance(2000);
+    assert(polls === 1, "polling continued after 401: " + polls);
+    env.el("sync-confirm-back").click();
+    await env.flush();
+    assert(!env.syncDialog.open, "401 notice back did not close dialog");
+    assert(!env.el("shell").hasAttribute("inert"), "401 notice back did not release inert");
+    assert(!env.el("sync-step-preview").hidden && env.el("sync-step-scope").hidden, "401 notice back did not return to preview");
+    assert(env.requestsTo("/api/sync/confirm/cancel").length === 0, "401 notice back canceled a cleared token");
+    assert(env.assigns.length === 0, "401 notice back redirected");
+  });
+
+  scenario("sync confirm dialog Tab loop traps focus", async function () {
+    var env = syncScriptedEnv();
+    env.load();
+    syncSelect(env, ["dsh", "codex", "claude"], ["mcp"]);
+    await syncPreviewAndCheck(env);
+    assert(env.syncDialog.open, "confirm dialog not open for focus trap");
+    assertDrawerFocusLoop(env, "sync-confirm-dialog", [
+      "sync-claude-checkbox", "sync-confirm-back", "sync-confirm-submit"
+    ]);
+    assert(env.syncDialog.open, "focus loop closed the confirm dialog");
+    assert(env.el("shell").hasAttribute("inert"), "focus loop dropped shell inert");
+    assert(env.el("sync-confirm-back").disabled === false, "focus loop left back disabled");
+    assert(env.el("sync-confirm-submit").disabled === false, "focus loop left submit disabled");
+  });
+
   async function main() {
     var failures = 0;
     for (var i = 0; i < scenarios.length; i++) {
@@ -3660,7 +4758,7 @@
         }
       } catch (err) {
         failures++;
-        var msg = "FAIL: " + scenarios[i].name + ": " + (err && err.stack ? err.stack : err);
+        var msg = "FAIL: " + scenarios[i].name + ": " + (err && err.message ? err.message + "\n" + (err.stack || "") : err);
         if (typeof print === "function") {
           print(msg);
         } else {
