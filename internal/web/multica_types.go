@@ -175,16 +175,25 @@ func defaultResolveHost(host string) ([]string, error) {
 // unspecified target hosts used by connection save and preview validation.
 const loopbackTargetRejectedMessage = "回环或未指定地址（127.0.0.1、::1、0.0.0.0、::、localhost）无法由 Web 登录出口代理约束，已拒绝；请部署者改用可经代理访问的地址。"
 
-// validateCredentialTargetForMode applies the shared HTTPS target policy to a
-// parsed canonical target. Loopback or unspecified hosts are always rejected
-// (even when allowlisted or inherited). Takeover targets default to public
-// addresses; non-public targets are allowed only when verbatim/canonically
+// httpTargetAllowlistRequiredMessage is the rejection copy when an explicitly
+// plaintext HTTP target is not listed verbatim in MULTICA_WEB_ALLOWED_TARGETS.
+// HTTP targets are refused even for public addresses because PATs and Magpie
+// keys would be transmitted without TLS.
+const httpTargetAllowlistRequiredMessage = "HTTP 明文目标（即使解析到公网地址）会明文传输 PAT 或 Magpie 密钥，必须由部署者在 MULTICA_WEB_ALLOWED_TARGETS 中逐字列出后才可使用。"
+
+// validateCredentialTargetForMode applies the shared target policy to a parsed
+// canonical target. Loopback or unspecified hosts are always rejected (even
+// when allowlisted or inherited). In takeover mode HTTP targets must be
+// explicitly allowlisted even when public, and non-public targets must be
 // allowlisted. An inherited deployer-configured target is pre-approved but
 // still must be a non-loopback, non-unspecified address.
 func validateCredentialTargetForMode(cfg Config, mode string, target CredentialTarget) error {
 	cfg = cfg.withDefaults()
 	if isLoopbackTargetHost(target.Host) {
 		return errors.New(loopbackTargetRejectedMessage)
+	}
+	if mode != ConnectionModeInherited && target.Scheme == "http" && !targetAllowlisted(target, cfg.AllowedTargets) {
+		return errors.New(httpTargetAllowlistRequiredMessage)
 	}
 	if mode == ConnectionModeInherited {
 		return nil
@@ -200,8 +209,9 @@ func validateCredentialTargetForMode(cfg Config, mode string, target CredentialT
 }
 
 // validateCredentialTargetLocally applies the shared target policy without
-// DNS: loopback/unspecified hosts are always rejected, and takeover targets
-// reject local suffixes and non-public IP literals unless allowlisted.
+// DNS: loopback/unspecified hosts are always rejected, takeover HTTP targets
+// require explicit allowlisting, and takeover targets reject local suffixes
+// and non-public IP literals unless allowlisted.
 func validateCredentialTargetLocally(cfg Config, mode string, target CredentialTarget) error {
 	cfg = cfg.withDefaults()
 	if err := target.Validate(); err != nil {
@@ -210,20 +220,23 @@ func validateCredentialTargetLocally(cfg Config, mode string, target CredentialT
 	if isLoopbackTargetHost(target.Host) {
 		return errors.New(loopbackTargetRejectedMessage)
 	}
+	if mode != ConnectionModeInherited && target.Scheme == "http" && !targetAllowlisted(target, cfg.AllowedTargets) {
+		return errors.New(httpTargetAllowlistRequiredMessage)
+	}
 	if mode == ConnectionModeTakeover && isPrivateOrLocalHost(target.Host, nil) && !targetAllowlisted(target, cfg.AllowedTargets) {
 		return errors.New("目标不受信任：默认只允许公网 HTTPS 地址；如确需此目标，请部署者在核准名单中逐字列出。")
 	}
 	return nil
 }
 
-// ValidateMulticaTarget applies the HTTPS credential-target parser plus the
-// shared public-target allowlist policy.
+// ValidateMulticaTarget applies the HTTP/HTTPS credential-target parser plus
+// the shared target allowlist policy.
 func ValidateMulticaTarget(cfg Config, raw string) (CredentialTarget, error) {
 	target, err := ParseCredentialTarget(raw)
 	if err != nil {
 		switch {
 		case strings.Contains(err.Error(), "scheme"):
-			return CredentialTarget{}, errors.New("只接受 HTTPS 服务根地址。")
+			return CredentialTarget{}, errors.New("只接受 HTTP 或 HTTPS 服务根地址。")
 		case strings.Contains(err.Error(), "empty"):
 			return CredentialTarget{}, errors.New("请填写服务根地址。")
 		case strings.Contains(err.Error(), "userinfo"), strings.Contains(err.Error(), "components"):
@@ -661,12 +674,13 @@ func inheritedToken(cfg Config, profileCfg ProfileConfig) (token, source string,
 
 // ValidateInheritedServerURL accepts the deployer-configured
 // MULTICA_SERVER_URL as approved without requiring the Web allowlist, while
-// still requiring a valid HTTPS root and rejecting loopback or unspecified
-// literals because the login egress proxy cannot constrain those destinations.
+// still requiring a valid HTTP or HTTPS root and rejecting loopback or
+// unspecified literals because the login egress proxy cannot constrain those
+// destinations.
 func ValidateInheritedServerURL(raw string) (CredentialTarget, error) {
 	target, err := ParseCredentialTarget(raw)
 	if err != nil {
-		return CredentialTarget{}, errors.New("MULTICA_SERVER_URL 必须是有效的 HTTPS 根地址。")
+		return CredentialTarget{}, errors.New("MULTICA_SERVER_URL 必须是有效的 HTTP 或 HTTPS 根地址。")
 	}
 	if isLoopbackTargetHost(target.Host) {
 		return CredentialTarget{}, errors.New("MULTICA_SERVER_URL 不能使用回环或未指定地址。")
@@ -693,8 +707,12 @@ func resolveMulticaTargetForMode(cfg Config, mode string, target CredentialTarge
 		return nil, FailureTargetNotApproved, errors.New("loopback targets cannot be constrained by the login egress proxy")
 	}
 	inheritedApproved := mode == ConnectionModeInherited
+	allowlisted := targetAllowlisted(target, cfg.AllowedTargets)
+	if !inheritedApproved && target.Scheme == "http" && !allowlisted {
+		return nil, FailureTargetNotApproved, errors.New(httpTargetAllowlistRequiredMessage)
+	}
 	if ip := net.ParseIP(target.Host); ip != nil {
-		if isNonPublicIP(ip) && !inheritedApproved && !targetAllowlisted(target, cfg.AllowedTargets) {
+		if isNonPublicIP(ip) && !inheritedApproved && !allowlisted {
 			return nil, FailureTargetNotApproved, errors.New("target is not public and not allowlisted")
 		}
 		return []string{ip.String()}, "", nil
@@ -707,7 +725,6 @@ func resolveMulticaTargetForMode(cfg Config, mode string, target CredentialTarge
 	if err != nil || len(addrs) == 0 {
 		return nil, FailureNetwork, errors.New("target resolution failed")
 	}
-	allowlisted := targetAllowlisted(target, cfg.AllowedTargets)
 	for _, raw := range addrs {
 		ip := net.ParseIP(raw)
 		if ip == nil {
@@ -739,7 +756,10 @@ func checkTargetBeforeLogin(cfg Config, mode string, target CredentialTarget) *F
 		info.Reason = "目标域名无法解析，已在启动 CLI 前拒绝。"
 		info.NextStep = "请核对服务根地址、DNS 与网络后重试。"
 	} else if class == FailureTargetNotApproved {
-		if mode == ConnectionModeInherited {
+		if err != nil && err.Error() == httpTargetAllowlistRequiredMessage {
+			info.Reason = httpTargetAllowlistRequiredMessage
+			info.NextStep = "请部署者在 MULTICA_WEB_ALLOWED_TARGETS 中逐字列出该 HTTP 根地址后重试。"
+		} else if mode == ConnectionModeInherited {
 			info.Reason = "继承配置的目标是回环或未指定地址，无法由登录出口代理约束，已在启动 CLI 前拒绝。"
 		} else {
 			info.Reason = "目标解析到非公网地址且不在核准名单中，已在启动 CLI 前拒绝。"

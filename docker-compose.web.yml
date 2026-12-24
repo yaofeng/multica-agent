@@ -23,8 +23,8 @@ services:
       # 可选：额外允许访问管理台的 Host（逗号分隔 IP/域名，默认仅回环）。
       # 需与证书 SAN 匹配：首次初始化自动写入，已有部署用 --rotate-certificate 重签。
       MULTICA_WEB_ALLOWED_HOSTS: "${MULTICA_WEB_ALLOWED_HOSTS:-}"
-      # 非公网 HTTPS 目标白名单（Multica 与 Magpie 页面连接共用，空 = 仅允许公网），
-      # 按规范化后的精确地址匹配。
+      # 服务根地址白名单（Multica 与 Magpie 页面连接共用，按含 scheme 的规范化
+      # 地址精确匹配）：明文 HTTP 目标即使公网也须列入，非公网 HTTPS 目标也须列入。
       MULTICA_WEB_ALLOWED_TARGETS: "${MULTICA_WEB_ALLOWED_TARGETS:-}"
       # 可选：Web 页面查询 Magpie 密钥/刷新模型使用的 PEM CA 文件。
       # 其中的证书会追加到系统根证书池，而不是只信任该文件。

@@ -146,10 +146,11 @@ func magpieRootCAs(cfg Config) (*x509.CertPool, *FailureInfo) {
 
 // newMagpieStrictHTTPClient builds the Magpie transport used by the page's
 // key query and model refresh requests: it dials only the pre-resolved
-// validated IPs, never uses environment proxies, never follows redirects,
-// verifies TLS >= 1.2 with the target hostname and optional private CA, and
-// enforces the bounded timeout. Inherited startup auto-render does not use
-// this transport; it keeps the render package's default HTTP client.
+// validated IPs, never uses environment proxies, never follows redirects, and
+// enforces the bounded timeout. HTTPS targets verify TLS >= 1.2 with the target
+// hostname and optional private CA; HTTP targets use plain HTTP without TLS or
+// private CA loading. Inherited startup auto-render does not use this
+// transport; it keeps the render package's default HTTP client.
 func newMagpieStrictHTTPClient(cfg Config, target CredentialTarget, addrs []string, timeout time.Duration, rootCAs *x509.CertPool) *http.Client {
 	cfg = cfg.withDefaults()
 	if timeout <= 0 {
@@ -179,12 +180,14 @@ func newMagpieStrictHTTPClient(cfg Config, target CredentialTarget, addrs []stri
 			}
 			return nil, lastErr
 		},
-		TLSClientConfig: &tls.Config{
+		DisableKeepAlives: true,
+	}
+	if target.Scheme != SchemeHTTP {
+		transport.TLSClientConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			ServerName: target.Host,
 			RootCAs:    rootCAs,
-		},
-		DisableKeepAlives: true,
+		}
 	}
 	return &http.Client{
 		Transport: transport,
@@ -198,9 +201,10 @@ func newMagpieStrictHTTPClient(cfg Config, target CredentialTarget, addrs []stri
 // fetchMagpieRaw performs one read-only Magpie gateway request and returns the
 // validated JSON body bytes. It re-resolves and validates the target for every
 // request, dials only the validated IPs, never uses environment proxies, never
-// follows redirects, verifies TLS >= 1.2, enforces the configured timeout and
-// the 8 MiB response cap, and only accepts an HTTP 200 non-HTML response. Raw
-// status bodies and gateway messages never leave this function.
+// follows redirects, verifies TLS >= 1.2 for HTTPS targets (HTTP targets use
+// plain HTTP), enforces the configured timeout and the 8 MiB response cap, and
+// only accepts an HTTP 200 non-HTML response. Raw status bodies and gateway
+// messages never leave this function.
 func fetchMagpieRaw(cfg Config, mode string, target CredentialTarget, key string, endpoint string) ([]byte, *FailureInfo) {
 	cfg = cfg.withDefaults()
 	if mode != ConnectionModeInherited && mode != ConnectionModeTakeover {
@@ -210,6 +214,10 @@ func fetchMagpieRaw(cfg Config, mode string, target CredentialTarget, key string
 	rawAddrs, class, resolveErr := resolveMulticaTargetForMode(cfg, mode, target)
 	if resolveErr != nil {
 		if class == FailureTargetNotApproved {
+			if target.Scheme == SchemeHTTP && mode != ConnectionModeInherited && !targetAllowlisted(target, cfg.AllowedTargets) {
+				f := magpieFailure(FailureTargetNotApproved, httpTargetAllowlistRequiredMessage, "请部署者在 MULTICA_WEB_ALLOWED_TARGETS 中逐字列出该 HTTP 根地址后重试。")
+				return nil, &f
+			}
 			f := failureForClass(FailureTargetNotApproved)
 			return nil, &f
 		}
@@ -237,9 +245,13 @@ func fetchMagpieRaw(cfg Config, mode string, target CredentialTarget, key string
 		f := magpieFailure("未配置密钥", "尚未配置 Magpie 密钥。", "请填写并保存 Magpie 密钥后重试。")
 		return nil, &f
 	}
-	rootCAs, caFailure := magpieRootCAs(cfg)
-	if caFailure != nil {
-		return nil, caFailure
+	var rootCAs *x509.CertPool
+	if target.Scheme != SchemeHTTP {
+		var caFailure *FailureInfo
+		rootCAs, caFailure = magpieRootCAs(cfg)
+		if caFailure != nil {
+			return nil, caFailure
+		}
 	}
 	timeout := cfg.MagpieTimeout
 	if timeout <= 0 {

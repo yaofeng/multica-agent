@@ -51,6 +51,10 @@ func TestCredentialTargetNormalizationAndValidation(t *testing.T) {
 		{"explicit port path", "https://gateway.example:8443/v1", CredentialTarget{Scheme: "https", Host: "gateway.example", Port: 8443, PathPrefix: "/v1"}},
 		{"ipv4", "https://127.0.0.1:9443/api/", CredentialTarget{Scheme: "https", Host: "127.0.0.1", Port: 9443, PathPrefix: "/api"}},
 		{"ipv6", "https://[::1]:8443/prefix", CredentialTarget{Scheme: "https", Host: "::1", Port: 8443, PathPrefix: "/prefix"}},
+		{"http root", "http://gateway.example", CredentialTarget{Scheme: "http", Host: "gateway.example", Port: 80, PathPrefix: "/"}},
+		{"http uppercase default port trailing slash", "HTTP://Gateway.Example:80/prefix/", CredentialTarget{Scheme: "http", Host: "gateway.example", Port: 80, PathPrefix: "/prefix"}},
+		{"http explicit port", "http://gateway.example:8080/v1", CredentialTarget{Scheme: "http", Host: "gateway.example", Port: 8080, PathPrefix: "/v1"}},
+		{"http ipv6", "http://[fd00::1]:8080/api", CredentialTarget{Scheme: "http", Host: "fd00::1", Port: 8080, PathPrefix: "/api"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -67,7 +71,7 @@ func TestCredentialTargetNormalizationAndValidation(t *testing.T) {
 		})
 	}
 	invalid := []string{
-		"", "http://gateway.example", "ftp://gateway.example", "https://user:pass@gateway.example",
+		"", "ftp://gateway.example", "https://user:pass@gateway.example", "http://user@gateway.example",
 		"https://gateway.example/path?x=1", "https://gateway.example/path#frag", "https:///path",
 		"https://gateway.example:0", "https://gateway.example:70000", "https://gateway.example:",
 		"https://gateway.example/a/../b", "https://gateway.example//path",
@@ -81,7 +85,8 @@ func TestCredentialTargetNormalizationAndValidation(t *testing.T) {
 		})
 	}
 	badTargets := []CredentialTarget{
-		{Scheme: "http", Host: "gateway.example", Port: 443, PathPrefix: "/"},
+		{Scheme: "ftp", Host: "gateway.example", Port: 21, PathPrefix: "/"},
+		{Scheme: "HTTP", Host: "gateway.example", Port: 80, PathPrefix: "/"},
 		{Scheme: "https", Host: "Gateway.example", Port: 443, PathPrefix: "/"},
 		{Scheme: "https", Host: "gateway.example", Port: 0, PathPrefix: "/"},
 		{Scheme: "https", Host: "gateway.example", Port: 443, PathPrefix: "relative"},

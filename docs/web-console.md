@@ -69,7 +69,7 @@ cp .env.example .env
    渲染工具配置：继承模式且设置了 `MAGPIE_BASE_URL` 时复用旧入口的同一渲染器
    自动配置 DSH、Codex：环境变量与地址处理保持不变，HTTP 客户端仍使用渲染器
    默认客户端（遵循标准 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`、10 秒超时、
-   TLS ≥ 1.2、不跟随重定向），仅跳过 Claude 的两个文件（`~/.claude/settings.json`
+   HTTPS 时 TLS ≥ 1.2、不跟随重定向），仅跳过 Claude 的两个文件（`~/.claude/settings.json`
    与 `~/.claude.json`，避免明文写入密钥）并让请求随管理服务退出而取消；无效的
    `MAGPIE_BASE_URL` 不会被 Web 目标校验预拒绝，由渲染器告警并归为地址无效的启动失败。
    启动自动配置的每个工具步骤分三种结果：配置完成、已写入配置但有内容没有完成（例如
@@ -95,8 +95,8 @@ cp .env.example .env
    （运行锁被占用、人工恢复、状态存储只读等）同样记录为可在页面看到的失败状态（分类、原因
    和下一步）。从接管/停用恢复继承配置时，锁释放并提交恢复结果后会立即自动执行一次启动
    自动配置（与启动同一路径，不阻塞恢复响应；释放锁使用 defer，过程中发生 panic 也不会
-   遗留写锁或渲染锁）；管理服务退出不等待自动配置完成，下次启动会补做。Web 的严格 HTTPS/
-   目标核准校验只用于页面「查询密钥」和「刷新模型」。
+   遗留写锁或渲染锁）；管理服务退出不等待自动配置完成，下次启动会补做。Web 的严格 HTTP/
+   HTTPS 目标核准校验只用于页面「查询密钥」和「刷新模型」。
 
 ## Magpie 启动与概览卡片
 
@@ -104,7 +104,7 @@ Web 启动自动渲染只写 DSH 与 Codex；Claude Code 的
 `~/.claude/settings.json` 与 `~/.claude.json` 保持原样，页面上说明「启动时的自动配置
 没有写入 Claude 的密钥，因为它会以明文保存。需要时请在工具同步中单独确认。」其中仅
 「工具同步」四个字作为链接内嵌在句中（指向 `/sync`），不另在句尾追加链接；继承地址
-为回环/未指定或不是有效 HTTPS 根地址时，说明改为「启动时的自动配置没有写入 Claude 的
+为回环/未指定或不是有效的 HTTP 或 HTTPS 根地址时，说明改为「启动时的自动配置没有写入 Claude 的
 密钥，因为它会以明文保存。需要写入时，请部署者修改 MAGPIE_BASE_URL，改用可经代理访问的
 地址后再同步。」且不带链接，同时 Magpie 页与概览不显示「去同步」，同步页入口为「地址
 不可用」。接管模式不
@@ -140,7 +140,8 @@ Magpie 两页一致）；只有写操作都已结束而 `mode.pending` 仍在时
 `POST /api/magpie/confirm/cancel`（需会话与 CSRF）。继承模式启动自动渲染沿用旧入口的
 地址处理与渲染器默认客户端；只有页面「查询密钥」和「刷新模型」才重新解析并严格校验
 目标：继承模式的 `MAGPIE_BASE_URL` 视为已核准，不要求列入
-`MULTICA_WEB_ALLOWED_TARGETS`，但仍必须是 HTTPS 非回环根地址。
+`MULTICA_WEB_ALLOWED_TARGETS`，但仍必须是 HTTP 或 HTTPS 非回环根地址；HTTP 目标
+使用普通 HTTP 客户端（不加载私有 CA），HTTPS 目标保持严格 TLS。
 
 ## Magpie 页面结构
 

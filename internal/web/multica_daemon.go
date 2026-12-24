@@ -127,7 +127,7 @@ func daemonEnvironment(cfg Config, mode string, target CredentialTarget) []strin
 			"MULTICA_WORKSPACE_ID": true,
 		})
 	}
-	if mode == ConnectionModeTakeover && target.Scheme == "https" {
+	if mode == ConnectionModeTakeover && validTargetScheme(target.Scheme) {
 		env = append(env, "MULTICA_SERVER_URL="+target.String())
 	}
 	return env

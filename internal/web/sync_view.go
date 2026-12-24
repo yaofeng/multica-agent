@@ -569,7 +569,7 @@ func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieRe
 				reason = "MAGPIE_BASE_URL 是回环或未指定地址，页面不能代为查询密钥和刷新模型，工具配置不受影响。"
 				next = "需要页面查询时，请部署者修改 MAGPIE_BASE_URL，改用可经代理访问的地址。"
 			} else {
-				reason = "MAGPIE_BASE_URL 不是有效的 HTTPS 服务根地址。"
+				reason = "MAGPIE_BASE_URL 不是有效的 HTTP 或 HTTPS 服务根地址。"
 				next = "请部署者修正环境变量，或在页面保存连接接管配置。"
 			}
 		}

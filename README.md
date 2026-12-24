@@ -162,7 +162,7 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 | `MULTICA_WEB_PORT` | `18443` | Web 管理台宿主回环端口 |
 | `MULTICA_WEB_SCHEME` | `https` | 监听协议；设为 `http` 显式开启明文 HTTP（不加载证书） |
 | `MULTICA_WEB_ALLOWED_HOSTS` | 空 | 允许访问管理台的额外 Host（逗号分隔 IP/域名，需匹配证书 SAN） |
-| `MULTICA_WEB_ALLOWED_TARGETS` | 空 | 允许的非公网 HTTPS 目标（逗号分隔） |
+| `MULTICA_WEB_ALLOWED_TARGETS` | 空 | 允许的非公网 HTTPS 目标及明文 HTTP 目标（逗号分隔；明文 HTTP 即使公网也须列入） |
 | `MULTICA_WEB_MAGPIE_CA_FILE` | 空 | 追加信任的 Magpie 私有 CA PEM 路径（容器内） |
 | `MAGPIE_BASE_URL` | 空 | Magpie 网关根地址；设置后渲染模型与 MCP |
 | `MAGPIE_API_KEY` | 空 | Magpie 密钥 |
@@ -224,7 +224,7 @@ socat TCP-LISTEN:18443,bind=127.0.0.1,reuseaddr,fork TCP:192.168.1.10:18443
 
 ### Magpie 地址、密钥或模型不生效？
 
-- 确认 `MAGPIE_BASE_URL` 是 HTTPS 根地址（带 `/v1` 也可以）且 `MAGPIE_API_KEY` 已配置；回环或未指定地址（如 `127.0.0.1`、`localhost`）会被拒绝，非公网 HTTPS 目标需列入 `MULTICA_WEB_ALLOWED_TARGETS`（继承模式中已有的环境变量地址除外）。
+- 确认 `MAGPIE_BASE_URL` 是 HTTP 或 HTTPS 根地址（支持 HTTP / HTTPS，带 `/v1` 也可以）且 `MAGPIE_API_KEY` 已配置；回环或未指定地址（如 `127.0.0.1`、`localhost`）会被拒绝。接管模式下明文 HTTP 目标即使解析到公网地址也必须逐字列入 `MULTICA_WEB_ALLOWED_TARGETS`（会明文传输 PAT 或 Magpie 密钥），非公网 HTTPS 目标也需列入；继承模式中已有的环境变量地址视为已核准。
 - 只读密钥只能查看信息和用量，不能在工具同步写入；在 Web「Magpie」页点击「查询密钥」/「刷新模型」重试，并检查私有 CA（`MULTICA_WEB_MAGPIE_CA_FILE`）。
 - 失败时页面会显示原因与下一步；渲染与失败分类细节见 [Web 管理台](docs/web-console.md) 和 [运维、配置与部署](docs/operations.md#magpie-模型与-mcp-集成)。
 

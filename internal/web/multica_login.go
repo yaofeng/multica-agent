@@ -251,7 +251,7 @@ func (c *RuntimeController) loginExec(mode string, target CredentialTarget, pat 
 	if rejectClass := proxy.RejectClass(); rejectClass != "" {
 		info := failureForClass(rejectClass)
 		if rejectClass == FailureTargetNotApproved {
-			info.Reason = "登录子进程尝试连接未经核准的目标、其他端口或明文地址，已被出口代理拒绝。"
+			info.Reason = "登录子进程尝试连接未经核准的目标或其他端口，已被出口代理拒绝。"
 		}
 		return &info
 	}
@@ -769,7 +769,7 @@ func workspaceCLIEnv(cfg Config, mode string, target CredentialTarget) []string 
 			"MULTICA_TOKEN": true, "MULTICA_TOKEN_FILE": true, "MULTICA_SERVER_URL": true,
 			"MULTICA_WORKSPACE_ID": true,
 		})
-		if target.Scheme == "https" {
+		if validTargetScheme(target.Scheme) {
 			filtered = append(filtered, "MULTICA_SERVER_URL="+target.String())
 		}
 	}

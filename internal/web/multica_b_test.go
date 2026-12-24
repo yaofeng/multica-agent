@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1053,6 +1054,225 @@ func TestLoginProxyRejectsOtherTargetsPlainHTTPAndBadResolution(t *testing.T) {
 	}
 }
 
+func sendProxyRawRequest(t *testing.T, proxy *loginEgressProxy, raw string) (*http.Response, string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", strings.TrimPrefix(proxy.URL(), "http://"), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, raw); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read proxy response: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp, string(body)
+}
+
+func TestLoginProxyHTTPForwardingAllowlistRedirectAndReResolve(t *testing.T) {
+	var mu sync.Mutex
+	var hits int32
+	var gotAuth, gotProxyAuth, gotPath, gotHost string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		mu.Lock()
+		gotAuth = r.Header.Get("Authorization")
+		gotProxyAuth = r.Header.Get("Proxy-Authorization")
+		gotPath = r.URL.Path
+		gotHost = r.Host
+		mu.Unlock()
+		if r.URL.Path == "/redirect" {
+			w.Header().Set("Location", "http://evil.example/steal")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	upURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, portText, err := net.SplitHostPort(upURL.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, _ := strconv.Atoi(portText)
+	target, err := ParseCredentialTarget("http://magpie.test:" + portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dialMu sync.Mutex
+	var dialAddrs []string
+	dialCount := func() int {
+		dialMu.Lock()
+		defer dialMu.Unlock()
+		return len(dialAddrs)
+	}
+	lastDialAddr := func() string {
+		dialMu.Lock()
+		defer dialMu.Unlock()
+		if len(dialAddrs) == 0 {
+			return ""
+		}
+		return dialAddrs[len(dialAddrs)-1]
+	}
+	cfg := Config{
+		AllowedTargets: []string{target.String()},
+		ResolveHostIP:  func(string) ([]string, error) { return []string{"203.0.113.10"}, nil },
+		DialProxy: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialMu.Lock()
+			dialAddrs = append(dialAddrs, addr)
+			dialMu.Unlock()
+			var d net.Dialer
+			return d.DialContext(ctx, network, upURL.Host)
+		},
+	}
+
+	proxy, err := startLoginEgressProxy(cfg, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, body := sendProxyRawRequest(t, proxy, fmt.Sprintf(
+		"GET http://magpie.test:%s/v1/me HTTP/1.1\r\nHost: magpie.test:%s\r\nAuthorization: Bearer secret-pat\r\nProxy-Authorization: Basic c2VjcmV0\r\nProxy-Connection: keep-alive\r\nConnection: close\r\n\r\n",
+		portText, portText))
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(body) != `{"ok":true}` {
+		t.Fatalf("allowed HTTP forward status=%d body=%q", resp.StatusCode, body)
+	}
+	mu.Lock()
+	if gotAuth != "Bearer secret-pat" || gotProxyAuth != "" || gotPath != "/v1/me" || gotHost != "magpie.test:"+portText {
+		t.Fatalf("upstream saw auth=%q proxyAuth=%q path=%q host=%q", gotAuth, gotProxyAuth, gotPath, gotHost)
+	}
+	mu.Unlock()
+	if !proxy.HadTunnel() || proxy.RejectClass() != "" {
+		t.Fatalf("allowed HTTP forward tunnel=%v reject=%q", proxy.HadTunnel(), proxy.RejectClass())
+	}
+	if got := lastDialAddr(); got != net.JoinHostPort("203.0.113.10", portText) {
+		t.Fatalf("forward dialed %q, want pinned resolved address", got)
+	}
+	proxy.Close()
+
+	// Allowlisted private HTTP targets are forwarded to their resolved address.
+	privateCfg := cfg
+	privateCfg.ResolveHostIP = func(string) ([]string, error) { return []string{"10.0.0.5"}, nil }
+	proxyPrivate, err := startLoginEgressProxy(privateCfg, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hitsBefore := atomic.LoadInt32(&hits)
+	resp, _ = sendProxyRawRequest(t, proxyPrivate, fmt.Sprintf(
+		"GET http://magpie.test:%s/v1/me HTTP/1.1\r\nHost: magpie.test:%s\r\n\r\n", portText, portText))
+	if resp.StatusCode != http.StatusOK || atomic.LoadInt32(&hits) != hitsBefore+1 {
+		t.Fatalf("allowlisted private HTTP forward status=%d hits=%d", resp.StatusCode, atomic.LoadInt32(&hits))
+	}
+	if got := lastDialAddr(); got != net.JoinHostPort("10.0.0.5", portText) {
+		t.Fatalf("private forward dialed %q", got)
+	}
+	proxyPrivate.Close()
+
+	// Requests to other origins, other ports, HTTPS absolute URIs, CONNECT on an
+	// HTTP target, origin-form requests, loopback targets, and unallowlisted
+	// HTTP targets are all rejected before dialing. (A mismatched Host header
+	// cannot redirect the dial: Go's proxy reader derives req.Host from the
+	// absolute URI, and the upstream Host is the validated target.)
+	unlistedCfg := cfg
+	unlistedCfg.AllowedTargets = nil
+	loopTarget, err := ParseCredentialTarget("http://127.0.0.1:" + portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loopCfg := cfg
+	loopCfg.AllowedTargets = []string{loopTarget.String()}
+	allowedRaw := fmt.Sprintf("GET http://magpie.test:%s/v1/me HTTP/1.1\r\nHost: magpie.test:%s\r\n\r\n", portText, portText)
+	rejectCases := []struct {
+		name   string
+		cfg    Config
+		target CredentialTarget
+		raw    string
+	}{
+		{"other host", cfg, target, fmt.Sprintf("GET http://evil.example:%s/steal HTTP/1.1\r\nHost: evil.example:%s\r\n\r\n", portText, portText)},
+		{"other port", cfg, target, fmt.Sprintf("GET http://magpie.test:%d/steal HTTP/1.1\r\nHost: magpie.test:%d\r\n\r\n", port+1, port+1)},
+		{"https absolute uri", cfg, target, fmt.Sprintf("GET https://magpie.test:%s/steal HTTP/1.1\r\nHost: magpie.test:%s\r\n\r\n", portText, portText)},
+		{"connect on http target", cfg, target, fmt.Sprintf("CONNECT magpie.test:%s HTTP/1.1\r\nHost: magpie.test:%s\r\n\r\n", portText, portText)},
+		{"origin form", cfg, target, fmt.Sprintf("GET /v1/me HTTP/1.1\r\nHost: magpie.test:%s\r\n\r\n", portText)},
+		{"unallowlisted public http", unlistedCfg, target, allowedRaw},
+		{"loopback http even allowlisted", loopCfg, loopTarget, fmt.Sprintf("GET http://127.0.0.1:%s/v1/me HTTP/1.1\r\nHost: 127.0.0.1:%s\r\n\r\n", portText, portText)},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			hitsBefore := atomic.LoadInt32(&hits)
+			dialsBefore := dialCount()
+			rejectProxy, startErr := startLoginEgressProxy(tc.cfg, tc.target)
+			if startErr != nil {
+				t.Fatal(startErr)
+			}
+			defer rejectProxy.Close()
+			resp, _ := sendProxyRawRequest(t, rejectProxy, tc.raw)
+			if resp.StatusCode != http.StatusForbidden || rejectProxy.RejectClass() != FailureTargetNotApproved {
+				t.Fatalf("status=%d class=%q, want 403 %s", resp.StatusCode, rejectProxy.RejectClass(), FailureTargetNotApproved)
+			}
+			if atomic.LoadInt32(&hits) != hitsBefore || dialCount() != dialsBefore {
+				t.Fatalf("rejected request reached upstream or dialer: hits=%d dials=%d", atomic.LoadInt32(&hits), dialCount())
+			}
+		})
+	}
+
+	// Redirects are returned without following, and the client's subsequent
+	// cross-origin request is rejected by the proxy.
+	redirectProxy, err := startLoginEgressProxy(cfg, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer redirectProxy.Close()
+	hitsBefore = atomic.LoadInt32(&hits)
+	resp, _ = sendProxyRawRequest(t, redirectProxy, fmt.Sprintf(
+		"GET http://magpie.test:%s/redirect HTTP/1.1\r\nHost: magpie.test:%s\r\n\r\n", portText, portText))
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "http://evil.example/steal" {
+		t.Fatalf("redirect status=%d location=%q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	if atomic.LoadInt32(&hits) != hitsBefore+1 || redirectProxy.RejectClass() != "" {
+		t.Fatalf("redirect was followed or rejected: hits=%d class=%q", atomic.LoadInt32(&hits), redirectProxy.RejectClass())
+	}
+	resp, _ = sendProxyRawRequest(t, redirectProxy, "GET http://evil.example/steal HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+	if resp.StatusCode != http.StatusForbidden || redirectProxy.RejectClass() != FailureTargetNotApproved {
+		t.Fatalf("redirect follow-up status=%d class=%q", resp.StatusCode, redirectProxy.RejectClass())
+	}
+	if atomic.LoadInt32(&hits) != hitsBefore+1 {
+		t.Fatalf("redirect follow-up reached upstream: hits=%d", atomic.LoadInt32(&hits))
+	}
+
+	// Every forwarded request re-resolves the target; a later loopback
+	// resolution result is rejected before dialing.
+	var resolveCalls int32
+	rebindCfg := cfg
+	rebindCfg.ResolveHostIP = func(string) ([]string, error) {
+		if atomic.AddInt32(&resolveCalls, 1) == 1 {
+			return []string{"203.0.113.10"}, nil
+		}
+		return []string{"127.0.0.1"}, nil
+	}
+	rebindProxy, err := startLoginEgressProxy(rebindCfg, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rebindProxy.Close()
+	hitsBefore = atomic.LoadInt32(&hits)
+	resp, _ = sendProxyRawRequest(t, rebindProxy, allowedRaw)
+	if resp.StatusCode != http.StatusOK || atomic.LoadInt32(&hits) != hitsBefore+1 {
+		t.Fatalf("first rebound forward status=%d hits=%d", resp.StatusCode, atomic.LoadInt32(&hits))
+	}
+	resp, _ = sendProxyRawRequest(t, rebindProxy, allowedRaw)
+	if resp.StatusCode != http.StatusForbidden || rebindProxy.RejectClass() != FailureTargetNotApproved || atomic.LoadInt32(&hits) != hitsBefore+1 {
+		t.Fatalf("second rebound forward status=%d class=%q hits=%d", resp.StatusCode, rebindProxy.RejectClass(), atomic.LoadInt32(&hits))
+	}
+}
+
 func TestApplyLoginProxyEnvironmentRemovesAllProxyAndNoProxyVars(t *testing.T) {
 	env := applyLoginProxyEnvironment([]string{
 		"PATH=/bin", "HTTP_PROXY=http://evil", "http_proxy=http://evil2", "HTTPS_PROXY=http://evil3",
@@ -1164,6 +1384,24 @@ func TestWorkspaceAndDaemonEnvironmentUsesEffectiveTargetOnlyInTakeover(t *testi
 	}
 	if !strings.Contains(daemonJoined, "MULTICA_SERVER_URL=https://effective.example") {
 		t.Fatalf("takeover daemon env missing effective target: %v", daemonEnv)
+	}
+	httpTarget, err := ParseCredentialTarget("http://effective.example:8080/base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpWS := workspaceCLIEnv(cfg, ConnectionModeTakeover, httpTarget)
+	httpWSJoined := strings.Join(httpWS, "\n")
+	if !strings.Contains(httpWSJoined, "MULTICA_SERVER_URL=http://effective.example:8080/base") || strings.Contains(httpWSJoined, "inherited.example") {
+		t.Fatalf("takeover HTTP workspace env = %v", httpWS)
+	}
+	httpDaemon := daemonEnvironment(cfg, ConnectionModeTakeover, httpTarget)
+	httpDaemonJoined := strings.Join(httpDaemon, "\n")
+	if !strings.Contains(httpDaemonJoined, "MULTICA_SERVER_URL=http://effective.example:8080/base") || strings.Contains(httpDaemonJoined, "inherited.example") {
+		t.Fatalf("takeover HTTP daemon env = %v", httpDaemon)
+	}
+	inheritedHTTP := workspaceCLIEnv(cfg, ConnectionModeInherited, httpTarget)
+	if !strings.Contains(strings.Join(inheritedHTTP, "\n"), "MULTICA_SERVER_URL=https://inherited.example") {
+		t.Fatalf("inherited HTTP workspace env changed: %v", inheritedHTTP)
 	}
 }
 
@@ -1377,6 +1615,56 @@ func TestFakeMulticaHelper(t *testing.T) {
 				_ = conn.Close()
 			}
 		}
+	case "http-forward":
+		u, err := url.Parse(serverURL)
+		pu, proxyErr := url.Parse(proxyURL)
+		if err == nil && proxyErr == nil {
+			conn, dialErr := net.DialTimeout("tcp", pu.Host, 2*time.Second)
+			if dialErr == nil {
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				root := strings.TrimSuffix(u.String(), "/")
+				_, _ = fmt.Fprintf(conn, "GET %s/api/me HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n", root, u.Host, patText)
+				resp, readErr := http.ReadResponse(bufio.NewReader(conn), nil)
+				if readErr == nil && resp != nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+				_ = conn.Close()
+			}
+		}
+	case "http-redirect":
+		u, err := url.Parse(serverURL)
+		pu, proxyErr := url.Parse(proxyURL)
+		if err == nil && proxyErr == nil {
+			doGet := func(rawURL string) string {
+				conn, dialErr := net.DialTimeout("tcp", pu.Host, 2*time.Second)
+				if dialErr != nil {
+					return "proxy-dial-error"
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				tu, parseErr := url.Parse(rawURL)
+				if parseErr != nil {
+					return "url-parse-error"
+				}
+				_, _ = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", rawURL, tu.Host)
+				resp, readErr := http.ReadResponse(bufio.NewReader(conn), nil)
+				if readErr != nil || resp == nil {
+					return "proxy-read-error"
+				}
+				defer resp.Body.Close()
+				_, _ = io.Copy(io.Discard, resp.Body)
+				return fmt.Sprintf("%d|%s", resp.StatusCode, resp.Header.Get("Location"))
+			}
+			first := doGet(strings.TrimSuffix(u.String(), "/") + "/redirect")
+			second := ""
+			if parts := strings.SplitN(first, "|", 2); len(parts) == 2 && parts[1] != "" {
+				second = doGet(parts[1])
+			}
+			if logPath != "" {
+				_ = os.WriteFile(logPath+".redirect", []byte(first+" "+second), 0o600)
+			}
+		}
 	case "sleep":
 		child := exec.Command("sleep", "30")
 		if err := child.Start(); err == nil && logPath != "" {
@@ -1511,6 +1799,208 @@ func TestLoginExecTunnelsOnlyThroughProxyAndNeverLeaksPAT(t *testing.T) {
 	if _, exists, loadErr := LoadRuntimeProfileRecovery(RuntimeContractForHome(env.cfg.Home).Recovery); loadErr != nil || exists {
 		t.Fatalf("successful login left recovery record exists=%v err=%v", exists, loadErr)
 	}
+}
+
+func TestMulticaConnectionAPIHTTPTargetAllowlist(t *testing.T) {
+	srv, _ := startBEnv(t, func(env *testEnv) {
+		env.cfg.AllowedTargets = []string{"http://allowed.example:8080/v1"}
+		env.cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"93.184.216.34"}, nil }
+	})
+	session, csrf := newBAPISession(t, srv)
+	// Unlisted public HTTP preview and save are rejected with clear copy.
+	code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/connection/preview", map[string]any{"target": "http://public.example"})
+	if code != http.StatusOK || payload["target_valid"] != false || payload["error"] != httpTargetAllowlistRequiredMessage {
+		t.Fatalf("unlisted HTTP preview status=%d body=%v", code, payload)
+	}
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/connection/save", map[string]any{"target": "http://public.example", "pat": "pat-http"})
+	if code != http.StatusBadRequest || payload["error"] != httpTargetAllowlistRequiredMessage {
+		t.Fatalf("unlisted HTTP save status=%d body=%v", code, payload)
+	}
+	// Allowlisted HTTP preview normalizes and save succeeds, including display
+	// and binding by scheme-aware canonical address.
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/connection/preview", map[string]any{"target": "HTTP://Allowed.Example:8080/v1/"})
+	if code != http.StatusOK || payload["target_valid"] != true || payload["normalized_after"] != "http://allowed.example:8080/v1" {
+		t.Fatalf("allowlisted HTTP preview status=%d body=%v", code, payload)
+	}
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/connection/save", map[string]any{"target": "HTTP://Allowed.Example:8080/v1/", "pat": "pat-http"})
+	if code != http.StatusOK {
+		t.Fatalf("allowlisted HTTP save status=%d body=%v", code, payload)
+	}
+	snapshot, _ := srv.runtime.store.Snapshot()
+	if snapshot.Connections.Multica.Saved == nil || snapshot.Connections.Multica.Saved.Target != (CredentialTarget{Scheme: "http", Host: "allowed.example", Port: 8080, PathPrefix: "/v1"}) {
+		t.Fatalf("saved HTTP target = %+v", snapshot.Connections.Multica.Saved)
+	}
+	// The same canonical host on HTTPS is a distinct binding and its
+	// allowlist entry does not approve the HTTP target.
+	otherSrv, _ := startBEnv(t, func(env *testEnv) {
+		env.cfg.AllowedTargets = []string{"https://allowed.example:8080/v1"}
+		env.cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"93.184.216.34"}, nil }
+	})
+	otherSession, otherCSRF := newBAPISession(t, otherSrv)
+	code, payload = apiJSONCall(t, otherSrv, otherSession, otherCSRF, http.MethodPost, "/api/multica/connection/preview", map[string]any{"target": "http://allowed.example:8080/v1"})
+	if code != http.StatusOK || payload["target_valid"] != false || payload["error"] != httpTargetAllowlistRequiredMessage {
+		t.Fatalf("https allowlist entry approved HTTP preview: status=%d body=%v", code, payload)
+	}
+}
+
+func TestLoginExecHTTPTargetForwardAllowlistAndRedirectRejection(t *testing.T) {
+	t.Run("allowlisted HTTP login forwards through proxy", func(t *testing.T) {
+		var gotAuth, gotPath, gotHost string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			gotPath = r.URL.Path
+			gotHost = r.Host
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer upstream.Close()
+		upURL, err := url.Parse(upstream.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, portText, err := net.SplitHostPort(upURL.Host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, env := startBEnv(t, nil)
+		logPath, _, stop := fakeMulticaWrapper(t, env, "http-forward")
+		defer stop()
+		target, err := ParseCredentialTarget("http://example.test:" + portText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.cfg.AllowedTargets = []string{target.String()}
+		env.cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"203.0.113.10"}, nil }
+		var dialMu sync.Mutex
+		var dials []string
+		env.cfg.DialProxy = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialMu.Lock()
+			dials = append(dials, addr)
+			dialMu.Unlock()
+			var d net.Dialer
+			return d.DialContext(ctx, network, upURL.Host)
+		}
+		srv.Close()
+		restarted, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer restarted.Close()
+		saveTestConnection(t, restarted, target.String(), "pat-http-login")
+		profilePath, _ := originalProfile(t, env, target)
+		if failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-http-login", "", "main", nil); failure != nil {
+			t.Fatalf("HTTP loginExec failed: %+v", failure)
+		}
+		if gotAuth != "Bearer pat-http-login" || gotPath != "/api/me" || gotHost != "example.test:"+portText {
+			t.Fatalf("HTTP upstream saw auth=%q path=%q host=%q", gotAuth, gotPath, gotHost)
+		}
+		dialMu.Lock()
+		if len(dials) != 1 || dials[0] != net.JoinHostPort("203.0.113.10", portText) {
+			t.Fatalf("HTTP login dials = %v", dials)
+		}
+		dialMu.Unlock()
+		logText := string(mustReadFileBytes(t, logPath))
+		if !strings.Contains(logText, "leak=false") || !strings.Contains(logText, "proxy=http://127.0.0.1:") || !strings.Contains(logText, "server="+target.String()) || strings.Contains(logText, "evil") {
+			t.Fatalf("fake CLI log = %s", logText)
+		}
+		profileRaw := string(mustReadFileBytes(t, profilePath))
+		if !strings.Contains(profileRaw, `"token":"pat-http-login"`) || !strings.Contains(profileRaw, `"server_url":"`+target.String()+`"`) {
+			t.Fatalf("profile after HTTP login = %s", profileRaw)
+		}
+	})
+
+	t.Run("unallowlisted public HTTP login rejected before CLI", func(t *testing.T) {
+		srv, env := startBEnv(t, nil)
+		logPath, _, stop := fakeMulticaWrapper(t, env, "http-forward")
+		defer stop()
+		target, err := ParseCredentialTarget("http://example.test:8080")
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.cfg.AllowedTargets = nil
+		env.cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"93.184.216.34"}, nil }
+		var dialCalls int32
+		env.cfg.DialProxy = func(context.Context, string, string) (net.Conn, error) {
+			atomic.AddInt32(&dialCalls, 1)
+			return nil, errors.New("unallowlisted HTTP login must not dial")
+		}
+		srv.Close()
+		restarted, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer restarted.Close()
+		failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-http-reject", "", "main", nil)
+		if failure == nil || failure.Class != FailureTargetNotApproved || failure.Reason != httpTargetAllowlistRequiredMessage || !strings.Contains(failure.NextStep, "MULTICA_WEB_ALLOWED_TARGETS") {
+			t.Fatalf("unallowlisted HTTP login failure = %+v", failure)
+		}
+		if atomic.LoadInt32(&dialCalls) != 0 {
+			t.Fatalf("unallowlisted HTTP login dialed %d times", atomic.LoadInt32(&dialCalls))
+		}
+		if _, statErr := os.Stat(logPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("unallowlisted HTTP login invoked CLI: log exists=%v err=%v", statErr == nil, statErr)
+		}
+	})
+
+	t.Run("HTTP login redirect to other origin rejected", func(t *testing.T) {
+		var hits int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&hits, 1)
+			if r.URL.Path == "/redirect" {
+				w.Header().Set("Location", "http://evil.example/steal")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer upstream.Close()
+		upURL, err := url.Parse(upstream.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, portText, err := net.SplitHostPort(upURL.Host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, env := startBEnv(t, nil)
+		logPath, _, stop := fakeMulticaWrapper(t, env, "http-redirect")
+		defer stop()
+		target, err := ParseCredentialTarget("http://example.test:" + portText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.cfg.AllowedTargets = []string{target.String()}
+		env.cfg.ResolveHostIP = func(string) ([]string, error) { return []string{"203.0.113.10"}, nil }
+		var dialCalls int32
+		env.cfg.DialProxy = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			atomic.AddInt32(&dialCalls, 1)
+			var d net.Dialer
+			return d.DialContext(ctx, network, upURL.Host)
+		}
+		srv.Close()
+		restarted, err := New(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer restarted.Close()
+		saveTestConnection(t, restarted, target.String(), "pat-http-login")
+		profilePath, before := originalProfile(t, env, target)
+		failure := restarted.runtime.loginExec(ConnectionModeTakeover, target, "pat-http-login", "", "main", nil)
+		if failure == nil || failure.Class != FailureTargetNotApproved || !strings.Contains(failure.Reason, "未经核准") {
+			t.Fatalf("HTTP redirect login failure = %+v", failure)
+		}
+		if atomic.LoadInt32(&hits) != 1 || atomic.LoadInt32(&dialCalls) != 1 {
+			t.Fatalf("HTTP redirect login hits=%d dials=%d, want 1 each", atomic.LoadInt32(&hits), atomic.LoadInt32(&dialCalls))
+		}
+		if after := mustReadFileBytes(t, profilePath); !bytes.Equal(before, after) {
+			t.Fatalf("profile changed after rejected redirect login: %s", after)
+		}
+		redirectLog := string(mustReadFileBytes(t, logPath+".redirect"))
+		if !strings.HasPrefix(redirectLog, "302|http://evil.example/steal 403|") {
+			t.Fatalf("redirect log = %q, want first 302 then follow-up 403", redirectLog)
+		}
+	})
 }
 
 func TestLoginExecInheritedPrivateDeployerTargetThroughProxyWithoutAllowlist(t *testing.T) {
@@ -2269,12 +2759,12 @@ func TestWorkspaceDisabledRejectsQueryAndSwitchWithConflict(t *testing.T) {
 }
 
 func TestInheritedDeployerTargetApprovedWithoutAllowlistButLoopbackHTTPSRequired(t *testing.T) {
-	for _, raw := range []string{"https://10.0.0.5", "https://192.168.1.10:8443/base", "https://internal.example"} {
+	for _, raw := range []string{"https://10.0.0.5", "https://192.168.1.10:8443/base", "https://internal.example", "http://10.0.0.5", "http://internal.example:8080/base"} {
 		if _, err := ValidateInheritedServerURL(raw); err != nil {
 			t.Errorf("ValidateInheritedServerURL rejected deployer target %s: %v", raw, err)
 		}
 	}
-	for _, raw := range []string{"http://10.0.0.5", "https://127.0.0.1", "https://[::1]", "https://localhost", "https://0.0.0.0", "https://[::]"} {
+	for _, raw := range []string{"http://127.0.0.1", "http://localhost", "https://127.0.0.1", "https://[::1]", "https://localhost", "https://0.0.0.0", "https://[::]"} {
 		if _, err := ValidateInheritedServerURL(raw); err == nil {
 			t.Errorf("ValidateInheritedServerURL accepted %s", raw)
 		}

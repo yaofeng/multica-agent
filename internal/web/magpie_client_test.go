@@ -5,10 +5,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -76,6 +78,166 @@ func TestFetchMagpieJSONRequestShapeAndAuthorization(t *testing.T) {
 	}
 	if req.Accept != "application/json" {
 		t.Fatalf("Accept = %q", req.Accept)
+	}
+}
+
+func TestFetchMagpieJSONHTTPUsesPlainClientRequiresAllowlistAndSkipsCA(t *testing.T) {
+	var mu sync.Mutex
+	var hits int32
+	var gotAuth, gotPath, gotHost string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		mu.Lock()
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		gotHost = r.Host
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+	serverURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, portText, err := net.SplitHostPort(serverURL.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := fetchTestTarget(t, "http://magpie.test:"+portText)
+	var caReads int32
+	var dialMu sync.Mutex
+	var dials []string
+	dialProxy := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialMu.Lock()
+		dials = append(dials, addr)
+		dialMu.Unlock()
+		var d net.Dialer
+		return d.DialContext(ctx, network, serverURL.Host)
+	}
+	cfg := Config{
+		AllowedTargets: []string{target.String()},
+		ResolveHostIP:  func(string) ([]string, error) { return []string{"203.0.113.10"}, nil },
+		DialProxy:      dialProxy,
+		MagpieCAFile:   "/synthetic/http-ca-must-not-be-read.pem",
+		ReadFile: func(string) ([]byte, error) {
+			atomic.AddInt32(&caReads, 1)
+			return nil, errors.New("http must not load a CA file")
+		},
+		Env:     func(string) string { return "" },
+		Environ: func() []string { return []string{"HTTPS_PROXY=http://127.0.0.1:1"} },
+	}
+	raw, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, target, "synthetic-http-key", magpieMeEndpoint)
+	if failure != nil || raw["ok"] != true {
+		t.Fatalf("HTTP fetch failure=%+v raw=%+v", failure, raw)
+	}
+	mu.Lock()
+	if gotAuth != "Bearer synthetic-http-key" || gotPath != "/v1/magpie/me" || gotHost != "magpie.test:"+portText {
+		t.Fatalf("HTTP upstream saw auth=%q path=%q host=%q", gotAuth, gotPath, gotHost)
+	}
+	mu.Unlock()
+	if atomic.LoadInt32(&hits) != 1 {
+		t.Fatalf("HTTP hits = %d, want 1", atomic.LoadInt32(&hits))
+	}
+	if atomic.LoadInt32(&caReads) != 0 {
+		t.Fatalf("HTTP fetch read MagpieCAFile %d times, want 0", atomic.LoadInt32(&caReads))
+	}
+	dialMu.Lock()
+	if len(dials) != 1 || dials[0] != net.JoinHostPort("203.0.113.10", portText) {
+		t.Fatalf("HTTP dials = %v, want pinned resolved address", dials)
+	}
+	dialMu.Unlock()
+
+	// In takeover mode an HTTP target is rejected before resolution or dialing
+	// unless listed verbatim in MULTICA_WEB_ALLOWED_TARGETS, even when public.
+	var resolveCalls int32
+	unlisted := cfg
+	unlisted.AllowedTargets = nil
+	unlisted.ResolveHostIP = func(string) ([]string, error) {
+		atomic.AddInt32(&resolveCalls, 1)
+		return []string{"203.0.113.10"}, nil
+	}
+	_, failure = fetchMagpieJSON(unlisted, ConnectionModeTakeover, target, "synthetic-http-key", magpieMeEndpoint)
+	if failure == nil || failure.Class != FailureTargetNotApproved || failure.Reason != httpTargetAllowlistRequiredMessage || !strings.Contains(failure.NextStep, "MULTICA_WEB_ALLOWED_TARGETS") {
+		t.Fatalf("unallowlisted HTTP takeover failure = %+v", failure)
+	}
+	if atomic.LoadInt32(&hits) != 1 || atomic.LoadInt32(&resolveCalls) != 0 || atomic.LoadInt32(&caReads) != 0 {
+		t.Fatalf("unallowlisted HTTP reached resolution/upstream: hits=%d resolves=%d caReads=%d", atomic.LoadInt32(&hits), atomic.LoadInt32(&resolveCalls), atomic.LoadInt32(&caReads))
+	}
+	dialMu.Lock()
+	if len(dials) != 1 {
+		t.Fatalf("unallowlisted HTTP dialed: %v", dials)
+	}
+	dialMu.Unlock()
+
+	// Inherited deployer-configured HTTP targets are pre-approved (non-loopback)
+	// and use the same plain HTTP client without loading a private CA.
+	inherited := cfg
+	inherited.AllowedTargets = nil
+	inherited.ResolveHostIP = func(string) ([]string, error) { return []string{"10.0.0.5"}, nil }
+	raw, failure = fetchMagpieJSON(inherited, ConnectionModeInherited, target, "synthetic-http-key", magpieMeEndpoint)
+	if failure != nil || raw["ok"] != true {
+		t.Fatalf("inherited HTTP fetch failure=%+v raw=%+v", failure, raw)
+	}
+	if atomic.LoadInt32(&hits) != 2 || atomic.LoadInt32(&caReads) != 0 {
+		t.Fatalf("inherited HTTP hits=%d caReads=%d", atomic.LoadInt32(&hits), atomic.LoadInt32(&caReads))
+	}
+	dialMu.Lock()
+	if len(dials) != 2 || dials[1] != net.JoinHostPort("10.0.0.5", portText) {
+		t.Fatalf("inherited HTTP dials = %v", dials)
+	}
+	dialMu.Unlock()
+
+	// Loopback HTTP targets stay rejected even when allowlisted.
+	loopTarget := fetchTestTarget(t, "http://127.0.0.1:"+portText)
+	loopCfg := cfg
+	loopCfg.AllowedTargets = []string{loopTarget.String()}
+	_, failure = fetchMagpieJSON(loopCfg, ConnectionModeTakeover, loopTarget, "synthetic-http-key", magpieMeEndpoint)
+	if failure == nil || failure.Class != FailureTargetNotApproved {
+		t.Fatalf("loopback HTTP failure = %+v", failure)
+	}
+	if atomic.LoadInt32(&hits) != 2 {
+		t.Fatalf("loopback HTTP reached upstream: hits=%d", atomic.LoadInt32(&hits))
+	}
+}
+
+func TestFetchMagpieJSONHTTPRejectsRedirectsWithoutFollowing(t *testing.T) {
+	var otherHits int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&otherHits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer other.Close()
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", other.URL+"/v1/magpie/me")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer redirector.Close()
+	parsed, err := url.Parse(redirector.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, portText, err := net.SplitHostPort(parsed.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := fetchTestTarget(t, "http://magpie.test:"+portText)
+	cfg := Config{
+		AllowedTargets: []string{target.String()},
+		ResolveHostIP:  func(string) ([]string, error) { return []string{"203.0.113.10"}, nil },
+		DialProxy: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, parsed.Host)
+		},
+		Env: func(string) string { return "" },
+	}
+	_, failure := fetchMagpieJSON(cfg, ConnectionModeTakeover, target, "synthetic-http-key", magpieMeEndpoint)
+	if failure == nil || failure.Class != FailureInvalidResponse || !strings.Contains(failure.Reason, "重定向") {
+		t.Fatalf("HTTP redirect failure = %+v", failure)
+	}
+	if atomic.LoadInt32(&otherHits) != 0 {
+		t.Fatalf("HTTP client followed redirect to other origin: hits=%d", atomic.LoadInt32(&otherHits))
 	}
 }
 

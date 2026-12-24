@@ -361,8 +361,11 @@ DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在�
   会自动去掉；旧 `render-config` 与 Web 继承模式启动自动渲染不额外拒绝 `/me` 或
   完整接口路径，地址无效时由渲染器告警并在页面归为「地址无效」的启动失败；Web 页面
   「查询密钥」/「刷新模型」会拒绝完整接口地址）；拒绝 userinfo、query、fragment、
-  重复 `/`、`.`/`..` 等歧义路径。Codex 的 `model_catalog_json` 必须位于
-  `CODEX_HOME` 内，并拒绝符号链接。
+  重复 `/`、`.`/`..` 等歧义路径。Web 连接保存、预览及 Magpie 页面操作支持 HTTP 与
+  HTTPS 服务根地址（默认端口 80/443）：接管模式明文 HTTP 目标即使解析到公网地址也
+  必须列入 `MULTICA_WEB_ALLOWED_TARGETS`；HTTP 目标使用普通 HTTP 客户端（不做 TLS、
+  不加载私有 CA），HTTPS 目标保持严格 TLS ≥ 1.2 与私有 CA 追加。Codex 的
+  `model_catalog_json` 必须位于 `CODEX_HOME` 内，并拒绝符号链接。
 - 旧 `render-config` 与 Web 继承模式启动自动渲染拉取 `/v1/models` 时遵循标准环境
   代理（`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），10 秒超时，强制 TLS ≥ 1.2，不跟随
   HTTP 重定向（3xx 按拉取失败告警）；响应不完整或 JSON 后有多余数据会被拒绝并

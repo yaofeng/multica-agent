@@ -267,7 +267,7 @@ func TestMagpieUnconfiguredAndInvalidEnvStates(t *testing.T) {
 		srv, _ := startMagpieBEnv(t, g, func(env *testEnv) {
 			env.cfg.Env = func(name string) string {
 				if name == "MAGPIE_BASE_URL" {
-					return "http://magpie.test"
+					return "ftp://magpie.test"
 				}
 				if name == "MAGPIE_API_KEY" {
 					return "synthetic-key"
@@ -342,9 +342,9 @@ func TestMagpieSavePreviewConfirmAddressChangeAndCacheBinding(t *testing.T) {
 	firstKey := "sk-synthetic-first-key"
 	secondKey := "sk-synthetic-second-key"
 
-	// HTTP and /me target errors are local and never hit the gateway.
+	// Unallowlisted HTTP and /me target errors are local and never hit the gateway.
 	_, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/preview", map[string]any{"target": "http://magpie.test"})
-	if payload["target_valid"] != false || !strings.Contains(payload["error"].(string), "HTTPS") {
+	if payload["target_valid"] != false || !strings.Contains(payload["error"].(string), "MULTICA_WEB_ALLOWED_TARGETS") {
 		t.Fatalf("http preview = %v", payload)
 	}
 	if _, hasToken := payload["confirm_token"]; hasToken {

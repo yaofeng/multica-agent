@@ -93,9 +93,10 @@ func magpieSuggestionFromMePath(rawPath string) (string, bool) {
 	return normalized, true
 }
 
-// ParseMagpieTarget normalizes a Magpie service root. It accepts the root,
-// trailing slash, one trailing /v1 and /v1/ as the same target while keeping a
-// proxy path prefix. Full /me page links are rejected with a suggested root.
+// ParseMagpieTarget normalizes a Magpie service root. It accepts HTTP and
+// HTTPS roots, the root with a trailing slash, one trailing /v1 and /v1/ as
+// the same target while keeping a proxy path prefix. Full /me page links are
+// rejected with a suggested root.
 func ParseMagpieTarget(raw string) (CredentialTarget, string, error) {
 	text := strings.TrimSpace(raw)
 	if text == "" {
@@ -109,8 +110,9 @@ func ParseMagpieTarget(raw string) (CredentialTarget, string, error) {
 		strings.ContainsAny(text, "#?") {
 		return CredentialTarget{}, "", magpieTargetErr("地址不能包含用户信息、查询参数或片段。")
 	}
-	if strings.ToLower(parsed.Scheme) != "https" {
-		return CredentialTarget{}, "", magpieTargetErr("只接受 HTTPS 服务根地址。")
+	scheme := strings.ToLower(parsed.Scheme)
+	if !validTargetScheme(scheme) {
+		return CredentialTarget{}, "", magpieTargetErr("只接受 HTTP 或 HTTPS 服务根地址。")
 	}
 	if parsed.RawPath != "" || strings.Contains(parsed.EscapedPath(), "%") {
 		return CredentialTarget{}, "", magpieTargetErr("地址路径不规范，请填写服务根地址。")
@@ -122,7 +124,7 @@ func ParseMagpieTarget(raw string) (CredentialTarget, string, error) {
 	if strings.ContainsAny(parsed.Host, " \t\r\n/@\\[]") && !strings.HasPrefix(parsed.Host, "[") {
 		return CredentialTarget{}, "", magpieTargetErr("服务根地址无效。")
 	}
-	port := 443
+	port := defaultTargetPort(scheme)
 	if portText := parsed.Port(); portText != "" {
 		value, convErr := strconv.Atoi(portText)
 		if convErr != nil || value < 1 || value > 65535 {
@@ -135,7 +137,7 @@ func ParseMagpieTarget(raw string) (CredentialTarget, string, error) {
 	}
 	if rawPath := parsed.Path; rawPath != "" {
 		if suggestionPath, isMe := magpieSuggestionFromMePath(rawPath); isMe {
-			suggestion := CredentialTarget{Scheme: "https", Host: host, Port: port, PathPrefix: suggestionPath}
+			suggestion := CredentialTarget{Scheme: scheme, Host: host, Port: port, PathPrefix: suggestionPath}
 			if err := suggestion.Validate(); err == nil {
 				return CredentialTarget{}, DisplayMagpieTarget(suggestion), &MagpieTargetError{
 					Message:    "请改填服务根地址。",
@@ -148,40 +150,47 @@ func ParseMagpieTarget(raw string) (CredentialTarget, string, error) {
 	if err != nil {
 		return CredentialTarget{}, "", magpieTargetErr("地址路径不规范，请填写服务根地址。")
 	}
-	target := CredentialTarget{Scheme: "https", Host: host, Port: port, PathPrefix: prefix}
+	target := CredentialTarget{Scheme: scheme, Host: host, Port: port, PathPrefix: prefix}
 	if err := target.Validate(); err != nil {
 		return CredentialTarget{}, "", magpieTargetErr("服务根地址无效。")
 	}
 	return target, "", nil
 }
 
-// DisplayMagpieTarget renders the canonical target without the default 443
-// port or a root trailing slash.
-func DisplayMagpieTarget(target CredentialTarget) string {
-	host := target.Host
-	if strings.Contains(host, ":") {
-		host = "[" + host + "]"
+func magpieTargetScheme(target CredentialTarget) string {
+	if target.Scheme == "" {
+		return "https"
 	}
-	if target.Port != 443 {
+	return target.Scheme
+}
+
+// DisplayMagpieTarget renders the canonical target without its scheme default
+// port (80 for http, 443 for https) or a root trailing slash.
+func DisplayMagpieTarget(target CredentialTarget) string {
+	scheme := magpieTargetScheme(target)
+	host := target.Host
+	if target.Port != defaultTargetPort(scheme) {
 		host = net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
 	}
 	path := target.PathPrefix
 	if path == "/" || path == "" {
 		path = ""
 	}
-	return "https://" + host + path
+	return scheme + "://" + host + path
 }
 
 // MagpieEndpointURL builds the request URL under the canonical target path
 // prefix.
 func MagpieEndpointURL(target CredentialTarget, endpoint string) string {
+	scheme := magpieTargetScheme(target)
 	prefix := strings.TrimSuffix(target.PathPrefix, "/")
 	host := target.Host
-	if strings.Contains(host, ":") {
+	if target.Port != defaultTargetPort(scheme) {
+		host = net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
+	} else if strings.Contains(host, ":") {
 		host = "[" + host + "]"
 	}
-	if target.Port != 443 {
-		host = net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
-	}
-	return "https://" + host + prefix + endpoint
+	return scheme + "://" + host + prefix + endpoint
 }

@@ -14,18 +14,15 @@ import (
 	"time"
 )
 
-// loginEgressProxy is a loopback-only CONNECT proxy that exists only for one
-// login subprocess. It accepts CONNECT only for the canonical approved target,
-// resolves the target itself, verifies its address policy, and tunnels to the
-// resolved address. The child cannot send the PAT to any other host or plain
-// HTTP destination through it.
-//
-// Known residual: the Multica CLI follows redirects with the Authorization
-// token on the same host, so this proxy enforces exact host+port equality and
-// rejects plaintext HTTP (the CLI's same-host redirects can therefore not be
-// followed through the proxy). A redirect to loopback may bypass the proxy
-// entirely, but the CLI does not attach the token to loopback targets, and
-// loopback targets are rejected before any login starts.
+// loginEgressProxy is a loopback-only egress proxy that exists only for one
+// login subprocess. HTTPS targets accept CONNECT tunnels; HTTP targets accept
+// ordinary absolute-URI proxy requests. Both require exact target host+port
+// equality, re-resolve and validate the target before dialing only resolved
+// addresses, and never follow redirects themselves. An HTTP target itself must
+// be explicitly allowlisted in takeover mode before this proxy will start, so
+// the PAT is only sent in plaintext to an approved destination. A redirect to
+// another origin is blocked when the CLI's follow-up request reaches this
+// proxy, which rejects the mismatched host or scheme.
 type loginEgressProxy struct {
 	cfg      Config
 	mode     string
@@ -160,6 +157,11 @@ func parseConnectHostPort(raw string, defaultPort int) (string, int, bool) {
 	return host, port, true
 }
 
+func (p *loginEgressProxy) rejectProxy(client net.Conn, class string, code int, text string) {
+	p.recordReject(class)
+	writeProxyReject(client, code, text)
+}
+
 func (p *loginEgressProxy) handle(client net.Conn) {
 	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
 	reader := bufio.NewReader(client)
@@ -169,13 +171,21 @@ func (p *loginEgressProxy) handle(client net.Conn) {
 		writeProxyReject(client, http.StatusBadRequest, "Bad Request")
 		return
 	}
+	if req.Method != http.MethodConnect {
+		// HTTPS targets only accept CONNECT tunnels; HTTP targets accept
+		// ordinary absolute-URI proxy requests.
+		p.handleHTTPForward(client, req)
+		return
+	}
+	p.handleConnect(client, reader, req)
+}
+
+func (p *loginEgressProxy) handleConnect(client net.Conn, reader *bufio.Reader, req *http.Request) {
 	if req.Body != nil {
 		_ = req.Body.Close()
 	}
-	if req.Method != http.MethodConnect {
-		// Plain HTTP requests are rejected; only CONNECT tunnels are accepted.
-		p.recordReject(FailureTargetNotApproved)
-		writeProxyReject(client, http.StatusForbidden, "Forbidden")
+	if p.target.Scheme != SchemeHTTPS {
+		p.rejectProxy(client, FailureTargetNotApproved, http.StatusForbidden, "Forbidden")
 		return
 	}
 	rawHost := req.Host
@@ -255,6 +265,98 @@ func (p *loginEgressProxy) handle(client net.Conn) {
 	_ = client.Close()
 	_ = upstream.Close()
 	<-done
+}
+
+// handleHTTPForward forwards one ordinary HTTP proxy request (absolute URI) to
+// an approved HTTP target. The target host and port must exactly match the
+// configured target, the target is re-resolved and re-validated before dialing
+// only resolved addresses, and redirects are returned to the client without
+// being followed; any subsequent request to another origin is rejected here.
+func (p *loginEgressProxy) handleHTTPForward(client net.Conn, req *http.Request) {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	if p.target.Scheme != SchemeHTTP {
+		p.rejectProxy(client, FailureTargetNotApproved, http.StatusForbidden, "Forbidden")
+		return
+	}
+	parsed := req.URL
+	if parsed == nil || !parsed.IsAbs() || strings.ToLower(parsed.Scheme) != SchemeHTTP ||
+		parsed.Opaque != "" || parsed.User != nil || parsed.Host == "" || parsed.Fragment != "" {
+		p.rejectProxy(client, FailureTargetNotApproved, http.StatusForbidden, "Forbidden")
+		return
+	}
+	host, port, ok := parseConnectHostPort(parsed.Host, 80)
+	if !ok || host != p.target.Host || port != p.target.Port {
+		p.rejectProxy(client, FailureTargetNotApproved, http.StatusForbidden, "Forbidden")
+		return
+	}
+	if req.Host != "" {
+		headerHost, headerPort, headerOK := parseConnectHostPort(req.Host, 80)
+		if !headerOK || headerHost != p.target.Host || headerPort != p.target.Port {
+			p.rejectProxy(client, FailureTargetNotApproved, http.StatusForbidden, "Forbidden")
+			return
+		}
+	}
+	if isLoopbackTargetHost(p.target.Host) {
+		p.rejectProxy(client, FailureTargetNotApproved, http.StatusForbidden, "Forbidden")
+		return
+	}
+	addrs, class, resolveErr := resolveMulticaTargetForMode(p.cfg, p.mode, p.target)
+	if resolveErr != nil {
+		code := http.StatusBadGateway
+		if class == FailureTargetNotApproved {
+			code = http.StatusForbidden
+		}
+		p.rejectProxy(client, class, code, "Bad Gateway")
+		return
+	}
+	dial := p.cfg.DialProxy
+	if dial == nil {
+		dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 5 * time.Second}
+			return d.DialContext(ctx, network, addr)
+		}
+	}
+	portText := strconv.Itoa(p.target.Port)
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var lastErr error
+			for _, addr := range addrs {
+				conn, err := dial(ctx, "tcp", net.JoinHostPort(addr, portText))
+				if err == nil {
+					p.markTunnel()
+					return conn, nil
+				}
+				lastErr = err
+			}
+			if lastErr == nil {
+				lastErr = errors.New("no resolved address")
+			}
+			return nil, lastErr
+		},
+		DisableKeepAlives: true,
+	}
+	defer transport.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(p.ctx, 30*time.Second)
+	defer cancel()
+	outbound := req.Clone(ctx)
+	outbound.RequestURI = ""
+	outbound.URL.Scheme = SchemeHTTP
+	outbound.Header.Del("Proxy-Authorization")
+	outbound.Header.Del("Proxy-Connection")
+	outbound.Close = true
+	response, err := transport.RoundTrip(outbound)
+	if err != nil {
+		p.recordReject(FailureNetwork)
+		writeProxyReject(client, http.StatusBadGateway, "Bad Gateway")
+		return
+	}
+	defer response.Body.Close()
+	response.Close = true
+	response.Header.Set("Connection", "close")
+	_ = response.Write(client)
 }
 
 func (p *loginEgressProxy) Close() {

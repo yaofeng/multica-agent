@@ -343,6 +343,8 @@ grep -Fq 'multica_pat' "$ROOT/.env.example" || fail ".env.example must document 
 grep -Fq 'data/web-host/.web-init.lock' "$ROOT/.env.example" || fail ".env.example must list the regular .web-init.lock exemption"
 grep -Fq 'MULTICA_WEB_SCHEME' "$ROOT/.env.example" || fail ".env.example must document MULTICA_WEB_SCHEME"
 grep -Fq 'MULTICA_WEB_ALLOWED_HOSTS' "$ROOT/.env.example" || fail ".env.example must document MULTICA_WEB_ALLOWED_HOSTS"
+grep -Fq 'MULTICA_WEB_ALLOWED_TARGETS' "$ROOT/.env.example" || fail ".env.example must document MULTICA_WEB_ALLOWED_TARGETS"
+grep -Fq 'HTTP 明文目标' "$ROOT/.env.example" || fail ".env.example must document the explicit HTTP target allowlist rule"
 grep -Fq -- '--rotate-certificate' "$ROOT/.env.example" || fail ".env.example must document explicit certificate rotation"
 
 README="$ROOT/README.md"
@@ -359,6 +361,7 @@ grep -Fq -- '--rotate-admin-password' "$README" "$DOCS_DIR"/*.md || fail "README
 grep -Fq -- '--rotate-certificate' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document explicit certificate rotation"
 grep -Fq 'MULTICA_WEB_SCHEME' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document MULTICA_WEB_SCHEME"
 grep -Fq 'MULTICA_WEB_ALLOWED_HOSTS' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document MULTICA_WEB_ALLOWED_HOSTS"
+grep -Fq 'HTTP 明文目标' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the explicit HTTP target allowlist rule"
 grep -Fq -- '--force-recreate runtime' "$README" "$DOCS_DIR"/*.md || fail "README or docs must document the concrete restart command after rotation"
 grep -Fq -- '--user 1000:1000' "$README" "$DOCS_DIR"/*.md || fail "README or docs password read command must use image uid 1000"
 grep -Fq -- '--log-driver none' "$README" "$DOCS_DIR"/*.md || fail "README or docs password read command must disable the Docker log driver"

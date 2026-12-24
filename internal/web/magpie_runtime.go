@@ -657,7 +657,7 @@ func (c *RuntimeController) magpieResolveBinding(snapshot State) (magpieResolved
 		}
 		target, _, err := ParseMagpieTarget(raw)
 		if err != nil {
-			f := magpieFailure("配置无效", "MAGPIE_BASE_URL 不是有效的 HTTPS 服务根地址。", "请部署者修正环境变量，或在页面保存连接接管配置。")
+			f := magpieFailure("配置无效", "MAGPIE_BASE_URL 不是有效的 HTTP 或 HTTPS 服务根地址。", "请部署者修正环境变量，或在页面保存连接接管配置。")
 			return resolved, &f
 		}
 		key := strings.TrimSpace(cfg.Env("MAGPIE_API_KEY"))
@@ -1034,7 +1034,7 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 			} else {
 				view.Target = raw
 				view.TargetInput = raw
-				view.Status.Reason = "MAGPIE_BASE_URL 不是有效的 HTTPS 服务根地址。"
+				view.Status.Reason = "MAGPIE_BASE_URL 不是有效的 HTTP 或 HTTPS 服务根地址。"
 				view.Status.NextStep = "请部署者修正环境变量，或在页面保存连接接管配置。"
 			}
 			if !addressValid {

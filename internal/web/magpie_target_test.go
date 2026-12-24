@@ -70,7 +70,7 @@ func TestParseMagpieTargetIPv6AndRejections(t *testing.T) {
 		t.Fatalf("endpoint = %q", got)
 	}
 	bad := []string{
-		"", "http://magpie.example", "ftp://magpie.example", "magpie.example",
+		"", "ftp://magpie.example", "magpie.example",
 		"https://user:pass@magpie.example", "https://magpie.example/?x=1",
 		"https://magpie.example/#frag", "https://magpie.example/a//b",
 		"https://magpie.example/a/../b", "https://magpie.example/a/./b",
@@ -107,6 +107,167 @@ func TestParseMagpieTargetMeLinkSuggestsRoot(t *testing.T) {
 		if suggestion != tc.suggestion {
 			t.Errorf("suggestion(%q) = %q, want %q", tc.input, suggestion, tc.suggestion)
 		}
+	}
+}
+
+func TestParseMagpieTargetHTTPRootDisplayAndEndpoint(t *testing.T) {
+	base, _, err := ParseMagpieTarget("http://magpie.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base != (CredentialTarget{Scheme: "http", Host: "magpie.example", Port: 80, PathPrefix: "/"}) {
+		t.Fatalf("http root target = %+v", base)
+	}
+	for _, input := range []string{
+		"http://magpie.example",
+		"HTTP://Magpie.Example:80/",
+		"http://magpie.example/v1",
+		"http://magpie.example/v1/",
+		"  http://magpie.example/  ",
+	} {
+		got, suggestion, parseErr := ParseMagpieTarget(input)
+		if parseErr != nil || suggestion != "" {
+			t.Errorf("ParseMagpieTarget(%q) err=%v suggestion=%q", input, parseErr, suggestion)
+			continue
+		}
+		if got != base {
+			t.Errorf("ParseMagpieTarget(%q) = %+v, want %+v", input, got, base)
+		}
+	}
+	if display := DisplayMagpieTarget(base); display != "http://magpie.example" {
+		t.Fatalf("http display = %q", display)
+	}
+	if endpoint := MagpieEndpointURL(base, magpieMeEndpoint); endpoint != "http://magpie.example/v1/magpie/me" {
+		t.Fatalf("http endpoint = %q", endpoint)
+	}
+	withPort, _, err := ParseMagpieTarget("http://magpie.example:8080/proxy/v1/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if DisplayMagpieTarget(withPort) != "http://magpie.example:8080/proxy" {
+		t.Fatalf("http port display = %q", DisplayMagpieTarget(withPort))
+	}
+	if got := MagpieEndpointURL(withPort, magpieModelsEndpoint); got != "http://magpie.example:8080/proxy/v1/models" {
+		t.Fatalf("http port endpoint = %q", got)
+	}
+	explicit80, _, err := ParseMagpieTarget("http://magpie.example:80/v1")
+	if err != nil || explicit80 != base || DisplayMagpieTarget(explicit80) != "http://magpie.example" {
+		t.Fatalf("explicit http :80 = %+v err=%v display=%q", explicit80, err, DisplayMagpieTarget(explicit80))
+	}
+	ipv6, _, err := ParseMagpieTarget("http://[2001:db8::1]/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if DisplayMagpieTarget(ipv6) != "http://[2001:db8::1]" || MagpieEndpointURL(ipv6, magpieMeEndpoint) != "http://[2001:db8::1]/v1/magpie/me" {
+		t.Fatalf("http ipv6 display=%q endpoint=%q", DisplayMagpieTarget(ipv6), MagpieEndpointURL(ipv6, magpieMeEndpoint))
+	}
+	for _, tc := range []struct{ input, suggestion string }{
+		{"http://magpie.example/me", "http://magpie.example"},
+		{"http://magpie.example:8080/v1/magpie/me", "http://magpie.example:8080"},
+	} {
+		_, suggestion, meErr := ParseMagpieTarget(tc.input)
+		if meErr == nil || suggestion != tc.suggestion {
+			t.Errorf("http /me %q err=%v suggestion=%q, want %q", tc.input, meErr, suggestion, tc.suggestion)
+		}
+	}
+	// Explicit non-default ports stay distinct for each scheme.
+	https80, _, err := ParseMagpieTarget("https://magpie.example:80")
+	if err != nil || DisplayMagpieTarget(https80) != "https://magpie.example:80" {
+		t.Fatalf("https explicit :80 = %+v err=%v display=%q", https80, err, DisplayMagpieTarget(https80))
+	}
+	https443, _, err := ParseMagpieTarget("https://magpie.example:443")
+	if err != nil || DisplayMagpieTarget(https443) != "https://magpie.example" || MagpieEndpointURL(https443, magpieMeEndpoint) != "https://magpie.example/v1/magpie/me" {
+		t.Fatalf("https default :443 = %+v err=%v display=%q", https443, err, DisplayMagpieTarget(https443))
+	}
+}
+
+func TestHTTPTargetRequiresExplicitAllowlistInTakeoverButNotInherited(t *testing.T) {
+	publicCfg := Config{
+		ResolveHostIP: func(string) ([]string, error) { return []string{"93.184.216.34"}, nil },
+	}
+	httpPublic, _, err := ParseMagpieTarget("http://public.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"validateForMode takeover", func() error { return validateCredentialTargetForMode(publicCfg, ConnectionModeTakeover, httpPublic) }},
+		{"validateLocally takeover", func() error { return validateCredentialTargetLocally(publicCfg, ConnectionModeTakeover, httpPublic) }},
+		{"magpie save takeover", func() error { _, err := validateMagpieSaveTarget(publicCfg, "http://public.example"); return err }},
+		{"multica validate takeover", func() error { _, err := ValidateMulticaTarget(publicCfg, "http://public.example"); return err }},
+	} {
+		if got := check.fn(); got == nil || got.Error() != httpTargetAllowlistRequiredMessage {
+			t.Errorf("%s error = %v, want %q", check.name, got, httpTargetAllowlistRequiredMessage)
+		}
+	}
+	if _, class, resolveErr := resolveMulticaTargetForMode(publicCfg, ConnectionModeTakeover, httpPublic); resolveErr == nil || class != FailureTargetNotApproved || resolveErr.Error() != httpTargetAllowlistRequiredMessage {
+		t.Fatalf("takeover HTTP public resolve class=%q err=%v", class, resolveErr)
+	}
+	if failure := checkTargetBeforeLogin(publicCfg, ConnectionModeTakeover, httpPublic); failure == nil || failure.Class != FailureTargetNotApproved || failure.Reason != httpTargetAllowlistRequiredMessage || !strings.Contains(failure.NextStep, "MULTICA_WEB_ALLOWED_TARGETS") {
+		t.Fatalf("takeover HTTP public check = %+v", failure)
+	}
+	// Inherited deployer configuration is pre-approved for non-loopback HTTP
+	// targets, including private addresses.
+	privateCfg := Config{ResolveHostIP: func(string) ([]string, error) { return []string{"10.0.0.5"}, nil }}
+	httpPrivate, _, err := ParseMagpieTarget("http://10.0.0.5:8080/base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateCredentialTargetForMode(privateCfg, ConnectionModeInherited, httpPrivate); err != nil {
+		t.Errorf("inherited HTTP private target rejected: %v", err)
+	}
+	if err := validateCredentialTargetLocally(privateCfg, ConnectionModeInherited, httpPrivate); err != nil {
+		t.Errorf("inherited local HTTP private target rejected: %v", err)
+	}
+	if addrs, class, resolveErr := resolveMulticaTargetForMode(privateCfg, ConnectionModeInherited, httpPrivate); resolveErr != nil || class != "" || len(addrs) != 1 || addrs[0] != "10.0.0.5" {
+		t.Fatalf("inherited HTTP private resolve addrs=%v class=%q err=%v", addrs, class, resolveErr)
+	}
+	// Loopback/unspecified stays rejected even when allowlisted or inherited.
+	for _, raw := range []string{"http://127.0.0.1", "http://localhost", "http://[::1]", "http://0.0.0.0"} {
+		cfg := Config{AllowedTargets: []string{raw}}
+		if _, err := ValidateMulticaTarget(cfg, raw); err == nil || err.Error() != loopbackTargetRejectedMessage {
+			t.Errorf("allowlisted loopback HTTP %s error = %v", raw, err)
+		}
+		if _, err := validateMagpieSaveTarget(cfg, raw); err == nil || err.Error() != loopbackTargetRejectedMessage {
+			t.Errorf("allowlisted loopback Magpie HTTP %s error = %v", raw, err)
+		}
+		target, _, parseErr := ParseMagpieTarget(raw)
+		if parseErr != nil {
+			t.Fatalf("parse %s: %v", raw, parseErr)
+		}
+		if err := validateCredentialTargetForMode(cfg, ConnectionModeInherited, target); err == nil || err.Error() != loopbackTargetRejectedMessage {
+			t.Errorf("inherited loopback HTTP %s error = %v", raw, err)
+		}
+	}
+	// Allowlist entries match canonical scheme-aware targets: an HTTPS entry
+	// does not approve an HTTP target, and HTTP default port 80 is normalized.
+	httpsEntryCfg := Config{
+		AllowedTargets: []string{"https://public.example"},
+		ResolveHostIP:  publicCfg.ResolveHostIP,
+	}
+	if err := validateCredentialTargetForMode(httpsEntryCfg, ConnectionModeTakeover, httpPublic); err == nil || err.Error() != httpTargetAllowlistRequiredMessage {
+		t.Fatalf("https allowlist entry approved http target: %v", err)
+	}
+	allowlistedCfg := Config{
+		AllowedTargets: []string{"HTTP://PUBLIC.EXAMPLE:80/"},
+		ResolveHostIP:  publicCfg.ResolveHostIP,
+	}
+	if err := validateCredentialTargetForMode(allowlistedCfg, ConnectionModeTakeover, httpPublic); err != nil {
+		t.Fatalf("allowlisted HTTP public target rejected: %v", err)
+	}
+	if addrs, class, resolveErr := resolveMulticaTargetForMode(allowlistedCfg, ConnectionModeTakeover, httpPublic); resolveErr != nil || class != "" || len(addrs) != 1 {
+		t.Fatalf("allowlisted HTTP public resolve addrs=%v class=%q err=%v", addrs, class, resolveErr)
+	}
+	if _, err := ValidateMulticaTarget(allowlistedCfg, "http://public.example"); err != nil {
+		t.Fatalf("allowlisted HTTP public Multica validation rejected: %v", err)
+	}
+	if _, err := validateMagpieSaveTarget(allowlistedCfg, "http://public.example"); err != nil {
+		t.Fatalf("allowlisted HTTP public Magpie validation rejected: %v", err)
+	}
+	if failure := checkTargetBeforeLogin(allowlistedCfg, ConnectionModeTakeover, httpPublic); failure != nil {
+		t.Fatalf("allowlisted HTTP public check = %+v", failure)
 	}
 }
 

@@ -62,14 +62,27 @@ type SealedValue struct {
 }
 
 // CredentialTarget is the approved canonical target a saved credential is
-// bound to. Scheme is always https, the host is lowercase and canonical, the
-// port is explicit (default 443) and PathPrefix is a clean absolute prefix
-// without a trailing slash (except "/").
+// bound to. Scheme is http or https, the host is lowercase and canonical, the
+// port is explicit (default 80 for http, 443 for https) and PathPrefix is a
+// clean absolute prefix without a trailing slash (except "/").
 type CredentialTarget struct {
 	Scheme     string `json:"scheme"`
 	Host       string `json:"host"`
 	Port       int    `json:"port"`
 	PathPrefix string `json:"path_prefix"`
+}
+
+func validTargetScheme(scheme string) bool {
+	return scheme == "http" || scheme == "https"
+}
+
+// defaultTargetPort returns the canonical default port for an accepted target
+// scheme. Callers validate the scheme before relying on the fallback value.
+func defaultTargetPort(scheme string) int {
+	if scheme == "http" {
+		return 80
+	}
+	return 443
 }
 
 func canonicalTargetPath(raw string) (string, error) {
@@ -121,8 +134,8 @@ func validTargetHost(host string) bool {
 }
 
 func (t CredentialTarget) Validate() error {
-	if t.Scheme != "https" {
-		return errors.New("target scheme must be https")
+	if !validTargetScheme(t.Scheme) {
+		return errors.New("target scheme must be http or https")
 	}
 	if !validTargetHost(t.Host) {
 		return errors.New("target host is not canonical")
@@ -149,9 +162,9 @@ func (t CredentialTarget) String() string {
 }
 
 // ParseCredentialTarget normalizes a raw service root URL into the canonical
-// target used for credential binding. Only absolute HTTPS URLs are accepted;
-// userinfo, query strings, fragments, dot segments and empty segments are
-// rejected rather than silently normalized.
+// target used for credential binding. Only absolute HTTP or HTTPS URLs are
+// accepted; userinfo, query strings, fragments, dot segments and empty
+// segments are rejected rather than silently normalized.
 func ParseCredentialTarget(raw string) (CredentialTarget, error) {
 	text := strings.TrimSpace(raw)
 	if text == "" {
@@ -164,8 +177,9 @@ func ParseCredentialTarget(raw string) (CredentialTarget, error) {
 	if parsed.Opaque != "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return CredentialTarget{}, errors.New("target URL has unsupported components")
 	}
-	if strings.ToLower(parsed.Scheme) != "https" {
-		return CredentialTarget{}, errors.New("target scheme must be https")
+	scheme := strings.ToLower(parsed.Scheme)
+	if !validTargetScheme(scheme) {
+		return CredentialTarget{}, errors.New("target scheme must be http or https")
 	}
 	if parsed.RawPath != "" {
 		return CredentialTarget{}, errors.New("target path must not be percent-encoded")
@@ -177,7 +191,7 @@ func ParseCredentialTarget(raw string) (CredentialTarget, error) {
 	if strings.HasSuffix(parsed.Host, ":") {
 		return CredentialTarget{}, errors.New("target port is invalid")
 	}
-	port := 443
+	port := defaultTargetPort(scheme)
 	if portText := parsed.Port(); portText != "" {
 		value, convErr := strconv.Atoi(portText)
 		if convErr != nil || value < 1 || value > 65535 {
@@ -192,7 +206,7 @@ func ParseCredentialTarget(raw string) (CredentialTarget, error) {
 	if err != nil {
 		return CredentialTarget{}, err
 	}
-	target := CredentialTarget{Scheme: "https", Host: host, Port: port, PathPrefix: prefix}
+	target := CredentialTarget{Scheme: scheme, Host: host, Port: port, PathPrefix: prefix}
 	if err := target.Validate(); err != nil {
 		return CredentialTarget{}, err
 	}
