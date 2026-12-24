@@ -1554,10 +1554,10 @@ docker compose build
 docker compose up -d
 ```
 
-如需换成其他 Multica CLI 版本，在 `prepare.sh` 上显式设置 `MULTICA_VERSION`：
+如需换成其他 Multica CLI 版本，在 `prepare.sh` 上显式设置 `MULTICA_VERSION`（将 `<version>` 替换为目标版本）：
 
 ```bash
-MULTICA_VERSION=0.14.3 ./scripts/prepare.sh --force
+MULTICA_VERSION=<version> ./scripts/prepare.sh --force
 docker compose build
 docker compose up -d
 ```
@@ -1565,9 +1565,10 @@ docker compose up -d
 ## 发布镜像（GitHub Actions）
 
 `.github/workflows/docker-publish.yml` 在推送 `vX.Y.Z` 形式的版本 tag（例如
-`v0.15.0`，三个部分都是数字）时自动运行：在 GitHub Actions runner 上执行
+`v0.16.0`，三个部分都是数字）时自动运行：在 GitHub Actions runner 上执行
 `./scripts/prepare.sh` 准备离线素材（这一步需要网络），再用离线 Dockerfile
-构建镜像并推送到 Docker Hub。
+构建镜像并推送到 Docker Hub。当前最新发布为 `v0.16.0`（镜像 tag 为
+`<image>:0.16.0`、`<image>:v0.16.0` 与 `<image>:latest`）。
 
 ### 一次性配置
 
@@ -1586,14 +1587,14 @@ docker compose up -d
 ### 打 tag 发布
 
 ```bash
-git tag v0.15.0
-git push origin v0.15.0
+git tag v0.16.0
+git push origin v0.16.0
 ```
 
-其他形式的 tag（如 `v0.15`、`v0.15.0-rc1`）和分支推送不会触发。构建成功后
+其他形式的 tag（如 `v0.16`、`v0.16.0-rc1`）和分支推送不会触发。构建成功后
 Docker Hub 上会有三个 tag：
 
-- `<image>:<version>`（如 `0.15.0`）
+- `<image>:<version>`（如 `0.16.0`）
 - `<image>:v<version>`（与 GitHub tag 一致）
 - `<image>:latest`
 
