@@ -1350,7 +1350,7 @@ assert token, preview_payload
 preview = preview_payload["preview"]
 assert preview["has_changes"] is True and preview["changes"] > 0 and preview["blocked"] is False, preview
 assert preview["blocked"] is False and preview["total_files"] > 0, preview
-assert preview["key_status"] == "available", preview
+assert preview["key_status"] == "verification_required", preview
 assert preview["selection"] == {"targets": ["dsh", "codex", "claude"], "contents": ["models", "mcp"], "default_model": DEFAULT_MODEL, "change_default_model": True}, preview["selection"]
 assert preview["source"]["target"] == TARGET and preview["source"]["mode"] == "takeover", preview["source"]
 assert len(preview["targets"]) == 3, preview["targets"]
@@ -1360,7 +1360,7 @@ for tool in ("dsh", "codex", "claude"):
     target = by_tool[tool]
     assert target.get("blocked", False) is False and target["changed_files"] > 0, target
     if tool in ("dsh", "codex"):
-        assert target["key_status"] == "available", target
+        assert target["key_status"] == "verification_required", target
 for unwanted in [KEY, KEY2, KEEP_MARKER, MCP_MARKER, "user/custom-model"]:
     assert unwanted not in preview_text, f"preview response leaked {unwanted}"
 assert_snapshot_unchanged(snapshot_before_preview, snapshot_tool_paths(all_roots), "preview")

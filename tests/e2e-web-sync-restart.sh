@@ -1469,6 +1469,18 @@ assert code == 200, (code, saved, text)
 state = api_lib.read_json(api_lib.STATE_PATH)
 saved_version = state["connections"]["magpie"]["saved"]["credential_version"]
 sync_version = state["sync"]["connection"]["credential_version"]
+assert saved_version == sync_version, (saved_version, sync_version)
+
+# Same-target key rotation keeps the verified binding and updates the sync
+# credential version. A real binding change (new target) is what makes startup
+# reconcile skip and point to preview.
+code, saved, text = client.api("POST", "/api/magpie/connection/save", {
+    "target": "https://binding-changed.invalid", "api_key": KEY2,
+})
+assert code == 200, (code, saved, text)
+state = api_lib.read_json(api_lib.STATE_PATH)
+saved_version = state["connections"]["magpie"]["saved"]["credential_version"]
+sync_version = state["sync"]["connection"]["credential_version"]
 assert saved_version > sync_version, (saved_version, sync_version)
 
 with open(os.path.join(HOME, ".codex", "config.toml"), "w", encoding="utf-8") as handle:

@@ -33,7 +33,14 @@ func startFakeKeyServer(t *testing.T, response magpieKeyResponse) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	path := filepath.Join(dir, "k.sock")
+	return startFakeKeyServerAt(t, filepath.Join(dir, "k.sock"), response)
+}
+
+func startFakeKeyServerAt(t *testing.T, path string, response magpieKeyResponse) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	listener, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)
@@ -398,6 +405,89 @@ func TestPrepareToolWrapperEnvironmentAndFallback(t *testing.T) {
 			t.Fatal("findRealTool accepted only the wrapper symlink")
 		}
 	})
+}
+
+func TestPrepareToolWrapperFindsDefaultSocketWithoutTaskEnv(t *testing.T) {
+	toolDir := t.TempDir()
+	fakeCodex := filepath.Join(toolDir, "codex")
+	if err := os.WriteFile(fakeCodex, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	home, err := os.MkdirTemp("/tmp", "mkh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	defaultSocket := filepath.Join(RuntimeContractForHome(home).Dir, RuntimeMagpieKeySocketName)
+	startFakeKeyServerAt(t, defaultSocket, magpieKeyResponse{
+		Version: 1, Allowed: true, APIKey: "sk-default-socket-key", BaseURL: "https://magpie.example",
+	})
+
+	// Simulate the real Multica task environment: MULTICA_* variables are
+	// stripped, so the wrapper must find the broker through the user's home.
+	envIn := []string{
+		"HOME=" + home,
+		"PATH=" + toolDir,
+		"MAGPIE_API_KEY=sk-old-compose-key",
+		"MAGPIE_BASE_URL=https://old.example",
+		"MULTICA_DEBUG=1",
+	}
+	target, _, childEnv, err := prepareToolWrapper("codex", []string{"--version"}, envIn, nil, "")
+	if err != nil {
+		t.Fatalf("prepareToolWrapper: %v", err)
+	}
+	if target != fakeCodex {
+		t.Fatalf("target = %q, want %q", target, fakeCodex)
+	}
+	joined := strings.Join(childEnv, "\n")
+	if !strings.Contains(joined, "MAGPIE_API_KEY=sk-default-socket-key") {
+		t.Fatalf("wrapper did not use default socket: %v", childEnv)
+	}
+	if !strings.Contains(joined, "MAGPIE_BASE_URL=https://magpie.example") {
+		t.Fatalf("wrapper missing broker base URL: %v", childEnv)
+	}
+	for _, forbidden := range []string{"sk-old-compose-key", "old.example", "MULTICA_DEBUG"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("wrapper env retained %q: %v", forbidden, childEnv)
+		}
+	}
+
+	// An explicit socket path still wins over the default location.
+	explicitSocket := startFakeKeyServer(t, magpieKeyResponse{
+		Version: 1, Allowed: true, APIKey: "sk-explicit-socket-key", BaseURL: "https://explicit.example",
+	})
+	explicitEnv := append(append([]string(nil), envIn...), MagpieKeySocketEnv+"="+explicitSocket)
+	_, _, childEnv, err = prepareToolWrapper("codex", nil, explicitEnv, nil, "")
+	if err != nil {
+		t.Fatalf("prepareToolWrapper explicit: %v", err)
+	}
+	joined = strings.Join(childEnv, "\n")
+	if !strings.Contains(joined, "MAGPIE_API_KEY=sk-explicit-socket-key") || strings.Contains(joined, "sk-default-socket-key") {
+		t.Fatalf("explicit socket did not take precedence: %v", childEnv)
+	}
+
+	// A missing default socket fails closed: no key and no Compose fallback.
+	emptyHome, err := os.MkdirTemp("/tmp", "mkh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(emptyHome) })
+	_, _, childEnv, err = prepareToolWrapper("codex", nil, []string{
+		"HOME=" + emptyHome,
+		"PATH=" + toolDir,
+		"MAGPIE_API_KEY=sk-old-compose-key",
+	}, nil, "")
+	if err != nil {
+		t.Fatalf("prepareToolWrapper missing socket: %v", err)
+	}
+	if joined := strings.Join(childEnv, "\n"); strings.Contains(joined, "MAGPIE_API_KEY") || strings.Contains(joined, "sk-old-compose-key") {
+		t.Fatalf("missing socket leaked inherited key: %v", childEnv)
+	}
+
+	candidates := wrapperHomeCandidates([]string{"HOME=" + home})
+	if len(candidates) == 0 || candidates[0] != home {
+		t.Fatalf("wrapperHomeCandidates = %v, want %q first", candidates, home)
+	}
 }
 
 func TestEnvironmentValueAndWrapperSecretValidation(t *testing.T) {

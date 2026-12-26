@@ -137,7 +137,7 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 
 结果区分「已写入」「已是最新」「已跳过」「暂不能写入」「未写入」「已恢复原文件」「结果待核实」等，并给出原因与下一步。失败时会恢复原文件，可重新预览或重试。结果页与同步页顶部还会分别显示「配置已写入」和 DSH/Codex 的「任务密钥可用性」：只有同步成功且回读地址与当前网关一致的工具才可用；地址不匹配、同步失败或状态异常会阻断该工具的 Magpie 调用并提示重新同步。
 
-Web 接管模式下，受管 daemon 通过镜像内 wrapper 在每次任务启动时向受限本地 socket 获取当前 Magpie 密钥并注入 `MAGPIE_API_KEY`，不依赖容器环境变量；daemon 强制 `MULTICA_WARM_POOL=0`。同目标换钥无需重新同步，旧密钥立即失效；网关变化后需重新同步工具配置。禁用、解密失败或状态存储只读时不会回退 Compose 环境变量。
+Web 接管模式下，受管 daemon 通过镜像内 wrapper 在每次任务启动时向受限本地 socket 获取当前 Magpie 密钥并注入 `MAGPIE_API_KEY`，不依赖容器环境变量；daemon 强制 `MULTICA_WARM_POOL=0`。Multica 启动任务时会裁剪 `MULTICA_*` 变量，wrapper 因此会回退到用户主目录下的默认运行目录 `~/.multica/web-runtime/magpie-key.sock` 定位 broker。同目标换钥无需重新同步，旧密钥立即失效；网关变化后需重新同步工具配置。禁用、解密失败或状态存储只读时不会回退 Compose 环境变量。
 
 ### 重启自动核对与 Claude MCP 丢失提示
 

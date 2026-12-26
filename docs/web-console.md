@@ -265,10 +265,12 @@ Web 接管模式下，runtime-manager 启动受管 daemon 时设置 `MULTICA_COD
 并设置 `MULTICA_MAGPIE_KEY_SOCKET` 指向运行目录下权限为 0600 的本地 Unix socket；
 同时强制 `MULTICA_WARM_POOL=0`，使每次任务启动都重新获取当前密钥。daemon 环境会移除
 继承的 `MAGPIE_API_KEY`、`MAGPIE_BASE_URL` 与 `MULTICA_DEBUG`，因此任务不会从容器
-环境变量或旧 Compose 值取得密钥。wrapper 在 exec 真实工具前通过受限 socket 请求当前
-密钥，broker 校验调用进程 UID、PID 及其与受管 daemon 的父子关系，并复用 Magpie 绑定
-解析；版本查询与插件安装不依赖密钥，模型发现和 DSH probe 仍可运行。被拒绝或 broker
-不可用时 wrapper 仍 exec 原工具，但不注入密钥，也不回退 Compose。
+环境变量或旧 Compose 值取得密钥。Multica 启动任务子进程时会裁剪 `MULTICA_*` 变量，
+所以 wrapper 在 `MULTICA_MAGPIE_KEY_SOCKET` 缺失时会按用户主目录定位默认运行目录下的
+`~/.multica/web-runtime/magpie-key.sock`（显式变量仍优先）。wrapper 在 exec 真实工具前
+通过受限 socket 请求当前密钥，broker 校验调用进程 UID、PID 及其与受管 daemon 的父子
+关系，并复用 Magpie 绑定解析；版本查询与插件安装不依赖密钥，模型发现和 DSH probe 仍可
+运行。被拒绝或 broker 不可用时 wrapper 仍 exec 原工具，但不注入密钥，也不回退 Compose。
 
 任务密钥按工具绑定发放：首次接管或网关变化后，只有同步成功且回读模型与 MCP 地址均匹配
 当前网关的工具才可用；旧地址、同步不完整残留的旧 MCP 地址、写入失败或状态错误会阻断

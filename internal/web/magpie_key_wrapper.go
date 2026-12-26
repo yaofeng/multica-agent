@@ -9,7 +9,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -48,7 +50,7 @@ func prepareToolWrapper(tool string, args, env []string, lookPath func(string) (
 		"MAGPIE_BASE_URL": true,
 		"MULTICA_DEBUG":   true,
 	})
-	if socketPath := environmentValue(env, MagpieKeySocketEnv); socketPath != "" {
+	if socketPath := wrapperSocketPath(env); socketPath != "" {
 		response, requestErr := requestMagpieKey(socketPath, tool)
 		if requestErr == nil && response.Version == magpieKeyRequestVersion && response.Allowed && validWrapperSecret(response.APIKey) {
 			childEnv = append(childEnv, "MAGPIE_API_KEY="+response.APIKey)
@@ -59,6 +61,42 @@ func prepareToolWrapper(tool string, args, env []string, lookPath func(string) (
 	}
 	argv := append([]string{target}, args...)
 	return target, argv, childEnv, nil
+}
+
+// wrapperSocketPath locates the local key broker without relying on
+// MULTICA_MAGPIE_KEY_SOCKET reaching the task environment: Multica strips
+// MULTICA_* variables from task subprocesses. The explicit variable remains
+// supported for tests and custom deployments; otherwise the broker's default
+// runtime-contract location under the user's home is used.
+func wrapperSocketPath(env []string) string {
+	if socketPath := strings.TrimSpace(environmentValue(env, MagpieKeySocketEnv)); socketPath != "" {
+		return socketPath
+	}
+	for _, home := range wrapperHomeCandidates(env) {
+		candidate := filepath.Join(RuntimeContractForHome(home).Dir, RuntimeMagpieKeySocketName)
+		if info, err := os.Lstat(candidate); err == nil && info.Mode()&os.ModeSocket != 0 {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func wrapperHomeCandidates(env []string) []string {
+	homes := make([]string, 0, 3)
+	add := func(home string) {
+		home = strings.TrimSpace(home)
+		if home != "" && !slices.Contains(homes, home) {
+			homes = append(homes, home)
+		}
+	}
+	add(environmentValue(env, "HOME"))
+	if home, err := os.UserHomeDir(); err == nil {
+		add(home)
+	}
+	if current, err := user.Current(); err == nil {
+		add(current.HomeDir)
+	}
+	return homes
 }
 
 func validWrapperSecret(value string) bool {
