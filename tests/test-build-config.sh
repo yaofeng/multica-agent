@@ -496,4 +496,15 @@ grep -Fq -- '--log-driver none' "$ROOT/tests/web-browser-start.sh" || fail "web-
 grep -Eq 'docker run --rm --log-driver none --user 1000:1000' "$ROOT/tests/e2e-web-a.sh" || fail "e2e-web-a.sh password read helpers must disable the Docker log driver"
 [ "$(grep -Fc -- '--log-driver none' "$ROOT/tests/e2e-web-a.sh")" -ge 5 ] || fail "e2e-web-a.sh password readers must all disable the Docker log driver"
 
+WORKFLOW="$ROOT/.github/workflows/docker-publish.yml"
+[ -f "$WORKFLOW" ] || fail "docker-publish workflow is missing"
+grep -Fxq '  release:' "$WORKFLOW" || fail "docker-publish workflow must trigger on GitHub Release events"
+grep -Fxq '    types: [published]' "$WORKFLOW" || fail "docker-publish workflow must trigger when a release is published"
+if grep -Fxq '  push:' "$WORKFLOW"; then
+    fail "docker-publish workflow must not also trigger on plain tag pushes"
+fi
+grep -Fq 'github.event.release.tag_name' "$WORKFLOW" || fail "docker-publish workflow must read the tag from the release event"
+grep -Fq 'github.event.release.prerelease' "$WORKFLOW" || fail "docker-publish workflow must handle pre-releases"
+grep -Fq 'ref: ${{ steps.version.outputs.tag }}' "$WORKFLOW" || fail "docker-publish workflow must check out the release tag"
+
 echo "PASS: build configuration invariants"

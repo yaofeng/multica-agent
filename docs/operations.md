@@ -451,10 +451,11 @@ docker compose up -d
 
 ## 发布镜像（GitHub Actions）
 
-`.github/workflows/docker-publish.yml` 在推送 `vX.Y.Z` 形式的版本 tag（例如
-`v0.16.0`，三个部分都是数字）时自动运行：在 GitHub Actions runner 上执行
-`./scripts/prepare.sh` 准备离线素材（这一步需要网络），再用离线 Dockerfile
-构建镜像并推送到 Docker Hub。当前最新发布为 `v0.16.0`（镜像 tag 为
+`.github/workflows/docker-publish.yml` 在 GitHub 上发布 Release 时自动运行。
+Release 的 tag 必须是 `vX.Y.Z` 形式（例如 `v0.16.0`，三个部分都是数字）：
+在 GitHub Actions runner 上执行 `./scripts/prepare.sh` 准备离线素材（这一步
+需要网络），再用离线 Dockerfile 构建镜像并推送到 Docker Hub。草稿 Release
+和直接推送 tag 都不会触发。当前最新发布为 `v0.16.0`（镜像 tag 为
 `<image>:0.16.0`、`<image>:v0.16.0` 与 `<image>:latest`）。
 
 ### 一次性配置
@@ -471,19 +472,27 @@ docker compose up -d
 `<DOCKERHUB_USERNAME>/<DOCKERHUB_REPO>`，平台为 `linux/amd64`。Docker Hub 上
 无需提前建仓库，首次推送会自动创建。
 
-### 打 tag 发布
+### 创建 Release 发布
+
+在 GitHub 仓库 **Releases → Draft a new release** 中选择或新建 `vX.Y.Z` 形式的
+tag，填写说明后点击 **Publish release**。也可以先推送 tag，再用 `gh` 创建并
+发布 Release：
 
 ```bash
 git tag v0.16.0
 git push origin v0.16.0
+gh release create v0.16.0 --generate-notes
 ```
 
-其他形式的 tag（如 `v0.16`、`v0.16.0-rc1`）和分支推送不会触发。构建成功后
+其他形式的 tag（如 `v0.16`、`v0.16.0-rc1`）不会触发。普通 Release 构建成功后
 Docker Hub 上会有三个 tag：
 
 - `<image>:<version>`（如 `0.16.0`）
 - `<image>:v<version>`（与 GitHub tag 一致）
 - `<image>:latest`
+
+如果发布时勾选了 **Set as a pre-release**，只推送前两个 tag，不会移动
+`<image>:latest`。
 
 使用发布好的镜像时：
 
