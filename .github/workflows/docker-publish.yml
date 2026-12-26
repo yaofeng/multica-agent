@@ -1,6 +1,8 @@
 # Build the Multica runtime image and publish it to Docker Hub.
 #
-# Triggered by version tags in the form vX.Y.Z (for example v0.15.0).
+# Triggered when a GitHub Release is published. The release tag must be in the
+# form vX.Y.Z (for example v0.15.0). Draft releases and plain tag pushes do
+# not trigger the workflow.
 # scripts/prepare.sh still does all downloading on the runner (network is
 # needed there); the Dockerfile build itself remains offline.
 #
@@ -13,9 +15,8 @@
 name: Publish Docker image
 
 on:
-  push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -26,23 +27,34 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Validate version tag
+      - name: Validate release tag
         id: version
         shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
+          tag="${RELEASE_TAG}"
           if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Tag '${tag}' is not a version tag in vX.Y.Z format"
+            echo "::error::Release tag '${tag}' is not a version tag in vX.Y.Z format"
             exit 1
           fi
           version="${tag#v}"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "Publishing version ${version} (tag ${tag})"
+          if [ "${RELEASE_PRERELEASE:-false}" = "true" ]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "Publishing pre-release ${version} (tag ${tag}); latest will not be moved"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "Publishing version ${version} (tag ${tag})"
+          fi
+
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.version.outputs.tag }}
 
       # scripts/prepare.sh uses npm flags from npm 11 (shipped with Node 24),
       # so do not rely on the runner's default Node.js.
@@ -83,40 +95,61 @@ jobs:
           DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO || 'multica-runtime' }}
           VERSION: ${{ steps.version.outputs.version }}
           TAG: ${{ steps.version.outputs.tag }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
         run: |
           set -euo pipefail
           image="${DOCKERHUB_USERNAME}/${DOCKERHUB_REPO}"
+          tags=(--tag "${image}:${VERSION}" --tag "${image}:${TAG}")
+          if [ "${PRERELEASE}" != "true" ]; then
+            tags+=(--tag "${image}:latest")
+          fi
           docker build \
             --label "org.opencontainers.image.title=multica-runtime" \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --label "org.opencontainers.image.version=${VERSION}" \
             --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --tag "${image}:${VERSION}" \
-            --tag "${image}:${TAG}" \
-            --tag "${image}:latest" \
+            --label "org.opencontainers.image.url=${RELEASE_URL}" \
+            "${tags[@]}" \
             .
 
       - name: Push image to Docker Hub
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO || 'multica-runtime' }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
         run: |
           set -euo pipefail
           image="${DOCKERHUB_USERNAME}/${DOCKERHUB_REPO}"
-          docker push --all-tags "$image"
+          docker push "${image}:${VERSION}"
+          docker push "${image}:${TAG}"
+          if [ "${PRERELEASE}" != "true" ]; then
+            docker push "${image}:latest"
+          fi
 
       - name: Write job summary
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO || 'multica-runtime' }}
           VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
         run: |
           set -euo pipefail
           {
             echo "### Published Docker image"
             echo
             echo "- Repository: \`${DOCKERHUB_USERNAME}/${DOCKERHUB_REPO}\`"
-            echo "- Tags: \`${VERSION}\`, \`v${VERSION}\`, \`latest\`"
+            if [ "${PRERELEASE}" = "true" ]; then
+              echo "- Release: ${RELEASE_URL} (pre-release, \`latest\` not moved)"
+              echo "- Tags: \`${VERSION}\`, \`${TAG}\`"
+            else
+              echo "- Release: ${RELEASE_URL}"
+              echo "- Tags: \`${VERSION}\`, \`${TAG}\`, \`latest\`"
+            fi
             echo "- Pull: \`docker pull ${DOCKERHUB_USERNAME}/${DOCKERHUB_REPO}:${VERSION}\`"
           } >> "$GITHUB_STEP_SUMMARY"
