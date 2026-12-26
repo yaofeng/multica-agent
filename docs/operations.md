@@ -27,7 +27,7 @@
 | --- | --- | --- |
 | Ubuntu `.deb` | `offline/debs/` | 在临时 `ubuntu:24.04` 容器里按基础镜像解析依赖，走 USTC 镜像 |
 | Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9；版本、架构和 SHA-256 锁定在 `scripts/versions.env`，缓存命中只做本地校验 |
-| claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制 |
+| claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制；Claude Code 固定 `CLAUDE_CODE_VERSION=2.1.358`，dsh 固定 `DSH_VERSION=0.3.0-rc.5`（registry 的 `latest` 为预发布版，裸包会 ETARGET） |
 | Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64`；默认固定 0.17.1（版本锁定在 `scripts/versions.env`），显式设置 `MULTICA_VERSION=<版本>` 可覆盖；暂存二进制仅在报出的版本与本次请求一致时复用；仅当本机无法执行暂存二进制（没有执行位，或探测退出码为 126/127）时才比较同目录 `multica.version` 版本戳（首行版本、次行二进制 SHA-256），版本或摘要不一致时重新下载。能执行但读不出版本不会回退到版本戳；下载解压后会先在当前宿主机探测新二进制，探测退出码 126/127 是否视为错误由 `MULTICA_EXEC_CHECK` 控制：默认 `auto` 仅在 Linux x86_64 上要求可执行（失败即报错并保留原有二进制和版本戳），`require` 在任何宿主机都要求可执行，`skip` 只告警并接受；取值区分大小写，只接受小写的 `auto`、`require`、`skip`，其他值（包括大写）会直接报错退出，不会下载或接受二进制；`--force` 不绕过该检查，报错会列出常见原因（noexec 挂载、缺少动态加载器或 glibc 过旧、受限沙箱）。允许接受不可执行的下载时告警并写入请求版本及二进制 SHA-256；非 126/127 的探测失败，或能执行但版本不一致、读不出版本时同样报错并保留原有二进制和版本戳。安装成功后写入两行版本戳；经版本戳复用时日志会注明本机未执行该二进制 |
 | GitHub CLI | `offline/gh/gh_*.deb` | 官方 release Debian 包，构建时由 apt 本地安装；默认 2.107.0 的版本、架构和 SHA-256 锁定在 `scripts/versions.env`。自定义 `GH_VERSION` 需提供可信的 `GH_SHA256`，或首次联网取得官方校验清单并在验证成功后按版本和架构原子保存摘要 |
 | DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
@@ -156,7 +156,7 @@ docker compose exec runtime nvidia-smi
 | `node` / `npm` | Node 24.24.0 |
 | `claude` | `@anthropic-ai/claude-code`（含原生二进制；固定 `scripts/versions.env` 的 `CLAUDE_CODE_VERSION=2.1.358`，`tests/verify-image.sh` 校验 `claude --version`） |
 | `codex` | `@openai/codex`（含 linux-x64 原生二进制） |
-| `dsh` | `@deepseek-ai/dsh` |
+| `dsh` | `@deepseek-ai/dsh`（固定 `scripts/versions.env` 的 `DSH_VERSION=0.3.0-rc.5`；npm registry 当前仅预发布版，裸包安装会 ETARGET） |
 | `pnpm` | 供 DSH 安装 Multica runtime profile 使用 |
 | `gh` | GitHub CLI（prepare 时下载的官方 .deb，构建时本地安装） |
 | `runtime-manager` | Go 二进制（`render-config`、`web-init`、`serve`）；兼容入口 `/usr/local/bin/render-config` |
@@ -475,7 +475,8 @@ docker compose down                       # 停止（保留 ./data 与挂载）
 
 ```bash
 # 重新准备离线素材并重建（Claude Code 固定 scripts/versions.env 的
-# CLAUDE_CODE_VERSION=2.1.358；其余 npm CLI 取当前 registry 最新；
+# CLAUDE_CODE_VERSION=2.1.358，dsh 固定 DSH_VERSION=0.3.0-rc.5；
+# codex 与 pnpm 取当前 registry 最新；
 # Multica CLI 默认固定 0.17.1）
 ./scripts/prepare.sh --force
 docker compose build

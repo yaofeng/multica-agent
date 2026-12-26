@@ -692,7 +692,15 @@ func TestPlanDiffRowsLabelsGatewayAndSecrets(t *testing.T) {
 	for _, target := range plan.Targets {
 		for _, file := range target.Files {
 			seenRows := make(map[string]bool)
+			seenKeys := make(map[string]bool)
 			for _, row := range file.Rows {
+				if row.Key == "" {
+					t.Fatalf("%s has row without a stable key: %+v", file.Path, row)
+				}
+				if seenKeys[row.Key] {
+					t.Fatalf("%s has duplicate row key %q", file.Path, row.Key)
+				}
+				seenKeys[row.Key] = true
 				rowKey := fmt.Sprintf("%s|%s|%s|%s|%t|%s", row.Kind, row.Label, row.Old, row.New, row.Secret, row.EnvRef)
 				if seenRows[rowKey] {
 					t.Fatalf("%s has duplicate row %+v rows=%+v", file.Path, row, file.Rows)
@@ -722,6 +730,73 @@ func TestPlanDiffRowsLabelsGatewayAndSecrets(t *testing.T) {
 	}
 	if !foundSecret {
 		t.Fatal("preview rows did not mark secrets")
+	}
+}
+
+func TestPlanDiffRowsIdentifyClaudeModelPickerOptions(t *testing.T) {
+	home := setupTest(t)
+	cfg := syncPlanConfig(t, home)
+	input := syncInput([]string{"claude"}, []string{"models"}, true)
+	input.Models = syncModels(t)
+	plan, err := Plan(cfg, input)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	settingsPath := filepath.Join(home, ".claude", "settings.json")
+	var settingsFile *FilePlan
+	for targetIndex := range plan.Targets {
+		for fileIndex := range plan.Targets[targetIndex].Files {
+			file := &plan.Targets[targetIndex].Files[fileIndex]
+			if file.Path == settingsPath {
+				settingsFile = file
+			}
+		}
+	}
+	if settingsFile == nil {
+		t.Fatalf("Claude settings file missing from plan: %+v", plan.Targets)
+	}
+	rowsByKey := make(map[string]DiffRow, len(settingsFile.Rows))
+	for _, row := range settingsFile.Rows {
+		if row.Key == "" {
+			t.Fatalf("row has empty stable key: %+v", row)
+		}
+		if _, exists := rowsByKey[row.Key]; exists {
+			t.Fatalf("duplicate stable row key %q", row.Key)
+		}
+		rowsByKey[row.Key] = row
+	}
+	for index, model := range input.Models {
+		prefix := fmt.Sprintf("options[%d:%s]", index, model.ID)
+		for _, field := range []string{"description", "label", "model"} {
+			key := fmt.Sprintf("modelPicker.options[%d].%s", index, field)
+			row, exists := rowsByKey[key]
+			if !exists {
+				t.Fatalf("missing modelPicker row key %q in %+v", key, settingsFile.Rows)
+			}
+			if !strings.HasPrefix(row.Label, prefix+" · ") {
+				t.Fatalf("row %q label = %q, want prefix %q", key, row.Label, prefix)
+			}
+		}
+	}
+	second, err := Plan(cfg, input)
+	if err != nil {
+		t.Fatalf("Plan second: %v", err)
+	}
+	for targetIndex := range second.Targets {
+		for fileIndex := range second.Targets[targetIndex].Files {
+			file := &second.Targets[targetIndex].Files[fileIndex]
+			if file.Path != settingsPath {
+				continue
+			}
+			if len(file.Rows) != len(settingsFile.Rows) {
+				t.Fatalf("second plan row count = %d, want %d", len(file.Rows), len(settingsFile.Rows))
+			}
+			for rowIndex := range file.Rows {
+				if file.Rows[rowIndex].Key != settingsFile.Rows[rowIndex].Key || file.Rows[rowIndex].Label != settingsFile.Rows[rowIndex].Label {
+					t.Fatalf("row %d changed between plans: first=%+v second=%+v", rowIndex, settingsFile.Rows[rowIndex], file.Rows[rowIndex])
+				}
+			}
+		}
 	}
 }
 

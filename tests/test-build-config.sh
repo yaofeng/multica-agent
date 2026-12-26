@@ -11,11 +11,12 @@ VERSIONS="$ROOT/scripts/versions.env"
 [ -f "$VERSIONS" ] || fail "scripts/versions.env is missing"
 # shellcheck disable=SC1090
 . "$VERSIONS"
-for lock_var in NODE_VERSION NODE_ARCH NODE_SHA256 GO_VERSION GO_ARCH GO_SHA256 GH_VERSION GH_ARCH GH_SHA256 MULTICA_VERSION CLAUDE_CODE_VERSION; do
+for lock_var in NODE_VERSION NODE_ARCH NODE_SHA256 GO_VERSION GO_ARCH GO_SHA256 GH_VERSION GH_ARCH GH_SHA256 MULTICA_VERSION CLAUDE_CODE_VERSION DSH_VERSION; do
     eval "lock_val=\${$lock_var:-}"
     [ -n "$lock_val" ] || fail "$lock_var not locked in scripts/versions.env"
 done
 [ "$CLAUDE_CODE_VERSION" = "2.1.358" ] || fail "CLAUDE_CODE_VERSION default must stay pinned to 2.1.358 (modelPicker + behavesAs support)"
+[ "$DSH_VERSION" = "0.3.0-rc.5" ] || fail "DSH_VERSION default must stay pinned to installable 0.3.0-rc.5 (registry latest is prerelease-only)"
 for sha_var in NODE_SHA256 GO_SHA256 GH_SHA256; do
     eval "sha_val=\${$sha_var}"
     case "$sha_val" in
@@ -209,6 +210,11 @@ if grep -Eq 'CLAUDE_CODE_VERSION:-' "$PREPARE"; then
     fail "prepare.sh must not allow environment overrides for the pinned CLAUDE_CODE_VERSION"
 fi
 grep -Fq '"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"' "$PREPARE" || fail "prepare.sh must pin the Claude Code npm package to CLAUDE_CODE_VERSION"
+grep -q 'DSH_VERSION' "$PREPARE" || fail "prepare.sh does not use the pinned DSH_VERSION"
+if grep -Eq 'DSH_VERSION:-' "$PREPARE"; then
+    fail "prepare.sh must not allow environment overrides for the pinned DSH_VERSION"
+fi
+grep -Fq '"@deepseek-ai/dsh@${DSH_VERSION}"' "$PREPARE" || fail "prepare.sh must pin the DSH npm package to DSH_VERSION"
 if grep -q 'releases/latest' "$PREPARE"; then
     fail "prepare.sh must not implicitly resolve releases/latest; MULTICA_VERSION defaults to scripts/versions.env"
 fi

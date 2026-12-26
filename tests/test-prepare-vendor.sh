@@ -49,7 +49,7 @@ assert_multica_stamp() {
 TEST_NPM_PACKAGES=(
   "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
   "@openai/codex"
-  "@deepseek-ai/dsh"
+  "@deepseek-ai/dsh@${DSH_VERSION}"
   pnpm
 )
 TEST_NPM_ALLOW_SCRIPTS="--allow-scripts=@anthropic-ai/claude-code,pnpm,@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs"
@@ -2429,6 +2429,7 @@ run_prepare "$repo" "$log" \
 grep -q 'install npm CLIs.*retrying' "$log" || { cat "$log" >&2; echo "FAIL npm-retry: npm retry warning missing" >&2; exit 1; }
 grep -q -- '--fetch-retries=5' "$WORK/npm-retry.npm.log" || { cat "$WORK/npm-retry.npm.log" >&2; echo "FAIL npm-retry: npm fetch retries config missing" >&2; exit 1; }
 grep -Fq -- "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "$WORK/npm-retry.npm.log" || { cat "$WORK/npm-retry.npm.log" >&2; echo "FAIL npm-retry: pinned Claude Code package missing" >&2; exit 1; }
+grep -Fq -- "@deepseek-ai/dsh@${DSH_VERSION}" "$WORK/npm-retry.npm.log" || { cat "$WORK/npm-retry.npm.log" >&2; echo "FAIL npm-retry: pinned DSH package missing" >&2; exit 1; }
 grep -q -- '--fetch-retry-mintimeout=' "$WORK/npm-retry.npm.log" || { cat "$WORK/npm-retry.npm.log" >&2; echo "FAIL npm-retry: npm retry min timeout missing" >&2; exit 1; }
 grep -q -- '--fetch-timeout=' "$WORK/npm-retry.npm.log" || { cat "$WORK/npm-retry.npm.log" >&2; echo "FAIL npm-retry: npm fetch timeout missing" >&2; exit 1; }
 for bin in claude codex dsh pnpm; do
@@ -3074,6 +3075,22 @@ grep -Fq "CLAUDE_CODE_VERSION in scripts/versions.env is missing or invalid" "$l
     exit 1
 }
 echo "PASS invalid-claude-version: malformed locked version rejected before work"
+
+repo="$WORK/invalid-dsh-version"
+make_repo "$repo"
+set_versions_digest "$repo" DSH_VERSION "bad@version"
+log="$WORK/invalid-dsh-version.log"
+if run_prepare "$repo" "$log" FAKE_CURL_FAIL_ALL=1; then
+    cat "$log" >&2
+    echo "FAIL invalid-dsh-version: prepare unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -Fq "DSH_VERSION in scripts/versions.env is missing or invalid" "$log" || {
+    cat "$log" >&2
+    echo "FAIL invalid-dsh-version: explicit validation error missing" >&2
+    exit 1
+}
+echo "PASS invalid-dsh-version: malformed locked version rejected before work"
 
 
 echo "All prepare tests passed."

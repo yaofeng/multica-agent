@@ -3638,7 +3638,7 @@ func TestRenderSecondPassWritesNothing(t *testing.T) {
 				if got := takeSnapshot(t, home)[profileRel]; got != before[profileRel] {
 					t.Fatalf("duplicate-model profile changed in first round")
 				}
-				if count := countLinesContaining(stderr, "duplicate"); count != 1 {
+				if count := countWarningLinesContaining(stderr, "duplicate model id", "remove or rename"); count != 1 {
 					t.Fatalf("expected one duplicate warning, got %d: %s", count, stderr)
 				}
 				cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
@@ -3675,7 +3675,7 @@ func TestRenderSecondPassWritesNothing(t *testing.T) {
 				if got := takeSnapshot(t, home)[profileRel]; got != before[profileRel] {
 					t.Fatalf("whole-inline duplicate-model profile changed in first round")
 				}
-				if count := countLinesContaining(stderr, "duplicate"); count != 1 {
+				if count := countWarningLinesContaining(stderr, "duplicate model id", "remove or rename"); count != 1 {
 					t.Fatalf("expected one duplicate warning, got %d: %s", count, stderr)
 				}
 				if line, ok := warningLineContaining(stderr, "duplicate", profileRel, "config.providers.magpie"); !ok {
@@ -3764,7 +3764,8 @@ func TestRenderSecondPassWritesNothing(t *testing.T) {
 		})
 	}
 }
-func warningLineContaining(stderr string, parts ...string) (string, bool) {
+func warningLinesContaining(stderr string, parts ...string) []string {
+	var matches []string
 	for _, line := range strings.Split(stderr, "\n") {
 		if !strings.Contains(strings.ToLower(line), "warning") {
 			continue
@@ -3777,10 +3778,22 @@ func warningLineContaining(stderr string, parts ...string) (string, bool) {
 			}
 		}
 		if matched {
-			return line, true
+			matches = append(matches, line)
 		}
 	}
-	return "", false
+	return matches
+}
+
+func warningLineContaining(stderr string, parts ...string) (string, bool) {
+	matches := warningLinesContaining(stderr, parts...)
+	if len(matches) == 0 {
+		return "", false
+	}
+	return matches[0], true
+}
+
+func countWarningLinesContaining(stderr string, parts ...string) int {
+	return len(warningLinesContaining(stderr, parts...))
 }
 
 func TestCredentialProtectionAcrossToolsAndAddressChanges(t *testing.T) {
@@ -4245,7 +4258,7 @@ func TestCredentialProtectionAcrossToolsAndAddressChanges(t *testing.T) {
 						}
 						got := loadJSONFile(t, settingsPath)
 						if wantConflict {
-							line, ok := warningLineContaining(stderr, "Claude Code")
+							line, ok := warningLineContaining(stderr, "skipping Claude Code", "ANTHROPIC_BASE_URL", "existing credential")
 							if !ok {
 								t.Fatalf("expected Claude settings conflict warning, got %q", stderr)
 							}
@@ -4265,7 +4278,7 @@ func TestCredentialProtectionAcrossToolsAndAddressChanges(t *testing.T) {
 							}
 							requireString(t, got, "env.KEEP_ME", "yes", "Claude unrelated env preserved")
 						} else {
-							if line, ok := warningLineContaining(stderr, "Claude Code"); ok {
+							if line, ok := warningLineContaining(stderr, "skipping Claude Code", "ANTHROPIC_BASE_URL", "existing credential"); ok {
 								t.Errorf("unexpected Claude settings conflict warning: %q", line)
 							}
 							requireString(t, got, "env.ANTHROPIC_BASE_URL", testServer.URL, "non-conflicting Claude base URL")
@@ -4319,7 +4332,7 @@ func TestCredentialProtectionAcrossToolsAndAddressChanges(t *testing.T) {
 					if code != 0 {
 						t.Fatalf("exit code %d: %s", code, stderr)
 					}
-					if line, ok := warningLineContaining(stderr, "Claude Code"); ok {
+					if line, ok := warningLineContaining(stderr, "skipping Claude Code", "ANTHROPIC_BASE_URL", "existing credential"); ok {
 						t.Fatalf("unrelated env triggered Claude settings conflict warning: %q", line)
 					}
 					got := loadJSONFile(t, settingsPath)
@@ -5123,10 +5136,10 @@ func TestDSHModelsLayoutMatrix(t *testing.T) {
 						if got := readFile(t, profilePath); got != profileText {
 							t.Fatalf("duplicate model profile was rewritten:\n%s", got)
 						}
-						if count := countLinesContaining(stderr, "duplicate"); count != 1 {
+						if count := countWarningLinesContaining(stderr, "duplicate model id", "remove or rename"); count != 1 {
 							t.Fatalf("expected exactly one duplicate warning line, got %d: %s", count, stderr)
 						}
-						if _, ok := warningLineContaining(stderr, "duplicate"); !ok {
+						if _, ok := warningLineContaining(stderr, "duplicate model id", "remove or rename"); !ok {
 							t.Fatalf("expected duplicate warning line: %s", stderr)
 						}
 						cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
@@ -5314,7 +5327,7 @@ func TestDSHDuplicateModelsWithMCPUpdateRefusesWholeProfile(t *testing.T) {
 			if got := readFile(t, profilePath); got != profileText {
 				t.Fatalf("profile with duplicate models was modified by provider or MCP stage:\n%s", got)
 			}
-			if count := countLinesContaining(stderr, "duplicate"); count != 1 {
+			if count := countWarningLinesContaining(stderr, "duplicate model id", "remove or rename"); count != 1 {
 				t.Fatalf("expected duplicate warning line once, got %d: %s", count, stderr)
 			}
 			globalServers := yamlInsertItems(t, globalPath)
