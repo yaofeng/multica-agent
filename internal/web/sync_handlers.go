@@ -114,6 +114,21 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 		return prepared
 	}
 	sanitizeSyncPlan(plan, resolved.Key)
+	for index := range plan.Targets {
+		target := &plan.Targets[index]
+		if !isTaskTool(target.Tool) {
+			continue
+		}
+		eval := c.evaluateToolKey(snapshot, resolved, nil, target.Tool)
+		target.KeyStatus = eval.Status
+	}
+	plan.KeyStatus = ToolKeyStatusAvailable
+	for _, target := range plan.Targets {
+		if isTaskTool(target.Tool) && target.KeyStatus != ToolKeyStatusAvailable {
+			plan.KeyStatus = ToolKeyStatusVerificationRequired
+			break
+		}
+	}
 	prepared.Plan = plan
 	prepared.ModelHash = modelHash
 	prepared.Connection = SyncConnectionBinding{
@@ -350,6 +365,23 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 		state.Sync.Connection = &connection
 		state.Sync.ConfirmedAt = now
 		state.Sync.ModelsSnapshot = copyRenderModels(prepared.Plan.Input.Models)
+		if state.Sync.ToolBindings == nil {
+			state.Sync.ToolBindings = make(map[string]ToolBinding)
+		}
+		for _, tool := range selection.Targets {
+			if !isTaskTool(tool) {
+				continue
+			}
+			state.Sync.ToolBindings[tool] = ToolBinding{
+				Tool:              tool,
+				Mode:              connection.Mode,
+				Target:            connection.Target,
+				CredentialVersion: connection.CredentialVersion,
+				Verified:          false,
+				VerifiedAt:        now,
+				Reason:            "同步尚未完成，任务密钥已阻断；请等待同步结果或重新同步。",
+			}
+		}
 		copied := copyResultSummary(*pending)
 		state.LastSync = &copied
 		return nil
@@ -451,6 +483,7 @@ func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render
 	nowTime := s.cfg.Now()
 	now := nowTime.UTC().Format(time.RFC3339Nano)
 	formatted := formatSyncTime(now, nowTime)
+	bindings := s.runtime.syncToolBindingsFromItems(cfg, binding, items, nowTime)
 	summary := syncFinalSummary(items, now, selection, binding)
 	home := cfg.Home
 	if strings.TrimSpace(home) == "" {
@@ -461,6 +494,7 @@ func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render
 	stateErr := s.runtime.store.Update(func(state *State) error {
 		copied := copyResultSummary(*summary)
 		state.LastSync = &copied
+		applyToolBindings(state, bindings)
 		if markClaudeMCP && validateClaudeMCPBaseURL(claudeMCPBaseURL) == nil {
 			state.Sync.ClaudeMCPSynced = true
 			state.Sync.ClaudeMCPBaseURL = claudeMCPBaseURL

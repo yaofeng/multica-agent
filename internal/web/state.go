@@ -291,6 +291,21 @@ type SyncConnectionBinding struct {
 	CredentialVersion int64            `json:"credential_version,omitempty"`
 }
 
+// ToolBinding records the last verified address binding for one task tool.
+// It stores no key or key hash: the current key is always resolved from the
+// active Magpie connection when a wrapper process starts. Same-target key
+// rotation only advances CredentialVersion; a target/mode change or a failed
+// sync invalidates Verified until a new sync readback succeeds.
+type ToolBinding struct {
+	Tool              string           `json:"tool"`
+	Mode              string           `json:"mode"`
+	Target            CredentialTarget `json:"target,omitempty"`
+	CredentialVersion int64            `json:"credential_version,omitempty"`
+	Verified          bool             `json:"verified,omitempty"`
+	VerifiedAt        string           `json:"verified_at,omitempty"`
+	Reason            string           `json:"reason,omitempty"`
+}
+
 type SyncState struct {
 	Targets          []string               `json:"targets,omitempty"`
 	Contents         []string               `json:"contents,omitempty"`
@@ -303,6 +318,7 @@ type SyncState struct {
 	LastReconcile    *SyncReconcileRecord   `json:"last_reconcile,omitempty"`
 	ClaudeMCPSynced  bool                   `json:"claude_mcp_synced,omitempty"`
 	ClaudeMCPBaseURL string                 `json:"claude_mcp_base_url,omitempty"`
+	ToolBindings     map[string]ToolBinding `json:"tool_bindings,omitempty"`
 }
 
 // SyncReconcileRecord is the persisted outcome of one offline restart
@@ -329,6 +345,7 @@ type SyncItemResult struct {
 	Restored           bool     `json:"restored,omitempty"`
 	RestoreFailedFiles []string `json:"restore_failed_files,omitempty"`
 	KeyStatus          string   `json:"key_status,omitempty"`
+	KeyDetail          string   `json:"key_detail,omitempty"`
 	Description        string   `json:"description,omitempty"`
 	NextStep           string   `json:"next_step,omitempty"`
 }
@@ -841,6 +858,12 @@ func copySyncState(sync SyncState) SyncState {
 		copied.Connection = &connection
 	}
 	copied.LastReconcile = copySyncReconcileRecord(sync.LastReconcile)
+	if len(sync.ToolBindings) > 0 {
+		copied.ToolBindings = make(map[string]ToolBinding, len(sync.ToolBindings))
+		for tool, binding := range sync.ToolBindings {
+			copied.ToolBindings[tool] = binding
+		}
+	}
 	return copied
 }
 
@@ -932,6 +955,9 @@ func maxStoredCredentialVersion(state *State) int64 {
 	}
 	if state.Sync.Connection != nil {
 		bump(state.Sync.Connection.CredentialVersion)
+	}
+	for _, binding := range state.Sync.ToolBindings {
+		bump(binding.CredentialVersion)
 	}
 	for _, summary := range state.LoginHistory {
 		bump(summary.CredentialVersion)
@@ -1088,6 +1114,20 @@ func validateSyncState(sync SyncState) error {
 			return errors.New("sync confirmed timestamp")
 		}
 	}
+	for _, tool := range []string{"dsh", "codex"} {
+		binding, ok := sync.ToolBindings[tool]
+		if !ok {
+			continue
+		}
+		if err := validateToolBinding(tool, binding); err != nil {
+			return err
+		}
+	}
+	for tool := range sync.ToolBindings {
+		if tool != "dsh" && tool != "codex" {
+			return errors.New("sync tool binding tool is invalid")
+		}
+	}
 	if sync.ClaudeMCPBaseURL != "" {
 		if err := validateClaudeMCPBaseURL(sync.ClaudeMCPBaseURL); err != nil {
 			return err
@@ -1118,6 +1158,35 @@ func validateSyncState(sync SyncState) error {
 		default:
 			return errors.New("sync reconcile action")
 		}
+	}
+	return nil
+}
+
+func validateToolBinding(tool string, binding ToolBinding) error {
+	if binding.Tool != tool {
+		return errors.New("sync tool binding tool mismatch")
+	}
+	switch binding.Mode {
+	case ConnectionModeInherited, ConnectionModeTakeover:
+		if err := binding.Target.Validate(); err != nil {
+			return err
+		}
+	default:
+		return errors.New("sync tool binding mode is invalid")
+	}
+	if binding.Mode == ConnectionModeTakeover && binding.CredentialVersion <= 0 {
+		return errors.New("sync tool binding credential version")
+	}
+	if binding.Mode == ConnectionModeInherited && binding.CredentialVersion != 0 {
+		return errors.New("sync tool binding credential version")
+	}
+	if binding.VerifiedAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, binding.VerifiedAt); err != nil {
+			return errors.New("sync tool binding timestamp")
+		}
+	}
+	if len(binding.Reason) > 512 {
+		return errors.New("sync tool binding reason too long")
 	}
 	return nil
 }

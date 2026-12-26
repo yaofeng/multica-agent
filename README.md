@@ -135,7 +135,9 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 
 #### 同步结果
 
-结果区分「已写入」「已是最新」「已跳过」「暂不能写入」「未写入」「已恢复原文件」「结果待核实」等，并给出原因与下一步。失败时会恢复原文件，可重新预览或重试。
+结果区分「已写入」「已是最新」「已跳过」「暂不能写入」「未写入」「已恢复原文件」「结果待核实」等，并给出原因与下一步。失败时会恢复原文件，可重新预览或重试。结果页与同步页顶部还会分别显示「配置已写入」和 DSH/Codex 的「任务密钥可用性」：只有同步成功且回读地址与当前网关一致的工具才可用；地址不匹配、同步失败或状态异常会阻断该工具的 Magpie 调用并提示重新同步。
+
+Web 接管模式下，受管 daemon 通过镜像内 wrapper 在每次任务启动时向受限本地 socket 获取当前 Magpie 密钥并注入 `MAGPIE_API_KEY`，不依赖容器环境变量；daemon 强制 `MULTICA_WARM_POOL=0`。Multica 启动任务时会裁剪 `MULTICA_*` 变量，wrapper 因此会回退到用户主目录下的默认运行目录 `~/.multica/web-runtime/magpie-key.sock` 定位 broker。同目标换钥无需重新同步，旧密钥立即失效；网关变化后需重新同步工具配置。禁用、解密失败或状态存储只读时不会回退 Compose 环境变量。
 
 ### 重启自动核对与 Claude MCP 丢失提示
 
@@ -158,8 +160,8 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 | `MULTICA_WEB_ALLOWED_HOSTS` | 空 | 允许访问管理台的额外 Host（逗号分隔 IP/域名，需匹配证书 SAN） |
 | `MULTICA_WEB_ALLOWED_TARGETS` | 空 | 允许的非公网 HTTPS 目标及明文 HTTP 目标（逗号分隔；明文 HTTP 即使公网也须列入） |
 | `MULTICA_WEB_MAGPIE_CA_FILE` | 空 | 追加信任的 Magpie 私有 CA PEM 路径（容器内） |
-| `MAGPIE_BASE_URL` | 空 | Magpie 网关根地址；设置后渲染模型与 MCP |
-| `MAGPIE_API_KEY` | 空 | Magpie 密钥 |
+| `MAGPIE_BASE_URL` | 空 | Magpie 网关根地址；设置后渲染模型与 MCP（Web 接管模式以页面保存值为准） |
+| `MAGPIE_API_KEY` | 空 | Magpie 密钥（Web 接管模式由任务 wrapper 按任务注入，不依赖此变量） |
 | `MAGPIE_DEFAULT_MODEL` | 空 | 希望三个工具默认选中的模型（须与 `/v1/models` 的 `id` 完全一致） |
 | `DEEPSEEK_API_KEY` | 空 | DSH 内置 `deepseek-official` provider 密钥 |
 | `GH_TOKEN` | 空 | GitHub token，写入容器 `gh` 配置并用于 HTTPS Git |
@@ -219,6 +221,7 @@ socat TCP-LISTEN:18443,bind=127.0.0.1,reuseaddr,fork TCP:192.168.1.10:18443
 ### Magpie 地址、密钥或模型不生效？
 
 - 确认 `MAGPIE_BASE_URL` 是 HTTP 或 HTTPS 根地址（支持 HTTP / HTTPS，带 `/v1` 也可以）且 `MAGPIE_API_KEY` 已配置；回环或未指定地址（如 `127.0.0.1`、`localhost`）会被拒绝。接管模式下明文 HTTP 目标即使解析到公网地址也必须逐字列入 `MULTICA_WEB_ALLOWED_TARGETS`（会明文传输 PAT 或 Magpie 密钥），非公网 HTTPS 目标也需列入；继承模式中已有的环境变量地址视为已核准。
+- Web 接管模式下，任务密钥由受管 daemon 的 wrapper 按任务注入；若同步页显示「需重新同步」或「不可用」，请检查 DSH/Codex 配置回读地址是否与当前网关一致，并重新同步工具配置。同目标换钥无需重新同步；网关变化、同步失败、禁用或解密失败会阻断受影响工具且不会回退 Compose 环境变量。
 - 只读密钥只能查看信息和用量，不能在工具同步写入；在 Web「Magpie」页点击「查询密钥」/「刷新模型」重试，并检查私有 CA（`MULTICA_WEB_MAGPIE_CA_FILE`）。
 - 失败时页面会显示原因与下一步；渲染与失败分类细节见 [Web 管理台](docs/web-console.md) 和 [运维、配置与部署](docs/operations.md#magpie-模型与-mcp-集成)。
 

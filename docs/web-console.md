@@ -250,11 +250,35 @@ Claude Code，每个工具写入后回读校验；结果区分「已写入」「
 已恢复原文件与恢复失败的原因同样处理。Claude Code 写入结果说明保留「回读通过 · 生效
 未验证。」，按实际写入文件列出「已写入明文 Key：<文件列表>。」并按条件追加容器提示，
 不带密钥状态短语或提示；DSH/Codex 结果说明保留密钥状态短语与提示。预览与结果卡片还会
-核对当前进程环境变量 `MAGPIE_API_KEY` 是否与生效密钥一致，缺失或不一致时以黄色提示
-说明新启动的 DSH/Codex 进程无法取得密钥或会用到环境变量中的旧值；模型快照缺失时的
+显示 DSH/Codex 的任务密钥可用性（`key_availability`）：只有同步成功且回读地址与当前
+网关一致的工具才显示「可用」；地址不匹配、同步未完成/失败、绑定未验证或状态存储不可读
+时显示「需重新同步」或「不可用」，并阻断该工具的 Magpie 调用。页面不再通过比较容器
+进程环境变量 `MAGPIE_API_KEY` 推断接管成功；模型快照缺失时的
 下一步指向本页「刷新模型」。写入过程中刷新页面会带出运行中的操作 ID，页面显示结果页并
 继续查询 `GET /api/sync/operations/{id}` 直到操作结束；轮询连续 3 次失败才显示「结果
 待核实」与「刷新结果」。
+
+## 任务密钥注入
+
+Web 接管模式下，runtime-manager 启动受管 daemon 时设置 `MULTICA_CODEX_PATH`、
+`MULTICA_DSH_PATH` 指向镜像内的 `multica-codex-wrapper` / `multica-dsh-wrapper`，
+并设置 `MULTICA_MAGPIE_KEY_SOCKET` 指向运行目录下权限为 0600 的本地 Unix socket；
+同时强制 `MULTICA_WARM_POOL=0`，使每次任务启动都重新获取当前密钥。daemon 环境会移除
+继承的 `MAGPIE_API_KEY`、`MAGPIE_BASE_URL` 与 `MULTICA_DEBUG`，因此任务不会从容器
+环境变量或旧 Compose 值取得密钥。Multica 启动任务子进程时会裁剪 `MULTICA_*` 变量，
+所以 wrapper 在 `MULTICA_MAGPIE_KEY_SOCKET` 缺失时会按用户主目录定位默认运行目录下的
+`~/.multica/web-runtime/magpie-key.sock`（显式变量仍优先）。wrapper 在 exec 真实工具前
+通过受限 socket 请求当前密钥，broker 校验调用进程 UID、PID 及其与受管 daemon 的父子
+关系，并复用 Magpie 绑定解析；版本查询与插件安装不依赖密钥，模型发现和 DSH probe 仍可
+运行。被拒绝或 broker 不可用时 wrapper 仍 exec 原工具，但不注入密钥，也不回退 Compose。
+
+任务密钥按工具绑定发放：首次接管或网关变化后，只有同步成功且回读模型与 MCP 地址均匹配
+当前网关的工具才可用；旧地址、同步不完整残留的旧 MCP 地址、写入失败或状态错误会阻断
+受影响工具并提示重新同步，绝不把新密钥发往旧地址。已写入的 `sync.connection` 不能单独
+信任。同目标换钥保留已验证的地址绑定并更新凭据版本，任务启动时动态取得新密钥，无需
+重新同步；旧密钥立即失效。升级已有部署时先核验当前配置，匹配则采纳。恢复继承模式时
+按原 Compose 配置重新核验地址后再使用；禁用、解密失败或状态存储只读时均不回退 Compose。
+同步页分别显示「配置已写入」与「任务密钥可用性」，不再从容器环境变量推断接管成功。
 ## 重启自动核对
 
 仅在 Magpie 处于接管模式时，Web 启动会在后台执行一次「同步重启

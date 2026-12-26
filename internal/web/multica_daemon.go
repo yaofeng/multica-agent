@@ -68,6 +68,8 @@ type DaemonRunner struct {
 	groupMarker          string
 	groupOps             processGroupOps
 	groupLifecycle       *processGroupLifecycle
+	beforeStart          func()
+	afterExit            func()
 }
 
 func NewDaemonRunner(cfg Config) *DaemonRunner {
@@ -117,8 +119,20 @@ func daemonEnvironment(cfg Config, mode string, target CredentialTarget) []strin
 		env = os.Environ()
 	}
 	// The long-running daemon child must never receive CLI debug output;
-	// short-lived daemon status queries add MULTICA_DEBUG=1 explicitly.
-	env = filterEnvironment(env, map[string]bool{"MULTICA_DEBUG": true})
+	// short-lived daemon status queries add MULTICA_DEBUG=1 explicitly. Raw
+	// Magpie key/address variables are also stripped: task tools receive the
+	// current key only through the image wrappers and the restricted broker,
+	// so disabled/decryption-failure/takeover modes cannot fall back to the
+	// Compose environment or leak it to direct subprocesses.
+	env = filterEnvironment(env, map[string]bool{
+		"MULTICA_DEBUG":      true,
+		"MAGPIE_API_KEY":     true,
+		"MAGPIE_BASE_URL":    true,
+		"MULTICA_CODEX_PATH": true,
+		"MULTICA_DSH_PATH":   true,
+		"MULTICA_WARM_POOL":  true,
+		MagpieKeySocketEnv:   true,
+	})
 	if mode == ConnectionModeTakeover || mode == ConnectionModeDisabled {
 		env = filterEnvironment(env, map[string]bool{
 			"MULTICA_TOKEN":        true,
@@ -130,6 +144,12 @@ func daemonEnvironment(cfg Config, mode string, target CredentialTarget) []strin
 	if mode == ConnectionModeTakeover && validTargetScheme(target.Scheme) {
 		env = append(env, "MULTICA_SERVER_URL="+target.String())
 	}
+	env = append(env,
+		"MULTICA_WARM_POOL=0",
+		"MULTICA_CODEX_PATH="+codexWrapperPath(cfg),
+		"MULTICA_DSH_PATH="+dshWrapperPath(cfg),
+		MagpieKeySocketEnv+"="+magpieKeySocketPath(cfg),
+	)
 	return env
 }
 
@@ -157,6 +177,22 @@ func (d *DaemonRunner) Identity() (uint64, bool) {
 func (d *DaemonRunner) Instance() uint64 {
 	instance, _ := d.Identity()
 	return instance
+}
+
+// PID reports the live managed daemon main-process PID. The key broker uses
+// it to prove the wrapper caller is a descendant of the daemon it owns.
+func (d *DaemonRunner) PID() (int, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cmd == nil || d.pid <= 0 || d.done == nil {
+		return 0, false
+	}
+	select {
+	case <-d.done:
+		return 0, false
+	default:
+		return d.pid, true
+	}
 }
 
 type daemonConfirmSnapshot struct {
@@ -228,6 +264,9 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	if mode == ConnectionModeDisabled {
 		d.mu.Unlock()
 		return errors.New("Multica 已停用，不能启动 daemon。")
+	}
+	if d.beforeStart != nil {
+		d.beforeStart()
 	}
 	path, err := d.commandPath()
 	if err != nil {
@@ -358,6 +397,9 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 			lifecycle.releaseIdentity()
 		}
 		d.mu.Unlock()
+		if d.afterExit != nil {
+			d.afterExit()
+		}
 		close(done)
 	}(cmd, done, exited, pid, cleanupFn, lifecycle)
 	d.mu.Unlock()

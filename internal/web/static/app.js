@@ -3697,11 +3697,11 @@
     }
 
     function keyStatusHint(status) {
-      if (status === "missing") {
-        return "容器环境变量里没有 MAGPIE_API_KEY，新启动的 DSH、Codex 进程取不到密钥。请在启动容器时设置它，值与当前使用的密钥一致。";
+      if (status === "verification_required") {
+        return "任务密钥可用性：需重新同步。请在工具同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。";
       }
-      if (status === "mismatch") {
-        return "容器环境变量里的 MAGPIE_API_KEY 与当前使用的密钥不一致，新启动的 DSH、Codex 进程会用到环境变量里的那个。请更新环境变量后重建容器。";
+      if (status === "blocked" || status === "missing" || status === "mismatch") {
+        return "任务密钥可用性：不可用。请按同步结果重新同步工具配置，回读通过后新启动的任务才会取得密钥。";
       }
       return "";
     }
@@ -4656,14 +4656,14 @@
         }
         if (!target.blocked && (target.tool === "dsh" || target.tool === "codex")) {
           var keyStatus = target.key_status || "";
-          if (keyStatus === "missing" || keyStatus === "mismatch") {
-            var hint = newEl("p", "note warn sync-key-hint", "生效未验证。" + keyStatusHint(keyStatus));
-            hint.setAttribute("data-sync-key-status", keyStatus);
-            card.appendChild(hint);
-          } else if (keyStatus === "available") {
-            var okHint = newEl("p", "note sync-key-hint", "新进程可取得 Key。");
+          if (keyStatus === "available") {
+            var okHint = newEl("p", "note sync-key-hint", "任务密钥可用性：可用。");
             okHint.setAttribute("data-sync-key-status", "available");
             card.appendChild(okHint);
+          } else if (keyStatus) {
+            var hint = newEl("p", "note warn sync-key-hint", keyStatusHint(keyStatus));
+            hint.setAttribute("data-sync-key-status", keyStatus);
+            card.appendChild(hint);
           }
         }
         if (target.tool === "claude" && !target.blocked && (target.changed_files || 0) > 0) {
@@ -5514,10 +5514,47 @@
       if (item.tool !== "dsh" && item.tool !== "codex") {
         return "";
       }
-      if (item.key_status === "missing" || item.key_status === "mismatch") {
-        return keyStatusHint(item.key_status);
+      if (item.key_status === "available") {
+        return "";
       }
-      return "";
+      if (item.key_detail) {
+        var detail = String(item.key_detail);
+        if (detail && !/[。！？]$/.test(detail)) {
+          detail += "。";
+        }
+        return "任务密钥可用性：不可用。" + detail + "请重新同步工具配置。";
+      }
+      return keyStatusHint(item.key_status);
+    }
+
+    function applyKeyAvailabilityFromItems(items) {
+      var list = items || [];
+      for (var i = 0; i < list.length; i++) {
+        var item = list[i] || {};
+        if (item.tool !== "dsh" && item.tool !== "codex") {
+          continue;
+        }
+        var row = document.querySelector('[data-sync-key-tool="' + item.tool + '"]');
+        if (!row) {
+          continue;
+        }
+        var status = item.key_status || "blocked";
+        row.setAttribute("data-sync-key-status", status);
+        var badge = row.querySelector("[data-sync-key-badge]");
+        var detail = row.querySelector("[data-sync-key-detail]");
+        var next = row.querySelector("[data-sync-key-next]");
+        if (badge) {
+          badge.className = "badge " + (status === "available" ? "ok" : (status === "verification_required" ? "warn" : "err"));
+          badge.textContent = status === "available" ? "可用" : (status === "verification_required" ? "需重新同步" : "不可用");
+        }
+        if (detail) {
+          detail.textContent = status === "available" ? "网关地址回读一致，新启动的 DSH、Codex 任务会按当前连接取得密钥。" : (item.key_detail || "任务密钥不可用，请重新同步工具配置。");
+        }
+        if (next) {
+          next.textContent = status === "available" ? "" : "请到工具同步页重新预览并写入，回读通过后才会注入任务密钥。";
+          next.hidden = status === "available";
+        }
+      }
     }
 
     function rollupStatus(items) {
@@ -5710,6 +5747,7 @@
       updatePageAttrs();
       showResultError("");
       renderResult(items, { at: at, at_text: atText, at_title: atTitle, at_datetime: atDatetime, pending: pending });
+      applyKeyAvailabilityFromItems(items);
       setActiveStep("result");
       if (state.claudeMCPLost) {
         loadSyncView();

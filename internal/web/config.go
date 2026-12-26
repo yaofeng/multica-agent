@@ -73,6 +73,9 @@ type Config struct {
 	MulticaCLI          string
 	PATSecretFile       string
 	TempRoot            string
+	CodexWrapperPath    string
+	DSHWrapperPath      string
+	MagpieKeySocketPath string
 
 	Env           func(string) string
 	Environ       func() []string
@@ -302,6 +305,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.PATSecretFile == "" {
 		c.PATSecretFile = RuntimePATSecretPath
+	}
+	if c.CodexWrapperPath == "" {
+		c.CodexWrapperPath = DefaultCodexWrapperPath
+	}
+	if c.DSHWrapperPath == "" {
+		c.DSHWrapperPath = DefaultDSHWrapperPath
 	}
 	if c.SessionIdle <= 0 {
 		c.SessionIdle = DefaultSessionIdle

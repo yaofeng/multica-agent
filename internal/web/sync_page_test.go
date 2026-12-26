@@ -73,6 +73,7 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 		`选择范围`, `预览差异`, `确认写入`, `同步结果`,
 		`id="sync-source-card"`, `id="sync-source-badge"`, `id="sync-query-link"`, `id="sync-models-link"`,
 		`id="sync-source-target"`, `id="sync-source-key"`, `id="sync-source-models"`, `id="sync-inherited-note"`,
+		`id="sync-key-availability"`, `任务密钥可用性`, `data-sync-key-availability`, `data-sync-key-tool="{{.Tool}}"`, `data-sync-key-status="{{.Status}}"`,
 		`服务每次启动会按环境变量重新配置 DSH 和 Codex，在这里对它们的改动会被覆盖，要保留就在 Magpie 页面保存连接。`,
 		`id="sync-targets-card"`, `id="sync-target-dsh"`, `id="sync-target-codex"`, `id="sync-target-claude"`,
 		`没有找到可写入的 profile`, `宿主机共享`, `以明文写入 Key，确认时单独授权`,
@@ -121,8 +122,9 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 		"请先刷新模型目录，或只同步 MCP。", "请选择要切换到的默认模型。",
 		"来源或文件有变化，已重新预览，请核对。",
 		"确认写入工具配置？", "正在写入…", " 款工具的 ", " 个文件。不中断运行中的任务，重启工具后生效。",
-		"容器环境变量里没有 MAGPIE_API_KEY，新启动的 DSH、Codex 进程取不到密钥。请在启动容器时设置它，值与当前使用的密钥一致。",
-		"容器环境变量里的 MAGPIE_API_KEY 与当前使用的密钥不一致，新启动的 DSH、Codex 进程会用到环境变量里的那个。请更新环境变量后重建容器。",
+		"任务密钥可用性：需重新同步。请在工具同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。",
+		"任务密钥可用性：不可用。请按同步结果重新同步工具配置，回读通过后新启动的任务才会取得密钥。",
+		"任务密钥可用性：可用。",
 		"连接中断，没有收到写入结果。请先核对工具文件，不要立即重试。",
 		"将写入明文 Key：", "容器内的 MCP 文件在容器重建后会丢失。",
 		"仅格式变化", "条目内容相同，只统一格式和顺序。",
@@ -417,9 +419,14 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 		for _, want := range []string{
 			`data-scope-confirmed="true"`, `2 款已写入`, `上次同步 `,
 			`取消选择只影响之后的同步，不会删除已经写入的配置。`,
-			`已写入`, `回读通过 · 新进程可取得 Key。运行中的任务没有中断，重启 DSH 后生效。`,
-			`回读通过 · 新进程可取得 Key。运行中的任务没有中断，重启 Codex 后生效。`,
+			`已写入`,
+			`回读通过 · 配置已写入。任务密钥不可用。原因：DSH 模型配置缺失。请重新同步工具配置。运行中的任务没有中断，重启 DSH 后生效。`,
+			`回读通过 · 配置已写入。任务密钥不可用。原因：Codex 模型地址与当前网关不一致。请重新同步工具配置。运行中的任务没有中断，重启 Codex 后生效。`,
 			`DSH 已写入；Codex 已写入`,
+			`id="sync-key-availability"`, `任务密钥可用性`,
+			`data-sync-key-tool="dsh" data-sync-key-status="blocked"`,
+			`data-sync-key-tool="codex" data-sync-key-status="blocked"`,
+			`DSH 模型配置缺失`, `Codex 模型地址与当前网关不一致`,
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("confirmed /sync missing %q", want)
@@ -459,6 +466,8 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 		resultPage := syncPageHTML(t, srv, session, "/sync?result=1")
 		for _, want := range []string{
 			`data-step="result"`, `同步结果`, `id="sync-result-table"`, `DSH`, `Codex`, `已写入`,
+			`回读通过 · 配置已写入。任务密钥不可用。原因：DSH 模型配置缺失。`,
+			`任务密钥可用性：不可用。DSH 模型配置缺失。请重新同步工具配置。`,
 			`href="/"`, `返回概览`, `返回选择范围 →`,
 		} {
 			if !strings.Contains(resultPage, want) {
@@ -653,11 +662,44 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 			t.Error("partial result without recovered tools should hide the retry button")
 		}
 
+		// Same-target key rotation preserves the confirmed scope: no pending
+		// marker and the last partial result stays as reported.
 		code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/save", map[string]any{
 			"target": g.target, "api_key": "sk-synthetic-second-takeover-key",
 		})
 		if code != http.StatusOK {
 			t.Fatalf("second save code=%d payload=%v", code, payload)
+		}
+		raw, err = json.Marshal(apiJSONCallGet(t, srv, session, "/api/overview"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		overview = Overview{}
+		if err := json.Unmarshal(raw, &overview); err != nil {
+			t.Fatal(err)
+		}
+		if overview.Sync == nil || overview.Sync.Label != "部分完成" || overview.Sync.Tone != "warn" ||
+			overview.Sync.PendingSync || overview.Sync.LastStatus != SyncStatusPartial ||
+			!strings.Contains(overview.Sync.Detail, "DSH、Codex、Claude Code") {
+			t.Fatalf("rotated overview tile = %+v", overview.Sync)
+		}
+		if strings.Contains(syncPageByPath(t, srv, session, "/"), `data-sync-pending="true"`) {
+			t.Error("same-target rotation marked overview pending")
+		}
+
+		// A gateway change invalidates the confirmed scope and marks it pending.
+		code, previewPayload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/preview", map[string]any{
+			"target": "https://other.example",
+		})
+		if code != http.StatusOK {
+			t.Fatalf("target change preview code=%d payload=%v", code, previewPayload)
+		}
+		addressToken, _ := previewPayload["confirm_token"].(string)
+		code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/magpie/connection/save", map[string]any{
+			"target": "https://other.example", "api_key": "sk-synthetic-third-takeover-key", "confirm_token": addressToken,
+		})
+		if code != http.StatusOK {
+			t.Fatalf("third save code=%d payload=%v", code, payload)
 		}
 		raw, err = json.Marshal(apiJSONCallGet(t, srv, session, "/api/overview"))
 		if err != nil {
@@ -685,6 +727,8 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 		for _, want := range []string{
 			`data-pending-sync="true"`, `data-sync-pending`, `<strong>待同步</strong>`,
 			`上次同步 `, `部分完成`,
+			`data-sync-key-tool="dsh" data-sync-key-status="verification_required"`,
+			`data-sync-key-tool="codex" data-sync-key-status="verification_required"`,
 		} {
 			if !strings.Contains(syncPage, want) {
 				t.Errorf("pending /sync page missing %q", want)
@@ -799,19 +843,24 @@ func TestSyncResultTemplateStates(t *testing.T) {
 		hintView.LastSync = &SyncResultView{
 			At: "2026-12-23T08:20:00Z", Status: SyncStatusWritten, WrittenCount: 2,
 			Items: []SyncItemResult{
-				{Tool: "dsh", Result: SyncResultWritten, KeyStatus: "missing"},
-				{Tool: "codex", Result: SyncResultWritten, KeyStatus: "mismatch"},
+				{Tool: "dsh", Result: SyncResultWritten, KeyStatus: ToolKeyStatusBlocked, KeyDetail: "DSH 模型地址与当前网关不一致"},
+				{Tool: "codex", Result: SyncResultWritten, KeyStatus: ToolKeyStatusVerificationRequired},
 			},
 		}
 		out = executeTestPage(t, "sync", syncPageData{View: hintView, Now: now, OpenResult: true})
 		for _, want := range []string{
-			`生效未验证`, `回读通过 · 生效未验证。运行中的任务没有中断，重启 DSH 后生效。`,
-			`容器环境变量里没有 MAGPIE_API_KEY，新启动的 DSH、Codex 进程取不到密钥。请在启动容器时设置它，值与当前使用的密钥一致。`,
-			`容器环境变量里的 MAGPIE_API_KEY 与当前使用的密钥不一致，新启动的 DSH、Codex 进程会用到环境变量里的那个。请更新环境变量后重建容器。`,
+			`回读通过 · 配置已写入。任务密钥不可用。原因：DSH 模型地址与当前网关不一致。请重新同步工具配置。运行中的任务没有中断，重启 DSH 后生效。`,
+			`回读通过 · 配置已写入。任务密钥不可用。请重新同步工具配置。运行中的任务没有中断，重启 Codex 后生效。`,
+			`任务密钥可用性：不可用。DSH 模型地址与当前网关不一致。请重新同步工具配置。`,
+			`任务密钥可用性：需重新同步。请在工具同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。`,
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("key hint result missing %q", want)
 			}
+		}
+		legacy := SyncResultKeyHint(SyncItemResult{Tool: "dsh", Result: SyncResultWritten, KeyStatus: "missing"})
+		if !strings.Contains(legacy, "任务密钥可用性：不可用") || strings.Contains(legacy, "容器环境变量") {
+			t.Errorf("legacy key hint = %q", legacy)
 		}
 		if got := SyncResultRowDescription(SyncItemResult{Tool: "claude", Result: SyncResultWritten, KeyStatus: "available", Files: []string{"/home/ubuntu/.claude/settings.json"}}); strings.Contains(got, "容器内的 MCP 文件在容器重建后会丢失。") || !strings.Contains(got, "~/.claude/settings.json") || !strings.Contains(got, "回读通过 · 生效未验证。") || !strings.Contains(got, "已写入明文 Key：~/.claude/settings.json。") || strings.Contains(got, "新进程可取得 Key") {
 			t.Errorf("claude written description = %q", got)
@@ -834,8 +883,11 @@ func TestSyncResultTemplateStates(t *testing.T) {
 		if got := SyncResultRowDescription(SyncItemResult{Tool: "codex", Result: SyncResultRestoreFailed, Reason: "readback failed for /home/ubuntu/.codex/config.toml: readback hash mismatch"}); !strings.Contains(got, "~/.codex/config.toml 回读失败（readback hash mismatch）") || strings.Contains(got, "/home/ubuntu") {
 			t.Errorf("restore failed raw reason description = %q", got)
 		}
-		if got := SyncResultRowDescription(SyncItemResult{Tool: "dsh", Result: SyncResultUnchanged}); got != "内容已是最新，文件没有改动。" {
+		if got := SyncResultRowDescription(SyncItemResult{Tool: "dsh", Result: SyncResultUnchanged, KeyStatus: ToolKeyStatusAvailable}); got != "配置已写入；内容已是最新，文件没有改动。任务密钥可用。" {
 			t.Errorf("unchanged description = %q", got)
+		}
+		if got := SyncResultRowDescription(SyncItemResult{Tool: "dsh", Result: SyncResultUnchanged}); !strings.Contains(got, "任务密钥不可用") || !strings.Contains(got, "请重新同步工具配置") {
+			t.Errorf("unchanged unavailable description = %q", got)
 		}
 		if got := SyncResultBadgeClass(SyncResultWritten); got != "ok" {
 			t.Errorf("written badge class = %q", got)
