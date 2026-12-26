@@ -51,9 +51,11 @@ type Refusal struct {
 	Reason string       `json:"reason"`
 }
 
-// DiffRow is one summary row in a file preview. Secret rows never carry the
+// DiffRow is one summary row in a file preview. Key is a stable, unique
+// identifier for the row within its file. Secret rows never carry the
 // credential value; EnvRef names the environment variable reference instead.
 type DiffRow struct {
+	Key    string `json:"key,omitempty"`
 	Kind   string `json:"kind"`
 	Label  string `json:"label"`
 	Old    string `json:"old,omitempty"`
@@ -1104,7 +1106,7 @@ func diffValues(oldValue, newValue any, path []string, prefix string, acc *diffA
 					continue
 				}
 				if label, ok := diffKindForNewEntry(childPath, newItem); ok {
-					acc.addRow(DiffRow{Kind: "add", Label: label})
+					acc.addRow(DiffRow{Key: diffPathKey(childPath, ""), Kind: "add", Label: label})
 					continue
 				}
 				diffNewSubtree(newItem, childPath, childPrefix, acc, key)
@@ -1143,7 +1145,7 @@ func diffValues(oldValue, newValue any, path []string, prefix string, acc *diffA
 				}
 				oldItem, exists := oldByID[id]
 				if !exists {
-					acc.addRow(DiffRow{Kind: "add", Label: childPrefix})
+					acc.addRow(DiffRow{Key: diffPathKey(append(append([]string(nil), path...), id), ""), Kind: "add", Label: childPrefix})
 					continue
 				}
 				diffValues(oldItem, item, append(append([]string(nil), path...), id), childPrefix, acc)
@@ -1195,7 +1197,7 @@ func diffNewSubtree(newItem any, path []string, prefix string, acc *diffAcc, key
 	}
 	if _, values, ok := diffMapEntries(newItem); ok {
 		if len(values) == 0 {
-			acc.addRow(DiffRow{Kind: "add", Label: diffLabel(path, prefix, key)})
+			acc.addRow(DiffRow{Key: diffPathKey(path, key), Kind: "add", Label: diffLabel(path, prefix, key)})
 			return
 		}
 		for _, childKey := range sortedMapKeys(values) {
@@ -1205,15 +1207,20 @@ func diffNewSubtree(newItem any, path []string, prefix string, acc *diffAcc, key
 	}
 	if items, ok := diffSliceItems(newItem); ok && len(items) > 0 {
 		if label, identified := diffKindForNewEntry(path, newItem); identified {
-			acc.addRow(DiffRow{Kind: "add", Label: label})
+			acc.addRow(DiffRow{Key: diffPathKey(path, key), Kind: "add", Label: label})
 			return
 		}
-		for _, item := range items {
-			diffNewSubtree(item, path, prefix, acc, key)
+		for index, item := range items {
+			entryPrefix := diffSliceItemPrefix(path, item, index)
+			childPrefix := entryPrefix
+			if prefix != "" {
+				childPrefix = prefix + " · " + entryPrefix
+			}
+			diffNewSubtree(item, diffSliceItemPath(path, index), childPrefix, acc, key)
 		}
 		return
 	}
-	row := DiffRow{Kind: "add", Label: diffLabel(path, prefix, key)}
+	row := DiffRow{Key: diffPathKey(path, key), Kind: "add", Label: diffLabel(path, prefix, key)}
 	envRef, secret := acc.secretMeta(key, nil, newItem)
 	if secret {
 		row.Secret = true
@@ -1222,6 +1229,48 @@ func diffNewSubtree(newItem any, path []string, prefix string, acc *diffAcc, key
 		row.New = acc.formatValue(key, newItem, nil)
 	}
 	acc.addRow(row)
+}
+
+func diffPathKey(path []string, key string) string {
+	parts := append([]string(nil), path...)
+	if key != "" && (len(parts) == 0 || parts[len(parts)-1] != key) {
+		parts = append(parts, key)
+	}
+	return strings.Join(parts, ".")
+}
+
+func diffSliceItemPath(path []string, index int) []string {
+	base := "item"
+	if len(path) > 0 {
+		base = path[len(path)-1]
+	}
+	out := append([]string(nil), path...)
+	token := fmt.Sprintf("%s[%d]", base, index)
+	if len(out) > 0 {
+		out[len(out)-1] = token
+	} else {
+		out = append(out, token)
+	}
+	return out
+}
+
+func diffSliceItemPrefix(path []string, item any, index int) string {
+	base := "item"
+	if len(path) > 0 {
+		base = path[len(path)-1]
+	}
+	id := ""
+	if _, values, ok := diffMapEntries(item); ok {
+		if raw, exists := values["model"]; exists {
+			if text, ok := raw.(string); ok && strings.TrimSpace(text) != "" {
+				id = text
+			}
+		}
+	}
+	if id == "" {
+		return fmt.Sprintf("%s[%d]", base, index)
+	}
+	return fmt.Sprintf("%s[%d:%s]", base, index, id)
 }
 
 func sortedMapKeys(values map[string]any) []string {
@@ -1248,7 +1297,7 @@ func (acc *diffAcc) modRow(oldItem, newItem any, path []string, prefix, key stri
 			label = key
 		}
 	}
-	row := DiffRow{Kind: "mod", Label: label}
+	row := DiffRow{Key: diffPathKey(path, key), Kind: "mod", Label: label}
 	envRef, secret := acc.secretMeta(key, oldItem, newItem)
 	if secret {
 		row.Secret = true

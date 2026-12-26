@@ -308,6 +308,29 @@ func TestSyncPreviewZeroWritesAndApplyFlow(t *testing.T) {
 	if err != nil || !strings.Contains(string(claudeRaw), syncTestKey) {
 		t.Fatalf("Claude settings missing key err=%v", err)
 	}
+	var claudeSettings struct {
+		ModelPicker struct {
+			Options []struct {
+				Model       string `json:"model"`
+				Label       string `json:"label"`
+				Description string `json:"description"`
+			} `json:"options"`
+			ReplaceBuiltInOptions bool `json:"replaceBuiltInOptions"`
+		} `json:"modelPicker"`
+	}
+	if err := json.Unmarshal(claudeRaw, &claudeSettings); err != nil {
+		t.Fatalf("parse Claude settings: %v", err)
+	}
+	if len(claudeSettings.ModelPicker.Options) != 1 || !claudeSettings.ModelPicker.ReplaceBuiltInOptions {
+		t.Fatalf("Claude modelPicker = %+v", claudeSettings.ModelPicker)
+	}
+	option := claudeSettings.ModelPicker.Options[0]
+	if option.Model != "demo/base" || option.Label != "基础模型" || option.Description != "via Magpie" {
+		t.Fatalf("Claude modelPicker option = %+v", option)
+	}
+	if strings.Contains(string(claudeRaw), "behavesAs") {
+		t.Fatalf("Claude settings unexpectedly contain behavesAs: %s", claudeRaw)
+	}
 	if _, err := os.Stat(filepath.Join(env.cfg.Home, ".claude.json")); err != nil {
 		t.Fatalf("Claude MCP config not written: %v", err)
 	}

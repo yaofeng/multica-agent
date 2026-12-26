@@ -4533,6 +4533,9 @@
           kindClass = "conflict";
         }
         var drow = newEl("div", "drow " + kindClass);
+        if (row.key) {
+          drow.setAttribute("data-row-key", row.key);
+        }
         appendText(drow, kindText + "　" + (row.label || ""));
         var value = "";
         if (row.secret) {

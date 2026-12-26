@@ -27,7 +27,7 @@
 | --- | --- | --- |
 | Ubuntu `.deb` | `offline/debs/` | 在临时 `ubuntu:24.04` 容器里按基础镜像解析依赖，走 USTC 镜像 |
 | Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9；版本、架构和 SHA-256 锁定在 `scripts/versions.env`，缓存命中只做本地校验 |
-| claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制 |
+| claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制；Claude Code 固定 `CLAUDE_CODE_VERSION=2.1.358`，dsh 固定 `DSH_VERSION=0.3.0-rc.5`（registry 的 `latest` 为预发布版，裸包会 ETARGET） |
 | Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64`；默认固定 0.17.1（版本锁定在 `scripts/versions.env`），显式设置 `MULTICA_VERSION=<版本>` 可覆盖；暂存二进制仅在报出的版本与本次请求一致时复用；仅当本机无法执行暂存二进制（没有执行位，或探测退出码为 126/127）时才比较同目录 `multica.version` 版本戳（首行版本、次行二进制 SHA-256），版本或摘要不一致时重新下载。能执行但读不出版本不会回退到版本戳；下载解压后会先在当前宿主机探测新二进制，探测退出码 126/127 是否视为错误由 `MULTICA_EXEC_CHECK` 控制：默认 `auto` 仅在 Linux x86_64 上要求可执行（失败即报错并保留原有二进制和版本戳），`require` 在任何宿主机都要求可执行，`skip` 只告警并接受；取值区分大小写，只接受小写的 `auto`、`require`、`skip`，其他值（包括大写）会直接报错退出，不会下载或接受二进制；`--force` 不绕过该检查，报错会列出常见原因（noexec 挂载、缺少动态加载器或 glibc 过旧、受限沙箱）。允许接受不可执行的下载时告警并写入请求版本及二进制 SHA-256；非 126/127 的探测失败，或能执行但版本不一致、读不出版本时同样报错并保留原有二进制和版本戳。安装成功后写入两行版本戳；经版本戳复用时日志会注明本机未执行该二进制 |
 | GitHub CLI | `offline/gh/gh_*.deb` | 官方 release Debian 包，构建时由 apt 本地安装；默认 2.107.0 的版本、架构和 SHA-256 锁定在 `scripts/versions.env`。自定义 `GH_VERSION` 需提供可信的 `GH_SHA256`，或首次联网取得官方校验清单并在验证成功后按版本和架构原子保存摘要 |
 | DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
@@ -154,9 +154,9 @@ docker compose exec runtime nvidia-smi
 | --- | --- |
 | `multica` | GitHub Release（prepare 时下载；默认固定 0.17.1，显式设置 `MULTICA_VERSION` 可覆盖） |
 | `node` / `npm` | Node 24.24.0 |
-| `claude` | `@anthropic-ai/claude-code`（含原生二进制） |
+| `claude` | `@anthropic-ai/claude-code`（含原生二进制；固定 `scripts/versions.env` 的 `CLAUDE_CODE_VERSION=2.1.358`，`tests/verify-image.sh` 校验 `claude --version`） |
 | `codex` | `@openai/codex`（含 linux-x64 原生二进制） |
-| `dsh` | `@deepseek-ai/dsh` |
+| `dsh` | `@deepseek-ai/dsh`（固定 `scripts/versions.env` 的 `DSH_VERSION=0.3.0-rc.5`；npm registry 当前仅预发布版，裸包安装会 ETARGET） |
 | `pnpm` | 供 DSH 安装 Multica runtime profile 使用 |
 | `gh` | GitHub CLI（prepare 时下载的官方 .deb，构建时本地安装） |
 | `runtime-manager` | Go 二进制（`render-config`、`web-init`、`serve`）；兼容入口 `/usr/local/bin/render-config`；Web 任务密钥 wrapper 入口 `/usr/local/bin/multica-codex-wrapper`、`/usr/local/bin/multica-dsh-wrapper` |
@@ -261,13 +261,22 @@ Claude Code 与 Codex 不依赖这个 profile，即使 DSH 暂未装好，它们
 # .env
 MAGPIE_BASE_URL=https://magpie.example.com      # 网关根地址；带 /v1 也可以
 MAGPIE_API_KEY=sk-magpie-...
-MAGPIE_DEFAULT_MODEL=group/deepseek-v4.1-flash
+MAGPIE_DEFAULT_MODEL=magpie-home/group/deepseek-v4.1-flash
 ```
 
-`MAGPIE_DEFAULT_MODEL` 是渲染器希望三个工具默认选中的模型：会写进 DSH 的
-`agent-default-model`（仅当该项缺失或原本指向 `magpie`；其他 provider 的默认项
-保留原值）、Codex 的 `model`/`model_provider`，以及 Claude Code 的 `ANTHROPIC_*`
-别名。
+`MAGPIE_DEFAULT_MODEL` 必须与网关 `/v1/models` 返回的 `id` 完全一致（包含 provider
+前缀，例如 `magpie-home/`；不要只写短模型名，也不要追加 `[1m]`）。它是渲染器希望
+三个工具默认选中的模型：会写进 DSH 的 `agent-default-model`（仅当该项缺失或原本
+指向 `magpie`；其他 provider 的默认项保留原值）、Codex 的
+`model`/`model_provider`，以及 Claude Code 的 `ANTHROPIC_*` 别名；Web 工具同步页
+的默认模型下拉也只接受当前模型清单里的 ID。未设置 `MAGPIE_DEFAULT_MODEL` 时不会
+改写 Claude Code 已有的 `ANTHROPIC_*` 别名。
+
+容器默认以 bridge 网络运行：容器内的 `MAGPIE_BASE_URL=http://127.0.0.1:3425`
+指向容器自身而不是宿主机。要访问宿主机上的 Magpie，请使用容器可达的地址，例如
+`http://host.docker.internal:3425`（Linux 需为 compose 的 runtime 服务添加
+`extra_hosts: ["host.docker.internal:host-gateway"]`）或宿主机局域网地址；
+`docker-compose.yml` 的 `network_mode: bridge` 保持不变。
 
 ### 写入位置与语义
 
@@ -275,7 +284,7 @@ MAGPIE_DEFAULT_MODEL=group/deepseek-v4.1-flash
 | --- | --- | --- |
 | DSH | `~/.dsh/profiles/<profile>/cordis.patch.yml` 里 `llm-pi-ai` 的 `magpie` provider；以及 `agent-default-model` | 已有匹配条目在 profile / 全局 `cordis.patch.yml` 原位更新；缺失的四个条目追加到 `~/.dsh/cordis.patch.yml` 的 `insert` |
 | Codex | `~/.codex/config.toml` 的 `[model_providers.magpie]` + `model_catalog_json` 指向的 `models.json` | `[mcp_servers.magpie-web-search]`、`[mcp_servers.magpie-image-gen]`、`[mcp_servers.magpie-vision]`、`[mcp_servers.magpie-hub]` |
-| Claude Code | `~/.claude/settings.json` 的 `env.ANTHROPIC_*` | `~/.claude.json` 的 `mcpServers` |
+| Claude Code | `~/.claude/settings.json` 的 `modelPicker`（完整 `/v1/models` 清单，`replaceBuiltInOptions: true`）与 `env.ANTHROPIC_*` 别名 | `~/.claude.json` 的 `mcpServers` |
 
 - **只增改 Magpie 自己的条目**：同名 provider / MCP 条目会被更新；用户自己的
   provider、模型、MCP server、其他 settings 字段以及文件里的注释都保留。
@@ -338,9 +347,11 @@ DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在�
   context window、max tokens、输入模态；新模型追加；**不删除**已有模型，
   所以用户手工加在 `magpie` provider 下的模型也会保留。
 - 连续启动结果一致；内容没有变化时不重写文件（mtime 也不变）。
-- `MAGPIE_DEFAULT_MODEL` 不在模型列表里时仍会写入配置（只告警），但渲染器不会
+- `MAGPIE_DEFAULT_MODEL` 不在模型列表里时仍会写入配置（只告警）；Claude 的
+  `modelPicker.options` 只来自 `/v1/models`，不会凭空发明该默认模型；渲染器不会
   校验网关是否实际提供该模型，**不保证默认模型可用**。
-- 拉取模型列表失败时只告警；provider / MCP / Claude 别名仍按 env 渲染，
+- 拉取模型列表失败或列表为空时只告警；provider / MCP / Claude 别名仍按 env 渲染，
+  已有的 Claude `modelPicker` 保持不变（不会写入空 `options`），
   `MAGPIE_DEFAULT_MODEL` 仍会写入但未经校验，同样不保证可用。旧 `render-config`
   入口保持原样（只告警）；Web 启动自动配置会因此把结果归为「部分完成」（至少一个
   工具可用，即已配置完成或已写入配置但有内容没有完成时），或失败（没有任何工具可用时）。
@@ -382,11 +393,39 @@ DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在�
 
 ### Claude Code 与另外两个工具的差异
 
-Claude Code 没有独立的模型清单文件，只认 `ANTHROPIC_*` 环境变量（本项目写在
-`~/.claude/settings.json` 的 `env` 里）。因此这里的“模型列表”不是一份可选清单，
-而是把 `ANTHROPIC_MODEL`、`ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`
-全部指向 `MAGPIE_DEFAULT_MODEL`；换默认模型时改 `.env` 即可。Codex 和 DSH 则各自
-维护一份真正的模型目录，可以逐项选择。
+Claude Code 的完整模型列表通过用户级 `~/.claude/settings.json` 的 `modelPicker`
+写入（官方字段，需要 Claude Code ≥ 2.1.242；镜像固定 2.1.358）：每次启动渲染或
+工具同步写入时，把 Magpie `/v1/models` 的完整模型清单按原顺序生成到 `options`，
+`model` 保持网关返回的 ID 原文（保留 `magpie-home/` 等 provider 前缀，不追加
+`[1m]`），`label` 优先取去掉首尾空白的 `display_name`、为空时回退到 ID，
+`description` 固定为 `"via Magpie"`，并设置 `replaceBuiltInOptions: true` 隐藏
+Claude Code 内置选项。这样 `/model` 会显示全部 Magpie 模型（包括
+`magpie-home/openrouter/anthropic/claude-sonnet-5.5` 这类带点号的 ID），不会只
+显示 5 个默认别名，也不会残留旧的内置 ID。`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`
+不能代替它：Claude Code 的网关模型发现默认关闭，而且只接受 ID 含 `claude` 或
+`anthropic` 的模型（Magpie 清单中只有少数模型符合）。
+
+`MAGPIE_DEFAULT_MODEL` 仍会把 `ANTHROPIC_MODEL` 与
+`ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL` 全部指向默认模型（写在同文件
+的 `env` 里），仅作为默认别名；换默认模型时改 `.env` 或使用工具同步页的默认模型
+选择。未设置 `MAGPIE_DEFAULT_MODEL` 时不会覆盖用户已有的这些别名。Codex 和 DSH
+则各自维护一份真正的模型目录。
+
+`/v1/models` 拉取失败或返回空列表时，渲染器只告警并保留已有的 `modelPicker`
+原样（不会写入空的 `options`），`env` 与默认别名逻辑照常继续。渲染器不写
+`behavesAs`。
+
+`modelPicker` 只负责列出与选择模型，不会自动告诉 Claude Code 非内置模型的上下文
+窗口。对非内置清单模型，需要大上下文时可在所选模型 ID 后手动追加 `[1m]`（例如
+`magpie-home/group/deepseek-v4.1-flash[1m]`），或设置
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS`；Claude Code ≥ 2.1.257 还支持在 `modelPicker`
+选项里手动配置 `behavesAs` 以复用内置模型行为（本项目不自动写入）。具体字段以
+所用 Claude Code 版本的 settings 文档为准。
+
+`docker-compose.yml` 把宿主 `${HOME}/.claude` 读写挂载到容器
+`/home/ubuntu/.claude`，因此容器写入的 `modelPicker` 与宿主机共用同一份
+`settings.json`：如果宿主机上另有 Magpie 渲染流程重新生成该文件，可能覆盖容器写入
+的 `modelPicker`；请以容器渲染结果为准，或在宿主机渲染后重新同步/重启容器渲染。
 
 Claude 的 token 以字面量写进 `settings.json`（Claude Code 的 `env` 不支持引用
 其他环境变量）；Codex 使用 `env_key` / `bearer_token_env_var`，DSH 使用
@@ -461,7 +500,10 @@ docker compose down                       # 停止（保留 ./data 与挂载）
 ## 更新
 
 ```bash
-# 重新准备离线素材并重建（npm CLI 取最新；Multica CLI 默认固定 0.17.1）
+# 重新准备离线素材并重建（Claude Code 固定 scripts/versions.env 的
+# CLAUDE_CODE_VERSION=2.1.358，dsh 固定 DSH_VERSION=0.3.0-rc.5；
+# codex 与 pnpm 取当前 registry 最新；
+# Multica CLI 默认固定 0.17.1）
 ./scripts/prepare.sh --force
 docker compose build
 docker compose up -d
