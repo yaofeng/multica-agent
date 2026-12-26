@@ -46,7 +46,9 @@ services:
 
       # Magpie 网关。设置 MAGPIE_BASE_URL 后，entrypoint 会在每次启动时把模型列表
       # 以及 magpie-web-search / magpie-image-gen / magpie-vision / magpie-hub 四个
-      # MCP 工具写入 dsh、Codex 和 Claude Code（幂等）。
+      # MCP 工具写入 dsh、Codex 和 Claude Code（幂等）；Claude Code 的完整模型清单
+      # 写入 ~/.claude/settings.json 的 modelPicker（replaceBuiltInOptions）。Web
+      # 继承模式启动自动渲染跳过 Claude 的两个文件，需在工具同步页单独确认并授权。
       MAGPIE_BASE_URL: ${MAGPIE_BASE_URL:-}
       MAGPIE_API_KEY: ${MAGPIE_API_KEY:-}
       MAGPIE_DEFAULT_MODEL: ${MAGPIE_DEFAULT_MODEL:-}
@@ -57,6 +59,8 @@ services:
       # Multica profile 状态（token、daemon id、run 元数据）保存在 ./data
       - ./data/multica:/home/ubuntu/.multica
       # 复用宿主机的 CLI 凭据/配置（读写）
+      # 宿主机上的 Magpie 渲染若也写入 ~/.claude/settings.json，可能覆盖容器写入的
+      # modelPicker；请以容器渲染为准或重新同步。
       - ${HOME}/.claude:/home/ubuntu/.claude
       - ${HOME}/.codex:/home/ubuntu/.codex
       - ${HOME}/.dsh:/home/ubuntu/.dsh

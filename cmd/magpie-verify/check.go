@@ -687,6 +687,21 @@ func runCheck() int {
 	}
 	permissions := asMap(settings["permissions"])
 	check(listEqualsStrings(permissions["allow"], []string{"Bash(ls:*)"}), "Claude user settings preserved")
+	picker := asMap(settings["modelPicker"])
+	pickerOptions, _ := picker["options"].([]any)
+	pickerModels := make([]string, 0, len(pickerOptions))
+	for _, rawOption := range pickerOptions {
+		option := asMap(rawOption)
+		if id, ok := option["model"].(string); ok {
+			pickerModels = append(pickerModels, id)
+		}
+	}
+	replaceBuiltIn, _ := picker["replaceBuiltInOptions"].(bool)
+	check(len(pickerOptions) > 0, "Claude modelPicker.options is non-empty")
+	check(len(pickerModels) == len(expectedModels), "Claude modelPicker.options covers every /v1/models entry")
+	check(reflect.DeepEqual(pickerModels, expectedModels), "Claude modelPicker model IDs match /v1/models")
+	check(replaceBuiltIn, "Claude modelPicker replaces built-in options")
+	check(containsString(pickerModels, defaultModel), "Claude modelPicker includes MAGPIE_DEFAULT_MODEL")
 
 	claudePath := filepath.Join(home, ".claude.json")
 	claude := loadJSONDocument(claudePath)

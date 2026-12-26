@@ -286,6 +286,13 @@ func loadJSONFile(t *testing.T, path string) *Map {
 	return object
 }
 
+func writeJSONFile(t *testing.T, path string, value *Map) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(dumpJSON(value)), 0o600); err != nil {
+		t.Fatalf("write JSON %s: %v", path, err)
+	}
+}
+
 func loadTOMLFile(t *testing.T, path string) map[string]any {
 	t.Helper()
 	var out map[string]any
@@ -426,6 +433,72 @@ func requireSliceStrings(t *testing.T, value any, want []string, label string) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("%s: got %v want %v", label, got, want)
+	}
+}
+
+type claudePickerOptionWant struct {
+	Model string
+	Label string
+}
+
+func fixtureClaudePickerWant() []claudePickerOptionWant {
+	return []claudePickerOptionWant{
+		{Model: "group/deepseek-v4.1-flash", Label: "group/deepseek-v4.1-flash"},
+		{Model: "group/glm-5.3-flash", Label: "GLM 5.3 Flash"},
+		{Model: "nanogpt/z-ai/glm-5.3-uncensored", Label: "nanogpt/z-ai/glm-5.3-uncensored"},
+	}
+}
+
+func requireClaudeModelPicker(t *testing.T, settings *Map, want []claudePickerOptionWant) {
+	t.Helper()
+	if _, exists := settings.Get("behavesAs"); exists {
+		t.Errorf("Claude settings must not write top-level behavesAs: %s", dumpJSON(settings))
+	}
+	raw, exists := settings.Get("modelPicker")
+	if !exists {
+		t.Fatalf("missing Claude modelPicker: %s", dumpJSON(settings))
+	}
+	picker, ok := raw.(*Map)
+	if !ok {
+		t.Fatalf("Claude modelPicker is %T, want object", raw)
+	}
+	if _, exists := picker.Get("behavesAs"); exists {
+		t.Errorf("Claude modelPicker must not write behavesAs: %s", dumpJSON(picker))
+	}
+	replaceValue, exists := picker.Get("replaceBuiltInOptions")
+	replaceBuiltIn, ok := replaceValue.(bool)
+	if !exists || !ok || !replaceBuiltIn {
+		t.Errorf("Claude modelPicker.replaceBuiltInOptions = %#v, want true", replaceValue)
+	}
+	optionsValue, exists := picker.Get("options")
+	options, ok := optionsValue.([]any)
+	if !exists || !ok {
+		t.Fatalf("Claude modelPicker.options = %#v, want array", optionsValue)
+	}
+	if len(options) != len(want) {
+		t.Fatalf("Claude modelPicker.options len = %d, want %d: %s", len(options), len(want), dumpJSON(picker))
+	}
+	for index, rawOption := range options {
+		option, ok := rawOption.(*Map)
+		if !ok {
+			t.Errorf("Claude modelPicker.options[%d] is %T, want object", index, rawOption)
+			continue
+		}
+		if _, exists := option.Get("behavesAs"); exists {
+			t.Errorf("Claude modelPicker.options[%d] must not write behavesAs: %s", index, dumpJSON(option))
+		}
+		model, _ := option.GetString("model")
+		label, _ := option.GetString("label")
+		description, _ := option.GetString("description")
+		if model != want[index].Model {
+			t.Errorf("Claude modelPicker.options[%d].model = %q, want %q", index, model, want[index].Model)
+		}
+		if label != want[index].Label {
+			t.Errorf("Claude modelPicker.options[%d].label = %q, want %q", index, label, want[index].Label)
+		}
+		if description != "via Magpie" {
+			t.Errorf("Claude modelPicker.options[%d].description = %q, want %q", index, description, "via Magpie")
+		}
 	}
 }
 
@@ -599,6 +672,7 @@ func TestRendersModelsAndMCPIntoAllTools(t *testing.T) {
 	}
 	requireSliceStrings(t, valueAt(t, settings, "permissions.allow"), []string{"Bash(ls:*)"}, "claude permissions")
 	requireString(t, settings, "theme", "dark", "claude theme")
+	requireClaudeModelPicker(t, settings, fixtureClaudePickerWant())
 
 	claudeUser := loadJSONFile(t, filepath.Join(home, ".claude.json"))
 	requireNumber(t, claudeUser, "numStartups", 7, "claude numStartups")
@@ -626,6 +700,19 @@ func TestSecondRunIsByteIdentical(t *testing.T) {
 
 func TestModelFetchFailureOnlyWarns(t *testing.T) {
 	home := setupTest(t)
+	settingsPath := filepath.Join(home, ".claude", "settings.json")
+	settings := loadJSONFile(t, settingsPath)
+	existingPickerValue, err := parseJSONOrdered([]byte(`{"options":[{"model":"user/keep-picker","label":"Keep Picker","description":"user"}],"replaceBuiltInOptions":false,"custom":true}`))
+	if err != nil {
+		t.Fatalf("parse existing modelPicker: %v", err)
+	}
+	existingPicker, ok := existingPickerValue.(*Map)
+	if !ok {
+		t.Fatal("existing modelPicker fixture is not an object")
+	}
+	settings.Set("modelPicker", existingPicker)
+	writeJSONFile(t, settingsPath, settings)
+
 	badBase := "http://127.0.0.1:1"
 	_, stderr, code := renderConfig(t, badBase)
 	if code != 0 {
@@ -633,6 +720,9 @@ func TestModelFetchFailureOnlyWarns(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(stderr), "warning") {
 		t.Fatalf("expected warning, got %q", stderr)
+	}
+	if !strings.Contains(stderr, "model list is empty") || !strings.Contains(stderr, "modelPicker") {
+		t.Errorf("expected warning about preserved modelPicker, got %q", stderr)
 	}
 	profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
 	magpie := valueAt(t, yamlEntries(t, profilePath)["llm-pi-ai"], "config.providers.magpie")
@@ -654,13 +744,159 @@ func TestModelFetchFailureOnlyWarns(t *testing.T) {
 	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
 	requireString(t, cfg, "model_providers.magpie.base_url", badBase+"/v1", "codex base")
 	requireString(t, cfg, "model", testDefault, "codex model")
-	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+	settings = loadJSONFile(t, settingsPath)
 	for _, alias := range ClaudeAliases {
 		requireString(t, settings, "env."+alias, testDefault, "claude alias")
+	}
+	preservedPickerValue, exists := settings.Get("modelPicker")
+	preservedPicker, ok := preservedPickerValue.(*Map)
+	if !exists || !ok {
+		t.Fatalf("existing modelPicker was not preserved: %s", dumpJSON(settings))
+	}
+	if got, want := dumpJSON(preservedPicker), dumpJSON(existingPicker); got != want {
+		t.Errorf("existing modelPicker changed:\n got: %s\nwant: %s", got, want)
 	}
 	servers := yamlInsertItems(t, filepath.Join(home, ".dsh", "cordis.patch.yml"))
 	for _, pair := range MCPServers {
 		requireString(t, servers[pair.Name], "config.url", badBase+pair.Path, "dsh MCP url")
+	}
+}
+
+func TestEmptyModelListPreservesClaudeModelPicker(t *testing.T) {
+	newEmptyModelsServer := func(t *testing.T) *httptest.Server {
+		t.Helper()
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			if request.URL.Path != "/v1/models" {
+				writer.WriteHeader(http.StatusNotFound)
+				return
+			}
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(`{"data":[]}`))
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+
+	t.Run("existing picker preserved", func(t *testing.T) {
+		home := setupTest(t)
+		emptyServer := newEmptyModelsServer(t)
+		settingsPath := filepath.Join(home, ".claude", "settings.json")
+		settings := loadJSONFile(t, settingsPath)
+		envValue, _ := settings.Get("env")
+		envMap, ok := envValue.(*Map)
+		if !ok {
+			t.Fatalf("env is %T, want object", envValue)
+		}
+		envMap.Set("ANTHROPIC_BASE_URL", emptyServer.URL)
+		envMap.Set("ANTHROPIC_AUTH_TOKEN", testKey)
+		existingPickerValue, err := parseJSONOrdered([]byte(`{"options":[{"model":"user/keep-picker","label":"Keep Picker","description":"user"}],"replaceBuiltInOptions":false,"custom":true}`))
+		if err != nil {
+			t.Fatalf("parse existing modelPicker: %v", err)
+		}
+		existingPicker, ok := existingPickerValue.(*Map)
+		if !ok {
+			t.Fatal("existing modelPicker fixture is not an object")
+		}
+		settings.Set("modelPicker", existingPicker)
+		writeJSONFile(t, settingsPath, settings)
+
+		_, stderr, code := renderConfig(t, emptyServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "warning") || !strings.Contains(stderr, "model list is empty") || !strings.Contains(stderr, "modelPicker") {
+			t.Errorf("expected warning about preserved modelPicker, got %q", stderr)
+		}
+		settings = loadJSONFile(t, settingsPath)
+		preservedPickerValue, exists := settings.Get("modelPicker")
+		preservedPicker, ok := preservedPickerValue.(*Map)
+		if !exists || !ok {
+			t.Fatalf("existing modelPicker was not preserved: %s", dumpJSON(settings))
+		}
+		if got, want := dumpJSON(preservedPicker), dumpJSON(existingPicker); got != want {
+			t.Errorf("existing modelPicker changed:\n got: %s\nwant: %s", got, want)
+		}
+		requireString(t, settings, "env.ANTHROPIC_BASE_URL", emptyServer.URL, "claude base rendered on empty model list")
+		requireString(t, settings, "env.ANTHROPIC_AUTH_TOKEN", testKey, "claude token rendered on empty model list")
+		for _, alias := range ClaudeAliases {
+			requireString(t, settings, "env."+alias, testDefault, "claude alias rendered on empty model list")
+		}
+	})
+
+	t.Run("missing picker stays absent", func(t *testing.T) {
+		home := setupTest(t)
+		emptyServer := newEmptyModelsServer(t)
+		settingsPath := filepath.Join(home, ".claude", "settings.json")
+
+		_, stderr, code := renderConfig(t, emptyServer.URL)
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		if !strings.Contains(stderr, "model list is empty") || !strings.Contains(stderr, "modelPicker") {
+			t.Errorf("expected warning about empty model list, got %q", stderr)
+		}
+		settings := loadJSONFile(t, settingsPath)
+		requireMissing(t, settings, "modelPicker", "empty fetched list must not create modelPicker")
+		for _, alias := range ClaudeAliases {
+			requireString(t, settings, "env."+alias, testDefault, "claude alias rendered without modelPicker")
+		}
+	})
+}
+
+func TestClaudeModelPickerPreservesPrefixedAndDottedModelIDs(t *testing.T) {
+	home := setupTest(t)
+	customServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/v1/models" {
+			writer.WriteHeader(http.StatusNotFound)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"data":[
+			{"id":"magpie-home/group/deepseek-v4.1-flash","display_name":"  DeepSeek V4.1 Flash  "},
+			{"id":"magpie-home/openrouter/anthropic/claude-sonnet-5.5","display_name":"   "},
+			{"id":"claude-sonnet-5.5"},
+			{"id":"magpie-home/group/kimi-k2","display_name":"Kimi K2"}
+		]}`))
+	}))
+	defer customServer.Close()
+
+	settingsPath := filepath.Join(home, ".claude", "settings.json")
+	settings := loadJSONFile(t, settingsPath)
+	envValue, _ := settings.Get("env")
+	envMap, ok := envValue.(*Map)
+	if !ok {
+		t.Fatalf("env is %T, want object", envValue)
+	}
+	envMap.Set("ANTHROPIC_BASE_URL", customServer.URL)
+	envMap.Set("ANTHROPIC_AUTH_TOKEN", testKey)
+	customValue, err := parseJSONOrdered([]byte(`{"keep":"yes","nested":{"flag":true}}`))
+	if err != nil {
+		t.Fatalf("parse custom section: %v", err)
+	}
+	settings.Set("customSection", customValue)
+	stalePickerValue, err := parseJSONOrdered([]byte(`{"options":[{"model":"stale-model","label":"Stale","description":"old"}],"replaceBuiltInOptions":false}`))
+	if err != nil {
+		t.Fatalf("parse stale modelPicker: %v", err)
+	}
+	settings.Set("modelPicker", stalePickerValue)
+	writeJSONFile(t, settingsPath, settings)
+
+	_, stderr, code := renderConfig(t, customServer.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
+	}
+	settings = loadJSONFile(t, settingsPath)
+	requireClaudeModelPicker(t, settings, []claudePickerOptionWant{
+		{Model: "magpie-home/group/deepseek-v4.1-flash", Label: "DeepSeek V4.1 Flash"},
+		{Model: "magpie-home/openrouter/anthropic/claude-sonnet-5.5", Label: "magpie-home/openrouter/anthropic/claude-sonnet-5.5"},
+		{Model: "claude-sonnet-5.5", Label: "claude-sonnet-5.5"},
+		{Model: "magpie-home/group/kimi-k2", Label: "Kimi K2"},
+	})
+	requireString(t, settings, "customSection.keep", "yes", "custom top-level section preserved")
+	requireString(t, settings, "theme", "dark", "unknown top-level key preserved")
+	requireString(t, settings, "env.KEEP_ME", "yes", "claude user env preserved")
+	if raw := readFile(t, settingsPath); strings.Contains(raw, "stale-model") {
+		t.Errorf("stale modelPicker option survived replacement: %s", raw)
 	}
 }
 
@@ -994,17 +1230,50 @@ func TestWithoutAPIKeyOmitsAuthButRendersEntries(t *testing.T) {
 }
 
 func TestWithoutDefaultModelLeavesModelSelectionAlone(t *testing.T) {
-	home := setupTest(t)
-	t.Setenv("MAGPIE_DEFAULT_MODEL", "")
-	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
-		t.Fatalf("exit code %d: %s", code, stderr)
-	}
-	cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
-	requireString(t, cfg, "model", "user/current", "model untouched")
-	requireString(t, cfg, "model_provider", "user", "provider untouched")
-	settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
-	requireMissing(t, settings, "env.ANTHROPIC_MODEL", "claude alias untouched")
-	requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "claude base rendered")
+	t.Run("preserves existing aliases", func(t *testing.T) {
+		home := setupTest(t)
+		settingsPath := filepath.Join(home, ".claude", "settings.json")
+		settings := loadJSONFile(t, settingsPath)
+		envValue, _ := settings.Get("env")
+		envMap, ok := envValue.(*Map)
+		if !ok {
+			t.Fatalf("env is %T, want object", envValue)
+		}
+		expectedAliases := make(map[string]string, len(ClaudeAliases))
+		for index, alias := range ClaudeAliases {
+			value := fmt.Sprintf("user-alias-%d", index)
+			envMap.Set(alias, value)
+			expectedAliases[alias] = value
+		}
+		writeJSONFile(t, settingsPath, settings)
+
+		t.Setenv("MAGPIE_DEFAULT_MODEL", "")
+		if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
+		requireString(t, cfg, "model", "user/current", "model untouched")
+		requireString(t, cfg, "model_provider", "user", "provider untouched")
+		settings = loadJSONFile(t, settingsPath)
+		for alias, value := range expectedAliases {
+			requireString(t, settings, "env."+alias, value, "existing claude alias untouched")
+		}
+		requireClaudeModelPicker(t, settings, fixtureClaudePickerWant())
+	})
+
+	t.Run("does not invent aliases", func(t *testing.T) {
+		home := setupTest(t)
+		t.Setenv("MAGPIE_DEFAULT_MODEL", "")
+		if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
+			t.Fatalf("exit code %d: %s", code, stderr)
+		}
+		settings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+		for _, alias := range ClaudeAliases {
+			requireMissing(t, settings, "env."+alias, "claude alias not invented")
+		}
+		requireClaudeModelPicker(t, settings, fixtureClaudePickerWant())
+		requireString(t, settings, "env.ANTHROPIC_BASE_URL", testServer.URL, "claude base rendered")
+	})
 }
 
 func TestBrokenDSHPatchDoesNotBlockOtherTools(t *testing.T) {

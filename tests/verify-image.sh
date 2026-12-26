@@ -177,6 +177,12 @@ case " ${MULTICA_VERIFIED_VERSIONS} " in
 esac
 echo "PASS: image Multica CLI version ${MULTICA_CLI_VERSION} is in the verified list (${MULTICA_VERIFIED_VERSIONS})"
 
+echo "==> Checking the image Claude Code version"
+CLAUDE_CODE_IMAGE_VERSION="$(docker exec -u ubuntu "$NAME" claude --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+[ "$CLAUDE_CODE_IMAGE_VERSION" = "$CLAUDE_CODE_VERSION" ] \
+    || fail "image Claude Code version '${CLAUDE_CODE_IMAGE_VERSION:-missing}' does not match pinned CLAUDE_CODE_VERSION ${CLAUDE_CODE_VERSION}"
+echo "PASS: image Claude Code version ${CLAUDE_CODE_IMAGE_VERSION} matches pinned ${CLAUDE_CODE_VERSION}"
+
 docker exec -u ubuntu "$NAME" sh -c \
     'rm -rf /tmp/multica-web-verify && mkdir -p \
         /tmp/multica-web-verify/data/multica \

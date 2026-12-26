@@ -177,6 +177,9 @@ func TestPlanSelectionHonored(t *testing.T) {
 	if strings.Contains(claudeSettings, testServer.URL) {
 		t.Fatal("MCP-only apply rewrote Claude model settings")
 	}
+	if strings.Contains(claudeSettings, "modelPicker") {
+		t.Fatal("MCP-only apply wrote Claude modelPicker")
+	}
 	claudeConfig := readFile(t, filepath.Join(home, ".claude.json"))
 	if !strings.Contains(claudeConfig, testServer.URL+"/mcp/magpie/web-search") {
 		t.Fatal("MCP-only apply did not update Claude MCP servers")
@@ -224,6 +227,11 @@ func TestPlanModelsOnlyLeavesMCPUntouched(t *testing.T) {
 	if !strings.Contains(claudeConfig, "user-mcp") {
 		t.Fatal("models-only apply changed unrelated Claude config")
 	}
+	claudeSettings := loadJSONFile(t, filepath.Join(home, ".claude", "settings.json"))
+	requireClaudeModelPicker(t, claudeSettings, []claudePickerOptionWant{
+		{Model: testDefault, Label: testDefault},
+		{Model: "user/current", Label: "user/current"},
+	})
 }
 
 func TestApplyDefaultModelKeptWhenUnchecked(t *testing.T) {
@@ -252,6 +260,10 @@ func TestApplyDefaultModelKeptWhenUnchecked(t *testing.T) {
 	if strings.Contains(claudeSettings, "ANTHROPIC_MODEL") {
 		t.Fatalf("unchecked default model wrote Claude aliases: %s", claudeSettings)
 	}
+	requireClaudeModelPicker(t, loadJSONFile(t, filepath.Join(home, ".claude", "settings.json")), []claudePickerOptionWant{
+		{Model: testDefault, Label: testDefault},
+		{Model: "user/current", Label: "user/current"},
+	})
 
 	// With the checkbox enabled, all three tools switch defaults.
 	cfg2 := syncPlanConfig(t, home)
@@ -274,6 +286,10 @@ func TestApplyDefaultModelKeptWhenUnchecked(t *testing.T) {
 	if got := readFile(t, filepath.Join(home, ".claude", "settings.json")); !strings.Contains(got, "ANTHROPIC_MODEL") {
 		t.Fatalf("Claude aliases not updated: %s", got)
 	}
+	requireClaudeModelPicker(t, loadJSONFile(t, filepath.Join(home, ".claude", "settings.json")), []claudePickerOptionWant{
+		{Model: testDefault, Label: testDefault},
+		{Model: "user/current", Label: "user/current"},
+	})
 }
 
 func TestApplySecondRunIsUnchanged(t *testing.T) {

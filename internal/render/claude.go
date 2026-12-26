@@ -2,7 +2,40 @@ package render
 
 import (
 	"path/filepath"
+	"strings"
 )
+
+const claudeModelPickerDescription = "via Magpie"
+
+// claudeModelPicker builds the user-level Claude Code modelPicker from the
+// Magpie /v1/models list. Every ID is kept verbatim (including provider
+// prefixes) and the gateway order is preserved.
+func claudeModelPicker(models []Model) *Map {
+	options := make([]any, 0, len(models))
+	for _, model := range models {
+		if strings.TrimSpace(model.ID) == "" {
+			continue
+		}
+		option := NewMap()
+		option.Set("model", model.ID)
+		label := model.ID
+		if model.DisplayName != nil {
+			if trimmed := strings.TrimSpace(*model.DisplayName); trimmed != "" {
+				label = trimmed
+			}
+		}
+		option.Set("label", label)
+		option.Set("description", claudeModelPickerDescription)
+		options = append(options, option)
+	}
+	if len(options) == 0 {
+		return nil
+	}
+	picker := NewMap()
+	picker.Set("options", options)
+	picker.Set("replaceBuiltInOptions", true)
+	return picker
+}
 
 func (r *Renderer) renderClaude() (bool, error) {
 	settingsPath := filepath.Join(r.cfg.Home, ".claude", "settings.json")
@@ -54,6 +87,11 @@ func (r *Renderer) renderClaude() (bool, error) {
 			for _, alias := range ClaudeAliases {
 				environment.Set(alias, r.cfg.DefaultModel)
 			}
+		}
+		if picker := claudeModelPicker(r.fetched); picker != nil {
+			settings.Set("modelPicker", picker)
+		} else {
+			r.warnf("model list is empty; leaving existing Claude Code modelPicker in %s unchanged", settingsPath)
 		}
 	}
 

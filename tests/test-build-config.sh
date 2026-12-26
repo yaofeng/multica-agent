@@ -11,10 +11,11 @@ VERSIONS="$ROOT/scripts/versions.env"
 [ -f "$VERSIONS" ] || fail "scripts/versions.env is missing"
 # shellcheck disable=SC1090
 . "$VERSIONS"
-for lock_var in NODE_VERSION NODE_ARCH NODE_SHA256 GO_VERSION GO_ARCH GO_SHA256 GH_VERSION GH_ARCH GH_SHA256 MULTICA_VERSION; do
+for lock_var in NODE_VERSION NODE_ARCH NODE_SHA256 GO_VERSION GO_ARCH GO_SHA256 GH_VERSION GH_ARCH GH_SHA256 MULTICA_VERSION CLAUDE_CODE_VERSION; do
     eval "lock_val=\${$lock_var:-}"
     [ -n "$lock_val" ] || fail "$lock_var not locked in scripts/versions.env"
 done
+[ "$CLAUDE_CODE_VERSION" = "2.1.358" ] || fail "CLAUDE_CODE_VERSION default must stay pinned to 2.1.358 (modelPicker + behavesAs support)"
 for sha_var in NODE_SHA256 GO_SHA256 GH_SHA256; do
     eval "sha_val=\${$sha_var}"
     case "$sha_val" in
@@ -203,6 +204,11 @@ PY
 
 grep -q 'scripts/versions.env' "$PREPARE" || fail "prepare.sh does not load scripts/versions.env"
 grep -q 'MULTICA_VERSION' "$PREPARE" || fail "prepare.sh does not use the pinned MULTICA_VERSION"
+grep -q 'CLAUDE_CODE_VERSION' "$PREPARE" || fail "prepare.sh does not use the pinned CLAUDE_CODE_VERSION"
+if grep -Eq 'CLAUDE_CODE_VERSION:-' "$PREPARE"; then
+    fail "prepare.sh must not allow environment overrides for the pinned CLAUDE_CODE_VERSION"
+fi
+grep -Fq '"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"' "$PREPARE" || fail "prepare.sh must pin the Claude Code npm package to CLAUDE_CODE_VERSION"
 if grep -q 'releases/latest' "$PREPARE"; then
     fail "prepare.sh must not implicitly resolve releases/latest; MULTICA_VERSION defaults to scripts/versions.env"
 fi
@@ -253,6 +259,8 @@ fi
 
 grep -q 'scripts/versions.env' "$VERIFY" || fail "verify-image.sh does not load scripts/versions.env"
 grep -q 'GO_VERSION' "$VERIFY" || fail "verify-image.sh does not derive the Go tarball from GO_VERSION"
+grep -q 'CLAUDE_CODE_VERSION' "$VERIFY" || fail "verify-image.sh does not check the pinned CLAUDE_CODE_VERSION"
+grep -q 'claude --version' "$VERIFY" || fail "verify-image.sh must verify the image Claude Code version with claude --version"
 if grep -q 'go1\.27\.5' "$VERIFY"; then
     fail "verify-image.sh still hardcodes the Go tarball version"
 fi
