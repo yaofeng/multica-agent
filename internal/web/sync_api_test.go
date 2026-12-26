@@ -858,7 +858,7 @@ func TestSyncPendingDerivedFromConnectionBinding(t *testing.T) {
 		}
 	})
 
-	t.Run("takeover key, target and mode changes mark pending", func(t *testing.T) {
+	t.Run("takeover key rotation preserves scope while target and mode changes mark pending", func(t *testing.T) {
 		g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
 		srv, _ := startSyncTestEnv(t, g, func(env *testEnv) {
 			env.cfg.AllowedTargets = []string{g.target, "https://other.example"}
@@ -893,8 +893,22 @@ func TestSyncPendingDerivedFromConnectionBinding(t *testing.T) {
 		if code != http.StatusOK {
 			t.Fatalf("second save code=%d payload=%v", code, payload)
 		}
+		rotatedVersion := mustSyncState(t, srv).Connections.Magpie.Saved.CredentialVersion
+		if rotatedVersion <= confirmedVersion {
+			t.Fatalf("credential version did not advance: before=%d after=%d", confirmedVersion, rotatedVersion)
+		}
+		state := mustSyncState(t, srv)
+		binding, ok := state.Sync.ToolBindings["dsh"]
+		if !ok || binding.Mode != ConnectionModeTakeover || binding.Target != state.Connections.Magpie.Saved.Target ||
+			binding.CredentialVersion != rotatedVersion {
+			t.Fatalf("same-target rotation binding = %+v ok=%v", binding, ok)
+		}
+		// Same-target key rotation keeps the confirmed scope and verified
+		// address binding: the key is fetched per task start, so the page must
+		// not ask for a resync just because the credential version advanced.
 		view = decodeSyncPage(t, apiJSONCallGet(t, srv, session, "/api/sync"))
-		if !view.PendingSync || view.PendingSyncText != "待同步" || view.ConfirmedScope.Connection.CredentialVersion != confirmedVersion {
+		if view.PendingSync || view.PendingSyncText != "" || view.ConfirmedScope == nil || view.ConfirmedScope.Connection == nil ||
+			view.ConfirmedScope.Connection.CredentialVersion != rotatedVersion {
 			t.Fatalf("credential version change view = %+v scope=%+v", view, view.ConfirmedScope)
 		}
 
@@ -929,10 +943,14 @@ func TestSyncPendingDerivedFromConnectionBinding(t *testing.T) {
 	})
 }
 
-func TestSyncProcessKeyStatus(t *testing.T) {
+func TestSyncTaskKeyStatusIgnoresProcessEnvKey(t *testing.T) {
 	g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
 	envKey := syncTestKey
 	srv, env := startSyncTestEnv(t, g, func(env *testEnv) {
+		// cfg.Env is the runtime-manager's effective inherited configuration;
+		// cfg.Environ is the process environment handed to the daemon. Only the
+		// latter changes here, proving key availability no longer compares that
+		// process environment with the key in use.
 		env.cfg.Environ = func() []string {
 			entries := []string{"PATH=/usr/bin:/bin", "MAGPIE_BASE_URL=" + g.target}
 			if envKey != "" {
@@ -972,12 +990,16 @@ func TestSyncProcessKeyStatus(t *testing.T) {
 			}
 		}
 	}
-	previewKeyStatus("available")
+	// Key availability now comes from verified tool addresses, never from
+	// comparing the runtime-manager process environment with the key in use.
+	previewKeyStatus(ToolKeyStatusVerificationRequired)
 	envKey = ""
-	previewKeyStatus("missing")
+	previewKeyStatus(ToolKeyStatusVerificationRequired)
 	envKey = "sk-synthetic-mismatched-env-key"
-	previewKeyStatus("mismatch")
+	previewKeyStatus(ToolKeyStatusVerificationRequired)
 
+	// An MCP-only write leaves the model address pointing at the old gateway,
+	// so both task tools stay blocked even though the write itself succeeded.
 	code, payload := syncPreviewCall(t, srv, session, csrf, syncBody([]string{"dsh", "codex", "claude"}, []string{"mcp"}, "", ""))
 	if code != http.StatusOK {
 		t.Fatalf("apply preview code=%d payload=%v", code, payload)
@@ -1005,9 +1027,12 @@ func TestSyncProcessKeyStatus(t *testing.T) {
 		tool, _ := item["tool"].(string)
 		keyStatus, _ := item["key_status"].(string)
 		seen[tool] = keyStatus
+		if tool != "claude" && keyStatus != ToolKeyStatusBlocked {
+			t.Fatalf("operation item %v = %v, want blocked", tool, item)
+		}
 	}
-	if seen["dsh"] != "mismatch" || seen["codex"] != "mismatch" || seen["claude"] != "" {
-		t.Fatalf("operation key statuses = %v", seen)
+	if seen["claude"] != "" {
+		t.Fatalf("claude key status = %q, want empty", seen["claude"])
 	}
 	state := mustSyncState(t, srv)
 	if state.LastSync == nil || len(state.LastSync.Items) != 3 {
@@ -1016,7 +1041,7 @@ func TestSyncProcessKeyStatus(t *testing.T) {
 	for _, item := range state.LastSync.Items {
 		switch item.Tool {
 		case "dsh", "codex":
-			if item.KeyStatus != "mismatch" {
+			if item.KeyStatus != ToolKeyStatusBlocked || !strings.Contains(item.KeyDetail, "模型") {
 				t.Fatalf("state item %+v", item)
 			}
 		case "claude":
@@ -1024,6 +1049,52 @@ func TestSyncProcessKeyStatus(t *testing.T) {
 				t.Fatalf("state claude item %+v", item)
 			}
 		}
+	}
+	view := decodeSyncPage(t, apiJSONCallGet(t, srv, session, "/api/sync"))
+	for _, keyView := range view.KeyAvailability {
+		if keyView.Status != ToolKeyStatusBlocked {
+			t.Fatalf("key availability after stale-model MCP sync = %+v", view.KeyAvailability)
+		}
+	}
+
+	// Full model+MCP sync verifies both addresses and makes the key available
+	// without any dependency on the process environment key value.
+	envKey = syncTestKey
+	syncQueryAndRefresh(t, srv, session, csrf)
+	code, payload = syncPreviewCall(t, srv, session, csrf, syncBody([]string{"dsh", "codex"}, []string{"models", "mcp"}, "demo/base", ""))
+	if code != http.StatusOK {
+		t.Fatalf("full preview code=%d payload=%v", code, payload)
+	}
+	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{
+		"confirm_token": decodeSyncPreview(t, payload).ConfirmToken,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("full apply code=%d payload=%v", code, payload)
+	}
+	op = waitSyncOperation(t, srv, session, csrf, payload["operation_id"].(string))
+	result, _ = op["result"].(map[string]any)
+	targets, _ = result["targets"].([]any)
+	for _, raw := range targets {
+		item := raw.(map[string]any)
+		if item["key_status"] != ToolKeyStatusAvailable {
+			t.Fatalf("full sync item = %v", item)
+		}
+	}
+	view = decodeSyncPage(t, apiJSONCallGet(t, srv, session, "/api/sync"))
+	for _, keyView := range view.KeyAvailability {
+		if keyView.Status != ToolKeyStatusAvailable {
+			t.Fatalf("key availability after full sync = %+v", view.KeyAvailability)
+		}
+	}
+	envKey = "sk-synthetic-another-env-key"
+	view = decodeSyncPage(t, apiJSONCallGet(t, srv, session, "/api/sync"))
+	for _, keyView := range view.KeyAvailability {
+		if keyView.Status != ToolKeyStatusAvailable {
+			t.Fatalf("env key change altered key availability = %+v", view.KeyAvailability)
+		}
+	}
+	if raw := readSyncStateRaw(t, env.cfg.StateFile); strings.Contains(raw, envKey) {
+		t.Fatal("state leaked rotated env key")
 	}
 }
 

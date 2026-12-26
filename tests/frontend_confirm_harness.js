@@ -4085,9 +4085,32 @@
         }
         return desc;
       }
-      return "回读通过 · 新进程可取得 Key。运行中的任务没有中断，重启 " + name + " 后生效。";
+      var desc = "回读通过 · 配置已写入。";
+      if (item.key_status === "available") {
+        return desc + "任务密钥可用。运行中的任务没有中断，重启 " + name + " 后生效。";
+      }
+      desc += "任务密钥不可用。";
+      if (item.key_detail) {
+        var detail = String(item.key_detail);
+        if (!/[。！？]$/.test(detail)) { detail += "。"; }
+        desc += "原因：" + detail;
+      }
+      return desc + "请重新同步工具配置。运行中的任务没有中断，重启 " + name + " 后生效。";
     }
-    if (item.result === "unchanged") { return "内容已是最新，文件没有改动。"; }
+    if (item.result === "unchanged") {
+      if (item.tool === "dsh" || item.tool === "codex") {
+        var unchanged = "配置已写入；内容已是最新，文件没有改动。";
+        if (item.key_status === "available") { return unchanged + "任务密钥可用。"; }
+        unchanged += "任务密钥不可用。";
+        if (item.key_detail) {
+          var unchangedDetail = String(item.key_detail);
+          if (!/[。！？]$/.test(unchangedDetail)) { unchangedDetail += "。"; }
+          unchanged += "原因：" + unchangedDetail;
+        }
+        return unchanged + "请重新同步工具配置。";
+      }
+      return "内容已是最新，文件没有改动。";
+    }
     if (item.result === "skipped") {
       return item.tool === "claude" ? "本次未授权明文写入，文件没有改动。" : "暂不能写入，文件没有改动。";
     }
@@ -4328,7 +4351,7 @@
         { kind: "mod", label: "base_url", old: "https://old.example", new: "https://magpie.example" },
         { kind: "mod", label: "api_key", secret: true }
       ]
-    })], { key_status: "missing" });
+    })], { key_status: "verification_required" });
     var preview = syncPreviewFixture([dsh, blockedCodex, syncClaudeTarget()], {
       selection: { targets: ["dsh", "codex", "claude"], contents: ["mcp"], default_model: "" }
     });
@@ -4356,8 +4379,8 @@
       "1 个文件有变化", "暂不能写入", "待授权",
       "~/.dsh/profiles/multica/cordis.patch.yml", "宿主机共享", "仅容器内",
       "新增 1", "新增　gateway", "https://old.example → https://magpie.example",
-      "凭据将更新（明文）", "生效未验证。",
-      "容器环境变量里没有 MAGPIE_API_KEY，新启动的 DSH、Codex 进程取不到密钥。请在启动容器时设置它，值与当前使用的密钥一致。",
+      "凭据将更新（明文）",
+      "任务密钥可用性：需重新同步。请在工具同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。",
       "将写入明文 Key：~/.claude/settings.json、~/.claude.json。容器内的 MCP 文件在容器重建后会丢失。"
     ];
     for (var j = 0; j < expected.length; j++) {

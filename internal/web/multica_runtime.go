@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,6 +152,12 @@ type RuntimeController struct {
 	reconcileActive bool
 	reconcileMemory *SyncReconcileRecord
 
+	keyBrokerMu            sync.Mutex
+	keyBroker              *magpieKeyBroker
+	magpieKeyPeerIdentity  func(net.Conn) (magpieKeyPeer, bool)
+	magpieKeyProcessParent func(int) (int, bool)
+	magpieKeyDaemonPID     func() (int, bool)
+
 	// stopDaemonOverride is a test seam for deterministic Stop failure tests;
 	// production always uses DaemonRunner.StopContext.
 	stopDaemonOverride func(context.Context, time.Duration) error
@@ -189,6 +196,8 @@ func newRuntimeController(cfg Config, store *Store, lock *RuntimeLock, lockErr e
 		cancel:       cancel,
 		shutdownDone: make(chan struct{}),
 	}
+	controller.daemon.beforeStart = controller.ensureMagpieKeyBroker
+	controller.daemon.afterExit = controller.stopMagpieKeyBroker
 	controller.ops = NewOperationManager(controller)
 	return controller
 }
@@ -417,10 +426,12 @@ func (c *RuntimeController) applyPendingState(pending RuntimeModePending, expect
 				deleteMulticaPATCredentials(state)
 			}
 		} else {
+			previousMagpie := copyServiceConnection(state.Connections.Magpie)
 			state.Connections.Magpie = target
 			if pending.DeleteCredentials {
 				deleteMagpieKeyCredentials(state)
 			}
+			reconcileToolBindingsOnConnectionChange(state, previousMagpie, target)
 		}
 		return nil
 	})
@@ -1630,6 +1641,7 @@ func (c *RuntimeController) shutdown(grace time.Duration) {
 				stopConfirmed = false
 			}
 		}
+		c.stopMagpieKeyBroker()
 		// 4. Release the shared runtime lock only when writes finished and the
 		// daemon stop was confirmed. Otherwise keep the lock until the process
 		// exits so no other entry can overlap unconfirmed work.

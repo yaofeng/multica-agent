@@ -53,6 +53,8 @@
 </p></div>
 </header>
 
+{{template "syncKeyAvailability" .}}
+
 {{if eq .View.Entry.Kind "no_key"}}
 <article class="card" id="sync-entry-card" data-sync-entry="no_key">
 <h2>还没有配置 Magpie 密钥</h2>
@@ -254,5 +256,26 @@
 <article class="card" id="sync-source-card">
 <header class="chead"><h2>来源</h2><span class="badge ok" id="sync-source-badge">{{if .View.Source.KeySource}}{{.View.Source.KeySource}}{{else}}未配置{{end}}</span></header>
 {{template "syncReconcileBlock" .}}
+</article>
+{{end}}
+
+{{define "syncKeyAvailability"}}
+<article class="card" id="sync-key-availability" data-sync-key-availability>
+<header class="chead"><h2>任务密钥可用性</h2></header>
+{{if .View.KeyAvailability}}
+<dl class="kv cols2">
+{{range .View.KeyAvailability}}
+<div data-sync-key-tool="{{.Tool}}" data-sync-key-status="{{.Status}}">
+<dt>{{.ToolLabel}}</dt>
+<dd><span class="badge {{.BadgeClass}}" data-sync-key-badge>{{.Label}}</span>
+<span data-sync-key-detail>{{.Detail}}</span>
+{{if .NextStep}}<span class="muted" data-sync-key-next>{{.NextStep}}</span>{{end}}
+{{if .Available}}<span class="muted" data-sync-key-note>配置已写入并回读一致后，按当前连接注入任务密钥。</span>{{end}}</dd>
+</div>
+{{end}}
+</dl>
+{{else}}
+<p class="muted">暂无法确认任务密钥可用性。</p>
+{{end}}
 </article>
 {{end}}

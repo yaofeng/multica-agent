@@ -639,6 +639,8 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 		return ctx != nil && ctx.Err() != nil
 	}
 	items := make([]SyncItemResult, 0, len(selection.Targets))
+	bindings := make(map[string]ToolBinding)
+	nowTime := c.cfg.Now()
 	for index, tool := range selection.Targets {
 		if cancelled() {
 			for _, remaining := range selection.Targets[index:] {
@@ -647,6 +649,19 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 					Result:   SyncResultUnwritten,
 					Reason:   "服务正在停止，未完成自动核对。",
 					NextStep: "请等待服务启动后重试核对。",
+				}
+				if isTaskTool(remaining) {
+					item.KeyStatus = ToolKeyStatusBlocked
+					item.KeyDetail = "自动核对未完成，任务密钥已阻断；请重新同步工具配置。"
+					bindings[remaining] = ToolBinding{
+						Tool:              remaining,
+						Mode:              effective.Mode,
+						Target:            effective.Target,
+						CredentialVersion: effective.CredentialVersion,
+						Verified:          false,
+						VerifiedAt:        nowTime.UTC().Format(time.RFC3339Nano),
+						Reason:            item.KeyDetail,
+					}
 				}
 				fillSyncItemPresentation(&item)
 				items = append(items, item)
@@ -667,6 +682,19 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 				Result: SyncResultUnwritten,
 				Class:  "地址不可用",
 				Reason: sanitizeSyncText(planErr.Error(), resolved.Key),
+			}
+			if isTaskTool(tool) {
+				item.KeyStatus = ToolKeyStatusBlocked
+				item.KeyDetail = "地址不可用，自动核对未完成，任务密钥已阻断。"
+				bindings[tool] = ToolBinding{
+					Tool:              tool,
+					Mode:              effective.Mode,
+					Target:            effective.Target,
+					CredentialVersion: effective.CredentialVersion,
+					Verified:          false,
+					VerifiedAt:        nowTime.UTC().Format(time.RFC3339Nano),
+					Reason:            item.KeyDetail,
+				}
 			}
 			fillSyncItemPresentation(&item)
 			items = append(items, item)
@@ -705,6 +733,12 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 			fillSyncItemPresentation(&item)
 			toolItems = []SyncItemResult{item}
 		}
+		if isTaskTool(tool) {
+			toolBindings := c.syncToolBindingsFromItems(cfg, effective, toolItems, nowTime)
+			for key, value := range toolBindings {
+				bindings[key] = value
+			}
+		}
 		items = append(items, toolItems...)
 		for _, item := range toolItems {
 			if hint := syncKeyStatusHintIfNeeded(item.Tool, item.KeyStatus); hint != "" {
@@ -712,15 +746,23 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 			}
 		}
 	}
+	if len(bindings) > 0 {
+		if err := c.store.Update(func(state *State) error {
+			applyToolBindings(state, bindings)
+			return nil
+		}); err != nil {
+			appendReconcileWarning(&warnings, "自动核对结果未能写入任务密钥绑定。", resolved.Key)
+		}
+	}
 	record := syncReconcileTerminalRecord(trigger, syncReconcileNow(c), items, warnings)
 	_ = c.storeReconcileRecord(record)
 }
 
 func syncKeyStatusHintIfNeeded(tool, status string) string {
-	if tool != "dsh" && tool != "codex" {
+	if !isTaskTool(tool) {
 		return ""
 	}
-	if status == "missing" || status == "mismatch" {
+	if status != ToolKeyStatusAvailable && status != "" {
 		return syncKeyStatusHint(status)
 	}
 	return ""

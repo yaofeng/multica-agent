@@ -159,7 +159,7 @@ docker compose exec runtime nvidia-smi
 | `dsh` | `@deepseek-ai/dsh` |
 | `pnpm` | 供 DSH 安装 Multica runtime profile 使用 |
 | `gh` | GitHub CLI（prepare 时下载的官方 .deb，构建时本地安装） |
-| `runtime-manager` | Go 二进制（`render-config`、`web-init`、`serve`）；兼容入口 `/usr/local/bin/render-config` |
+| `runtime-manager` | Go 二进制（`render-config`、`web-init`、`serve`）；兼容入口 `/usr/local/bin/render-config`；Web 任务密钥 wrapper 入口 `/usr/local/bin/multica-codex-wrapper`、`/usr/local/bin/multica-dsh-wrapper` |
 | 常用工具 | git/git-lfs、curl、jq、ripgrep、python3、build-essential、tmux、bubblewrap 等 |
 
 检查：
@@ -371,13 +371,14 @@ DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在�
   HTTP 重定向（3xx 按拉取失败告警）；响应不完整或 JSON 后有多余数据会被拒绝并
   告警。旧入口与继承启动自动渲染不强制 8 MiB 响应上限（可选配置），Web 页面
   「查询密钥」/「刷新模型」强制 8 MiB。
-- **无 `MAGPIE_API_KEY` 时**：DSH/Claude 仍渲染 MCP 条目，但省略或移除受管的
+- **无 `MAGPIE_API_KEY` 时**（旧 `render-config` 或继承模式未配置密钥）：DSH/Claude 仍渲染 MCP 条目，但省略或移除受管的
   `Authorization` 头（用户自定义头保留）；Codex 保留同地址的手写 `http_headers`
   和 provider 明文 `experimental_bearer_token`，只移除受管环境变量引用
   （`env_key`、`bearer_token_env_var`）。若地址变化会携带已有凭据（Codex provider
   明文 token、MCP 凭据头、Claude 已有 token），对应项跳过更新并告警。旧
   `render-config` 不主动清理同址用户手写凭据；显式清理只由后续 Web 在确认仍是
-  受管副本且地址匹配时执行。
+  受管副本且地址匹配时执行。Web 接管模式保存的密钥只用于生成上述环境变量引用，
+  不会写入 DSH/Codex 配置文件；任务启动时由 wrapper 注入当前密钥。
 
 ### Claude Code 与另外两个工具的差异
 
@@ -390,6 +391,27 @@ Claude Code 没有独立的模型清单文件，只认 `ANTHROPIC_*` 环境变�
 Claude 的 token 以字面量写进 `settings.json`（Claude Code 的 `env` 不支持引用
 其他环境变量）；Codex 使用 `env_key` / `bearer_token_env_var`，DSH 使用
 `apiKeyEnv` 与 `!!js process.env.MAGPIE_API_KEY`，后两者不会把 key 落到配置文件里。
+
+### Web 任务密钥注入
+
+Web 接管模式下，runtime-manager 启动受管 daemon 时设置 `MULTICA_CODEX_PATH`、
+`MULTICA_DSH_PATH` 指向镜像内的 `/usr/local/bin/multica-codex-wrapper` 与
+`/usr/local/bin/multica-dsh-wrapper`（均指向 `runtime-manager`），并设置
+`MULTICA_MAGPIE_KEY_SOCKET` 指向运行目录下的 `magpie-key.sock`；同时强制
+`MULTICA_WARM_POOL=0`，保证每次任务启动都重新获取当前密钥。daemon 环境会移除继承的
+`MAGPIE_API_KEY`、`MAGPIE_BASE_URL`、`MULTICA_DEBUG` 以及旧的 wrapper/socket/warm-pool
+变量，任务不会从容器环境变量或旧 Compose 值取得密钥。wrapper 在 exec 真实工具前通过
+受限本地 socket 请求当前密钥，broker 校验调用进程 UID、PID 及其与受管 daemon 的父子
+关系，并复用 Magpie 绑定解析；版本查询与插件安装不依赖密钥，模型发现和 DSH probe 仍可
+运行。被拒绝或 broker 不可用时 wrapper 仍 exec 原工具，但不注入密钥，也不回退 Compose。
+
+任务密钥按工具绑定发放：首次接管或网关变化后，只有同步成功且回读模型与 MCP 地址均匹配
+当前网关的工具才可用；旧地址、同步不完整残留的旧 MCP 地址、写入失败或状态错误会阻断
+受影响工具并提示重新同步，绝不把新密钥发往旧地址。已写入的 `sync.connection` 不能单独
+信任。同目标换钥保留已验证的地址绑定并更新凭据版本，任务启动时动态取得新密钥，无需
+重新同步；旧密钥立即失效。升级已有部署时先核验当前配置，匹配则采纳。恢复继承模式时
+按原 Compose 配置重新核验地址后再使用；禁用、解密失败或状态存储只读时均不回退 Compose。
+非 Web 启动流程（旧 `render-config` 与继承模式启动自动渲染）保持不变。
 
 Claude Code 的 user-scope MCP 配置在 `~/.claude.json`，这个文件目前**没有**从宿主
 挂载（compose 只挂载了 `~/.claude` 目录），所以它是容器内的文件：同一容器重启会

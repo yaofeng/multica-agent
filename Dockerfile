@@ -126,6 +126,8 @@ COPY --from=build /licenses/ /usr/share/doc/runtime-manager/
 COPY scripts/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/runtime-manager /usr/local/bin/docker-entrypoint.sh \
  && ln -sf runtime-manager /usr/local/bin/render-config \
+ && ln -sf runtime-manager /usr/local/bin/multica-codex-wrapper \
+ && ln -sf runtime-manager /usr/local/bin/multica-dsh-wrapper \
  && mkdir -p /workspace /home/ubuntu/.multica \
  && chown -R ubuntu:ubuntu /workspace /home/ubuntu
 

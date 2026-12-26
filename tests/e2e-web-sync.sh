@@ -1479,12 +1479,12 @@ for tool in ("dsh", "codex", "claude"):
     assert item["result"] == "written" and item.get("files"), item
     assert item.get("description"), item
     assert item.get("next_step", "") == "", item
-assert "新进程可取得 Key" in items_by_tool["dsh"]["description"], items_by_tool["dsh"]
+assert "回读通过 · 配置已写入。任务密钥可用。" in items_by_tool["dsh"]["description"], items_by_tool["dsh"]
 claude_item = items_by_tool["claude"]
 assert "回读通过 · 生效未验证。" in claude_item["description"], claude_item
 assert "已写入明文 Key：~/.claude/settings.json、~/.claude.json。" in claude_item["description"], claude_item
 assert "容器内的 MCP 文件在容器重建后会丢失。" in claude_item["description"], claude_item
-assert "新进程可取得 Key" not in claude_item["description"], claude_item
+assert "任务密钥可用" not in claude_item["description"], claude_item
 dsh_files = " ".join(items_by_tool["dsh"]["files"])
 assert ".dsh/cordis.patch.yml" in dsh_files and ".dsh/profiles/multica/cordis.patch.yml" in dsh_files, dsh_files
 codex_files = " ".join(items_by_tool["codex"]["files"])
@@ -1555,7 +1555,7 @@ for needle in [
     'data-sync-result-tool="codex"',
     'data-sync-result-tool="claude"',
     'class="badge ok">已写入</span>',
-    "回读通过 · 新进程可取得 Key。",
+    "回读通过 · 配置已写入。任务密钥可用。",
     "回读通过 · 生效未验证。",
     "已写入明文 Key：~/.claude/settings.json、~/.claude.json。",
     "容器内的 MCP 文件在容器重建后会丢失。",

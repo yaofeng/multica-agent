@@ -18,6 +18,12 @@ func main() {
 	if program == "render-config" {
 		os.Exit(render.Run(render.LoadConfig()))
 	}
+	if program == "multica-codex-wrapper" {
+		os.Exit(web.RunToolWrapper("codex", os.Args[1:]))
+	}
+	if program == "multica-dsh-wrapper" {
+		os.Exit(web.RunToolWrapper("dsh", os.Args[1:]))
+	}
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: runtime-manager <render-config|serve|web-init|runtime-gate>")
 		os.Exit(2)

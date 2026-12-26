@@ -89,6 +89,27 @@ type SyncSourceView struct {
 	ClaudeMCP        *SyncClaudeMCPView `json:"claude_mcp,omitempty"`
 }
 
+type SyncToolKeyView struct {
+	Tool      string `json:"tool"`
+	ToolLabel string `json:"tool_label"`
+	Status    string `json:"status"`
+	Label     string `json:"label"`
+	Available bool   `json:"available"`
+	Detail    string `json:"detail,omitempty"`
+	NextStep  string `json:"next_step,omitempty"`
+}
+
+func (v SyncToolKeyView) BadgeClass() string {
+	switch v.Status {
+	case ToolKeyStatusAvailable:
+		return "ok"
+	case ToolKeyStatusVerificationRequired:
+		return "warn"
+	default:
+		return "err"
+	}
+}
+
 type SyncScopeView struct {
 	Targets       []string               `json:"targets"`
 	Contents      []string               `json:"contents"`
@@ -119,6 +140,7 @@ type SyncResultView struct {
 type SyncPageView struct {
 	Entry                SyncEntryView      `json:"entry"`
 	Source               SyncSourceView     `json:"source"`
+	KeyAvailability      []SyncToolKeyView  `json:"key_availability,omitempty"`
 	ConfirmedScope       *SyncScopeView     `json:"confirmed_scope,omitempty"`
 	LastSync             *SyncResultView    `json:"last_sync,omitempty"`
 	Operation            *Operation         `json:"operation,omitempty"`
@@ -823,18 +845,22 @@ func syncRefusalLabel(class string) string {
 }
 
 func syncKeyStatusText(status string) string {
-	if status == "available" {
-		return "新进程可取得 Key"
+	switch status {
+	case ToolKeyStatusAvailable:
+		return "任务密钥可用"
+	case ToolKeyStatusBlocked, "missing", "mismatch":
+		return "任务密钥不可用"
+	default:
+		return "任务密钥需重新同步"
 	}
-	return "生效未验证"
 }
 
 func syncKeyStatusHint(status string) string {
 	switch status {
-	case "missing":
-		return "容器环境变量里没有 MAGPIE_API_KEY，新启动的 DSH、Codex 进程取不到密钥。请在启动容器时设置它，值与当前使用的密钥一致。"
-	case "mismatch":
-		return "容器环境变量里的 MAGPIE_API_KEY 与当前使用的密钥不一致，新启动的 DSH、Codex 进程会用到环境变量里的那个。请更新环境变量后重建容器。"
+	case ToolKeyStatusVerificationRequired:
+		return "任务密钥可用性：需重新同步。请在工具同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。"
+	case ToolKeyStatusBlocked, "missing", "mismatch":
+		return "任务密钥可用性：不可用。请按同步结果重新同步工具配置，回读通过后新启动的任务才会取得密钥。"
 	default:
 		return ""
 	}
@@ -1151,8 +1177,19 @@ func syncItemPresentation(item SyncItemResult) string {
 			}
 			return desc
 		}
-		return "回读通过 · " + syncKeyStatusText(item.KeyStatus) + "。运行中的任务没有中断，重启 " + name + " 后生效。"
+		return syncTaskWrittenPresentation(item, name)
 	case SyncResultUnchanged:
+		if isTaskTool(item.Tool) {
+			desc := "配置已写入；内容已是最新，文件没有改动。"
+			if item.KeyStatus == ToolKeyStatusAvailable {
+				return desc + "任务密钥可用。"
+			}
+			desc += "任务密钥不可用。"
+			if detail := strings.TrimSpace(item.KeyDetail); detail != "" {
+				desc += "原因：" + syncSentence(detail)
+			}
+			return desc + "请重新同步工具配置。"
+		}
 		return "内容已是最新，文件没有改动。"
 	case SyncResultSkipped:
 		if item.Tool == "claude" {
@@ -1186,6 +1223,19 @@ func syncItemPresentation(item SyncItemResult) string {
 	default:
 		return syncSentence(syncReasonDisplay(item))
 	}
+}
+
+func syncTaskWrittenPresentation(item SyncItemResult, name string) string {
+	desc := "回读通过 · 配置已写入。"
+	if item.KeyStatus == ToolKeyStatusAvailable {
+		return desc + "任务密钥可用。运行中的任务没有中断，重启 " + name + " 后生效。"
+	}
+	desc += "任务密钥不可用。"
+	if detail := strings.TrimSpace(item.KeyDetail); detail != "" {
+		desc += "原因：" + syncSentence(detail)
+	}
+	desc += "请重新同步工具配置。运行中的任务没有中断，重启 " + name + " 后生效。"
+	return desc
 }
 
 func fillSyncItemPresentation(item *SyncItemResult) {
@@ -1229,13 +1279,19 @@ func SyncResultBadgeLabel(result string) string {
 }
 
 func SyncResultKeyHint(item SyncItemResult) string {
-	if item.Tool != "dsh" && item.Tool != "codex" {
+	if !isTaskTool(item.Tool) {
 		return ""
 	}
-	if item.KeyStatus == "missing" || item.KeyStatus == "mismatch" {
-		return syncKeyStatusHint(item.KeyStatus)
+	if item.KeyStatus == ToolKeyStatusAvailable {
+		return ""
 	}
-	return ""
+	if item.KeyStatus == "" {
+		return ""
+	}
+	if detail := strings.TrimSpace(item.KeyDetail); detail != "" {
+		return "任务密钥可用性：不可用。" + syncSentence(detail) + "请重新同步工具配置。"
+	}
+	return syncKeyStatusHint(item.KeyStatus)
 }
 
 func (v SyncPageView) ResultItems() []SyncItemResult {
@@ -1411,9 +1467,15 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 		reconcileView := c.syncReconcileUnavailableView("状态存储只读，无法读取同步状态。")
 		view.Source = SyncSourceView{Mode: magpieModeOf(snapshot), ModeLabel: "状态存储只读", AddressValid: false, Reconcile: reconcileView}
 		view.Reconcile = reconcileView
+		view.KeyAvailability = blockedToolKeyAvailability("状态存储只读，无法确认任务密钥可用性。")
 		return view
 	}
 	resolved, resolveFailure := c.magpieResolveBinding(snapshot)
+	if blocked != nil {
+		view.KeyAvailability = blockedToolKeyAvailability(blocked.Reason)
+	} else {
+		view.KeyAvailability = c.syncToolKeyAvailability(snapshot, resolved, resolveFailure)
+	}
 	query, queryFailure := c.magpieCachedQuery(resolved.Binding)
 	modelsSnapshot := c.magpieModelsSnapshot(resolved.Binding)
 	models, renderModels, modelsFailure := modelsSnapshot.View, modelsSnapshot.RenderModels, modelsSnapshot.Failure
