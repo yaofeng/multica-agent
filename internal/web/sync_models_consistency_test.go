@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"net"
 	"net/http"
 	"os"
@@ -243,6 +244,43 @@ func runSyncModelConsistencyCase(t *testing.T, modelsBody string, wantIDs []stri
 	startupFiles := snapshotSyncToolFiles(t, startupHome)
 	if len(pageFiles) == 0 {
 		t.Fatal("page sync wrote no files")
+	}
+	claudeFile, exists := pageFiles[filepath.Join(".claude", "settings.json")]
+	if !exists {
+		t.Fatalf("page sync did not write .claude/settings.json: %v", describeSyncToolFileNames(pageFiles))
+	}
+	var claudeSettings struct {
+		ModelPicker struct {
+			Options []struct {
+				Model       string `json:"model"`
+				Label       string `json:"label"`
+				Description string `json:"description"`
+			} `json:"options"`
+			ReplaceBuiltInOptions bool `json:"replaceBuiltInOptions"`
+		} `json:"modelPicker"`
+	}
+	if err := json.Unmarshal([]byte(claudeFile.content), &claudeSettings); err != nil {
+		t.Fatalf("parse Claude settings: %v", err)
+	}
+	if !claudeSettings.ModelPicker.ReplaceBuiltInOptions {
+		t.Fatalf("Claude modelPicker replacement flag = false: %s", claudeFile.content)
+	}
+	if len(claudeSettings.ModelPicker.Options) != len(wantIDs) {
+		t.Fatalf("Claude modelPicker options = %+v, want %v", claudeSettings.ModelPicker.Options, wantIDs)
+	}
+	for index, option := range claudeSettings.ModelPicker.Options {
+		if option.Model != wantIDs[index] || option.Description != "via Magpie" {
+			t.Fatalf("Claude modelPicker option %d = %+v, want model %q", index, option, wantIDs[index])
+		}
+		if option.Label == "" {
+			t.Fatalf("Claude modelPicker option %d has empty label", index)
+		}
+	}
+	if claudeSettings.ModelPicker.Options[0].Label != modelName {
+		t.Fatalf("Claude modelPicker first label = %q, want %q", claudeSettings.ModelPicker.Options[0].Label, modelName)
+	}
+	if strings.Contains(claudeFile.content, "behavesAs") {
+		t.Fatalf("Claude settings unexpectedly contain behavesAs: %s", claudeFile.content)
 	}
 	if describeSyncToolFileNames(pageFiles) == nil || strings.Join(describeSyncToolFileNames(pageFiles), ",") != strings.Join(describeSyncToolFileNames(startupFiles), ",") {
 		t.Fatalf("file sets differ:\n page: %v\n startup: %v", describeSyncToolFileNames(pageFiles), describeSyncToolFileNames(startupFiles))

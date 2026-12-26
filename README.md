@@ -160,7 +160,7 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 | `MULTICA_WEB_MAGPIE_CA_FILE` | 空 | 追加信任的 Magpie 私有 CA PEM 路径（容器内） |
 | `MAGPIE_BASE_URL` | 空 | Magpie 网关根地址；设置后渲染模型与 MCP |
 | `MAGPIE_API_KEY` | 空 | Magpie 密钥 |
-| `MAGPIE_DEFAULT_MODEL` | 空 | 希望三个工具默认选中的模型 |
+| `MAGPIE_DEFAULT_MODEL` | 空 | 希望三个工具默认选中的模型（须与 `/v1/models` 的 `id` 完全一致） |
 | `DEEPSEEK_API_KEY` | 空 | DSH 内置 `deepseek-official` provider 密钥 |
 | `GH_TOKEN` | 空 | GitHub token，写入容器 `gh` 配置并用于 HTTPS Git |
 | `MULTICA_DSH_PROFILE_BUNDLE` | `/opt/dsh-bundle/dsh-runtime.tgz` | DSH runtime bundle 路径；设为空禁用自动安装 |

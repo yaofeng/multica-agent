@@ -1435,6 +1435,21 @@ for alias in [
     "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
 ]:
     assert claude_settings["env"][alias] == DEFAULT_MODEL, (alias, claude_settings)
+claude_picker = claude_settings.get("modelPicker")
+assert claude_picker and claude_picker.get("replaceBuiltInOptions") is True, claude_picker
+assert "behavesAs" not in claude_settings and "behavesAs" not in claude_picker, claude_settings
+claude_picker_options = claude_picker.get("options")
+assert claude_picker_options and len(claude_picker_options) == 3, claude_picker_options
+for option, expected_model, expected_label in zip(
+    claude_picker_options,
+    ["group/deepseek-v4.1-flash", DEFAULT_MODEL, "nanogpt/z-ai/glm-5.3-uncensored"],
+    ["group/deepseek-v4.1-flash", "GLM 5.3 Flash", "nanogpt/z-ai/glm-5.3-uncensored"],
+):
+    assert option == {
+        "model": expected_model,
+        "label": expected_label,
+        "description": "via Magpie",
+    }, option
 assert stat.S_IMODE(os.stat(os.path.join(HOME, ".claude", "settings.json")).st_mode) == 0o600
 claude_config_raw = read_text(os.path.join(HOME, ".claude.json"))
 claude_config = json.loads(claude_config_raw)

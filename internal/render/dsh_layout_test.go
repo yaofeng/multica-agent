@@ -570,7 +570,7 @@ func TestDSHDuplicateValidationPrecedesCredentialConflict(t *testing.T) {
 	if _, conflict := warningLineContaining(stderr, "dsh provider", "existing credential"); conflict {
 		t.Fatalf("credential conflict ran before duplicate validation: %s", stderr)
 	}
-	if count := countLinesContaining(stderr, "duplicate"); count != 1 {
+	if count := countWarningLinesContaining(stderr, "duplicate model id", "config.providers.magpie", "leaving DSH profile unchanged"); count != 1 {
 		t.Fatalf("expected one duplicate warning line, got %d: %s", count, stderr)
 	}
 	if got := readFile(t, profilePath); got != profileText {

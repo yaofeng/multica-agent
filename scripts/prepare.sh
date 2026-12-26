@@ -63,6 +63,12 @@ case "$MULTICA_VERSION_DEFAULT" in ''|*[!0-9A-Za-z._-]*)
     die "MULTICA_VERSION in scripts/versions.env is missing or invalid (got '${MULTICA_VERSION_DEFAULT}')"
 ;; esac
 case "$MULTICA_VERSION" in ''|*[!0-9A-Za-z._-]*) die "Invalid MULTICA_VERSION '${MULTICA_VERSION}'" ;; esac
+case "$CLAUDE_CODE_VERSION" in ''|*[!0-9A-Za-z._-]*)
+    die "CLAUDE_CODE_VERSION in scripts/versions.env is missing or invalid (got '${CLAUDE_CODE_VERSION}')"
+;; esac
+case "$DSH_VERSION" in ''|*[!0-9A-Za-z._-]*)
+    die "DSH_VERSION in scripts/versions.env is missing or invalid (got '${DSH_VERSION}')"
+;; esac
 
 # Validate MULTICA_EXEC_CHECK early so a typo fails before any download or
 # build work. Values are case-sensitive: auto, require, or skip.
@@ -82,9 +88,9 @@ if [ -n "$GH_SHA256_ENV" ]; then
 fi
 
 NPM_PACKAGES=(
-  "@anthropic-ai/claude-code"
+  "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
   "@openai/codex"
-  "@deepseek-ai/dsh"
+  "@deepseek-ai/dsh@${DSH_VERSION}"
   pnpm
 )
 # npm 11 blocks lifecycle scripts unless the packages are allow-listed.
