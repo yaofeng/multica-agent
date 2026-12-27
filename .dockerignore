@@ -4,3 +4,5 @@ secrets/
 *.log
 .git/
 offline/debs/partial/
+# Legacy root-level Node tarballs (moved into offline/node/ by prepare.sh).
+offline/node-*-linux-*.tar.xz
