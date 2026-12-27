@@ -76,9 +76,10 @@ tests/verify-image.sh
 
 `verify-image.sh` 会从 Dockerfile 的 `verify-helper` 构建阶段导出 Go 验证辅助程序
 并复制进隔离容器（不进入运行镜像）；`--refresh-models` 的裁剪逻辑也在该辅助程序
-里实现，不再需要 Python。即使使用 `--no-build`，脚本仍需要 `offline/go/` 和
-`offline/vendor/` 来通过 Dockerfile 构建阶段导出 helper（脚本会在启动容器前检查
-并在缺失时提示先运行 `./scripts/prepare.sh`）；`--no-build` 只是复用已有的运行镜像。
+里实现，不再需要 Python。即使使用 `--no-build`，脚本仍需要 `offline/go/`、
+`offline/build-inputs/go.env` 和 `offline/vendor/` 来通过 Dockerfile 构建阶段导出
+helper（脚本会在启动容器前检查并在缺失时提示先运行 `./scripts/prepare.sh`）；
+`--no-build` 只是复用已有的运行镜像。
 
 > vendor 缓存键只由 Go 版本、`go.mod`/`go.sum` 以及 `cmd/`、`internal/` 下所有
 > `.go` 文件（含 `_test.go`）的静态 import 路径集合决定：`go mod vendor` 的输出

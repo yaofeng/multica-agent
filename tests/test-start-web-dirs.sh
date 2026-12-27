@@ -137,7 +137,7 @@ setup_project() {
     (
         . "$ROOT/scripts/versions.env"
         : >"$project/offline/go/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
-        : >"$project/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
+        : >"$project/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
     )
     : >"$project/offline/bin/multica"
     chmod +x "$project/offline/bin/multica"

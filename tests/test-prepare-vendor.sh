@@ -585,8 +585,8 @@ case "$url" in
         version="${version##*/}"
         name="node-${version}-linux-x64.tar.xz"
         sha="${FAKE_NODE_SHA:-}"
-        if [ -z "$sha" ] && [ -f "offline/$name" ]; then
-            sha="$(sha256sum "offline/$name" | awk '{print $1}')"
+        if [ -z "$sha" ] && [ -f "offline/node/$name" ]; then
+            sha="$(sha256sum "offline/node/$name" | awk '{print $1}')"
         fi
         if [ -z "$sha" ]; then
             echo "fake curl: no checksum available for $name" >&2
@@ -693,11 +693,11 @@ make_repo() {
 
     # Dummy cached assets satisfy every stage without network, with the locked
     # digests in this throwaway repository rewritten to match the fixtures.
-    printf 'node\n' > "$root/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
+    printf 'node\n' > "$root/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
     printf 'fake-go-tarball\n' > "$root/offline/go/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
     printf 'gh-deb\n' > "$root/offline/gh/gh_${GH_VERSION}_linux_${GH_ARCH}.deb"
     local node_sha go_sha gh_sha
-    node_sha="$(SHA256 "$root/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")"
+    node_sha="$(SHA256 "$root/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")"
     go_sha="$(SHA256 "$root/offline/go/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz")"
     gh_sha="$(SHA256 "$root/offline/gh/gh_${GH_VERSION}_linux_${GH_ARCH}.deb")"
     sed -e "s/^NODE_SHA256=.*/NODE_SHA256=\"${node_sha}\"/" \
@@ -1810,7 +1810,7 @@ echo "PASS multica-exec-check-invalid: case-sensitive values reject invalid inpu
 #     The trusted digest is locked locally, so no SHA256SUMS request is made.
 repo="$WORK/node-retry"
 make_repo "$repo"
-node_tar="$repo/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
+node_tar="$repo/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
 rm -f "$node_tar"
 set_versions_digest "$repo" NODE_SHA256 "$node_good_sha"
 mkdir -p "$repo/.tmp" "$WORK/node-retry-state"
@@ -1843,7 +1843,7 @@ echo "PASS node-retry: archive download retried and installed without checksum-l
 for mode in old none; do
     repo="$WORK/node-always-$mode"
     make_repo "$repo"
-    node_tar="$repo/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
+    node_tar="$repo/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
     if [ "$mode" = old ]; then
         printf 'old-node-tarball\n' > "$node_tar"
     else
@@ -1884,7 +1884,7 @@ echo "PASS node-always: old cache preserved and no partial tarball"
 # 6e. Node download returning content with the wrong checksum is rejected.
 repo="$WORK/node-mismatch"
 make_repo "$repo"
-node_tar="$repo/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
+node_tar="$repo/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
 printf 'old-node-tarball\n' > "$node_tar"
 set_versions_digest "$repo" NODE_SHA256 "$node_good_sha"
 mkdir -p "$repo/.tmp" "$WORK/node-mismatch-state"
@@ -1904,7 +1904,7 @@ echo "PASS node-mismatch: checksum mismatch kept old cache and left no partial f
 # 6f. Every run re-validates the cached Node tarball and cached gh .deb locally.
 repo="$WORK/node-cache-bad"
 make_repo "$repo"
-node_tar="$repo/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
+node_tar="$repo/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
 printf 'corrupt-node-cache\n' > "$node_tar"
 corrupt_node_sha="$(SHA256 "$node_tar")"
 good_node_sha="$(printf 'node\n' | sha256sum | awk '{print $1}')"
@@ -2385,7 +2385,7 @@ repo="$WORK/offline-cache"
 make_repo "$repo"
 mkdir -p "$repo/.tmp"
 rm -f "$repo/offline/gh/.gh-${GH_VERSION}-linux-${GH_ARCH}.sha256"
-before_node="$(SHA256 "$repo/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")"
+before_node="$(SHA256 "$repo/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")"
 before_gh="$(SHA256 "$repo/offline/gh/gh_${GH_VERSION}_linux_${GH_ARCH}.deb")"
 before_debs="$(cat "$repo/offline/debs/.packages.sha256")"
 log="$WORK/offline-cache.log"
@@ -2402,13 +2402,55 @@ if [ -f "$WORK/offline-cache.docker.log" ] && grep -q '^docker run' "$WORK/offli
     echo "FAIL offline-cache: cache hit invoked a container" >&2
     exit 1
 fi
-[ "$(SHA256 "$repo/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")" = "$before_node" ] || { echo "FAIL offline-cache: Node cache changed" >&2; exit 1; }
+[ "$(SHA256 "$repo/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")" = "$before_node" ] || { echo "FAIL offline-cache: Node cache changed" >&2; exit 1; }
 [ "$(SHA256 "$repo/offline/gh/gh_${GH_VERSION}_linux_${GH_ARCH}.deb")" = "$before_gh" ] || { echo "FAIL offline-cache: gh cache changed" >&2; exit 1; }
 [ "$(cat "$repo/offline/debs/.packages.sha256")" = "$before_debs" ] || { echo "FAIL offline-cache: apt stamp changed" >&2; exit 1; }
 [ -f "$repo/offline/gh/.gh-${GH_VERSION}-linux-${GH_ARCH}.sha256" ] || { cat "$log" >&2; echo "FAIL offline-cache: locked gh cache digest not backfilled" >&2; exit 1; }
 grep -q "$before_gh" "$repo/offline/gh/.gh-${GH_VERSION}-linux-${GH_ARCH}.sha256" || { echo "FAIL offline-cache: backfilled locked gh digest wrong" >&2; exit 1; }
 assert_no_asset_leftovers "$repo" || exit 1
+grep -qx "NODE_VERSION='${NODE_VERSION}'" "$repo/offline/build-inputs/node.env" || { cat "$log" >&2; echo "FAIL offline-cache: Node build input version missing" >&2; exit 1; }
+grep -qx "NODE_ARCH='${NODE_ARCH}'" "$repo/offline/build-inputs/node.env" || { cat "$log" >&2; echo "FAIL offline-cache: Node build input arch missing" >&2; exit 1; }
+grep -qx "NODE_TARBALL='node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz'" "$repo/offline/build-inputs/node.env" || { cat "$log" >&2; echo "FAIL offline-cache: Node build input tarball missing" >&2; exit 1; }
+grep -qx "GO_VERSION='${GO_VERSION}'" "$repo/offline/build-inputs/go.env" || { cat "$log" >&2; echo "FAIL offline-cache: Go build input version missing" >&2; exit 1; }
+grep -qx "GO_ARCH='${GO_ARCH}'" "$repo/offline/build-inputs/go.env" || { cat "$log" >&2; echo "FAIL offline-cache: Go build input arch missing" >&2; exit 1; }
+grep -qx "GO_TARBALL='go${GO_VERSION}.linux-${GO_ARCH}.tar.gz'" "$repo/offline/build-inputs/go.env" || { cat "$log" >&2; echo "FAIL offline-cache: Go build input tarball missing" >&2; exit 1; }
 echo "PASS offline-cache: cache hit succeeds without network and backfills gh digest"
+
+# 6j-1. Legacy root-level Node tarball is verified and moved into offline/node/,
+#       and stale toolchain tarballs are removed after the current ones verify.
+repo="$WORK/node-legacy"
+make_repo "$repo"
+mv "$repo/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" \
+    "$repo/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
+mkdir -p "$repo/.tmp"
+log="$WORK/node-legacy.log"
+run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" FAKE_CURL_FAIL_ALL=1 || {
+    cat "$log" >&2
+    echo "FAIL node-legacy: prepare failed with legacy Node tarball" >&2
+    exit 1
+}
+[ -f "$repo/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" ] || { cat "$log" >&2; echo "FAIL node-legacy: tarball was not moved into offline/node/" >&2; exit 1; }
+[ ! -e "$repo/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" ] || { echo "FAIL node-legacy: legacy root tarball was left behind" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS node-legacy: verified root Node tarball migrated to offline/node/"
+
+repo="$WORK/tarball-cleanup"
+make_repo "$repo"
+printf 'stale-node\n' > "$repo/offline/node/node-v0.0.0-linux-x64.tar.xz"
+printf 'stale-go\n' > "$repo/offline/go/go0.0.0.linux-amd64.tar.gz"
+mkdir -p "$repo/.tmp"
+log="$WORK/tarball-cleanup.log"
+run_prepare "$repo" "$log" TMPDIR="$repo/.tmp" FAKE_CURL_FAIL_ALL=1 || {
+    cat "$log" >&2
+    echo "FAIL tarball-cleanup: prepare failed with stale tarballs" >&2
+    exit 1
+}
+[ ! -e "$repo/offline/node/node-v0.0.0-linux-x64.tar.xz" ] || { echo "FAIL tarball-cleanup: stale Node tarball was not removed" >&2; exit 1; }
+[ ! -e "$repo/offline/go/go0.0.0.linux-amd64.tar.gz" ] || { echo "FAIL tarball-cleanup: stale Go tarball was not removed" >&2; exit 1; }
+[ -f "$repo/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" ] || { echo "FAIL tarball-cleanup: current Node tarball missing" >&2; exit 1; }
+[ -f "$repo/offline/go/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" ] || { echo "FAIL tarball-cleanup: current Go tarball missing" >&2; exit 1; }
+assert_no_asset_leftovers "$repo" || exit 1
+echo "PASS tarball-cleanup: stale toolchain tarballs removed after verification"
 
 # 6k. npm staging: retry config is passed, transient failure recovers, success
 #     replaces the old prefix with a verified stamp; persistent failure or a
@@ -3008,7 +3050,7 @@ real_offline="$WORK/symlink-root-real-offline"
 mv "$repo/offline" "$real_offline"
 ln -s "$real_offline" "$repo/offline"
 mkdir -p "$repo/.tmp"
-root_node_sha="$(SHA256 "$real_offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")"
+root_node_sha="$(SHA256 "$real_offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")"
 root_deb_sha="$(SHA256 "$real_offline/debs/pkg-001.deb")"
 root_stamp="$(cat "$real_offline/debs/.packages.sha256")"
 log="$WORK/symlink-root.log"
@@ -3018,7 +3060,7 @@ if run_prepare "$repo" "$log" FAKE_CURL_FAIL_ALL=1; then
     exit 1
 fi
 grep -q 'symbolic link' "$log" || { cat "$log" >&2; echo "FAIL symlink-root: symlink refusal message missing" >&2; exit 1; }
-[ "$(SHA256 "$real_offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")" = "$root_node_sha" ] || { cat "$log" >&2; echo "FAIL symlink-root: symlink target Node cache changed" >&2; exit 1; }
+[ "$(SHA256 "$real_offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")" = "$root_node_sha" ] || { cat "$log" >&2; echo "FAIL symlink-root: symlink target Node cache changed" >&2; exit 1; }
 [ "$(SHA256 "$real_offline/debs/pkg-001.deb")" = "$root_deb_sha" ] || { cat "$log" >&2; echo "FAIL symlink-root: symlink target deb changed" >&2; exit 1; }
 [ "$(cat "$real_offline/debs/.packages.sha256")" = "$root_stamp" ] || { echo "FAIL symlink-root: symlink target apt stamp changed" >&2; exit 1; }
 [ -z "$(find "$real_offline" -maxdepth 1 -name '.prepare-stage.*' -print)" ] || { cat "$log" >&2; echo "FAIL symlink-root: staging directory created through symlink" >&2; exit 1; }
@@ -3046,7 +3088,7 @@ repo="$WORK/repo-under-symlink-parent/child"
 ln -s "$WORK/repo-under-symlink-parent-real" "$WORK/repo-under-symlink-parent"
 make_repo "$WORK/repo-under-symlink-parent-real/child"
 mkdir -p "$repo/.tmp"
-parent_node_sha="$(SHA256 "$WORK/repo-under-symlink-parent-real/child/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")"
+parent_node_sha="$(SHA256 "$WORK/repo-under-symlink-parent-real/child/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")"
 parent_stamp="$(cat "$WORK/repo-under-symlink-parent-real/child/offline/debs/.packages.sha256")"
 log="$WORK/symlink-parent.log"
 if run_prepare "$repo" "$log" FAKE_CURL_FAIL_ALL=1; then
@@ -3055,7 +3097,7 @@ if run_prepare "$repo" "$log" FAKE_CURL_FAIL_ALL=1; then
     exit 1
 fi
 grep -q 'symbolic link' "$log" || { cat "$log" >&2; echo "FAIL symlink-parent: parent symlink refusal message missing" >&2; exit 1; }
-[ "$(SHA256 "$WORK/repo-under-symlink-parent-real/child/offline/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")" = "$parent_node_sha" ] || { cat "$log" >&2; echo "FAIL symlink-parent: Node cache changed through symlinked parent" >&2; exit 1; }
+[ "$(SHA256 "$WORK/repo-under-symlink-parent-real/child/offline/node/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz")" = "$parent_node_sha" ] || { cat "$log" >&2; echo "FAIL symlink-parent: Node cache changed through symlinked parent" >&2; exit 1; }
 [ "$(cat "$WORK/repo-under-symlink-parent-real/child/offline/debs/.packages.sha256")" = "$parent_stamp" ] || { echo "FAIL symlink-parent: apt stamp changed through symlinked parent" >&2; exit 1; }
 [ -z "$(find "$WORK/repo-under-symlink-parent-real/child/offline" -maxdepth 1 -name '.prepare-stage.*' -print)" ] || { echo "FAIL symlink-parent: staging created through symlinked parent" >&2; exit 1; }
 echo "PASS symlink-safety: symlinked cache root and parent directories refused before cleanup"

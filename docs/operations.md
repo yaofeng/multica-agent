@@ -26,17 +26,23 @@
 | 内容 | 位置 | 说明 |
 | --- | --- | --- |
 | Ubuntu `.deb` | `offline/debs/` | 在临时 `ubuntu:24.04` 容器里按基础镜像解析依赖，走 USTC 镜像 |
-| Node.js 24.24.0 | `offline/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9；版本、架构和 SHA-256 锁定在 `scripts/versions.env`，缓存命中只做本地校验 |
+| Node.js 24.24.0 | `offline/node/node-v24.24.0-linux-x64.tar.xz` | DSH 要求 Node >= 24.9；版本、架构和 SHA-256 锁定在 `scripts/versions.env`，缓存命中只做本地校验；旧版放在 `offline/` 根目录的已验证 tarball 会在下次 `prepare.sh` 时移入 `offline/node/` |
 | claude / codex / dsh / pnpm | `offline/npm-global/` | `npm install -g --prefix`，含原生二进制；Claude Code 固定 `CLAUDE_CODE_VERSION=2.1.358`，dsh 固定 `DSH_VERSION=0.3.0-rc.5`（registry 的 `latest` 为预发布版，裸包会 ETARGET） |
 | Multica CLI | `offline/bin/multica` | GitHub Release `linux-amd64`；默认固定 0.17.1（版本锁定在 `scripts/versions.env`），显式设置 `MULTICA_VERSION=<版本>` 可覆盖；暂存二进制仅在报出的版本与本次请求一致时复用；仅当本机无法执行暂存二进制（没有执行位，或探测退出码为 126/127）时才比较同目录 `multica.version` 版本戳（首行版本、次行二进制 SHA-256），版本或摘要不一致时重新下载。能执行但读不出版本不会回退到版本戳；下载解压后会先在当前宿主机探测新二进制，探测退出码 126/127 是否视为错误由 `MULTICA_EXEC_CHECK` 控制：默认 `auto` 仅在 Linux x86_64 上要求可执行（失败即报错并保留原有二进制和版本戳），`require` 在任何宿主机都要求可执行，`skip` 只告警并接受；取值区分大小写，只接受小写的 `auto`、`require`、`skip`，其他值（包括大写）会直接报错退出，不会下载或接受二进制；`--force` 不绕过该检查，报错会列出常见原因（noexec 挂载、缺少动态加载器或 glibc 过旧、受限沙箱）。允许接受不可执行的下载时告警并写入请求版本及二进制 SHA-256；非 126/127 的探测失败，或能执行但版本不一致、读不出版本时同样报错并保留原有二进制和版本戳。安装成功后写入两行版本戳；经版本戳复用时日志会注明本机未执行该二进制 |
 | GitHub CLI | `offline/gh/gh_*.deb` | 官方 release Debian 包，构建时由 apt 本地安装；默认 2.107.0 的版本、架构和 SHA-256 锁定在 `scripts/versions.env`。自定义 `GH_VERSION` 需提供可信的 `GH_SHA256`，或首次联网取得官方校验清单并在验证成功后按版本和架构原子保存摘要 |
 | DSH runtime bundle | `offline/dsh-bundle/dsh-runtime.tgz` | 从 `multica-ai/dsh-multica-runtime` 源码在宿主机 `pnpm build && pnpm pack` |
 | Go 工具链 1.27.5 | `offline/go/go1.27.5.linux-amd64.tar.gz` | 官方 linux-amd64 tarball，版本、架构与 SHA-256 锁定在 `scripts/versions.env`（复用缓存也校验） |
+| 构建版本输入 | `offline/build-inputs/go.env`、`offline/build-inputs/node.env` | 由 `scripts/prepare.sh` 从 `scripts/versions.env` 生成，只包含对应工具的版本、架构和本次精确 tarball 文件名；Dockerfile 分阶段 COPY 并通过 BuildKit 只读 bind mount 读取 `offline/go/`、`offline/node/`，升级其他工具版本不会触发对应阶段缓存失效 |
 | Go vendor | `offline/vendor/` | 在临时 `ubuntu:24.04` 容器里按 go.mod/go.sum 执行 `go mod download && go mod verify && go mod vendor`；缓存键由 Go 版本、`go.mod`/`go.sum` 与 `cmd/`、`internal/` 下所有 `.go` 文件（含 `_test.go`）的静态 import 路径集合决定，函数体或测试内容变化不重建，依赖或 import 变化自动重建 |
 
 Go、Node 与默认 gh 的版本、架构和 SHA-256 统一锁定在 `scripts/versions.env`，由
-`scripts/prepare.sh`、`Dockerfile`、`start.sh` 和 `tests/verify-image.sh` 共用；不能用
-环境变量覆盖（否则 Dockerfile `COPY` 的固定 tarball 路径会与实际下载文件不一致）。
+`scripts/prepare.sh`、`start.sh` 和 `tests/verify-image.sh` 共用；`Dockerfile` 通过
+`scripts/prepare.sh` 生成的 `offline/build-inputs/go.env` 与 `offline/build-inputs/node.env`
+精确引用本次准备的 tarball，并用 BuildKit 只读 bind mount 在安装/解包的 `RUN` 中直接读取
+本地安装包，避免大文件残留到镜像层；Go 编译使用本地 BuildKit cache mount
+（`GOCACHE=/tmp/go-cache`）。不能用环境变量覆盖版本（否则生成的 tarball 文件名会与实际
+下载文件不一致）。`prepare.sh` 验证新工具链后会清理 `offline/go/`、`offline/node/` 中
+旧版本的 tarball。
 Multica CLI 的默认版本同样锁定在 `scripts/versions.env`（当前 0.17.1，与
 `internal/web/multica_types.go` 的 `VerifiedMulticaCLIVersions` 和 `tests/verify-image.sh`
 的已验证清单保持一致），但可在执行 `prepare.sh` 时显式设置 `MULTICA_VERSION=<版本>` 覆盖。

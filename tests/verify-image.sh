@@ -63,6 +63,8 @@ command -v docker >/dev/null 2>&1 || fail "docker CLI not found on this host"
 require_helper_assets() {
     [ -f "$GO_TARBALL" ] \
         || fail "offline Go toolchain missing ($GO_TARBALL); run ./scripts/prepare.sh first (verify-helper export needs it even with --no-build)"
+    [ -f "$ROOT/offline/build-inputs/go.env" ] \
+        || fail "offline Go build input missing; run ./scripts/prepare.sh first (verify-helper export needs it even with --no-build)"
     [ -f "$ROOT/offline/vendor/modules.txt" ] \
         || fail "offline Go vendor tree missing; run ./scripts/prepare.sh first (verify-helper export needs it even with --no-build)"
 }
@@ -72,6 +74,8 @@ if [ "$NO_BUILD" = 0 ]; then
         || fail "offline assets missing; run ./scripts/prepare.sh first"
     [ -n "$(find "$ROOT/offline/debs" -maxdepth 1 -name '*.deb' -print -quit 2>/dev/null)" ] \
         || fail "offline .deb files missing; run ./scripts/prepare.sh first"
+    [ -f "$ROOT/offline/build-inputs/node.env" ] \
+        || fail "offline Node build input missing; run ./scripts/prepare.sh first"
     require_helper_assets
     echo "==> Building $IMAGE"
     docker build -t "$IMAGE" "$ROOT" || fail "docker build failed"

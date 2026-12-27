@@ -249,16 +249,34 @@ grep -Eq 'find cmd internal -type f' "$PREPARE" || fail "prepare.sh hash does no
 grep -q -- '-print0' "$PREPARE" || fail "prepare.sh hash does not use NUL-separated paths"
 grep -q -- '-0' "$PREPARE" || fail "prepare.sh hash does not consume NUL-separated paths"
 
-grep -q 'scripts/versions.env' "$DOCKERFILE" || fail "Dockerfile does not load scripts/versions.env"
+grep -q 'offline/build-inputs/go.env' "$DOCKERFILE" || fail "Dockerfile does not load the Go build input"
+grep -q 'offline/build-inputs/node.env' "$DOCKERFILE" || fail "Dockerfile does not load the Node build input"
+if grep -Eq '^[[:space:]]*COPY[[:space:]].*(scripts/versions\.env|offline/debs/?[[:space:]]|offline/gh/?[[:space:]]|offline/go/?[[:space:]]|offline/node-\*)' "$DOCKERFILE"; then
+    fail "Dockerfile must not COPY shared versions.env or large offline installers"
+fi
+for mount_src in offline/debs offline/gh offline/go offline/node; do
+    grep -q -- "--mount=type=bind,source=${mount_src}," "$DOCKERFILE" \
+        || fail "Dockerfile does not bind-mount ${mount_src}"
+done
+grep -q -- '--mount=type=cache,target=/tmp/go-cache' "$DOCKERFILE" \
+    || fail "Dockerfile does not cache the Go build directory"
+grep -q 'GO_TARBALL' "$DOCKERFILE" || fail "Dockerfile does not reference the prepared Go tarball exactly"
+grep -q 'NODE_TARBALL' "$DOCKERFILE" || fail "Dockerfile does not reference the prepared Node tarball exactly"
 if grep -Eq 'go[0-9]+\.[0-9]+\.[0-9]+\.linux-amd64|ARG (GO_VERSION|NODE_VERSION)=' "$DOCKERFILE"; then
     fail "Dockerfile still hardcodes toolchain versions or allows ARG overrides"
 fi
-grep -q 'GO_ARCH' "$DOCKERFILE" || fail "Dockerfile does not derive the Go archive from GO_ARCH"
-grep -q 'NODE_ARCH' "$DOCKERFILE" || fail "Dockerfile does not derive the Node archive from NODE_ARCH"
+grep -q 'GO_ARCH' "$DOCKERFILE" || fail "Dockerfile does not verify the Go archive architecture"
+grep -q 'build-inputs/go.env' "$PREPARE" || fail "prepare.sh does not generate the Go build input"
+grep -q 'build-inputs/node.env' "$PREPARE" || fail "prepare.sh does not generate the Node build input"
+grep -q 'GO_ARCH' "$PREPARE" || fail "prepare.sh does not record GO_ARCH in the Go build input"
+grep -q 'NODE_ARCH' "$PREPARE" || fail "prepare.sh does not record NODE_ARCH in the Node build input"
+grep -q 'NODE_DIR="$OFFLINE/node"' "$PREPARE" || fail "prepare.sh does not stage Node in offline/node/"
+grep -q 'remove_stale_tarballs' "$PREPARE" || fail "prepare.sh does not clean stale toolchain tarballs"
 
 grep -q 'scripts/versions.env' "$START" || fail "start.sh does not load scripts/versions.env"
 grep -q 'GO_VERSION' "$START" || fail "start.sh does not derive the Go tarball from GO_VERSION"
 grep -q 'NODE_ARCH' "$START" || fail "start.sh does not derive the Node tarball from NODE_ARCH"
+grep -q 'NODE_TARBALL="offline/node/' "$START" || fail "start.sh does not use the per-tool Node tarball path"
 if grep -q 'go1\.27\.5' "$START"; then
     fail "start.sh still hardcodes the Go tarball version"
 fi

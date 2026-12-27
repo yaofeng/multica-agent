@@ -1,6 +1,6 @@
 # Multica runtime（Ubuntu + GPU + Claude Code / Codex / DSH）
 
-用 `ubuntu:24.04` 构建的离线 Multica runtime 镜像：预装 Multica CLI 与 Claude Code、Codex、DSH 等工具，通过 Docker Compose 在本机启动。构建所需素材由 `scripts/prepare.sh` 先在宿主机下载，Dockerfile 只做本地复制与安装；首次启动时完成 Multica 登录，也可选开启 Web 管理台。
+用 `ubuntu:24.04` 构建的离线 Multica runtime 镜像：预装 Multica CLI 与 Claude Code、Codex、DSH 等工具，通过 Docker Compose 在本机启动。构建所需素材由 `scripts/prepare.sh` 先在宿主机下载，Dockerfile 只做本地挂载、复制与安装；首次启动时完成 Multica 登录，也可选开启 Web 管理台。
 
 ## 1. 项目定位
 
