@@ -90,14 +90,7 @@ func (d *DaemonRunner) groupCleanupFunc() func(int, time.Time) error {
 }
 
 func (d *DaemonRunner) commandPath() (string, error) {
-	if strings.TrimSpace(d.cfg.MulticaCLI) != "" {
-		return d.cfg.MulticaCLI, nil
-	}
-	path, err := d.cfg.LookPath("multica")
-	if err != nil || strings.TrimSpace(path) == "" {
-		return "", errors.New("multica CLI unavailable")
-	}
-	return path, nil
+	return multicaCLIPath(d.cfg)
 }
 
 func (d *DaemonRunner) daemonArgs() []string {
@@ -161,6 +154,9 @@ func (d *DaemonRunner) SetContext(mode string, target CredentialTarget) {
 }
 
 func (d *DaemonRunner) Identity() (uint64, bool) {
+	if d.systemd() {
+		return d.systemdIdentity()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cmd == nil {
@@ -182,6 +178,9 @@ func (d *DaemonRunner) Instance() uint64 {
 // PID reports the live managed daemon main-process PID. The key broker uses
 // it to prove the wrapper caller is a descendant of the daemon it owns.
 func (d *DaemonRunner) PID() (int, bool) {
+	if d.systemd() {
+		return d.systemdPID()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cmd == nil || d.pid <= 0 || d.done == nil {
@@ -205,6 +204,9 @@ type daemonConfirmSnapshot struct {
 // confirmSnapshot reports running/retained state and the retained generation
 // number under one lock, so a preview context cannot mix two generations.
 func (d *DaemonRunner) confirmSnapshot() daemonConfirmSnapshot {
+	if d.systemd() {
+		return d.systemdConfirmSnapshot()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cmd == nil || d.done == nil {
@@ -222,6 +224,9 @@ func (d *DaemonRunner) confirmSnapshot() daemonConfirmSnapshot {
 }
 
 func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor string) error {
+	if d.systemd() {
+		return d.systemdStart(mode, target, startedFor)
+	}
 	d.mu.Lock()
 	d.intentionalStop = false
 	if d.cmd != nil {
@@ -435,6 +440,9 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 }
 
 func (d *DaemonRunner) Running() bool {
+	if d.systemd() {
+		return d.systemdRunning()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cmd == nil {
@@ -468,6 +476,9 @@ func (d *DaemonRunner) RetainedCleanup() bool {
 // NeedsStop is true for a running daemon or a retained generation awaiting
 // process-group cleanup confirmation.
 func (d *DaemonRunner) NeedsStop() bool {
+	if d.systemd() {
+		return d.systemdNeedsStop()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cmd == nil {
@@ -512,6 +523,9 @@ func (d *DaemonRunner) StopUntil(deadline time.Time) error {
 }
 
 func (d *DaemonRunner) stopUntil(ctx context.Context, deadline time.Time) error {
+	if d.systemd() {
+		return d.systemdStopUntil(ctx, deadline)
+	}
 	d.mu.Lock()
 	cmd := d.cmd
 	done := d.done
@@ -746,6 +760,9 @@ func (d *DaemonRunner) StartedForMismatch(current string) bool {
 // It never invokes the daemon CLI, so page shells and navigation indicators
 // can render cheaply without adding side effects.
 func (d *DaemonRunner) LivenessView() DaemonStatusView {
+	if d.systemd() {
+		return d.systemdLivenessView()
+	}
 	d.mu.Lock()
 	cmd := d.cmd
 	done := d.done

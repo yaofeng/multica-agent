@@ -205,3 +205,10 @@ stdout 直接经管道交给登录客户端；口令不进入命令参数、宿�
 IMAGE=multica-runtime:ppy56-candidate tests/web-browser-start.sh
 tests/web-browser-stop.sh
 ```
+
+## 独立部署（原生模式）构建与测试
+
+- `scripts/build-standalone.sh`：离线交叉编译 `CGO_ENABLED=0` 的 `runtime-manager`，生成含可选离线 `multica`、`install-standalone.sh`、systemd unit 模板与 `SHA256SUMS` 的 tarball。
+- `scripts/install-standalone.sh`：安装到 `~/.local/lib/multica-web/<ver>`、初始化 secrets（只补缺）、渲染 systemd user unit。
+- 原生模式 Go 单元测试：`go test ./internal/web -run 'TestDaemonRunnerSystemd|TestNative|TestEnsurePrivateDir|TestInstallMulticaCLI'` 与 `go test ./internal/render -run TestSymlinkRefusalLeavesLinkAndTargetUnchanged`。
+- 完整说明见 [docs/standalone.md](standalone.md)。

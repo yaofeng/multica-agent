@@ -79,7 +79,7 @@
 </article>
 {{if .Overview.Magpie}}{{template "overview-magpie-card" .Overview.Magpie}}{{end}}
 <article class="card">
-<header class="chead"><span class="cico n"><svg class="ico"><use href="#i-box"/></svg></span><h2>容器</h2><span class="cmute">{{.Overview.Hostname}}</span></header>
+<header class="chead"><span class="cico n"><svg class="ico"><use href="#i-box"/></svg></span><h2>{{if .Overview.NativeMode}}主机{{else}}容器{{end}}</h2><span class="cmute">{{.Overview.Hostname}}</span></header>
 <dl class="kv cols2">
 <div><dt>系统</dt><dd>{{.Overview.OS}} / {{.Overview.Arch}}</dd></div>
 <div><dt>用户</dt><dd><code>{{.Overview.User}}</code></dd></div>
@@ -88,11 +88,11 @@
 <div><dt>工作目录</dt><dd><code>{{.Overview.Workdir}}</code></dd></div>
 </dl>
 <div>
-<p class="mini">挂载目录 · {{.Overview.WritableMounts}} / {{.Overview.TotalMounts}} 可写</p>
+<p class="mini">{{if .Overview.NativeMode}}配置目录{{else}}挂载目录{{end}} · {{.Overview.WritableMounts}} / {{.Overview.TotalMounts}} 可写</p>
 <div class="chips">
 {{range .Overview.Mounts}}<span class="chips-item {{if .Writable}}ok{{else}}risk{{end}}" title="{{.Status}}"><code>{{.Display}}</code>{{if .Writable}}<svg class="ico"><use href="#i-check"/></svg>{{else}}<em class="chip-status">{{.Status}}</em>{{end}}</span>{{end}}
 </div>
-{{if lt .Overview.WritableMounts .Overview.TotalMounts}}<p class="note warn">有挂载目录不可写或不存在，请检查挂载与权限。</p>{{end}}
+{{if lt .Overview.WritableMounts .Overview.TotalMounts}}<p class="note warn">{{if .Overview.NativeMode}}有配置目录不可写或不存在，请检查目录与权限。{{else}}有挂载目录不可写或不存在，请检查挂载与权限。{{end}}</p>{{end}}
 </div>
 </article>
 <article class="card">

@@ -116,7 +116,7 @@
 <p class="muted" id="login-empty">尚未开始登录。</p>
 <ol id="step-list" class="step-list"></ol>
 </div>
-{{if not .View.Status.VersionVerified}}<p class="muted">{{.View.Version.Reason}}（{{.View.Version.Note}}）；未验证版本会禁用登录入口，旧入口不受影响。</p>{{end}}
+{{if not .View.Status.VersionVerified}}<p class="muted">{{.View.Version.Reason}}（{{.View.Version.Note}}）；未验证版本会禁用登录入口，旧入口不受影响。</p>{{if .View.NativeMode}}<div class="row wrap"><button type="button" id="install-cli" class="btn sm">安装已验证版本到 ~/.local/bin</button><span class="muted" id="install-cli-status"></span></div>{{end}}{{end}}
 <div class="row wrap">
 <button type="button" id="retry-step-1" class="btn sm">重试步骤 1 · 登录</button>
 <button type="button" id="retry-step-2" class="btn sm">重试步骤 2 · 查询工作区</button>

@@ -43,7 +43,7 @@
 </form>
 </div>
 </header>
-<main class="main" id="sync-page" data-step="{{if .OpenResult}}result{{else}}scope{{end}}" data-entry-kind="{{.View.Entry.Kind}}" data-operation-id="{{if .View.Operation}}{{.View.Operation.ID}}{{end}}" data-operation-running="{{if .View.Pending}}true{{else}}false{{end}}" data-scope-confirmed="{{.View.ScopeConfirmed}}" data-pending-sync="{{.View.PendingSync}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}" data-reconcile-status="{{with .View.Source.Reconcile}}{{.Status}}{{end}}" data-reconcile-action="{{with .View.Source.Reconcile}}{{.Action}}{{end}}" data-reconcile-running="{{with .View.Source.Reconcile}}{{if .Running}}true{{else}}false{{end}}{{end}}" data-claude-mcp-lost="{{with .View.Source.ClaudeMCP}}{{if .Lost}}true{{else}}false{{end}}{{end}}">
+<main class="main" id="sync-page" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-step="{{if .OpenResult}}result{{else}}scope{{end}}" data-entry-kind="{{.View.Entry.Kind}}" data-operation-id="{{if .View.Operation}}{{.View.Operation.ID}}{{end}}" data-operation-running="{{if .View.Pending}}true{{else}}false{{end}}" data-scope-confirmed="{{.View.ScopeConfirmed}}" data-pending-sync="{{.View.PendingSync}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}" data-reconcile-status="{{with .View.Source.Reconcile}}{{.Status}}{{end}}" data-reconcile-action="{{with .View.Source.Reconcile}}{{.Action}}{{end}}" data-reconcile-running="{{with .View.Source.Reconcile}}{{if .Running}}true{{else}}false{{end}}{{end}}" data-claude-mcp-lost="{{with .View.Source.ClaudeMCP}}{{if .Lost}}true{{else}}false{{end}}{{end}}">
 <section class="page">
 <header class="phead">
 <div><h1>工具同步</h1>
@@ -101,7 +101,7 @@
 <section class="sync-step" id="sync-step-scope" data-step-panel="scope"{{if .OpenResult}} hidden{{end}}>
 <div class="hero warn" id="sync-claude-warning-top" role="status"{{if not (and .View.Source.ClaudeMCP .View.Source.ClaudeMCP.Lost)}} hidden{{end}}>
 <span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
-<div class="htext"><strong>Claude Code 容器内 MCP 配置丢失</strong><span id="sync-claude-warning-message-top">{{if .View.Source.ClaudeMCP}}{{.View.Source.ClaudeMCP.Message}}{{end}}</span><span id="sync-claude-warning-next-top">{{if .View.Source.ClaudeMCP}}{{.View.Source.ClaudeMCP.NextStep}}{{end}}</span></div>
+<div class="htext"><strong>{{if .View.NativeMode}}Claude Code MCP 配置丢失{{else}}Claude Code 容器内 MCP 配置丢失{{end}}</strong><span id="sync-claude-warning-message-top">{{if .View.Source.ClaudeMCP}}{{.View.Source.ClaudeMCP.Message}}{{end}}</span><span id="sync-claude-warning-next-top">{{if .View.Source.ClaudeMCP}}{{.View.Source.ClaudeMCP.NextStep}}{{end}}</span></div>
 <div class="hact"><button type="button" class="btn" id="sync-claude-preview-top" data-sync-claude-preview>去预览</button></div>
 </div>
 <article class="card" id="sync-source-card">
@@ -116,7 +116,7 @@
 </dl>
 {{if eq .View.Source.Mode "inherited"}}<p class="note warn" id="sync-inherited-note">服务每次启动会按环境变量重新配置 DSH 和 Codex，在这里对它们的改动会被覆盖，要保留就在 Magpie 页面保存连接。</p>{{end}}
 <div class="note warn" id="sync-claude-warning" role="status"{{if not (and .View.Source.ClaudeMCP .View.Source.ClaudeMCP.Lost)}} hidden{{end}}>
-<strong>Claude Code 容器内 MCP 配置丢失</strong>
+<strong>{{if .View.NativeMode}}Claude Code MCP 配置丢失{{else}}Claude Code 容器内 MCP 配置丢失{{end}}</strong>
 <span id="sync-claude-warning-message">{{if .View.Source.ClaudeMCP}}{{.View.Source.ClaudeMCP.Message}}{{end}}</span>
 <span id="sync-claude-warning-next">{{if .View.Source.ClaudeMCP}}{{.View.Source.ClaudeMCP.NextStep}}{{end}}</span>
 <button type="button" class="btn sm" id="sync-claude-preview" data-sync-claude-preview>去预览</button>

@@ -663,6 +663,16 @@ func (c *RuntimeController) startDaemonOwnedLocked() error {
 	if mode == ConnectionModeDisabled {
 		return errors.New("Multica 已停用，不能启动 daemon。")
 	}
+	if c.cfg.NativeMode {
+		gate := c.versionGate()
+		if !gate.Verified {
+			reason := gate.Reason
+			if reason == "" {
+				reason = "Multica CLI 版本未通过验证。"
+			}
+			return errors.New("当前 Multica CLI 未通过版本门禁，不能启动 daemon：" + reason)
+		}
+	}
 	profile := NormalizeRuntimeProfile(c.cfg.Profile)
 	profileCfg, _ := readProfileConfig(c.cfg.Home, profile)
 	var target CredentialTarget

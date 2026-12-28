@@ -20,6 +20,7 @@ import (
 const (
 	DefaultListenAddr       = ":8443"
 	DefaultScheme           = "https"
+	NativeDefaultListenAddr = "127.0.0.1:18443"
 	SchemeHTTP              = "http"
 	SchemeHTTPS             = "https"
 	DefaultDataDir          = "/var/lib/multica-web"
@@ -27,6 +28,11 @@ const (
 	DefaultMasterKeyFile    = "/run/secrets/web_master"
 	DefaultCertFile         = "/run/web-tls/admin.crt"
 	DefaultKeyFile          = "/run/web-tls/admin.key"
+	DefaultDaemonBackend    = "child"
+	DaemonBackendChild      = "child"
+	DaemonBackendSystemd    = "systemd"
+	DefaultSystemctl        = "systemctl"
+	DefaultCLIDownloadBase  = "https://github.com/multica-ai/multica/releases/download"
 	DefaultSessionIdle      = 30 * time.Minute
 	DefaultSessionMax       = 8 * time.Hour
 	DefaultPreSessionTTL    = 30 * time.Minute
@@ -77,6 +83,17 @@ type Config struct {
 	DSHWrapperPath      string
 	MagpieKeySocketPath string
 
+	// NativeMode enables host-native standalone deployment defaults. The zero
+	// value keeps the existing container Web mode behavior unchanged.
+	NativeMode         bool
+	DaemonBackend      string
+	DaemonUnit         string
+	Systemctl          string
+	DaemonEnvFile      string
+	CLIInstallDir      string
+	CLIOfflineDir      string
+	CLIDownloadBaseURL string
+
 	Env           func(string) string
 	Environ       func() []string
 	ResolveHostIP func(host string) ([]string, error)
@@ -113,6 +130,91 @@ func envValue(name string) string {
 	return strings.TrimSpace(os.Getenv(name))
 }
 
+func envTrue(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func nativeModeFromEnv() bool {
+	if envTrue("MULTICA_NATIVE_MODE") {
+		return true
+	}
+	return strings.EqualFold(envValue("MULTICA_DEPLOY_MODE"), "native")
+}
+
+func userHomeDir() string {
+	if home := envValue("HOME"); home != "" {
+		return home
+	}
+	if resolved, err := os.UserHomeDir(); err == nil {
+		return resolved
+	}
+	return ""
+}
+
+func nativeConfigPaths(home string) (dataDir, certFile, keyFile, digestFile, masterKeyFile string) {
+	dataDir = filepath.Join(home, ".local", "share", "multica-web")
+	configDir := filepath.Join(home, ".config", "multica-web")
+	certFile = filepath.Join(configDir, "tls", "admin.crt")
+	keyFile = filepath.Join(configDir, "tls", "admin.key")
+	digestFile = filepath.Join(configDir, "secrets", "web_admin_digest")
+	masterKeyFile = filepath.Join(configDir, "secrets", "web_master")
+	return
+}
+
+func defaultDaemonUnit(profile string) string {
+	return "multica-daemon@" + NormalizeRuntimeProfile(profile) + ".service"
+}
+
+func defaultDeviceNameFor(native bool) string {
+	if !native {
+		return "multica-docker"
+	}
+	if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
+		return strings.TrimSpace(host)
+	}
+	return "multica-web"
+}
+
+func defaultWorkspacesRootFor(home string, native bool) string {
+	if native {
+		return filepath.Join(home, ".multica-runs")
+	}
+	return "/workspace/.multica-runs"
+}
+
+func defaultCodexWrapperPathFor(home string, native bool) string {
+	if native {
+		return filepath.Join(home, ".local", "bin", "multica-codex-wrapper")
+	}
+	return DefaultCodexWrapperPath
+}
+
+func defaultDSHWrapperPathFor(home string, native bool) string {
+	if native {
+		return filepath.Join(home, ".local", "bin", "multica-dsh-wrapper")
+	}
+	return DefaultDSHWrapperPath
+}
+
+func (c Config) daemonBackend() string {
+	backend := strings.ToLower(strings.TrimSpace(c.DaemonBackend))
+	if backend == DaemonBackendSystemd {
+		return DaemonBackendSystemd
+	}
+	if backend == DaemonBackendChild {
+		return DaemonBackendChild
+	}
+	if c.NativeMode {
+		return DaemonBackendSystemd
+	}
+	return DaemonBackendChild
+}
+
 func envDuration(name string, fallback time.Duration) time.Duration {
 	raw := envValue(name)
 	if raw == "" {
@@ -141,33 +243,58 @@ func envBoundedDuration(name string, fallback, maximum time.Duration) time.Durat
 }
 
 // LoadConfig reads the MULTICA_WEB_* variables plus the existing runtime
-// variables used by the overview.
+// variables used by the overview. MULTICA_NATIVE_MODE=1 (or
+// MULTICA_DEPLOY_MODE=native) selects native standalone defaults; without it
+// the existing container Web defaults are kept unchanged.
 func LoadConfig() Config {
+	native := nativeModeFromEnv()
+	home := userHomeDir()
+	nativeDataDir, nativeCertFile, nativeKeyFile, nativeDigestFile, nativeMasterKeyFile := nativeConfigPaths(home)
+
 	dataDir := envValue("MULTICA_WEB_DATA_DIR")
 	if dataDir == "" {
-		dataDir = DefaultDataDir
+		if native {
+			dataDir = nativeDataDir
+		} else {
+			dataDir = DefaultDataDir
+		}
 	}
 	certFile := envValue("MULTICA_WEB_CERT_FILE")
 	if certFile == "" {
-		certFile = DefaultCertFile
+		if native {
+			certFile = nativeCertFile
+		} else {
+			certFile = DefaultCertFile
+		}
 	}
 	keyFile := envValue("MULTICA_WEB_KEY_FILE")
 	if keyFile == "" {
-		keyFile = DefaultKeyFile
+		if native {
+			keyFile = nativeKeyFile
+		} else {
+			keyFile = DefaultKeyFile
+		}
 	}
 	digestFile := envValue("MULTICA_WEB_ADMIN_DIGEST_FILE")
 	if digestFile == "" {
-		digestFile = DefaultDigestFile
+		if native {
+			digestFile = nativeDigestFile
+		} else {
+			digestFile = DefaultDigestFile
+		}
 	}
 	masterKeyFile := envValue("MULTICA_WEB_MASTER_KEY_FILE")
 	if masterKeyFile == "" {
-		masterKeyFile = DefaultMasterKeyFile
+		if native {
+			masterKeyFile = nativeMasterKeyFile
+		} else {
+			masterKeyFile = DefaultMasterKeyFile
+		}
 	}
 	stateFile := envValue("MULTICA_WEB_STATE_FILE")
 	if stateFile == "" {
 		stateFile = filepath.Join(dataDir, "state.json")
 	}
-	home := envValue("HOME")
 	if home == "" {
 		if resolved, err := os.UserHomeDir(); err == nil {
 			home = resolved
@@ -175,7 +302,11 @@ func LoadConfig() Config {
 	}
 	listen := envValue("MULTICA_WEB_LISTEN")
 	if listen == "" {
-		listen = DefaultListenAddr
+		if native {
+			listen = NativeDefaultListenAddr
+		} else {
+			listen = DefaultListenAddr
+		}
 	}
 	profile := envValue("MULTICA_PROFILE")
 	if profile == "" {
@@ -183,11 +314,11 @@ func LoadConfig() Config {
 	}
 	device := envValue("MULTICA_DAEMON_DEVICE_NAME")
 	if device == "" {
-		device = "multica-docker"
+		device = defaultDeviceNameFor(native)
 	}
 	workspacesRoot := envValue("MULTICA_WORKSPACES_ROOT")
 	if workspacesRoot == "" {
-		workspacesRoot = "/workspace/.multica-runs"
+		workspacesRoot = defaultWorkspacesRootFor(home, native)
 	}
 	serverURL := envValue("MULTICA_SERVER_URL")
 	if serverURL == "" {
@@ -216,89 +347,173 @@ func LoadConfig() Config {
 	}
 	scheme := strings.ToLower(envValue("MULTICA_WEB_SCHEME"))
 	if scheme == "" {
-		scheme = DefaultScheme
+		if native {
+			scheme = SchemeHTTP
+		} else {
+			scheme = DefaultScheme
+		}
+	}
+	backend := envValue("MULTICA_DAEMON_BACKEND")
+	if backend == "" {
+		if native {
+			backend = DaemonBackendSystemd
+		} else {
+			backend = DaemonBackendChild
+		}
+	}
+	daemonUnit := envValue("MULTICA_DAEMON_UNIT")
+	if daemonUnit == "" && native {
+		daemonUnit = defaultDaemonUnit(profile)
+	}
+	daemonEnvFile := envValue("MULTICA_DAEMON_ENV_FILE")
+	if daemonEnvFile == "" && native {
+		daemonEnvFile = filepath.Join(home, ".config", "multica-web", "daemon.env")
+	}
+	cliInstallDir := envValue("MULTICA_CLI_INSTALL_DIR")
+	if cliInstallDir == "" {
+		cliInstallDir = filepath.Join(home, ".local", "bin")
+	}
+	codexWrapper := envValue("MULTICA_CODEX_WRAPPER_PATH")
+	if codexWrapper == "" {
+		codexWrapper = defaultCodexWrapperPathFor(home, native)
+	}
+	dshWrapper := envValue("MULTICA_DSH_WRAPPER_PATH")
+	if dshWrapper == "" {
+		dshWrapper = defaultDSHWrapperPathFor(home, native)
+	}
+	downloadBase := envValue("MULTICA_CLI_DOWNLOAD_BASE_URL")
+	if downloadBase == "" {
+		downloadBase = DefaultCLIDownloadBase
 	}
 	now := time.Now
 	return Config{
-		ListenAddr:       listen,
-		Scheme:           scheme,
-		DataDir:          dataDir,
-		CertFile:         certFile,
-		KeyFile:          keyFile,
-		AdminDigestFile:  digestFile,
-		MasterKeyFile:    masterKeyFile,
-		StateFile:        stateFile,
-		Home:             home,
-		Profile:          profile,
-		DeviceName:       device,
-		DefaultWorkspace: envValue("MULTICA_WORKSPACE"),
-		WorkspacesRoot:   workspacesRoot,
-		ServerURL:        serverURL,
-		AllowedTargets:   allowedTargets,
-		AllowedHosts:     allowedHosts,
-		MagpieCAFile:     envValue("MULTICA_WEB_MAGPIE_CA_FILE"),
-		MulticaCLI:       cliPath,
-		PATSecretFile:    patSecret,
-		Env:              os.Getenv,
-		Environ:          os.Environ,
-		SessionIdle:      envBoundedDuration("MULTICA_WEB_SESSION_IDLE", DefaultSessionIdle, DefaultSessionIdle),
-		SessionMax:       envBoundedDuration("MULTICA_WEB_SESSION_MAX", DefaultSessionMax, DefaultSessionMax),
-		PreSessionTTL:    envDuration("MULTICA_WEB_PRE_SESSION_TTL", DefaultPreSessionTTL),
-		LoginWindow:      DefaultLoginWindow,
-		LoginMaxAttempts: DefaultLoginMaxAttempts,
-		CLIProbeTimeout:  envDuration("MULTICA_WEB_CLI_TIMEOUT", DefaultCLIProbeTimeout),
-		LoginTimeout:     envDuration("MULTICA_WEB_LOGIN_TIMEOUT", DefaultLoginTimeout),
-		WorkspaceTimeout: envDuration("MULTICA_WEB_WORKSPACE_TIMEOUT", DefaultWorkspaceTimeout),
-		StatusTimeout:    envDuration("MULTICA_WEB_STATUS_TIMEOUT", DefaultStatusTimeout),
-		DaemonStopGrace:  envDuration("MULTICA_WEB_DAEMON_STOP_GRACE", DefaultDaemonStopGrace),
-		DaemonStartGrace: envDuration("MULTICA_WEB_DAEMON_START_GRACE", DefaultDaemonStartGrace),
-		MagpieTimeout:    envBoundedDuration("MULTICA_WEB_MAGPIE_TIMEOUT", DefaultMagpieTimeout, MaxMagpieTimeout),
-		Now:              now,
-		StartedAt:        now(),
-		Stdout:           os.Stdout,
-		Stderr:           os.Stderr,
+		ListenAddr:         listen,
+		Scheme:             scheme,
+		DataDir:            dataDir,
+		CertFile:           certFile,
+		KeyFile:            keyFile,
+		AdminDigestFile:    digestFile,
+		MasterKeyFile:      masterKeyFile,
+		StateFile:          stateFile,
+		Home:               home,
+		Profile:            profile,
+		DeviceName:         device,
+		DefaultWorkspace:   envValue("MULTICA_WORKSPACE"),
+		WorkspacesRoot:     workspacesRoot,
+		ServerURL:          serverURL,
+		AllowedTargets:     allowedTargets,
+		AllowedHosts:       allowedHosts,
+		MagpieCAFile:       envValue("MULTICA_WEB_MAGPIE_CA_FILE"),
+		MulticaCLI:         cliPath,
+		PATSecretFile:      patSecret,
+		CodexWrapperPath:   codexWrapper,
+		DSHWrapperPath:     dshWrapper,
+		NativeMode:         native,
+		DaemonBackend:      backend,
+		DaemonUnit:         daemonUnit,
+		Systemctl:          envValue("MULTICA_SYSTEMCTL"),
+		DaemonEnvFile:      daemonEnvFile,
+		CLIInstallDir:      cliInstallDir,
+		CLIOfflineDir:      envValue("MULTICA_CLI_OFFLINE_DIR"),
+		CLIDownloadBaseURL: downloadBase,
+		Env:                os.Getenv,
+		Environ:            os.Environ,
+		SessionIdle:        envBoundedDuration("MULTICA_WEB_SESSION_IDLE", DefaultSessionIdle, DefaultSessionIdle),
+		SessionMax:         envBoundedDuration("MULTICA_WEB_SESSION_MAX", DefaultSessionMax, DefaultSessionMax),
+		PreSessionTTL:      envDuration("MULTICA_WEB_PRE_SESSION_TTL", DefaultPreSessionTTL),
+		LoginWindow:        DefaultLoginWindow,
+		LoginMaxAttempts:   DefaultLoginMaxAttempts,
+		CLIProbeTimeout:    envDuration("MULTICA_WEB_CLI_TIMEOUT", DefaultCLIProbeTimeout),
+		LoginTimeout:       envDuration("MULTICA_WEB_LOGIN_TIMEOUT", DefaultLoginTimeout),
+		WorkspaceTimeout:   envDuration("MULTICA_WEB_WORKSPACE_TIMEOUT", DefaultWorkspaceTimeout),
+		StatusTimeout:      envDuration("MULTICA_WEB_STATUS_TIMEOUT", DefaultStatusTimeout),
+		DaemonStopGrace:    envDuration("MULTICA_WEB_DAEMON_STOP_GRACE", DefaultDaemonStopGrace),
+		DaemonStartGrace:   envDuration("MULTICA_WEB_DAEMON_START_GRACE", DefaultDaemonStartGrace),
+		MagpieTimeout:      envBoundedDuration("MULTICA_WEB_MAGPIE_TIMEOUT", DefaultMagpieTimeout, MaxMagpieTimeout),
+		Now:                now,
+		StartedAt:          now(),
+		Stdout:             os.Stdout,
+		Stderr:             os.Stderr,
 	}
 }
 
 func (c Config) withDefaults() Config {
+	native := c.NativeMode
+	home := c.Home
+	if home == "" {
+		if resolved, err := os.UserHomeDir(); err == nil {
+			home = resolved
+		}
+	}
+	nativeDataDir, nativeCertFile, nativeKeyFile, nativeDigestFile, nativeMasterKeyFile := nativeConfigPaths(home)
 	if c.ListenAddr == "" {
-		c.ListenAddr = DefaultListenAddr
+		if native {
+			c.ListenAddr = NativeDefaultListenAddr
+		} else {
+			c.ListenAddr = DefaultListenAddr
+		}
 	}
 	c.Scheme = strings.ToLower(strings.TrimSpace(c.Scheme))
 	if c.Scheme == "" {
-		c.Scheme = DefaultScheme
+		if native {
+			c.Scheme = SchemeHTTP
+		} else {
+			c.Scheme = DefaultScheme
+		}
 	}
 	if c.DataDir == "" {
-		c.DataDir = DefaultDataDir
+		if native {
+			c.DataDir = nativeDataDir
+		} else {
+			c.DataDir = DefaultDataDir
+		}
 	}
 	if c.CertFile == "" {
-		c.CertFile = DefaultCertFile
+		if native {
+			c.CertFile = nativeCertFile
+		} else {
+			c.CertFile = DefaultCertFile
+		}
 	}
 	if c.KeyFile == "" {
-		c.KeyFile = DefaultKeyFile
+		if native {
+			c.KeyFile = nativeKeyFile
+		} else {
+			c.KeyFile = DefaultKeyFile
+		}
 	}
 	if c.AdminDigestFile == "" {
-		c.AdminDigestFile = DefaultDigestFile
+		if native {
+			c.AdminDigestFile = nativeDigestFile
+		} else {
+			c.AdminDigestFile = DefaultDigestFile
+		}
 	}
 	if c.MasterKeyFile == "" {
-		c.MasterKeyFile = DefaultMasterKeyFile
+		if native {
+			c.MasterKeyFile = nativeMasterKeyFile
+		} else {
+			c.MasterKeyFile = DefaultMasterKeyFile
+		}
 	}
 	if c.StateFile == "" {
 		c.StateFile = filepath.Join(c.DataDir, "state.json")
 	}
 	if c.Home == "" {
-		if home, err := os.UserHomeDir(); err == nil {
-			c.Home = home
-		}
+		c.Home = home
 	}
 	if c.Profile == "" {
 		c.Profile = "main"
 	}
 	if c.DeviceName == "" {
-		c.DeviceName = "multica-docker"
+		c.DeviceName = defaultDeviceNameFor(native)
 	}
 	if c.WorkspacesRoot == "" {
-		c.WorkspacesRoot = filepath.Join(c.Home, "workspace", ".multica-runs")
+		if native {
+			c.WorkspacesRoot = filepath.Join(c.Home, ".multica-runs")
+		} else {
+			c.WorkspacesRoot = filepath.Join(c.Home, "workspace", ".multica-runs")
+		}
 	}
 	if c.ServerURL == "" {
 		c.ServerURL = DefaultServerURL
@@ -307,10 +522,28 @@ func (c Config) withDefaults() Config {
 		c.PATSecretFile = RuntimePATSecretPath
 	}
 	if c.CodexWrapperPath == "" {
-		c.CodexWrapperPath = DefaultCodexWrapperPath
+		c.CodexWrapperPath = defaultCodexWrapperPathFor(c.Home, native)
 	}
 	if c.DSHWrapperPath == "" {
-		c.DSHWrapperPath = DefaultDSHWrapperPath
+		c.DSHWrapperPath = defaultDSHWrapperPathFor(c.Home, native)
+	}
+	if c.DaemonBackend == "" && native {
+		c.DaemonBackend = DaemonBackendSystemd
+	}
+	if c.DaemonUnit == "" && native {
+		c.DaemonUnit = defaultDaemonUnit(c.Profile)
+	}
+	if c.Systemctl == "" && c.daemonBackend() == DaemonBackendSystemd {
+		c.Systemctl = DefaultSystemctl
+	}
+	if c.DaemonEnvFile == "" && c.daemonBackend() == DaemonBackendSystemd {
+		c.DaemonEnvFile = filepath.Join(c.Home, ".config", "multica-web", "daemon.env")
+	}
+	if c.CLIInstallDir == "" {
+		c.CLIInstallDir = filepath.Join(c.Home, ".local", "bin")
+	}
+	if c.CLIDownloadBaseURL == "" {
+		c.CLIDownloadBaseURL = DefaultCLIDownloadBase
 	}
 	if c.SessionIdle <= 0 {
 		c.SessionIdle = DefaultSessionIdle

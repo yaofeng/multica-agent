@@ -1498,6 +1498,38 @@
         startLoginConfirm(false);
       });
     }
+    var installCLI = document.getElementById("install-cli");
+    var installCLIStatus = document.getElementById("install-cli-status");
+    if (installCLI) {
+      installCLI.addEventListener("click", function () {
+        showBox(actionError, "");
+        installCLI.disabled = true;
+        if (installCLIStatus) {
+          installCLIStatus.textContent = "正在安装…";
+        }
+        postJSON("/api/multica/cli/install", {}).then(function (res) {
+          if (!res.ok || !res.data || res.data.ok !== true) {
+            installCLI.disabled = false;
+            if (installCLIStatus) {
+              installCLIStatus.textContent = "";
+            }
+            showBox(actionError, (res.data && res.data.error) || "安装 multica CLI 失败。");
+            return;
+          }
+          if (installCLIStatus) {
+            installCLIStatus.textContent = "安装完成，正在刷新…";
+          }
+          window.setTimeout(function () { window.location.reload(); }, 500);
+        }).catch(function (err) {
+          installCLI.disabled = false;
+          if (installCLIStatus) {
+            installCLIStatus.textContent = "";
+          }
+          showBox(actionError, requestFailureMessage(err));
+        });
+      });
+    }
+
     var retry1 = document.getElementById("retry-step-1");
     if (retry1) {
       retry1.addEventListener("click", function () {
@@ -3426,6 +3458,7 @@
     if (!page) {
       return;
     }
+    var nativeMode = page.getAttribute("data-native-mode") === "1";
     var entryKind = page.getAttribute("data-entry-kind");
     if (entryKind && entryKind !== "form") {
       return;
@@ -3904,7 +3937,9 @@
       var info = claude || {};
       var lost = !!info.lost;
       state.claudeMCPLost = lost;
-      var message = info.message || "容器重建后，Claude Code 的容器内 MCP 配置已丢失，需要重新同步。";
+      var message = info.message || (nativeMode
+        ? "Claude Code 的 MCP 配置已丢失，需要重新同步。"
+        : "容器重建后，Claude Code 的容器内 MCP 配置已丢失，需要重新同步。");
       var nextStep = info.next_step || "勾选 Claude Code 的 MCP 并重新预览确认（Claude 每次写入都需单独授权）。";
       setHidden(claudeWarningTop, !lost);
       setHidden(claudeWarning, !lost);
@@ -4458,6 +4493,9 @@
 
     function scopeTag(tool, path) {
       if (tool === "claude" && String(path || "").indexOf(".claude.json") !== -1) {
+        if (nativeMode) {
+          return { label: "宿主机配置", className: "tag" };
+        }
         return { label: "仅容器内", className: "tag warn" };
       }
       return { label: "宿主机共享", className: "tag" };
@@ -4581,10 +4619,12 @@
         return "";
       }
       var text = "将写入明文 Key：" + paths.join("、") + "。";
-      for (var i = 0; i < paths.length; i++) {
-        if (/\.claude\.json$/.test(paths[i])) {
-          text += "容器内的 MCP 文件在容器重建后会丢失。";
-          break;
+      if (!nativeMode) {
+        for (var i = 0; i < paths.length; i++) {
+          if (/\.claude\.json$/.test(paths[i])) {
+            text += "容器内的 MCP 文件在容器重建后会丢失。";
+            break;
+          }
         }
       }
       return text;

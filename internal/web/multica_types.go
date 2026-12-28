@@ -48,7 +48,7 @@ func probeMulticaVersion(cfg Config) VersionGate {
 	if name == "" {
 		path, err := cfg.LookPath("multica")
 		if err != nil || strings.TrimSpace(path) == "" {
-			gate.Reason = "CLI 缺失，无法确认版本。"
+			gate.Reason = "CLI 缺失，无法确认版本。可在宿主执行 runtime-manager install-cli 安装已验证版本到 ~/.local/bin。"
 			return gate
 		}
 		name = path
@@ -80,7 +80,7 @@ func probeMulticaVersion(cfg Config) VersionGate {
 	}
 	gate.Version = version
 	if !isVerifiedMulticaCLIVersion(version) {
-		gate.Reason = "CLI 版本未验证，Web 不提供代登录；旧入口不受影响。"
+		gate.Reason = "CLI 版本未验证，Web 不提供代登录；旧入口不受影响。可在宿主执行 runtime-manager install-cli --version " + defaultCLIInstallVersion() + " 安装已验证版本到 ~/.local/bin。"
 		return gate
 	}
 	gate.Verified = true
@@ -805,10 +805,20 @@ func sourceLabelFor(cfg Config, source string) string {
 		}
 		return RuntimePATSecretPath
 	case "web":
+		if cfg.NativeMode {
+			return "Web 管理"
+		}
 		return "Web 管理 · 重建后保留"
 	default:
 		return "无"
 	}
+}
+
+func webManagedSourceLabel(native bool) string {
+	if native {
+		return "Web 管理"
+	}
+	return "Web 管理 · 重建后保留"
 }
 
 func maskStatus(configured bool) string {

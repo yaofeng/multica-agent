@@ -577,3 +577,7 @@ docker pull <DOCKERHUB_USERNAME>/multica-runtime:<version>
 镜像里的离线素材在发布时由 `prepare.sh` 确定：Multica CLI 默认固定下载 0.17.1，
 不会请求 `releases/latest`；如需其他版本，可在 workflow 的 `Prepare offline build assets`
 步骤里显式设置 `MULTICA_VERSION` 等环境变量。
+
+## 宿主机原生独立部署（systemd --user）
+
+除 Docker Compose 容器模式外，可使用 `scripts/build-standalone.sh` 生成的离线包在宿主机以普通用户安装 `runtime-manager` 与 `systemd --user` 服务（`multica-web.service`、`multica-daemon@.service`），复用宿主 Harness 配置与 `multica` CLI，Web 重启不影响 daemon。安装、升级、回滚、卸载与安全边界见 [standalone.md](standalone.md)。

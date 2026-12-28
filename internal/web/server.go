@@ -271,6 +271,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/multica/login/retry/1", s.handleLoginStart)
 	mux.HandleFunc("POST /api/multica/confirm/cancel", s.handleConfirmCancel)
 	mux.HandleFunc("GET /api/multica/operations/{id}", s.handleOperationGet)
+	mux.HandleFunc("POST /api/multica/cli/install", s.handleCLIInstall)
 	mux.HandleFunc("POST /api/multica/workspaces/query", s.handleWorkspacesQuery)
 	mux.HandleFunc("POST /api/multica/workspaces/preview", s.handleWorkspacePreview)
 	mux.HandleFunc("POST /api/multica/workspaces/change", s.handleWorkspaceChange)

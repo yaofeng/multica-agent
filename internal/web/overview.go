@@ -42,6 +42,7 @@ type StateOverview struct {
 }
 
 type Overview struct {
+	NativeMode       bool             `json:"-"`
 	State            StateOverview    `json:"state"`
 	GeneratedAt      string           `json:"generated_at"`
 	UpdatedLabel     string           `json:"updated_label"`
@@ -198,6 +199,9 @@ func overviewMagpieFor(view MagpiePageView) *OverviewMagpie {
 		card.StartupRender = copyMagpieStartupView(view.StartupRender)
 	case MagpieStateTakeover:
 		card.Source = "Web 管理 · 重建后保留"
+		if view.NativeMode {
+			card.Source = "Web 管理"
+		}
 		card.Action = "查看 Magpie"
 		card.KeyLabel = keyLabel
 		card.NoSyncScopeText = view.NoSyncScopeText
@@ -752,6 +756,7 @@ func collectOverviewBase(cfg Config, stateErr error) Overview {
 	now := cfg.Now()
 	generatedAt := now.UTC().Format(time.RFC3339Nano)
 	overview := Overview{
+		NativeMode:       cfg.NativeMode,
 		State:            classifyStateOverview(stateErr),
 		GeneratedAt:      generatedAt,
 		UpdatedLabel:     now.Format("15:04 MST"),
@@ -783,8 +788,12 @@ func collectOverviewBase(cfg Config, stateErr error) Overview {
 	if access == nil {
 		access = defaultAccessCheck
 	}
+	workspacePath := "/workspace"
+	if cfg.NativeMode {
+		workspacePath = cfg.WorkspacesRoot
+	}
 	mountPaths := []string{
-		"/workspace",
+		workspacePath,
 		filepath.Join(cfg.Home, ".multica"),
 		filepath.Join(cfg.Home, ".dsh"),
 		filepath.Join(cfg.Home, ".codex"),
