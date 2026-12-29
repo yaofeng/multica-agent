@@ -685,7 +685,17 @@ func (c *RuntimeController) startDaemonOwnedLocked() error {
 	} else if !profileCfg.HasLogin() {
 		return errors.New("profile 尚无可用登录，请先完成启动时登录。")
 	}
-	return c.daemon.Start(mode, target, c.loginFingerprint(snapshot, profileCfg, mode))
+	if err := c.daemon.Start(mode, target, c.loginFingerprint(snapshot, profileCfg, mode)); err != nil {
+		return err
+	}
+	// Shutdown may begin while Start is inside its start-grace window. Once
+	// shutdown owns the runtime, this write must not report success; the
+	// shutdown path stops the daemon it just started within its reserved
+	// budget.
+	if c.shutting.Load() {
+		return errServiceShuttingDown
+	}
+	return nil
 }
 
 func (c *RuntimeController) restartDaemonOwned() error {

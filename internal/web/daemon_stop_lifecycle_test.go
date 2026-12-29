@@ -204,7 +204,7 @@ if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   trap 'echo term >> %q; trap "" TERM' TERM
   touch %q
   while :; do
-    [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$START_PPID" ] || exit 1
+    kill -0 "$START_PPID" 2>/dev/null || exit 1
     sleep 0.05
   done
 fi
@@ -303,7 +303,7 @@ if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   trap 'echo term >> %q; trap "" TERM' TERM
   touch %q
   while :; do
-    [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$START_PPID" ] || exit 1
+    kill -0 "$START_PPID" 2>/dev/null || exit 1
     sleep 0.05
   done
 fi
