@@ -168,7 +168,14 @@ cmd="${1:-daemon}"
 # offline-restorable initial version. Selection state lives in this directory
 # and is persisted by the compose volume across container rebuilds.
 HARNESS_DIR="${MULTICA_HARNESS_DIR:-$HOME/.local/share/multica-harness}"
-export PATH="${HARNESS_DIR}/bin:${PATH}"
+HARNESS_BIN="${HARNESS_DIR}/bin"
+filtered_path=""
+IFS=':' read -r -a path_parts <<< "${PATH:-}"
+for part in "${path_parts[@]}"; do
+    [ "$part" = "$HARNESS_BIN" ] && continue
+    filtered_path="${filtered_path:+${filtered_path}:}${part}"
+done
+export PATH="${HARNESS_BIN}${filtered_path:+:${filtered_path}}"
 if command -v runtime-manager >/dev/null 2>&1; then
     runtime-manager harness-init >/dev/null 2>&1 \
         || warn "Harness initialization failed; preinstalled CLI versions remain available."

@@ -3677,6 +3677,19 @@
     });
   }
 
+  var HARNESS_TOOL_LABELS = { dsh: "DSH", codex: "Codex", claude: "Claude Code" };
+  function harnessToolLabel(tool) { return HARNESS_TOOL_LABELS[tool] || tool || ""; }
+  function clearElement(el) { if (el) el.textContent = ""; }
+  function setElementHidden(el, hidden) { if (el) el.hidden = !!hidden; }
+  function setElementText(el, text) { if (el) el.textContent = text == null ? "" : String(text); }
+  function make(tag, cls, text) { var el = document.createElement(tag); if (cls) el.className = cls; if (text != null) el.textContent = String(text); return el; }
+  function shortHarnessPath(path) {
+    var text = path ? String(path) : "";
+    var markers = ["/.claude.json", "/.claude/", "/.codex/", "/.dsh/", "/.claude", "/.codex", "/.dsh"];
+    for (var i = 0; i < markers.length; i++) { var idx = text.indexOf(markers[i]); if (idx >= 0) return "~" + text.slice(idx); }
+    return text;
+  }
+
   function initHarnessSync(page) {
     var root = document.getElementById("harness-sync-root");
     if (!root) return;
@@ -3734,18 +3747,11 @@
     var scopeApply = byId("harness-sync-scope-apply");
     var changeDefaultBox = byId("harness-sync-scope-change-default");
     var defaultModelSelect = byId("harness-sync-scope-default-model");
-    var toolLabels = { dsh: "DSH", codex: "Codex", claude: "Claude Code" };
-    function toolLabel(tool) { return toolLabels[tool] || tool || ""; }
-    function clear(el) { if (el) el.textContent = ""; }
-    function setHidden(el, hidden) { if (el) el.hidden = !!hidden; }
-    function setText(el, text) { if (el) el.textContent = text == null ? "" : String(text); }
-    function make(tag, cls, text) { var el = document.createElement(tag); if (cls) el.className = cls; if (text != null) el.textContent = String(text); return el; }
-    function shortPath(path) {
-      var text = path ? String(path) : "";
-      var markers = ["/.claude.json", "/.claude/", "/.codex/", "/.dsh/", "/.claude", "/.codex", "/.dsh"];
-      for (var i = 0; i < markers.length; i++) { var idx = text.indexOf(markers[i]); if (idx >= 0) return "~" + text.slice(idx); }
-      return text;
-    }
+    function toolLabel(tool) { return harnessToolLabel(tool); }
+    function clear(el) { clearElement(el); }
+    function setHidden(el, hidden) { setElementHidden(el, hidden); }
+    function setText(el, text) { setElementText(el, text); }
+    function shortPath(path) { return shortHarnessPath(path); }
     function showRootError(msg) {
       if (!errorBox) return;
       errorBox.textContent = msg || "";
@@ -4482,7 +4488,7 @@
     function isPre(v) { return String(v || "").indexOf("-") >= 0; }
     function cmpVersion(a, b) {
       function parse(v) {
-        var m = String(v || "").match(/^v?(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?(?:-([0-9A-Za-z.-]+))?/);
+        var m = String(v || "").match(/^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?/);
         if (!m) return { nums: [0, 0, 0], pre: "" };
         return { nums: [parseInt(m[1] || "0", 10), parseInt(m[2] || "0", 10), parseInt(m[3] || "0", 10)], pre: m[4] || "" };
       }
@@ -4496,7 +4502,7 @@
     function openDrawer(card, actionHint) {
       if (!card || !dialog) return;
       vstate.tool = card.getAttribute("data-harness-tool") || "";
-      vstate.name = card.getAttribute("data-harness-name") || vstate.tool;
+      vstate.name = card.getAttribute("data-tool-name") || card.getAttribute("data-harness-name") || vstate.tool;
       vstate.package = card.getAttribute("data-package") || "";
       vstate.current = card.getAttribute("data-current") || "";
       vstate.latest = card.getAttribute("data-latest") || "";
@@ -4539,12 +4545,14 @@
     function actionFor(version) {
       if (version === vstate.current) return "";
       if (version === vstate.initial && vstate.initial !== vstate.current) return "restore_initial";
-      if (cmpVersion(version, vstate.current) > 0) return "upgrade";
+      // Explicit versions are installed as selected; only the latest tag uses
+      // the upgrade action (whose backend semantics follow the explicit version).
+      if (cmpVersion(version, vstate.current) > 0 && version === vstate.latest) return "upgrade";
       return "switch";
     }
     function actionLabel(action, version) {
       if (action === "restore_initial") return "恢复镜像初始版";
-      if (action === "upgrade") return "升级";
+      if (action === "upgrade" || cmpVersion(version, vstate.current) > 0) return "升级";
       if (action === "rollback") return "回退";
       return cmpVersion(version, vstate.current) < 0 ? "降级" : "切换";
     }

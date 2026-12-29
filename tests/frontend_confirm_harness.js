@@ -5897,6 +5897,152 @@
     assertContains(env.el("harness-sync-diff-body").textContent, "~/.codex/config.toml", "source retry did not show new preview");
   });
 
+  function harnessPageEnv(tool, displayName) {
+    var env = createEnv({});
+    var page = env.el("harness-page", "MAIN");
+    env.el("harness-refresh-error", "P").hidden = true;
+    env.el("harness-refresh-all", "BUTTON");
+    var card = env.el("harness-card-" + tool, "ARTICLE");
+    card.setAttribute("data-harness-tool", tool);
+    card.setAttribute("data-tool-name", displayName);
+    card.setAttribute("data-package", "@example/" + tool);
+    card.setAttribute("data-current", "2.1.0");
+    card.setAttribute("data-latest", "2.2.0");
+    card.setAttribute("data-previous", "2.0.0");
+    card.setAttribute("data-initial", "2.0.0");
+
+    function button(name, selector) {
+      var btn = env.el(name, "BUTTON");
+      btn.closest = function (query) {
+        return query === selector ? card : null;
+      };
+      return btn;
+    }
+    var manage = button("harness-manage-" + tool, "[data-harness-tool]");
+    var upgrade = button("harness-upgrade-" + tool, "[data-harness-tool]");
+    var detail = button("harness-detail-" + tool, "[data-harness-tool]");
+    page.querySelectorAll = function (selector) {
+      if (selector === "[data-harness-manage]") return [manage];
+      if (selector === "[data-harness-upgrade]") return [upgrade];
+      if (selector === "[data-harness-detail]") return [detail];
+      return [];
+    };
+
+    var drawer = new FakeDialog(env, "harness-version-drawer");
+    env.elements["harness-version-drawer"] = drawer;
+    env.el("harness-version-tool-name", "SPAN");
+    env.el("harness-version-current-line", "P");
+    env.el("harness-version-list", "DIV");
+    env.el("harness-version-error", "P").hidden = true;
+    env.el("harness-version-search", "INPUT");
+    env.el("harness-version-prerelease", "INPUT");
+    env.el("harness-version-refresh", "BUTTON");
+    env.el("harness-upgrade-impact-text", "P");
+    env.el("harness-version-steps", "OL").hidden = true;
+    env.el("harness-version-progress-detail", "P");
+    env.el("harness-version-confirm", "BUTTON").disabled = true;
+    env.el("harness-version-cancel", "BUTTON");
+    env.el("harness-version-rollback", "BUTTON").hidden = true;
+    env.el("harness-version-initial", "BUTTON").hidden = true;
+    env.el("harness-version-close", "BUTTON");
+    env.drawer = drawer;
+    return env;
+  }
+
+  function harnessPageResponder(env) {
+    return function (req) {
+      if (req.path.indexOf("/api/harness/versions?tool=claude") === 0 && req.method === "GET") {
+        return {
+          status: 200,
+          data: {
+            tool: "claude",
+            package: "@example/claude",
+            current_version: "2.1.0",
+            latest_version: "2.2.0",
+            previous_version: "2.0.0",
+            initial_version: "2.0.0",
+            versions: [
+              { version: "2.2.0", latest: true },
+              { version: "2.1.5" },
+              { version: "2.1.0", current: true },
+              { version: "2.0.0", previous: true, initial: true }
+            ]
+          }
+        };
+      }
+      if (req.path === "/api/harness/version/apply" && req.method === "POST") {
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            tool: req.body.tool,
+            version: req.body.version,
+            steps: [
+              { key: "prepare", status: "ok" },
+              { key: "verify", status: "ok" },
+              { key: "switch", status: "ok" },
+              { key: "entry", status: "ok" }
+            ]
+          }
+        };
+      }
+      return { status: 404, data: { error: "unexpected " + req.method + " " + req.path } };
+    };
+  }
+
+  scenario("harness version drawer opens, titles from data-tool-name, and lists versions", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    env.respond = harnessPageResponder(env);
+    env.load();
+    env.el("harness-manage-claude").click();
+    await env.flush(80);
+
+    assert(env.drawer.open, "version drawer did not open from manage button");
+    assert(env.el("harness-version-tool-name").textContent === "Claude Code",
+      "drawer title did not use data-tool-name: " + env.el("harness-version-tool-name").textContent);
+    assertContains(env.el("harness-version-current-line").textContent, "2.1.0", "current version line missing");
+    assertContains(env.el("harness-version-current-line").textContent, "@example/claude", "package line missing");
+    var rows = env.el("harness-version-list").children;
+    assert(rows.length === 4, "version list rendered " + rows.length + " rows");
+    assertContains(rows[0].children[0].textContent, "最新", "latest badge missing");
+    assertContains(rows[2].children[0].textContent, "当前", "current badge missing");
+    assert(rows[2].children[1].disabled === true, "current version action should be disabled");
+    var explicitButton = rows[1].children[1];
+    assert(explicitButton.getAttribute("data-select-action") === "switch",
+      "explicit non-latest newer version should use switch action: " + explicitButton.getAttribute("data-select-action"));
+    assertContains(explicitButton.textContent, "升级", "explicit newer version label should read 升级");
+
+    explicitButton.click();
+    await env.flush();
+    assert(env.el("harness-version-confirm").disabled === false, "confirm stayed disabled after selecting explicit version");
+    assertContains(env.el("harness-upgrade-impact-text").textContent, "2.1.5", "impact text did not mention selected version");
+    env.el("harness-version-confirm").click();
+    await env.flush(80);
+    var applies = env.requestsTo("/api/harness/version/apply");
+    assert(applies.length === 1, "apply request count = " + applies.length);
+    assert(applies[0].body.tool === "claude" && applies[0].body.version === "2.1.5" && applies[0].body.action === "switch",
+      "explicit version apply body = " + JSON.stringify(applies[0].body));
+  });
+
+  scenario("harness upgrade button preselects latest and submits upgrade action", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    env.respond = harnessPageResponder(env);
+    env.load();
+    env.el("harness-upgrade-claude").click();
+    await env.flush(80);
+
+    assert(env.drawer.open, "version drawer did not open from upgrade button");
+    assert(env.el("harness-version-tool-name").textContent === "Claude Code", "upgrade drawer title mismatch");
+    assert(env.el("harness-version-confirm").disabled === false, "latest version was not preselected for upgrade");
+    assertContains(env.el("harness-upgrade-impact-text").textContent, "2.2.0", "upgrade impact did not mention latest");
+    env.el("harness-version-confirm").click();
+    await env.flush(80);
+    var applies = env.requestsTo("/api/harness/version/apply");
+    assert(applies.length === 1, "upgrade apply request count = " + applies.length);
+    assert(applies[0].body.tool === "claude" && applies[0].body.version === "2.2.0" && applies[0].body.action === "upgrade",
+      "upgrade apply body = " + JSON.stringify(applies[0].body));
+  });
+
   async function main() {
     var failures = 0;
     for (var i = 0; i < scenarios.length; i++) {

@@ -505,11 +505,9 @@ func buildHarnessToolView(cfg Config, selection harnessSelection, tool HarnessTo
 			harnessFileView(home, profilePath),
 			harnessFileView(home, globalPath),
 		}
-		summary := parseDSHSummary(profilePath)
-		if summary.empty() {
-			summary = parseDSHSummary(globalPath)
-		}
-		view.Summary = summary
+		profileSummary, profileMCP := parseDSHSummaryFiles(profilePath)
+		globalSummary, globalMCP := parseDSHSummaryFiles(globalPath)
+		view.Summary = mergeDSHSummaries(profileSummary, globalSummary, profileMCP, globalMCP)
 	case "codex":
 		configPath := filepath.Join(home, ".codex", "config.toml")
 		modelsPath := filepath.Join(home, ".codex", "models.json")
@@ -577,15 +575,22 @@ func mapString(m map[string]any, keys ...string) string {
 }
 
 func parseDSHSummary(path string) HarnessConfigSummary {
+	summary, _ := parseDSHSummaryFiles(path)
+	return summary
+}
+
+func parseDSHSummaryFiles(path string) (HarnessConfigSummary, map[string]bool) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return HarnessConfigSummary{}
+		return HarnessConfigSummary{}, map[string]bool{}
 	}
 	var doc any
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		return HarnessConfigSummary{}
+		return HarnessConfigSummary{}, map[string]bool{}
 	}
 	summary := HarnessConfigSummary{}
+	mcpServers := collectDSHMCPServers(doc)
+	summary.MCPCount = len(mcpServers)
 	var rootMap map[string]any
 	if typed, ok := doc.(map[string]any); ok {
 		rootMap = typed
@@ -611,7 +616,7 @@ func parseDSHSummary(path string) HarnessConfigSummary {
 		}
 	}
 	if rootMap == nil {
-		return summary
+		return summary, mcpServers
 	}
 	providers, _ := rootMap["providers"].(map[string]any)
 	provider, _ := providers["magpie"].(map[string]any)
@@ -634,16 +639,45 @@ func parseDSHSummary(path string) HarnessConfigSummary {
 			}
 		}
 	}
-	summary.MCPCount = countDSHMCPServers(doc)
 	if summary.KeyStatus == "" {
 		summary.KeyStatus = "任务密钥不可用"
 	}
-	return summary
+	return summary, mcpServers
 }
 
-func countDSHMCPServers(root any) int {
-	count := 0
+func mergeDSHSummaries(profile, global HarnessConfigSummary, profileMCP, globalMCP map[string]bool) HarnessConfigSummary {
+	merged := profile
+	if merged.ManagedModels == 0 {
+		merged.ManagedModels = global.ManagedModels
+	}
+	if merged.DefaultModel == "" {
+		merged.DefaultModel = global.DefaultModel
+	}
+	if merged.Gateway == "" {
+		merged.Gateway = global.Gateway
+	}
+	if merged.KeyStatus != "任务密钥可用" && global.KeyStatus == "任务密钥可用" {
+		merged.KeyStatus = global.KeyStatus
+	}
+	mcpServers := map[string]bool{}
+	for name := range profileMCP {
+		mcpServers[name] = true
+	}
+	for name := range globalMCP {
+		mcpServers[name] = true
+	}
+	merged.MCPCount = len(mcpServers)
+	return merged
+}
+
+func collectDSHMCPServers(root any) map[string]bool {
 	seen := map[string]bool{}
+	register := func(name string) {
+		name = strings.TrimSpace(name)
+		if name != "" {
+			seen[name] = true
+		}
+	}
 	var walk func(any)
 	walk = func(value any) {
 		switch typed := value.(type) {
@@ -652,9 +686,8 @@ func countDSHMCPServers(root any) int {
 				if key == "mcpServers" || key == "mcp_servers" || key == "servers" {
 					if m, ok := child.(map[string]any); ok {
 						for name := range m {
-							if !seen[name] && strings.HasPrefix(name, "magpie-") {
-								seen[name] = true
-								count++
+							if strings.HasPrefix(name, "magpie-") {
+								register(name)
 							}
 						}
 					}
@@ -664,13 +697,11 @@ func countDSHMCPServers(root any) int {
 		case []any:
 			for _, item := range typed {
 				if entry, ok := item.(map[string]any); ok {
-					if name, _ := entry["name"].(string); strings.HasPrefix(name, "magpie-") && !seen[name] {
-						seen[name] = true
-						count++
+					if name, _ := entry["name"].(string); strings.HasPrefix(name, "magpie-") {
+						register(name)
 					}
-					if id, _ := entry["id"].(string); strings.HasPrefix(id, "mcp-magpie-") && !seen[id] {
-						seen[id] = true
-						count++
+					if id, _ := entry["id"].(string); strings.HasPrefix(id, "mcp-magpie-") {
+						register(strings.TrimPrefix(id, "mcp-"))
 					} else if strings.HasPrefix(id, "mcps") || id == "mcp" {
 						if cfg, ok := entry["config"].(map[string]any); ok {
 							walk(cfg)
@@ -682,7 +713,7 @@ func countDSHMCPServers(root any) int {
 		}
 	}
 	walk(root)
-	return count
+	return seen
 }
 
 func parseCodexSummary(configPath, modelsPath string) HarnessConfigSummary {

@@ -82,6 +82,9 @@ func TestHarnessInitializationLinksAndPageView(t *testing.T) {
 	// Tool config files with Magpie content.
 	dshPath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
 	writeHarnessFile(t, dshPath, []byte("- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n      magpie:\n        baseURL: https://magpie.test/v1\n        apiKeyEnv: MAGPIE_API_KEY\n        models:\n          - id: m1\n          - id: m2\n- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config:\n    provider: magpie\n    model: m1\n- id: mcp-magpie-web-search\n  name: \"@deepseek-ai/dsh-mcp-client\"\n  config:\n    serverName: magpie-web-search\n- id: mcp-custom\n  name: custom\n"))
+	// The global DSH patch file holds the managed MCP entries and overlaps
+	// one server with the profile; the card must merge both files and dedupe.
+	writeHarnessFile(t, filepath.Join(home, ".dsh", "cordis.patch.yml"), []byte("- id: mcp-magpie-web-search\n  name: \"@deepseek-ai/dsh-mcp-client\"\n  config:\n    serverName: magpie-web-search\n- id: mcp-magpie-hub\n  name: \"@deepseek-ai/dsh-mcp-client\"\n  config:\n    serverName: magpie-hub\n- id: mcp-magpie-vision\n  name: \"@deepseek-ai/dsh-mcp-client\"\n  config:\n    serverName: magpie-vision\n"))
 	codexDir := filepath.Join(home, ".codex")
 	writeHarnessFile(t, filepath.Join(codexDir, "config.toml"), []byte("model = \"m1\"\n[model_providers.magpie]\nbase_url = \"https://magpie.test/v1\"\nenv_key = \"MAGPIE_API_KEY\"\n[mcp_servers.magpie-hub]\ncommand = \"x\"\n[mcp_servers.other]\ncommand = \"y\"\n"))
 	writeHarnessFile(t, filepath.Join(codexDir, "models.json"), []byte(`{"models":[{"slug":"m1"},{"slug":"m2"}]}`))
@@ -132,7 +135,7 @@ func TestHarnessInitializationLinksAndPageView(t *testing.T) {
 	for _, tool := range view.Tools {
 		switch tool.ID {
 		case "dsh":
-			if tool.Summary.ManagedModels != 2 || tool.Summary.MCPCount != 1 || tool.Summary.DefaultModel != "m1" || tool.Summary.Gateway != "https://magpie.test/v1" || tool.Summary.KeyStatus != "任务密钥可用" {
+			if tool.Summary.ManagedModels != 2 || tool.Summary.MCPCount != 3 || tool.Summary.DefaultModel != "m1" || tool.Summary.Gateway != "https://magpie.test/v1" || tool.Summary.KeyStatus != "任务密钥可用" {
 				t.Errorf("dsh summary = %+v", tool.Summary)
 			}
 		case "codex":
@@ -608,4 +611,56 @@ func TestHarnessInstallFromRegistryWithSeams(t *testing.T) {
 		t.Fatal("redaction leaked secret")
 	}
 	_ = time.Second
+}
+
+func TestApplyHarnessVersionUpgradeHonorsExplicitVersion(t *testing.T) {
+	env, _ := setupHarnessTestEnv(t, map[string]string{"dsh": "1.0.0", "codex": "1.0.0", "claude": "1.0.0"})
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload := map[string]any{
+			"name":      "@deepseek-ai/dsh",
+			"dist-tags": map[string]string{"latest": "2.0.0"},
+			"versions": map[string]any{
+				"1.5.0": map[string]any{"version": "1.5.0", "dist": map[string]any{"tarball": "https://example.invalid/dsh-15.tgz", "integrity": "sha512-AAAA"}},
+				"2.0.0": map[string]any{"version": "2.0.0", "dist": map[string]any{"tarball": "https://example.invalid/dsh-2.tgz", "integrity": "sha512-AAAA"}},
+			},
+		}
+		raw, _ := json.Marshal(payload)
+		_, _ = w.Write(raw)
+	}))
+	defer registry.Close()
+	env.cfg.HarnessRegistry = registry.URL
+	cfg := env.cfg.withDefaults()
+	if _, err := ensureHarnessInitialized(cfg); err != nil {
+		t.Fatal(err)
+	}
+	oldDownload, oldInstall := harnessDownloadTarball, harnessInstallPackage
+	defer func() { harnessDownloadTarball, harnessInstallPackage = oldDownload, oldInstall }()
+	harnessDownloadTarball = func(ctx context.Context, cfg Config, meta *harnessNPMVersion) (string, string, error) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "pkg.tgz")
+		if err := os.WriteFile(path, []byte("fake-tarball"), 0o600); err != nil {
+			return "", "", err
+		}
+		return path, dir, nil
+	}
+	harnessInstallPackage = func(ctx context.Context, cfg Config, tool, version, tarballPath, stageDir string) error {
+		writeHarnessScript(t, filepath.Join(stageDir, "bin", tool), version)
+		return nil
+	}
+	tool, _ := harnessToolByID("dsh")
+	res := applyHarnessVersion(context.Background(), cfg, tool, harnessActionUpgrade, "1.5.0")
+	if !res.OK || res.Version != "1.5.0" || res.Source != "registry" {
+		t.Fatalf("explicit update upgrade = %+v", res)
+	}
+	if got, _ := probeHarnessVersion(cfg, "dsh", harnessLinkPath(cfg, "dsh")); got != "1.5.0" {
+		t.Fatalf("link version after explicit upgrade = %q", got)
+	}
+	if res.Steps[0].Detail == "目标版本 1.5.0（最新版本）" {
+		t.Fatalf("explicit upgrade incorrectly reported latest: %+v", res.Steps[0])
+	}
+	// Upgrade without a version still follows the latest dist-tag.
+	res = applyHarnessVersion(context.Background(), cfg, tool, harnessActionUpgrade, "")
+	if !res.OK || res.Version != "2.0.0" {
+		t.Fatalf("latest upgrade = %+v", res)
+	}
 }

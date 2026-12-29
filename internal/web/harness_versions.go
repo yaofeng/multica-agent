@@ -588,14 +588,18 @@ func applyHarnessVersion(ctx context.Context, cfg Config, tool HarnessTool, acti
 	previous := selection.Current[tool.ID]
 	result.PreviousVersion = previous
 	target := normalizeHarnessVersion(requestedVersion)
+	upgradeToLatest := false
 	switch action {
 	case harnessActionUpgrade:
-		setHarnessStep(result.Steps, "prepare", harnessStepRunning, "正在查询最新版本…")
-		latest, fetchErr := latestHarnessVersion(ctx, cfg, tool)
-		if fetchErr != nil {
-			return fail("prepare", "查询最新版本失败："+fetchErr.Error())
+		if target == "" {
+			setHarnessStep(result.Steps, "prepare", harnessStepRunning, "正在查询最新版本…")
+			latest, fetchErr := latestHarnessVersion(ctx, cfg, tool)
+			if fetchErr != nil {
+				return fail("prepare", "查询最新版本失败："+fetchErr.Error())
+			}
+			target = latest
+			upgradeToLatest = true
 		}
-		target = latest
 	case harnessActionRollback:
 		target = selection.Previous[tool.ID]
 		if target == "" {
@@ -645,7 +649,7 @@ func applyHarnessVersion(ctx context.Context, cfg Config, tool HarnessTool, acti
 	}
 	result.Source = source
 	setHarnessStep(result.Steps, "prepare", harnessStepOK, "目标版本 "+target)
-	if action == harnessActionUpgrade {
+	if upgradeToLatest {
 		result.Steps[0].Detail += "（最新版本）"
 	}
 

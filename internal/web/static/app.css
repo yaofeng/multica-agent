@@ -529,3 +529,8 @@ button.lnk{border:0;background:transparent;padding:0;min-height:0;box-shadow:non
 .harness-uncompared-list li {
   margin: 4px 0;
 }
+
+#harness-sync-claude-warning strong {
+  display: block;
+  margin-bottom: 2px;
+}

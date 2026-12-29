@@ -202,12 +202,10 @@ if not isinstance(volumes, list):
 def norm(path):
     return os.path.normpath(os.path.abspath(path))
 
+harness_target = "/home/ubuntu/.local/share/multica-harness"
 expected = {
     "/workspace": norm(workspace_dir),
     "/home/ubuntu/.multica": norm(os.path.join(project_dir, "data", "multica")),
-    "/home/ubuntu/.claude": norm(os.path.join(home_dir, ".claude")),
-    "/home/ubuntu/.codex": norm(os.path.join(home_dir, ".codex")),
-    "/home/ubuntu/.dsh": norm(os.path.join(home_dir, ".dsh")),
 }
 forbidden_sources = {
     norm(os.path.join(project_dir, "data", "web")),
@@ -227,15 +225,22 @@ for volume in volumes:
     target = volume.get("target")
     if not isinstance(source, str) or not isinstance(target, str):
         bad("volume entry lacks source or target: " + repr(volume))
+    if target in seen:
+        bad("duplicate mount target in non-Web compose: " + target)
+    if target == harness_target:
+        if not (source == "multica-harness" or source.endswith("_multica-harness") or source.endswith("-multica-harness")):
+            bad("Harness state must use the named multica-harness volume: source=%s target=%s" % (source, target))
+        seen[target] = "volume:multica-harness"
+        continue
     resolved_source = norm(source)
     if resolved_source in forbidden_sources or target in forbidden_targets:
         bad("non-Web compose mounts a Web path: source=%s target=%s" % (resolved_source, target))
-    if target in seen:
-        bad("duplicate mount target in non-Web compose: " + target)
     seen[target] = resolved_source
 
-if seen != expected:
+if set(seen) - {harness_target} != set(expected) or {k: seen.get(k) for k in expected} != expected:
     bad("non-Web mount source/target pairs differ from the expected non-Web layout: " + repr(sorted(seen.items())))
+if seen.get(harness_target) != "volume:multica-harness":
+    bad("non-Web compose lacks the named multica-harness volume mount")
 print("ok")
 PYCHECK
 
@@ -1909,7 +1914,7 @@ assert_true "runtime container is running" container_running
 if [ -n "$CID" ]; then
     published="$(docker inspect -f '{{range $p, $conf := .NetworkSettings.Ports}}{{range $conf}}{{.HostIp}} {{.HostPort}}{{"\n"}}{{end}}{{end}}' "$CID" 2>/dev/null | head -n1)"
     assert_eq "published address and port are configurable and default to WEB_BIND_ADDR" "$WEB_BIND_ADDR $WEB_PORT" "$published"
-    outside="$(docker inspect -f '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' "$CID" 2>/dev/null | grep -v "^$TMP/" || true)"
+    outside="$(docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' "$CID" 2>/dev/null | grep -v "^$TMP/" || true)"
     if [ -z "$outside" ]; then
         pass "all bind mounts come from the temporary tree"
     else
@@ -1918,7 +1923,7 @@ if [ -n "$CID" ]; then
     fi
     assert_eq "runtime container runs as image uid 1000" "1000" "$(docker exec "$CID" id -u 2>/dev/null || echo unknown)"
 fi
-assert_eq "state.json is created on first start" "$(printf 'state.json\nstate.json.lock')" "$(container_ls "data/web")"
+assert_eq "state.json is created on first start" "$(printf 'harness-startup.json\nstate.json\nstate.json.lock')" "$(container_ls "data/web")"
 assert_meta "state.json" "data/web/state.json" "1000:1000" "600"
 assert_meta "state lock file" "data/web/state.json.lock" "1000:1000" "600"
 assert_eq "state.json is version 1 with expected inherited structure and no secrets" "ok" "$(state_contract_check)"
