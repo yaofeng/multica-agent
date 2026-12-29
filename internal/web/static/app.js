@@ -1836,9 +1836,13 @@
 
     var workspaceError = document.getElementById("workspace-error");
     var workspaceQuery = document.getElementById("workspace-query");
+    var workspaceOverviewEmpty = document.getElementById("workspace-overview-empty");
     function markWorkspaceQueryFailed() {
       if (workspaceQuery) {
         workspaceQuery.textContent = "重新查询";
+      }
+      if (workspaceOverviewEmpty) {
+        workspaceOverviewEmpty.textContent = "工作区查询失败，可点击「重新查询」重试。";
       }
     }
     if (workspaceQuery) {
@@ -1944,15 +1948,18 @@
         showBox(actionError, "");
         postJSON("/api/multica/workspaces/query", {}).then(function (res) {
           if (!res.ok) {
+            markWorkspaceQueryFailed();
             showBox(actionError, res.data.error || "工作区查询失败。");
             return;
           }
           if (res.data.failure) {
+            markWorkspaceQueryFailed();
             showBox(actionError, (res.data.failure.class || "") + "：" + (res.data.failure.reason || "") + " " + (res.data.failure.next_step || ""));
             return;
           }
           window.location.reload();
         }).catch(function (err) {
+          markWorkspaceQueryFailed();
           showBox(actionError, requestFailureMessage(err));
         });
       });

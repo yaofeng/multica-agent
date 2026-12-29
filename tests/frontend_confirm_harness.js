@@ -433,6 +433,8 @@
     env.el("workspace-select", "SELECT");
     env.el("workspace-query", "BUTTON");
     env.el("workspace-change", "BUTTON");
+    env.el("workspace-overview-empty");
+    env.el("overview-workspaces", "DIV");
     env.el("daemon-error");
     env.el("daemon-start", "BUTTON");
     env.el("daemon-stop", "BUTTON");
@@ -5617,6 +5619,26 @@
     await env.flush();
     assertContains(env.el("workspace-error").textContent, "网络不可达或证书错误", "workspace failure class missing");
     assert(env.el("workspace-query").textContent === "重新查询", "workspace query button did not change to 重新查询");
+    assert(env.el("workspace-overview-empty").textContent === "工作区查询失败，可点击「重新查询」重试。",
+      "workspace query failure did not update the overview placeholder");
+  });
+
+  scenario("multica workspace query HTTP error updates overview placeholder", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/workspaces/query" && req.method === "POST") {
+        return { status: 502, data: { error: "工作区查询失败，请稍后重试。" } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("workspace-overview-empty").textContent = "尚未查询到工作区。";
+    env.el("workspace-query").click();
+    await env.flush();
+    assertContains(env.el("workspace-error").textContent, "工作区查询失败，请稍后重试。", "workspace HTTP error message missing");
+    assert(env.el("workspace-overview-empty").textContent === "工作区查询失败，可点击「重新查询」重试。",
+      "workspace HTTP failure did not update overview placeholder");
+    assert(env.el("overview-workspaces").textContent === "", "overview block unexpectedly rewritten");
   });
 
   async function main() {

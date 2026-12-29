@@ -92,6 +92,7 @@ type MulticaPageView struct {
 	ProfileFixed      bool                 `json:"profile_fixed"`
 	Saved             MulticaSavedView     `json:"saved"`
 	Effective         MulticaEffectiveView `json:"effective"`
+	ServerRoot        string               `json:"server_root,omitempty"`
 	Sources           ExternalSources      `json:"sources"`
 	SourcesView       map[string]string    `json:"sources_view"`
 	Daemon            DaemonStatusView     `json:"daemon"`
@@ -1296,6 +1297,7 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 				TargetRaw: saved.Target.String(), Profile: profile, Credential: "已配置",
 				CredentialVersion: saved.CredentialVersion,
 			}
+			view.ServerRoot = saved.Target.String()
 		}
 		view.LastLogin = snapshot.LastLogin
 		mode := snapshot.Connections.Multica.Mode
@@ -1309,6 +1311,7 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 			effective = c.effectiveRecord(snapshot, profileCfg)
 			if effective != nil {
 				daemonTarget = effective.Target
+				view.ServerRoot = effective.Target.String()
 				view.Effective = MulticaEffectiveView{
 					Active: true, Source: webManagedSourceLabel(cfg.NativeMode), SourceKey: "web",
 					Target: effective.Target.String(), Profile: profile,
@@ -1317,10 +1320,13 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 				}
 			}
 		} else if mode == ConnectionModeInherited {
+			if inheritedTarget, targetErr := ValidateInheritedServerURL(cfg.ServerURL); targetErr == nil {
+				view.ServerRoot = inheritedTarget.String()
+			}
 			if token, source, ok := inheritedToken(cfg, profileCfg); ok && token != "" {
 				view.Effective = MulticaEffectiveView{
 					Active: true, Source: sourceLabelFor(cfg, source), SourceKey: source,
-					Profile: profile, Detail: "继承外部配置，未复制到 state.json",
+					Target: view.ServerRoot, Profile: profile, Detail: "继承外部配置，未复制到 state.json",
 				}
 			}
 			view.InheritedNote = "已恢复/处于继承外部配置模式：旧入口需等 Web 管理服务停止并释放运行锁后才会自动恢复使用。"
@@ -1526,6 +1532,144 @@ func (v MulticaPageView) SummarySource() string {
 		}
 	}
 	return "未配置"
+}
+
+// OverviewProfile returns the profile shown in the connection overview. The
+// effective profile wins over the fixed display profile when present.
+func (v MulticaPageView) OverviewProfile() string {
+	for _, candidate := range []string{v.Effective.Profile, v.Profile, v.Saved.Profile} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	return "—"
+}
+
+// OverviewSource returns the concise effective source label shown in the
+// overview blocks (Web 管理 / 继承外部配置 / 已停用 / 未配置).
+func (v MulticaPageView) OverviewSource() string {
+	switch v.Status.Mode {
+	case ConnectionModeDisabled:
+		return "已停用"
+	case ConnectionModeInherited:
+		return "继承外部配置"
+	}
+	if v.Effective.Active {
+		if v.Effective.SourceKey == "web" || strings.HasPrefix(v.Effective.Source, "Web 管理") {
+			return "Web 管理"
+		}
+		if source := strings.TrimSpace(v.Effective.Source); source != "" && source != "无" {
+			return source
+		}
+	}
+	if v.Saved.Configured {
+		return "Web 管理"
+	}
+	if v.Status.Mode == "" && v.PageReadOnly() {
+		return "—"
+	}
+	return "未配置"
+}
+
+// OverviewSourceDetail returns a short secondary line for inherited mode,
+// naming the external source when available.
+func (v MulticaPageView) OverviewSourceDetail() string {
+	if v.Status.Mode != ConnectionModeInherited {
+		return ""
+	}
+	if v.Effective.Active {
+		if source := strings.TrimSpace(v.Effective.Source); source != "" && source != "无" {
+			return source
+		}
+		return ""
+	}
+	return "未检测到可用凭据"
+}
+
+// OverviewServerRoot returns the server root address shown in the connection
+// overview without repeating the saved/effective detail rows.
+func (v MulticaPageView) OverviewServerRoot() string {
+	if trimmed := strings.TrimSpace(v.ServerRoot); trimmed != "" {
+		return trimmed
+	}
+	if v.Effective.Active && strings.TrimSpace(v.Effective.Target) != "" {
+		return strings.TrimSpace(v.Effective.Target)
+	}
+	if trimmed := strings.TrimSpace(v.Saved.Target); trimmed != "" {
+		return trimmed
+	}
+	if trimmed := strings.TrimSpace(v.Effective.Target); trimmed != "" {
+		return trimmed
+	}
+	if v.PageReadOnly() {
+		return "—"
+	}
+	return "未配置"
+}
+
+// OverviewPATStatus returns 已配置/未配置 for the effective/saved credential
+// without surfacing any secret value.
+func (v MulticaPageView) OverviewPATStatus() string {
+	if v.Saved.Credential == "已配置" || v.Saved.Configured {
+		return "已配置"
+	}
+	if v.Effective.Active {
+		return "已配置"
+	}
+	return "未配置"
+}
+
+// OverviewCredentialSummary returns the credential version summary (or the
+// inherited external source label when no version number applies).
+func (v MulticaPageView) OverviewCredentialSummary() string {
+	if v.Saved.CredentialVersion > 0 {
+		return fmt.Sprintf("凭据版本 v%d", v.Saved.CredentialVersion)
+	}
+	if v.Effective.CredentialVersion > 0 {
+		return fmt.Sprintf("凭据版本 v%d", v.Effective.CredentialVersion)
+	}
+	if v.Saved.Configured {
+		return "无版本记录"
+	}
+	if v.Effective.Active {
+		if source := strings.TrimSpace(v.Effective.Source); source != "" && source != "无" {
+			return source
+		}
+		if v.Status.Mode == ConnectionModeInherited {
+			return "继承外部配置"
+		}
+		return "来源未记录"
+	}
+	return ""
+}
+
+// WorkspaceCurrentName resolves the display name for the current CLI
+// workspace selection when it appears in the available options.
+func (v MulticaPageView) WorkspaceCurrentName() string {
+	if v.Workspaces.Current == "" {
+		return ""
+	}
+	for _, option := range v.Workspaces.Options {
+		if option.Value == v.Workspaces.Current {
+			return option.Name
+		}
+	}
+	return ""
+}
+
+// WorkspaceEmptyLabel returns the workspace overview placeholder when no
+// workspace options are available.
+func (v MulticaPageView) WorkspaceEmptyLabel() string {
+	if len(v.Workspaces.Options) > 0 {
+		return ""
+	}
+	if v.WorkspaceQueryFailed() {
+		return "工作区查询失败，可点击「重新查询」重试。"
+	}
+	if !v.Workspaces.Queried {
+		return "尚未查询到工作区。"
+	}
+	return "暂无可访问的工作区。"
 }
 
 // ModeLabel returns the hosting mode wording used in technical details.

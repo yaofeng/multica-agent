@@ -230,9 +230,9 @@ func TestMulticaPageHeroBannersAndDaemonDetails(t *testing.T) {
 		html := executeTestPage(t, "multica", multicaPageData{View: view, CSRF: "csrf", Now: now})
 		for _, want := range []string{
 			`id="daemon-card"`,
-			"注册数</dt><dd>2</dd>",
+			`id="overview-registered-workspaces">2 个`,
+			`id="overview-device">dev-test</dd>`,
 			"版本</dt><dd>0.17.1</dd>",
-			"设备</dt><dd>dev-test</dd>",
 			"上次退出：信号 9",
 			"停止 daemon 会中断运行中的任务。",
 		} {

@@ -26,6 +26,7 @@ type DaemonStatusView struct {
 	LastExit      string       `json:"last_exit,omitempty"`
 	Version       string       `json:"version,omitempty"`
 	Device        string       `json:"device,omitempty"`
+	DeviceID      string       `json:"device_id,omitempty"`
 	StatusSummary string       `json:"status_summary,omitempty"`
 	Workspaces    int          `json:"workspaces,omitempty"`
 	StartedAt     string       `json:"started_at,omitempty"`
@@ -830,6 +831,7 @@ func (d *DaemonRunner) StatusView() DaemonStatusView {
 	}
 	view.Version = summary.Version
 	view.Device = summary.Device
+	view.DeviceID = summary.DeviceID
 	view.Workspaces = summary.Workspaces
 	view.StatusSummary = summary.Status
 	if view.StatusSummary == "" {
@@ -858,7 +860,26 @@ type sanitizedDaemonStatus struct {
 	Status     string
 	Version    string
 	Device     string
+	DeviceID   string
 	Workspaces int
+}
+
+// sanitizeDeviceID keeps only compact identifier characters from a reported
+// device id. Anything else (prose, whitespace, control markers, overlong
+// values) is dropped rather than echoed into status views.
+func sanitizeDeviceID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 80 {
+		return ""
+	}
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '-' || r == '_' || r == '.' || r == ':' || r == '@' {
+			continue
+		}
+		return ""
+	}
+	return raw
 }
 
 func (d *DaemonRunner) queryStatus(mode string, target CredentialTarget) (sanitizedDaemonStatus, bool) {
@@ -925,6 +946,12 @@ func (d *DaemonRunner) queryStatus(mode string, target CredentialTarget) (saniti
 			if json.Unmarshal(raw, &deviceText) == nil && deviceText == d.cfg.DeviceName {
 				result.Device = deviceText
 			}
+		}
+	}
+	if raw, ok := fields["device_id"]; ok {
+		var deviceID string
+		if json.Unmarshal(raw, &deviceID) == nil {
+			result.DeviceID = sanitizeDeviceID(deviceID)
 		}
 	}
 	for _, key := range []string{"workspaces"} {
