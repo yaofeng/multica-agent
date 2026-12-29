@@ -216,10 +216,10 @@
 <div class="magpie-query" data-magpie-query-state="success">
 <div class="grid g3">
 <article class="card magpie-usage">
-<header class="chead"><h2>网关用量</h2><span class="cmute">请求 · tokens · 估算费用</span></header>
+<header class="chead"><h2>网关用量</h2><span class="cmute">请求 · tokens · 费用（$）</span></header>
 {{if .Query.ReadOnly}}<p class="muted">只读密钥只能查看信息和用量，不能用于同步</p>{{end}}
 <div class="table-wrap"><table class="tbl">
-<thead><tr><th>周期</th><th class="num">请求</th><th class="num">tokens</th><th class="num">估算费用</th></tr></thead>
+<thead><tr><th>周期</th><th class="num">请求</th><th class="num">tokens</th><th class="num">费用（$）</th></tr></thead>
 <tbody>
 {{range .Query.Usage}}
 <tr data-magpie-period="{{.Key}}"><td><b>{{.Label}}</b></td><td class="num">{{.Calls}} 次</td><td class="num">{{magpieTokens .Total}} tokens</td><td class="num">{{.Cost}}</td></tr>
