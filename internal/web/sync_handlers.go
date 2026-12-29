@@ -198,6 +198,7 @@ func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	preview := syncPreviewView(selection, prepared.Plan, prepared.Source)
 	response := SyncPreviewResponse{Preview: preview}
+	confirmable := preview.HasChanges || preview.RecheckRequired
 
 	var oldPayload *syncTokenPayload
 	if req.ConfirmToken != "" {
@@ -221,7 +222,7 @@ func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
 		// Rechecking unchanged content rotates the confirmation token: the old
 		// token is canceled and the new one gets a full fresh TTL.
 		s.confirm.Cancel(session.id, req.ConfirmToken)
-		if preview.HasChanges {
+		if confirmable {
 			encoded, encodeErr := encodeSyncTokenPayload(prepared.Payload)
 			if encodeErr != nil {
 				writeJSONError(w, http.StatusInternalServerError, "internal error")
@@ -241,7 +242,7 @@ func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
 	if oldPayload != nil {
 		s.confirm.Cancel(session.id, req.ConfirmToken)
 	}
-	if preview.HasChanges {
+	if confirmable {
 		encoded, encodeErr := encodeSyncTokenPayload(prepared.Payload)
 		if encodeErr != nil {
 			writeJSONError(w, http.StatusInternalServerError, "internal error")
