@@ -113,8 +113,8 @@ func TestMagpieInheritedEnvPageQueryAndModelRefreshMemoryOnly(t *testing.T) {
 	for _, want := range []string{
 		"使用环境配置", `value="` + g.target + `"`, "当前地址</dt><dd><code id=\"magpie-normalized-target\">" + g.target + "</code></dd>",
 		"服务根地址</dt><dd><code>" + g.target + "</code></dd>", "网关版本</dt><dd><b id=\"magpie-gateway-version\">尚未查询</b></dd>",
-		"已配置", "环境变量", "已配置密钥，尚未查询", "点击「查询密钥」查看名称、用量与额度。",
-		"已配置密钥，尚未刷新模型目录", "点击「刷新模型」查看可用模型、上下文窗口与输出上限。",
+		"已配置", "环境变量", "已配置密钥，尚未查询", "页面会自动查询名称、用量与额度。",
+		"已配置密钥，尚未刷新模型目录", "页面会自动刷新可用模型、上下文窗口与输出上限。",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("inherited page missing %q", want)
@@ -213,7 +213,7 @@ func TestMagpieInheritedEnvPageQueryAndModelRefreshMemoryOnly(t *testing.T) {
 		t.Fatalf("restart retained memory results: %+v", view)
 	}
 	html = pageHTML(t, restarted, session2)
-	for _, want := range []string{"已配置密钥，尚未查询", "点击「查询密钥」", "已配置密钥，尚未刷新模型目录"} {
+	for _, want := range []string{"已配置密钥，尚未查询", "页面会自动查询名称、用量与额度。", "已配置密钥，尚未刷新模型目录"} {
 		if !strings.Contains(html, want) {
 			t.Errorf("restart page missing %q", want)
 		}

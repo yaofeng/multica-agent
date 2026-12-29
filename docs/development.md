@@ -56,7 +56,7 @@ tests/test-entrypoint-web.sh
 # B 段 Web 连接/登录/工作区/daemon/旧入口门禁（需要 Docker，临时目录挂载）
 IMAGE=multica-runtime:ppy56-candidate tests/e2e-web-b.sh
 
-# D 段 Web 工具同步：范围选择、预览/写入/结果、只读密钥与运行锁（需要 Docker，临时目录挂载）
+# D 段 Web 配置同步：范围选择、预览/写入/结果、只读密钥与运行锁（需要 Docker，临时目录挂载）
 IMAGE=multica-runtime:ppy56-candidate tests/e2e-web-sync.sh
 
 # D-2 重启恢复：重启自动核对修复、容器重建 Claude MCP 丢失提示与重新同步、绑定变化跳过（需要 Docker）
@@ -151,7 +151,7 @@ profile 只含合成 `token`/`server_url`，再期望登录后的有效来源为
 执行，验证的是仓库工作副本里的脚本行为而不是镜像实际下发的那份 `/static/app.js`；
 镜像脚本字节与浏览器行为仍需终轮另行核对。
 
-D 段工具同步场景使用 `tests/e2e-web-sync.sh`（同样默认
+D 段配置同步场景使用 `tests/e2e-web-sync.sh`（同样默认
 `IMAGE=multica-runtime:ppy56-candidate`，复用 `tests/fake-multica` 与
 `tests/fake-magpie-gateway`，只使用临时目录挂载与合成密钥）。脚本覆盖空配置/未查询/
 保存接管连接后的入口与「去同步」显示、首次同步范围选择与预览（含未写入前文件与状态
@@ -174,7 +174,7 @@ Claude 文件字节与 mtime 不变、网关无新请求且来源卡片显示成
 `docker compose up -d --force-recreate` 重建隔离的 Web 容器（保留数据挂载）以丢失
 `~/.claude.json` 可写层，验证黄色丢失提示与「去预览」不自动勾选/写入，手动勾选
 Claude 的 MCP、授权并确认后四个条目恢复、提示消失。第三步在新凭据版本保存同地址
-（连接绑定变化）并重启，验证核对跳过、显示「连接已变更，请到工具同步页重新预览确认。」
+（连接绑定变化）并重启，验证核对跳过、显示「连接已变更，请到配置同步页重新预览确认。」
 与「去预览」，且所有工具路径零改动、网关无新请求、`last_reconcile` 记录 `skipped`。
 结束时检查状态、渲染文件、日志与捕获页面中没有合成密钥或管理员口令，也没有外部
 资源请求；`E2E_KEEP_TMP=1` 保留临时目录排查。本地可用 `bash -n` 与

@@ -134,7 +134,7 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	html := renderMagpieTestTemplate(t, "magpie-query-result", page)
 	for _, want := range []string{
 		"2026-12-23 14:32 UTC+8 查询成功", "示***", "1.2.3", "只读", "只读密钥只能查看信息和用量，不能用于同步",
-		"今天", "2 次", "37 tokens", "US$<wbr>0.0012", "近 7 天", "近 30 天", "example/model", "示例模型", "claude-opus-x", "已耗尽",
+		"今天", "2 次", "37 tokens", "US$<wbr>0.0012", "近 7 天", "近 30 天", "已耗尽",
 		"<div class=\"table-wrap\"><table class=\"tbl\">",
 		"<div class=\"table-wrap\"><table class=\"tbl magpie-usage-breakdown\">",
 		"<thead><tr><th>构成</th><th class=\"num\" data-magpie-period=\"today\">今天</th><th class=\"num\" data-magpie-period=\"7d\">近 7 天</th><th class=\"num\" data-magpie-period=\"30d\">近 30 天</th></tr></thead>",
@@ -161,6 +161,12 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	if strings.Contains(html, "读取 错误") {
 		t.Errorf("errors were mixed into detail line:\n%s", html)
 	}
+	keyHTML := renderMagpieTestTemplate(t, "magpie-key-models", page)
+	for _, want := range []string{"密钥模型与档位", "example/model", "示例模型", "claude-opus-x"} {
+		if !strings.Contains(keyHTML, want) {
+			t.Errorf("key models HTML missing %q:\n%s", want, keyHTML)
+		}
+	}
 }
 
 func TestParseMagpieQueryResponseMissingFieldsShowUnknown(t *testing.T) {
@@ -185,19 +191,24 @@ func TestParseMagpieQueryResponseMissingFieldsShowUnknown(t *testing.T) {
 		}
 	}
 	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
-	for _, want := range []string{
-		"未设额度限制", "近 30 天暂无模型使用记录。", "这组密钥没有可用模型。",
-		"网关未返回 Claude 档位配置。", "0 个模型",
-	} {
+	for _, want := range []string{"未设额度限制", "近 30 天暂无模型使用记录。"} {
 		if !strings.Contains(html, want) {
 			t.Errorf("empty query HTML missing %q:\n%s", want, html)
 		}
 	}
-	if strings.Contains(html, "Claude 档位未设置") || strings.Contains(html, `<p class="mini">Claude 档位</p>`) {
-		t.Errorf("empty query moved/duplicated tier subtitle copy:\n%s", html)
+	keyHTML := renderMagpieTestTemplate(t, "magpie-key-models", MagpiePageView{Query: view, KeyConfigured: true})
+	for _, want := range []string{
+		"这组密钥没有可用模型。", "网关未返回 Claude 档位配置。", "0 个模型",
+	} {
+		if !strings.Contains(keyHTML, want) {
+			t.Errorf("empty key models HTML missing %q:\n%s", want, keyHTML)
+		}
 	}
-	if got := strings.Count(html, "网关未返回 Claude 档位配置。"); got != 1 {
-		t.Errorf("empty query rendered tier empty copy %d times, want 1:\n%s", got, html)
+	if strings.Contains(keyHTML, "Claude 档位未设置") || strings.Contains(html, `<p class="mini">Claude 档位</p>`) {
+		t.Errorf("empty query moved/duplicated tier subtitle copy:\n%s", keyHTML)
+	}
+	if got := strings.Count(keyHTML, "网关未返回 Claude 档位配置。"); got != 1 {
+		t.Errorf("empty key models rendered tier empty copy %d times, want 1:\n%s", got, keyHTML)
 	}
 	if strings.Contains(html, "只读") {
 		t.Errorf("non-readonly query showed readonly tag:\n%s", html)
@@ -397,11 +408,14 @@ func TestMagpieTemplateEscapesGatewayContentAndHasExactCopy(t *testing.T) {
 	page := buffer.String()
 	for _, want := range []string{
 		`id="magpie-page"`, `确认 Magpie 操作`, `id="magpie-confirm-cancel" autofocus`,
-		`配置密钥后才能查询用量与额度。`, `配置密钥后才能显示模型目录。`, `查询密钥`, `刷新模型`, `/sync`,
+		`配置密钥后才能查询用量与额度。`, `配置密钥后才能显示模型目录。`, `查询密钥`, `/sync`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("page HTML missing %q", want)
 		}
+	}
+	if strings.Contains(page, `id="magpie-models-button"`) {
+		t.Errorf("page HTML still renders the manual model refresh button:\n%s", page)
 	}
 	if strings.Contains(page, "还没有配置 Magpie 密钥") {
 		t.Errorf("page HTML still repeats the no-key how-to copy:\n%s", page)
@@ -479,7 +493,7 @@ func TestMagpieUsageLimitAndTopNumbersAreGrouped(t *testing.T) {
 	}
 	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
 	for _, want := range []string{
-		"1,204 次", "104,857,600 tokens", "US$<wbr>1,234.5678", "104,863,834 tokens",
+		"1,204 次", "105M tokens", "US$<wbr>1,234.5678", "5K", "1K",
 		"10,000 tokens", "tokens 104,857,600 / 200,000,000", "US$1,234.5678 / US$2,000",
 	} {
 		if !strings.Contains(html, want) {

@@ -27,8 +27,8 @@ const (
 
 	syncReconcileConflictMessage = "另一个操作正在进行，请稍后重试。"
 	syncReconcileNonTakeoverText = "仅接管模式自动核对"
-	syncReconcileBindingChanged  = "连接已变更，请到工具同步页重新预览确认。"
-	syncReconcileMissingSnapshot = "没有已保存的模型快照，请到工具同步页预览同步。"
+	syncReconcileBindingChanged  = "连接已变更，请到配置同步页重新预览确认。"
+	syncReconcileMissingSnapshot = "没有已保存的模型快照，请到配置同步页预览同步。"
 )
 
 type SyncReconcileView struct {
@@ -357,7 +357,7 @@ func syncReconcileTerminalRecord(trigger, at string, items []SyncItemResult, war
 			record.Action = SyncReconcileActionPreview
 			record.NextStep = joinUniqueTexts(nextSteps)
 			if record.NextStep == "" {
-				record.NextStep = "请到工具同步页重新预览确认。"
+				record.NextStep = "请到配置同步页重新预览确认。"
 			}
 		default:
 			record.Action = SyncReconcileActionRetry
@@ -509,7 +509,7 @@ func (c *RuntimeController) reconcileWithLocks(ctx context.Context, trigger stri
 				Trigger:  trigger,
 				Status:   SyncReconcileStatusFailed,
 				Reason:   "自动核对过程出现异常。",
-				NextStep: "请点击「重试核对」或到工具同步页重新预览确认。",
+				NextStep: "请点击「重试核对」或到配置同步页重新预览确认。",
 				Action:   SyncReconcileActionRetry,
 			}
 			_ = c.storeReconcileRecord(record)
@@ -561,7 +561,7 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 		ChangeDefault: snapshot.Sync.ChangeDefault,
 	}
 	if !syncScopeConfirmedState(snapshot.Sync) {
-		c.recordReconcileSkip(trigger, "尚未确认工具同步范围，请到工具同步页预览同步。", "请在工具同步页选择工具和内容并预览确认。", SyncReconcileActionPreview, nil)
+		c.recordReconcileSkip(trigger, "尚未确认配置同步范围，请到配置同步页预览同步。", "请在配置同步页选择工具和内容并预览确认。", SyncReconcileActionPreview, nil)
 		return
 	}
 	resolved, resolveFailure := c.magpieResolveBinding(snapshot)
@@ -577,7 +577,7 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 		CredentialVersion: resolved.Binding.CredentialVersion,
 	}
 	if snapshot.Sync.Connection == nil || !syncConnectionBindingsEqual(*snapshot.Sync.Connection, effective) {
-		c.recordReconcileSkip(trigger, syncReconcileBindingChanged, "请到工具同步页重新预览并确认。", SyncReconcileActionPreview, nil)
+		c.recordReconcileSkip(trigger, syncReconcileBindingChanged, "请到配置同步页重新预览并确认。", SyncReconcileActionPreview, nil)
 		return
 	}
 	for _, tool := range []string{"dsh", "codex"} {
@@ -586,12 +586,12 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 		}
 	}
 	if len(selection.Targets) == 0 {
-		c.recordReconcileSkip(trigger, "当前同步范围没有可自动核对的工具（DSH、Codex）。", "请到工具同步页重新选择 DSH 或 Codex 并预览确认。", SyncReconcileActionPreview, nil)
+		c.recordReconcileSkip(trigger, "当前同步范围没有可自动核对的工具（DSH、Codex）。", "请到配置同步页重新选择 DSH 或 Codex 并预览确认。", SyncReconcileActionPreview, nil)
 		return
 	}
 	hasModels := syncSelectionHas(selection.Contents, "models")
 	if hasModels && snapshot.Sync.ModelsSnapshot == nil {
-		c.recordReconcileSkip(trigger, syncReconcileMissingSnapshot, "请在工具同步页刷新模型并重新预览确认。", SyncReconcileActionPreview, nil)
+		c.recordReconcileSkip(trigger, syncReconcileMissingSnapshot, "请在配置同步页重新预览确认（系统会自动刷新模型目录）。", SyncReconcileActionPreview, nil)
 		return
 	}
 	models := copyRenderModels(snapshot.Sync.ModelsSnapshot)

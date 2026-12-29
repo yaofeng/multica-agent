@@ -583,7 +583,7 @@ func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieRe
 	}
 	if failure == nil && !addressValid {
 		class := "地址不可用"
-		reason := "当前 Magpie 地址不能用于工具同步。"
+		reason := "当前 Magpie 地址不能用于配置同步。"
 		next := "请在 Magpie 页面修改服务根地址后重试。"
 		if mode == ConnectionModeInherited {
 			raw := strings.TrimSpace(cfg.Env("MAGPIE_BASE_URL"))
@@ -603,7 +603,7 @@ func (c *RuntimeController) syncEntryAndSource(snapshot State, resolved magpieRe
 		failure = &copied
 	}
 	if failure == nil && query == nil {
-		info := magpieFailure("尚未查询", "尚未查询密钥，无法同步工具配置。", "请先在 Magpie 页面查询密钥。")
+		info := magpieFailure("尚未查询", "尚未查询密钥，无法同步工具配置。", "请稍后重试，系统会自动查询密钥。")
 		failure = &info
 	}
 	if failure == nil && query.ReadOnly {
@@ -815,10 +815,13 @@ func (v SyncPageView) ScopePreviewReason() string {
 		return "请至少选择一类同步内容。"
 	}
 	if !v.Entry.QueryReady {
-		return "请先查询密钥，确认密钥可调用。"
+		if v.Entry.Failure != nil && v.Entry.Failure.Class != "尚未查询" {
+			return "密钥查询失败，请点击来源卡片的重试。"
+		}
+		return "正在自动查询密钥，请稍候。"
 	}
 	if v.ScopeContentChecked("models") && !v.Source.ModelsReady {
-		return "请先刷新模型目录，或只同步 MCP。"
+		return "正在自动刷新模型目录，请稍候或只同步 MCP。"
 	}
 	if v.ScopeChangeDefaultChecked() && v.PreselectedDefaultModel() == "" {
 		return "请选择要切换到的默认模型。"
@@ -858,7 +861,7 @@ func syncKeyStatusText(status string) string {
 func syncKeyStatusHint(status string) string {
 	switch status {
 	case ToolKeyStatusVerificationRequired:
-		return "任务密钥可用性：需重新同步。请在工具同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。"
+		return "任务密钥可用性：需重新同步。请在配置同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。"
 	case ToolKeyStatusBlocked, "missing", "mismatch":
 		return "任务密钥可用性：不可用。请按同步结果重新同步工具配置，回读通过后新启动的任务才会取得密钥。"
 	default:

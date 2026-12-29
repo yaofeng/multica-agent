@@ -274,7 +274,7 @@ MAGPIE_DEFAULT_MODEL=magpie-home/group/deepseek-v4.1-flash
 前缀，例如 `magpie-home/`；不要只写短模型名，也不要追加 `[1m]`）。它是渲染器希望
 三个工具默认选中的模型：会写进 DSH 的 `agent-default-model`（仅当该项缺失或原本
 指向 `magpie`；其他 provider 的默认项保留原值）、Codex 的
-`model`/`model_provider`，以及 Claude Code 的 `ANTHROPIC_*` 别名；Web 工具同步页
+`model`/`model_provider`，以及 Claude Code 的 `ANTHROPIC_*` 别名；Web 配置同步页
 的默认模型下拉也只接受当前模型清单里的 ID。未设置 `MAGPIE_DEFAULT_MODEL` 时不会
 改写 Claude Code 已有的 `ANTHROPIC_*` 别名。
 
@@ -376,8 +376,7 @@ DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在�
   保留注释、点式键和子表，并回读确认非受管字段未变。
 - `MAGPIE_BASE_URL` 必须是绝对 `http`/`https` URL，允许带路径前缀（末尾 `/v1`
   会自动去掉；旧 `render-config` 与 Web 继承模式启动自动渲染不额外拒绝 `/me` 或
-  完整接口路径，地址无效时由渲染器告警并在页面归为「地址无效」的启动失败；Web 页面
-  「查询密钥」/「刷新模型」会拒绝完整接口地址）；拒绝 userinfo、query、fragment、
+  完整接口路径，地址无效时由渲染器告警并在页面归为「地址无效」的启动失败；Web 页面的密钥查询/模型刷新请求会拒绝完整接口地址）；拒绝 userinfo、query、fragment、
   重复 `/`、`.`/`..` 等歧义路径。Web 连接保存、预览及 Magpie 页面操作支持 HTTP 与
   HTTPS 服务根地址（默认端口 80/443）：接管模式明文 HTTP 目标即使解析到公网地址也
   必须列入 `MULTICA_WEB_ALLOWED_TARGETS`；HTTP 目标使用普通 HTTP 客户端（不做 TLS、
@@ -386,8 +385,7 @@ DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在�
 - 旧 `render-config` 与 Web 继承模式启动自动渲染拉取 `/v1/models` 时遵循标准环境
   代理（`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），10 秒超时，强制 TLS ≥ 1.2，不跟随
   HTTP 重定向（3xx 按拉取失败告警）；响应不完整或 JSON 后有多余数据会被拒绝并
-  告警。旧入口与继承启动自动渲染不强制 8 MiB 响应上限（可选配置），Web 页面
-  「查询密钥」/「刷新模型」强制 8 MiB。
+  告警。旧入口与继承启动自动渲染不强制 8 MiB 响应上限（可选配置），Web 页面的密钥查询/模型刷新请求强制 8 MiB。
 - **无 `MAGPIE_API_KEY` 时**（旧 `render-config` 或继承模式未配置密钥）：DSH/Claude 仍渲染 MCP 条目，但省略或移除受管的
   `Authorization` 头（用户自定义头保留）；Codex 保留同地址的手写 `http_headers`
   和 provider 明文 `experimental_bearer_token`，只移除受管环境变量引用
@@ -401,7 +399,7 @@ DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在�
 
 Claude Code 的完整模型列表通过用户级 `~/.claude/settings.json` 的 `modelPicker`
 写入（官方字段，需要 Claude Code ≥ 2.1.242；镜像固定 2.1.358）：每次启动渲染或
-工具同步写入时，把 Magpie `/v1/models` 的完整模型清单按原顺序生成到 `options`，
+配置同步写入时，把 Magpie `/v1/models` 的完整模型清单按原顺序生成到 `options`，
 `model` 保持网关返回的 ID 原文（保留 `magpie-home/` 等 provider 前缀，不追加
 `[1m]`），`label` 优先取去掉首尾空白的 `display_name`、为空时回退到 ID，
 `description` 固定为 `"via Magpie"`，并设置 `replaceBuiltInOptions: true` 隐藏
@@ -413,7 +411,7 @@ Claude Code 内置选项。这样 `/model` 会显示全部 Magpie 模型（包�
 
 `MAGPIE_DEFAULT_MODEL` 仍会把 `ANTHROPIC_MODEL` 与
 `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL` 全部指向默认模型（写在同文件
-的 `env` 里），仅作为默认别名；换默认模型时改 `.env` 或使用工具同步页的默认模型
+的 `env` 里），仅作为默认别名；换默认模型时改 `.env` 或使用配置同步页的默认模型
 选择。未设置 `MAGPIE_DEFAULT_MODEL` 时不会覆盖用户已有的这些别名。Codex 和 DSH
 则各自维护一份真正的模型目录。
 
@@ -464,9 +462,9 @@ Web 接管模式下，runtime-manager 启动受管 daemon 时设置 `MULTICA_COD
 
 Claude Code 的 user-scope MCP 配置在 `~/.claude.json`，这个文件目前**没有**从宿主
 挂载（compose 只挂载了 `~/.claude` 目录），所以它是容器内的文件：同一容器重启会
-保留，容器重建后需要重新添加用户自己的 MCP 条目。Magpie 的四个条目只在工具同步页
+保留，容器重建后需要重新添加用户自己的 MCP 条目。Magpie 的四个条目只在配置同步页
 确认写入时更新；启动自动配置与重启自动核对都不写 Claude。若此前已确认写入过 Claude
-的 MCP，容器重建导致该文件丢失或条目 URL 与保存的地址不一致时，工具同步页会显示
+的 MCP，容器重建导致该文件丢失或条目 URL 与保存的地址不一致时，配置同步页会显示
 黄色提示并引导重新预览确认（需再次勾选 Claude 的 MCP 与单独授权），不会自动写入。
 
 ### MCP 端点

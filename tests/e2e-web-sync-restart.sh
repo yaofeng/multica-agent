@@ -1530,7 +1530,7 @@ TARGET = os.environ["MAGPIE_TARGET"]
 KEY = os.environ["FAKE_MAGPIE_KEY"]
 KEY2 = os.environ["FAKE_MAGPIE_KEY2"]
 HOME = api_lib.HOME
-REASON = "连接已变更，请到工具同步页重新预览确认。"
+REASON = "连接已变更，请到配置同步页重新预览确认。"
 
 client = api_lib.login_client()
 previous_at = api_lib.load_json_page("previous-reconcile.json")["at"]

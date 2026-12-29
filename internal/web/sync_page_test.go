@@ -68,10 +68,10 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 	}
 	page := read(filepath.Join("templates", "sync.html"))
 	for _, want := range []string{
-		`id="sync-page"`, `id="sync-title-line"`, `工具同步`,
+		`id="sync-page"`, `id="sync-title-line"`, `配置同步`,
 		`id="sync-step-tab-scope"`, `id="sync-step-tab-preview"`, `id="sync-step-tab-confirm"`, `id="sync-step-tab-result"`,
 		`选择范围`, `预览差异`, `确认写入`, `同步结果`,
-		`id="sync-source-card"`, `id="sync-source-badge"`, `id="sync-query-link"`, `id="sync-models-link"`,
+		`id="sync-source-card"`, `id="sync-source-badge"`, `id="sync-source-retry"`, `id="sync-source-auto-hint"`, `data-auto-refresh="{{if eq .View.Entry.Kind "form"}}true{{else}}false{{end}}"`,
 		`id="sync-source-target"`, `id="sync-source-key"`, `id="sync-source-models"`, `id="sync-inherited-note"`,
 		`id="sync-key-availability"`, `任务密钥可用性`, `data-sync-key-availability`, `data-sync-key-tool="{{.Tool}}"`, `data-sync-key-status="{{.Status}}"`,
 		`服务每次启动会按环境变量重新配置 DSH 和 Codex，在这里对它们的改动会被覆盖，要保留就在 Magpie 页面保存连接。`,
@@ -118,11 +118,13 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 		t.Errorf("app.js initSync calls = %d, want 1", got)
 	}
 	for _, want := range []string{
-		"请至少选择一款工具。", "请至少选择一类同步内容。", "请先查询密钥，确认密钥可调用。",
-		"请先刷新模型目录，或只同步 MCP。", "请选择要切换到的默认模型。",
+		"请至少选择一款工具。", "请至少选择一类同步内容。", "正在自动查询密钥，请稍候。",
+		"正在自动刷新模型目录，请稍候或只同步 MCP。", "请选择要切换到的默认模型。",
+		"密钥查询失败，请点击来源卡片的重试。", "正在自动查询密钥…", "查询失败", "刷新失败",
+		"正在自动刷新模型目录…",
 		"来源或文件有变化，已重新预览，请核对。",
 		"确认写入工具配置？", "正在写入…", " 款工具的 ", " 个文件。不中断运行中的任务，重启工具后生效。",
-		"任务密钥可用性：需重新同步。请在工具同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。",
+		"任务密钥可用性：需重新同步。请在配置同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。",
 		"任务密钥可用性：不可用。请按同步结果重新同步工具配置，回读通过后新启动的任务才会取得密钥。",
 		"任务密钥可用性：可用。",
 		"连接中断，没有收到写入结果。请先核对工具文件，不要立即重试。",
@@ -852,7 +854,7 @@ func TestSyncResultTemplateStates(t *testing.T) {
 			`回读通过 · 配置已写入。任务密钥不可用。原因：DSH 模型地址与当前网关不一致。请重新同步工具配置。运行中的任务没有中断，重启 DSH 后生效。`,
 			`回读通过 · 配置已写入。任务密钥不可用。请重新同步工具配置。运行中的任务没有中断，重启 Codex 后生效。`,
 			`任务密钥可用性：不可用。DSH 模型地址与当前网关不一致。请重新同步工具配置。`,
-			`任务密钥可用性：需重新同步。请在工具同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。`,
+			`任务密钥可用性：需重新同步。请在配置同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。`,
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("key hint result missing %q", want)
@@ -1003,14 +1005,14 @@ func TestSyncViewHeaderPendingSyncAndScopeReasons(t *testing.T) {
 	noQuery := targets
 	noQuery.Entry.QueryReady = false
 	noQuery.ConfirmedScope = &SyncScopeView{Targets: []string{"dsh"}, Contents: []string{"mcp"}}
-	if got := noQuery.ScopePreviewReason(); got != "请先查询密钥，确认密钥可调用。" {
+	if got := noQuery.ScopePreviewReason(); got != "正在自动查询密钥，请稍候。" {
 		t.Errorf("no-query reason = %q", got)
 	}
 	noModels := noQuery
 	noModels.Entry.QueryReady = true
 	noModels.Source.ModelsReady = false
 	noModels.ConfirmedScope = &SyncScopeView{Targets: []string{"dsh"}, Contents: []string{"models"}}
-	if got := noModels.ScopePreviewReason(); got != "请先刷新模型目录，或只同步 MCP。" {
+	if got := noModels.ScopePreviewReason(); got != "正在自动刷新模型目录，请稍候或只同步 MCP。" {
 		t.Errorf("no-models reason = %q", got)
 	}
 	noDefault := noModels
