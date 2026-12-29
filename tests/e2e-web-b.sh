@@ -1618,7 +1618,7 @@ assert sr["failure"]["class"] == "模型列表没有取到", sr
 assert sr["failure"]["reason"].startswith(PARTIAL_SUMMARY + "\n详情："), sr
 assert sr["failure"]["next_step"] == PARTIAL_NEXT, sr
 assert "SYNTHETIC_GATEWAY_RAW" not in json.dumps(page), page
-INLINE_CLAUDE = CLAUDE_PREFIX + '<a href="/sync">配置同步</a>' + CLAUDE_SUFFIX
+INLINE_CLAUDE = CLAUDE_PREFIX + '<a href="/harness/sync">配置同步</a>' + CLAUDE_SUFFIX
 code, html = client.request("GET", "/magpie")
 assert code == 200
 for needle in [INLINE_CLAUDE, "部分完成", PARTIAL_SUMMARY, PARTIAL_NEXT, "详情：", 'data-magpie-retry="startup"', "重试", '<div class="warn" role="status" data-magpie-startup="partial">']:

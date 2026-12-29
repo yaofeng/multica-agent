@@ -73,7 +73,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     TZ=Asia/Shanghai \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PATH=/home/ubuntu/.local/share/multica-harness/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    MULTICA_HARNESS_DIR=/home/ubuntu/.local/share/multica-harness \
+    MULTICA_HARNESS_IMAGE_DIR=/opt/multica-harness/initial \
     NPM_CONFIG_REGISTRY=https://registry.npmmirror.com \
     MULTICA_DSH_PROFILE_BUNDLE=/opt/dsh-bundle/dsh-runtime.tgz \
     npm_config_store_dir=/home/ubuntu/.dsh/.pnpm-store \
@@ -105,9 +107,28 @@ RUN --network=none \
 
 # ---------------------------------------------------------------------------
 # 3. Global npm CLIs staged on the host: claude, codex, dsh, pnpm.
-#    Layout: bin/* -> ../lib/node_modules/*
+#    They live under /opt/multica-harness/initial as the image initial
+#    versions. The user-writable Harness directory at
+#    /home/ubuntu/.local/share/multica-harness selects which version each CLI
+#    resolves to (bin/<tool> -> versions/<tool>/<version>/bin/<tool>), so
+#    preinstalled tools can be upgraded without rebuilding the image. The
+#    /usr/local/bin entries are compatibility symlinks only; PATH below puts
+#    the writable Harness bin directory first.
 # ---------------------------------------------------------------------------
-COPY offline/npm-global/ /usr/local/
+COPY offline/npm-global/ /opt/multica-harness/initial/
+RUN --network=none \
+    chmod 0755 /opt/multica-harness/initial/bin/* \
+ && for tool in claude codex dsh; do \
+        ver="$(/opt/multica-harness/initial/bin/$tool --version 2>&1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1)"; \
+        test -n "$ver"; \
+        printf '%s\n' "$ver" > "/opt/multica-harness/initial/$tool.version"; \
+    done \
+ && ln -sf /opt/multica-harness/initial/bin/claude /usr/local/bin/claude \
+ && ln -sf /opt/multica-harness/initial/bin/codex /usr/local/bin/codex \
+ && ln -sf /opt/multica-harness/initial/bin/dsh /usr/local/bin/dsh \
+ && ln -sf /opt/multica-harness/initial/bin/pnpm /usr/local/bin/pnpm \
+ && mkdir -p /home/ubuntu/.local/share/multica-harness/bin /home/ubuntu/.local/share/multica-harness/versions \
+ && chown -R ubuntu:ubuntu /home/ubuntu/.local/share/multica-harness
 
 # ---------------------------------------------------------------------------
 # 4. DSH runtime bundle (built on the host) + Multica CLI.

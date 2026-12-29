@@ -33,7 +33,7 @@
 <a href="/"><svg class="ico"><use href="#i-home"/></svg>概览</a>
 <a href="/multica"><svg class="ico"><use href="#i-server"/></svg>Multica</a>
 <a href="/magpie" class="on" aria-current="page"><svg class="ico"><use href="#i-key"/></svg>Magpie{{if .Shell.MagpieDot}}<i class="dot {{.Shell.MagpieDot}}"></i><span class="sr-only">需处理</span>{{end}}</a>
-<a href="/sync"><svg class="ico"><use href="#i-sync"/></svg>配置同步</a>
+<a href="/harness"><svg class="ico"><use href="#i-sync"/></svg>Harness</a>
 </nav>
 <div class="sideinfo"><i class="led {{.Shell.StatusTone}}"></i><div><b>{{.Shell.Hostname}}</b><span>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span></div></div>
 <div class="tools">
@@ -47,7 +47,7 @@
 <section class="page">
 <header class="phead">
 <div><h1>Magpie</h1><p class="sub" id="magpie-title-line">{{template "magpie-title-row" .View}}</p></div>
-<div class="pact">{{if .View.GoSync}}<a class="btn" id="magpie-go-sync" href="/sync">去同步</a>{{end}}<button type="button" id="magpie-query-button" class="btn" aria-label="密钥查询">查询密钥</button></div>
+<div class="pact">{{if .View.GoSync}}<a class="btn" id="magpie-go-sync" href="/harness/sync">去同步</a>{{end}}<button type="button" id="magpie-query-button" class="btn" aria-label="密钥查询">查询密钥</button></div>
 </header>
 <div id="magpie-status-title-src" hidden>{{template "magpie-title-status" .View.Status}}</div>
 
@@ -184,7 +184,7 @@
 {{if .NoSyncScopeText}}<p class="muted">{{.NoSyncScopeText}}</p>{{end}}
 {{if .ShowStatusNextStep}}<p class="muted">{{if .ShowStartupFailedBox}}{{.Status.NextStep}}{{else}}下一步：{{.Status.NextStep}}{{end}}</p>{{end}}
 {{if .ShowMergedStatusLine}}<p class="muted">{{.MergedStatusLine}}</p>{{end}}
-{{if .ShowClaudeStartupHint}}<div class="warn">{{if .ClaudeStartupPrefix}}{{.ClaudeStartupPrefix}}<a href="/sync">配置同步</a>{{.ClaudeStartupSuffix}}{{else}}{{.ClaudeStartupText}}{{if .ClaudeStartupLink}} <a href="/sync">配置同步</a>{{end}}{{end}}</div>{{end}}
+{{if .ShowClaudeStartupHint}}<div class="warn">{{if .ClaudeStartupPrefix}}{{.ClaudeStartupPrefix}}<a href="/harness/sync">配置同步</a>{{.ClaudeStartupSuffix}}{{else}}{{.ClaudeStartupText}}{{if .ClaudeStartupLink}} <a href="/harness/sync">配置同步</a>{{end}}{{end}}</div>{{end}}
 {{if .ReadOnlyTag}}<p><span class="tag">{{.ReadOnlyTag}}</span></p>{{end}}
 {{end}}{{end}}
 

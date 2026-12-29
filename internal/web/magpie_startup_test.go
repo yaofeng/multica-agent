@@ -119,7 +119,7 @@ func TestMagpieStartupInheritedRendersToolsSkipsClaudeAndShowsNotes(t *testing.T
 	session, _ := newBAPISession(t, srv)
 	page := pageHTML(t, srv, session)
 	for _, want := range []string{
-		"使用环境配置", `href="/sync"`,
+		"使用环境配置", `href="/harness"`,
 		"已按环境变量自动配置工具",
 		MagpieClaudeStartupAddressInvalidText + "</div>",
 	} {

@@ -33,7 +33,7 @@
 <a href="/" class="on" aria-current="page"><svg class="ico"><use href="#i-home"/></svg>概览</a>
 <a href="/multica"><svg class="ico"><use href="#i-server"/></svg>Multica</a>
 <a href="/magpie"><svg class="ico"><use href="#i-key"/></svg>Magpie{{if .Shell.MagpieDot}}<i class="dot {{.Shell.MagpieDot}}"></i><span class="sr-only">需处理</span>{{end}}</a>
-<a href="/sync"><svg class="ico"><use href="#i-sync"/></svg>配置同步</a>
+<a href="/harness"><svg class="ico"><use href="#i-sync"/></svg>Harness</a>
 </nav>
 <div class="sideinfo"><i class="led {{.Shell.StatusTone}}"></i><div><b>{{.Shell.Hostname}}</b><span>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span></div></div>
 <div class="tools">
@@ -66,7 +66,7 @@
 <div class="tiles">
 <article class="tile"><span class="tlabel">daemon</span><span class="tval"><i class="led{{with .Overview.DaemonDotClass}} {{.}}{{end}}"></i><strong>{{if .Overview.Multica}}{{if .Overview.Multica.DaemonRunning}}运行中{{else if eq .Overview.Multica.State "stopped"}}已停止{{else if or (eq .Overview.Multica.State "daemon_error") .Overview.Multica.DaemonFailure}}daemon 异常{{else}}未启动{{end}}{{else}}未启动{{end}}</strong></span><span class="tsup">设备 {{.Overview.Device}} · profile {{.Overview.Profile}}{{if and .Overview.Multica .Overview.Multica.DaemonDetail}} · {{.Overview.Multica.DaemonDetail}}{{end}}</span>{{if and .Overview.Multica (eq .Overview.Multica.State "stopped")}}<a class="button-link" href="/multica">启动 daemon</a>{{end}}</article>
 <article class="tile"><span class="tlabel">最近登录</span><span class="tval"><i class="led{{with .Overview.LoginDotClass}} {{.}}{{end}}"></i><strong>{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{.Overview.Multica.LastLogin.Status}}{{else}}暂无记录{{end}}{{else}}暂无记录{{end}}</strong></span><span class="tsup">{{if .Overview.Multica}}{{if .Overview.Multica.LastLogin}}{{if .Overview.Multica.LastLogin.At}}{{$login := adminTime .Overview.Multica.LastLogin.At .Now}}<time title="{{$login.Title}}" datetime="{{$login.Datetime}}">{{$login.Display}}</time> · {{end}}{{.Overview.Multica.LastLogin.Detail}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}{{else}}{{if .Overview.DefaultWorkspace}}默认工作区 {{.Overview.DefaultWorkspace}}{{else}}默认工作区未设置{{end}}{{end}}</span></article>
-{{with .Overview.Sync}}<article class="tile" data-sync-tile data-sync-status="{{.LastStatus}}"{{if .PendingSync}} data-sync-pending="true"{{end}}><span class="tlabel">最近同步</span><span class="tval"><i class="led {{.Tone}}"></i><strong>{{.Label}}</strong></span><span class="tsup">{{.Detail}}</span>{{if .ShowResultLink}}<a class="button-link" href="/sync?result=1">查看结果</a>{{end}}</article>{{else}}<article class="tile" data-sync-tile><span class="tlabel">最近同步</span><span class="tval"><i class="led"></i><strong>尚未同步</strong></span><span class="tsup">暂无记录 · 未选择工具</span></article>{{end}}
+{{with .Overview.Sync}}<article class="tile" data-sync-tile data-sync-status="{{.LastStatus}}"{{if .PendingSync}} data-sync-pending="true"{{end}}><span class="tlabel">最近同步</span><span class="tval"><i class="led {{.Tone}}"></i><strong>{{.Label}}</strong></span><span class="tsup">{{.Detail}}</span>{{if .ShowResultLink}}<a class="button-link" href="/harness/sync?result=1">查看结果</a>{{end}}</article>{{else}}<article class="tile" data-sync-tile><span class="tlabel">最近同步</span><span class="tval"><i class="led"></i><strong>尚未同步</strong></span><span class="tsup">暂无记录 · 未选择工具</span></article>{{end}}
 </div>
 <div class="grid g2 ov">
 <article class="card" id="overview-multica-card">
@@ -96,21 +96,20 @@
 </div>
 </article>
 <article class="card">
-<header class="chead"><span class="cico n"><svg class="ico"><use href="#i-cpu"/></svg></span><h2>命令行工具</h2><span class="cmute">{{len .Overview.CLIs}} 个</span></header>
+<header class="chead"><span class="cico n"><svg class="ico"><use href="#i-cpu"/></svg></span><h2>命令行工具</h2><span class="cmute">Harness 管理</span><span class="spacer"></span><a class="lnk" href="/harness" id="overview-harness-link">管理 →</a></header>
 <div class="cli-list" data-cli-list>
 <table class="tbl cmdtbl">
-<thead><tr><th>工具</th><th>版本</th><th>路径</th><th>状态</th></tr></thead>
+<thead><tr><th>工具</th><th>版本</th><th>状态</th></tr></thead>
 <tbody>
-{{range .Overview.CLIs}}<tr class="cli-row" data-cli-name="{{.Name}}" data-cli-state="loading">
-<td><code>{{.Name}}</code></td>
+{{range .Overview.CLIs}}{{if ne .Name "multica"}}<tr class="cli-row" data-cli-name="{{.Name}}" data-cli-state="loading">
+<td><b>{{if eq .Name "claude"}}Claude Code{{else if eq .Name "codex"}}Codex{{else}}DSH{{end}}</b></td>
 <td><span class="cli-version" aria-live="polite">{{if .Version}}{{.Version}}{{else}}检测中…{{end}}</span></td>
-<td><code class="cli-path">{{if .Path}}{{.Path}}{{else}}—{{end}}</code></td>
 <td><span class="cli-status end {{if .Available}}ok{{else if eq .Status "检测中"}}muted{{else}}risk{{end}}">{{if .Status}}{{.Status}}{{else}}检测中{{end}}</span> <button type="button" class="cli-retry lnk" hidden>重试</button></td>
-</tr>
-{{end}}
+</tr>{{end}}{{end}}
 </tbody>
 </table>
 </div>
+<p class="mini">版本与配置由 Harness 统一管理。</p>
 </article>
 </div>
 {{if eq .Overview.State.Status "read_only"}}
@@ -132,7 +131,7 @@
 {{end}}
 
 {{define "overview-magpie-card-body"}}
-<header class="chead"><span class="cico k"><svg class="ico"><use href="#i-key"/></svg></span><h2>Magpie</h2><span class="badge {{if eq .State "takeover"}}ok{{else if or (eq .State "manual_recovery") (eq .State "disabled")}}warn{{end}}">{{.Label}}</span><span class="spacer"></span>{{if .GoSync}}<a class="lnk" id="overview-go-sync" href="/sync">去同步</a>{{end}}<a class="lnk" href="{{.Href}}">{{.Action}} →</a></header>
+<header class="chead"><span class="cico k"><svg class="ico"><use href="#i-key"/></svg></span><h2>Magpie</h2><span class="badge {{if eq .State "takeover"}}ok{{else if or (eq .State "manual_recovery") (eq .State "disabled")}}warn{{end}}">{{.Label}}</span><span class="spacer"></span>{{if .GoSync}}<a class="lnk" id="overview-go-sync" href="/harness/sync">去同步</a>{{end}}<a class="lnk" href="{{.Href}}">{{.Action}} →</a></header>
 <dl class="kv">
 <div><dt>来源</dt><dd>{{.Source}}{{if .KeyLabel}} · {{.KeyLabel}}{{end}}</dd></div>
 <div><dt>服务根地址</dt><dd>{{if .Target}}<code>{{.Target}}</code>{{else}}未设置{{end}}</dd></div>

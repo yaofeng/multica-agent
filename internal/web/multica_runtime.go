@@ -182,6 +182,10 @@ type RuntimeController struct {
 	// tool sync apply writes so tests can pause or fail a commit at a known
 	// point; production leaves it nil.
 	syncFileRename func(oldPath, newPath string) error
+
+	harnessStartMu        sync.Mutex
+	harnessStartChecked   bool
+	harnessContainerFirst bool
 }
 
 func newRuntimeController(cfg Config, store *Store, lock *RuntimeLock, lockErr error) *RuntimeController {

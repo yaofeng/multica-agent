@@ -42,7 +42,7 @@ func TestCollectOverviewFieldsAndOrder(t *testing.T) {
 	if len(overview.Mounts) != 5 || overview.TotalMounts != 5 || overview.WritableMounts != 5 {
 		t.Fatalf("mount summary = %+v", overview.Mounts)
 	}
-	wantDisplays := []string{"/workspace", "~/.multica", "~/.dsh", "~/.codex", "~/.claude"}
+	wantDisplays := []string{"/workspace", "~/.multica", "/home/ubuntu/.local/share/multica-harness", "~/.dsh", "~/.codex"}
 	for i, mount := range overview.Mounts {
 		if mount.Display != wantDisplays[i] || !mount.Exists || !mount.Writable || mount.Status != "可写" {
 			t.Errorf("mount[%d] = %+v", i, mount)
@@ -84,8 +84,8 @@ func TestCollectOverviewMountStatusIsolation(t *testing.T) {
 		{"可写", true, true},
 		{"不存在", false, false},
 		{"不可写", true, false},
-		{"可写", true, true},
 		{"不可写", true, false},
+		{"可写", true, true},
 	}
 	for i, mount := range overview.Mounts {
 		if mount.Status != want[i].status || mount.Exists != want[i].exists || mount.Writable != want[i].writable {
@@ -671,7 +671,7 @@ func TestOverviewPageShellDoesNotWaitForCLIProbes(t *testing.T) {
 	body := page.Body.String()
 	for _, want := range []string{
 		"运行概览", "runtime-test-host", "可写", "data-cli-list",
-		`data-cli-name="multica"`, `data-cli-name="claude"`, `data-cli-name="codex"`, `data-cli-name="dsh"`,
+		`data-cli-name="claude"`, `data-cli-name="codex"`, `data-cli-name="dsh"`, `id="overview-harness-link"`, `href="/harness"`,
 		`data-cli-state="loading"`, "检测中", "cli-retry", "/static/app.js",
 	} {
 		if !strings.Contains(body, want) {

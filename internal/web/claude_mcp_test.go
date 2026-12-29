@@ -82,7 +82,7 @@ func TestClaudeMCPLossDetectionMatrixAndRestore(t *testing.T) {
 	}
 	view := fetchSyncPageView(t, srv, setup.session)
 	assertClaudeMCPView(t, view, false)
-	html := syncPageHTML(t, srv, setup.session, "/sync")
+	html := syncPageHTML(t, srv, setup.session, "/harness/sync")
 	if strings.Contains(html, claudeMCPLostMessage) {
 		t.Fatal("healthy Claude MCP config rendered loss warning")
 	}
@@ -131,7 +131,7 @@ func TestClaudeMCPLossDetectionMatrixAndRestore(t *testing.T) {
 	})
 	view = fetchSyncPageView(t, srv, setup.session)
 	assertClaudeMCPView(t, view, true)
-	html = syncPageHTML(t, srv, setup.session, "/sync")
+	html = syncPageHTML(t, srv, setup.session, "/harness/sync")
 	for _, want := range []string{`data-claude-mcp-lost="true"`, claudeMCPLostMessage, claudeMCPLostNextStep, "去预览"} {
 		if !strings.Contains(html, want) {
 			t.Errorf("loss page missing %q", want)

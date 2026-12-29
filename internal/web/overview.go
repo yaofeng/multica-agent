@@ -429,6 +429,15 @@ func (s *Server) shellForMagpie(view MagpiePageView) ShellView {
 	return shell
 }
 
+func (s *Server) shellForHarness() ShellView {
+	shell := s.shellBase("harness")
+	if s.runtime != nil {
+		magpie := s.runtime.magpiePageView()
+		shell.MagpieDot = shellMagpieDotFromView(&magpie)
+	}
+	return shell
+}
+
 func (s *Server) shellForSync() ShellView {
 	shell := s.shellBase("sync")
 	if s.runtime != nil {
@@ -760,9 +769,9 @@ func collectOverviewBase(cfg Config, stateErr error) Overview {
 	mountPaths := []string{
 		workspacePath,
 		filepath.Join(cfg.Home, ".multica"),
+		cfg.HarnessDir,
 		filepath.Join(cfg.Home, ".dsh"),
 		filepath.Join(cfg.Home, ".codex"),
-		filepath.Join(cfg.Home, ".claude"),
 	}
 	overview.Mounts = make([]MountStatus, 0, len(mountPaths))
 	for _, path := range mountPaths {

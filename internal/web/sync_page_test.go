@@ -76,7 +76,7 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 		`id="sync-key-availability"`, `任务密钥可用性`, `data-sync-key-availability`, `data-sync-key-tool="{{.Tool}}"`, `data-sync-key-status="{{.Status}}"`,
 		`服务每次启动会按环境变量重新配置 DSH 和 Codex，在这里对它们的改动会被覆盖，要保留就在 Magpie 页面保存连接。`,
 		`id="sync-targets-card"`, `id="sync-target-dsh"`, `id="sync-target-codex"`, `id="sync-target-claude"`,
-		`没有找到可写入的 profile`, `宿主机共享`, `以明文写入 Key</span>`,
+		`没有找到可写入的 profile`, `容器内用户配置`, `以明文写入 Key</span>`,
 		`id="sync-scope-note"`, `取消选择只影响之后的同步，不会删除已经写入的配置。`,
 		`id="sync-contents-card"`, `id="sync-content-models"`, `id="sync-content-mcp"`, `id="sync-default-row"`,
 		`模型和网关配置`, `DSH 严格对齐网关，Codex/Claude 保留未识别归属项`, `固定 4 项，只更新地址和鉴权`, `magpie-web-search · magpie-image-gen · magpie-vision · magpie-hub`,
@@ -167,7 +167,7 @@ func TestSyncPageEntryKindsRenderWithoutForm(t *testing.T) {
 	t.Run("no key", func(t *testing.T) {
 		srv, _ := newTestServer(t)
 		session, _ := loginSession(t, srv)
-		body := syncPageHTML(t, srv, session, "/sync")
+		body := syncPageHTML(t, srv, session, "/harness/sync")
 		for _, want := range []string{
 			`data-entry-kind="no_key"`, `id="sync-entry-card"`, `data-sync-entry="no_key"`,
 			`还没有配置 Magpie 密钥`, `配置 Magpie 连接后，才能把模型和 MCP 写入工具配置。`,
@@ -193,7 +193,7 @@ func TestSyncPageEntryKindsRenderWithoutForm(t *testing.T) {
 		if code != http.StatusOK || payload["ok"] != true {
 			t.Fatalf("query code=%d payload=%v", code, payload)
 		}
-		body := syncPageHTML(t, srv, session, "/sync")
+		body := syncPageHTML(t, srv, session, "/harness/sync")
 		for _, want := range []string{
 			`data-entry-kind="readonly"`, `data-sync-entry="readonly"`, `密钥为只读`,
 			`只读密钥只能查看信息和用量，不能用于同步。`, `更换密钥 →`,
@@ -230,7 +230,7 @@ func TestSyncPageEntryKindsRenderWithoutForm(t *testing.T) {
 		if code != http.StatusOK {
 			t.Fatalf("clear code=%d payload=%v", code, payload)
 		}
-		body := syncPageHTML(t, srv, session, "/sync")
+		body := syncPageHTML(t, srv, session, "/harness/sync")
 		for _, want := range []string{
 			`data-entry-kind="disabled"`, `data-sync-entry="disabled"`, `Magpie 已停用`,
 			`恢复继承配置后才能同步。`, `去 Magpie →`,
@@ -256,7 +256,7 @@ func TestSyncPageEntryKindsRenderWithoutForm(t *testing.T) {
 			t.Fatal("configured inherited page should offer 去同步 before the lock is held")
 		}
 		srv.runtime.lockErr = ErrRuntimeLockBusy
-		body := syncPageHTML(t, srv, session, "/sync")
+		body := syncPageHTML(t, srv, session, "/harness/sync")
 		for _, want := range []string{
 			`data-entry-kind="page_readonly"`, `data-sync-entry="page_readonly"`,
 			`另一个入口持有运行锁`, `当前页面只读，不会写入工具配置。请等待另一个入口结束后重启服务。`,
@@ -291,7 +291,7 @@ func TestSyncPageEntryKindsRenderWithoutForm(t *testing.T) {
 			}
 		})
 		session, _ := newBAPISession(t, srv)
-		body := syncPageHTML(t, srv, session, "/sync")
+		body := syncPageHTML(t, srv, session, "/harness/sync")
 		for _, want := range []string{
 			`data-entry-kind="address_invalid"`, `data-sync-entry="address_invalid"`,
 			wantReason, `下一步：` + wantNext,
@@ -316,7 +316,7 @@ func TestSyncPageEntryKindsRenderWithoutForm(t *testing.T) {
 			t.Fatal(err)
 		}
 		session, _ := newBAPISession(t, srv)
-		body := syncPageHTML(t, srv, session, "/sync")
+		body := syncPageHTML(t, srv, session, "/harness/sync")
 		for _, want := range []string{
 			`data-entry-kind="form"`, `data-dsh-profiles-available="false"`, `没有找到可写入的 profile`,
 		} {
@@ -340,7 +340,7 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 		srv, _ := startSyncTestEnv(t, g, nil)
 		session, csrf := newBAPISession(t, srv)
 
-		body := syncPageHTML(t, srv, session, "/sync")
+		body := syncPageHTML(t, srv, session, "/harness/sync")
 		for _, want := range []string{
 			`data-entry-kind="form"`, `id="sync-stepper"`, `id="sync-source-card"`,
 			`尚未同步`, `尚未查询`, `尚未刷新`, `服务每次启动会按环境变量重新配置 DSH 和 Codex`,
@@ -375,11 +375,11 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 			t.Fatalf("configured inherited view = status %+v go_sync=%v", magpieView.Status, magpieView.GoSync)
 		}
 		magpiePage := syncPageByPath(t, srv, session, "/magpie")
-		if !strings.Contains(magpiePage, `id="magpie-go-sync"`) || !strings.Contains(magpiePage, `href="/sync"`) {
+		if !strings.Contains(magpiePage, `id="magpie-go-sync"`) || !strings.Contains(magpiePage, `href="/harness/sync"`) {
 			t.Error("Magpie page should offer 去同步 before the scope is confirmed")
 		}
 		overviewPage := syncPageByPath(t, srv, session, "/")
-		if !strings.Contains(overviewPage, `id="overview-go-sync"`) || !strings.Contains(overviewPage, `href="/sync"`) {
+		if !strings.Contains(overviewPage, `id="overview-go-sync"`) || !strings.Contains(overviewPage, `href="/harness/sync"`) {
 			t.Error("overview Magpie card should offer 去同步 before the scope is confirmed")
 		}
 		if !strings.Contains(overviewPage, `data-sync-tile`) || !strings.Contains(overviewPage, `尚未同步`) ||
@@ -391,7 +391,7 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 		}
 
 		syncQueryAndRefresh(t, srv, session, csrf)
-		body = syncPageHTML(t, srv, session, "/sync")
+		body = syncPageHTML(t, srv, session, "/harness/sync")
 		for _, want := range []string{
 			`可调用 · `, ` 查询`, `1 个模型 · `, ` 更新`,
 			`<span id="sync-scope-reason">请至少选择一款工具。</span>`,
@@ -419,7 +419,7 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 			t.Fatalf("operation = %v", op)
 		}
 
-		body = syncPageHTML(t, srv, session, "/sync")
+		body = syncPageHTML(t, srv, session, "/harness/sync")
 		for _, want := range []string{
 			`data-scope-confirmed="true"`, `2 款已写入`, `上次同步 `,
 			`取消选择只影响之后的同步，不会删除已经写入的配置。`,
@@ -467,7 +467,7 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 			t.Fatal("settled /sync leaked the API key")
 		}
 
-		resultPage := syncPageHTML(t, srv, session, "/sync?result=1")
+		resultPage := syncPageHTML(t, srv, session, "/harness/sync?result=1")
 		for _, want := range []string{
 			`data-step="result"`, `同步结果`, `id="sync-result-table"`, `DSH`, `Codex`, `已写入`,
 			`回读通过 · 配置已写入。任务密钥不可用。原因：DSH 模型配置缺失。`,
@@ -518,7 +518,7 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 			t.Fatalf("overview Magpie after confirm = %+v", overview.Magpie)
 		}
 		// The page must not expose the configured key anywhere.
-		for _, path := range []string{"/", "/sync", "/sync?result=1", "/magpie", "/api/overview", "/api/magpie", "/api/sync"} {
+		for _, path := range []string{"/", "/harness/sync", "/harness/sync?result=1", "/magpie", "/api/overview", "/api/magpie", "/api/sync"} {
 			rec := performRequest(srv, http.MethodGet, path, nil, nil, session)
 			if strings.Contains(rec.Body.String(), syncTestKey) {
 				t.Fatalf("%s leaked the API key", path)
@@ -547,7 +547,7 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 			t.Fatalf("apply code=%d payload=%v", code, payload)
 		}
 		waitSyncOperation(t, srv, session, csrf, payload["operation_id"].(string))
-		body := syncPageHTML(t, srv, session, "/sync")
+		body := syncPageHTML(t, srv, session, "/harness/sync")
 		if !strings.Contains(tagFor(t, body, "sync-target-dsh"), "checked") ||
 			strings.Contains(tagFor(t, body, "sync-target-codex"), "checked") {
 			t.Error("target preselection should follow the confirmed scope")
@@ -653,7 +653,7 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 			t.Fatalf("confirmed takeover Magpie API go_sync=%v no_scope=%q", apiMagpie.GoSync, apiMagpie.NoSyncScopeText)
 		}
 
-		resultPage := syncPageHTML(t, srv, session, "/sync?result=1")
+		resultPage := syncPageHTML(t, srv, session, "/harness/sync?result=1")
 		for _, want := range []string{
 			`data-step="result"`, `DSH`, `Codex`, `Claude Code`, `已写入`,
 			`已写入明文 Key`, `data-sync-result-tool="claude"`,
@@ -727,7 +727,7 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 				t.Errorf("pending overview page missing %q", want)
 			}
 		}
-		syncPage := syncPageHTML(t, srv, session, "/sync")
+		syncPage := syncPageHTML(t, srv, session, "/harness/sync")
 		for _, want := range []string{
 			`data-pending-sync="true"`, `data-sync-pending`, `<strong>待同步</strong>`,
 			`上次同步 `, `3 款已写入`,

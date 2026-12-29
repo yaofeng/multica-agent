@@ -408,7 +408,7 @@ func TestMagpieTemplateEscapesGatewayContentAndHasExactCopy(t *testing.T) {
 	page := buffer.String()
 	for _, want := range []string{
 		`id="magpie-page"`, `确认 Magpie 操作`, `id="magpie-confirm-cancel" autofocus`,
-		`配置密钥后才能查询用量与额度。`, `配置密钥后才能显示模型目录。`, `查询密钥`, `/sync`,
+		`配置密钥后才能查询用量与额度。`, `配置密钥后才能显示模型目录。`, `查询密钥`, `/harness`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("page HTML missing %q", want)

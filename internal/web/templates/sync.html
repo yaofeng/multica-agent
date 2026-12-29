@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf-token" content="{{.CSRF}}">
-<title>配置同步 · Multica Runtime</title>
+<title>同步配置 · Harness · Multica Runtime</title>
 <link rel="stylesheet" href="/static/app.css">
 <script src="/static/app.js" defer></script>
 </head>
@@ -33,7 +33,7 @@
 <a href="/"><svg class="ico"><use href="#i-home"/></svg>概览</a>
 <a href="/multica"><svg class="ico"><use href="#i-server"/></svg>Multica</a>
 <a href="/magpie"><svg class="ico"><use href="#i-key"/></svg>Magpie{{if .Shell.MagpieDot}}<i class="dot {{.Shell.MagpieDot}}"></i><span class="sr-only">需处理</span>{{end}}</a>
-<a href="/sync" class="on" aria-current="page"><svg class="ico"><use href="#i-sync"/></svg>配置同步</a>
+<a href="/harness" class="on" aria-current="page"><svg class="ico"><use href="#i-sync"/></svg>Harness</a>
 </nav>
 <div class="sideinfo"><i class="led {{.Shell.StatusTone}}"></i><div><b>{{.Shell.Hostname}}</b><span>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span></div></div>
 <div class="tools">
@@ -43,8 +43,114 @@
 </form>
 </div>
 </header>
-<main class="main" id="sync-page" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-step="{{if .OpenResult}}result{{else}}scope{{end}}" data-entry-kind="{{.View.Entry.Kind}}" data-operation-id="{{if .View.Operation}}{{.View.Operation.ID}}{{end}}" data-operation-running="{{if .View.Pending}}true{{else}}false{{end}}" data-scope-confirmed="{{.View.ScopeConfirmed}}" data-pending-sync="{{.View.PendingSync}}" data-auto-refresh="{{if eq .View.Entry.Kind "form"}}true{{else}}false{{end}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}" data-reconcile-status="{{with .View.Source.Reconcile}}{{.Status}}{{end}}" data-reconcile-action="{{with .View.Source.Reconcile}}{{.Action}}{{end}}" data-reconcile-running="{{with .View.Source.Reconcile}}{{if .Running}}true{{else}}false{{end}}{{end}}" data-claude-mcp-lost="{{with .View.Source.ClaudeMCP}}{{if .Lost}}true{{else}}false{{end}}{{end}}">
+<main class="main" id="sync-page" data-harness-flow="true" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-step="{{if .OpenResult}}result{{else}}scope{{end}}" data-entry-kind="{{.View.Entry.Kind}}" data-operation-id="{{if .View.Operation}}{{.View.Operation.ID}}{{end}}" data-operation-running="{{if .View.Pending}}true{{else}}false{{end}}" data-scope-confirmed="{{.View.ScopeConfirmed}}" data-pending-sync="{{.View.PendingSync}}" data-auto-refresh="{{if eq .View.Entry.Kind "form"}}true{{else}}false{{end}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}" data-reconcile-status="{{with .View.Source.Reconcile}}{{.Status}}{{end}}" data-reconcile-action="{{with .View.Source.Reconcile}}{{.Action}}{{end}}" data-reconcile-running="{{with .View.Source.Reconcile}}{{if .Running}}true{{else}}false{{end}}{{end}}" data-claude-mcp-lost="{{with .View.Source.ClaudeMCP}}{{if .Lost}}true{{else}}false{{end}}{{end}}">
 <section class="page">
+<header class="phead harness-sync-head">
+<div>
+<p class="crumb"><a href="/harness">← Harness</a><span>/</span><span>同步配置</span></p>
+<h1>同步配置</h1>
+<p class="sub" id="harness-sync-title-line">配置同步 · {{if .View.LastSync}}{{$lastTime := syncTime .View.LastSync.At .Now}}上次同步 <time title="{{$lastTime.Title}}" datetime="{{$lastTime.Datetime}}">{{$lastTime.Display}}</time> · {{.View.LastSyncLabel}}{{else}}尚未同步{{end}}</p>
+</div>
+</header>
+<div id="harness-sync-root" data-entry-kind="{{.View.Entry.Kind}}" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}" data-scope-confirmed="{{.View.ScopeConfirmed}}">
+{{if eq .View.Entry.Kind "form"}}
+<ol class="stepper" id="harness-sync-stepper" aria-label="同步步骤">
+<li id="harness-sync-step-tab-preview" data-harness-sync-step="preview" data-n="1" class="on">差异预览</li>
+<li id="harness-sync-step-tab-confirm" data-harness-sync-step="confirm" data-n="2">确认写入</li>
+<li id="harness-sync-step-tab-result" data-harness-sync-step="result" data-n="3">同步结果</li>
+</ol>
+<div id="harness-sync-loading" class="hero" role="status">
+<span class="hico"><svg class="ico"><use href="#i-sync"/></svg></span>
+<div class="htext"><strong>正在获取最新配置并分析差异…</strong><span>自动刷新模型目录和任务密钥，并对比三个工具的配置文件。</span></div>
+</div>
+<div id="harness-sync-error" class="error" role="alert" hidden></div>
+<div id="harness-sync-uncompared" class="hero warn" role="alert" hidden>
+<span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
+<div class="htext">
+<strong>部分项目未完成最新信息比对</strong>
+<span id="harness-sync-uncompared-summary">受影响的项不会进入确认写入，旧差异已清除。请重试获取最新信息。</span>
+<ul class="harness-uncompared-list" id="harness-sync-uncompared-list"></ul>
+</div>
+<div class="hact"><button type="button" class="btn primary" id="harness-sync-uncompared-retry">重试获取最新信息</button></div>
+</div>
+{{end}}
+{{if eq .View.Entry.Kind "no_key"}}
+<article class="card" id="harness-sync-entry-card" data-sync-entry="no_key">
+<h2>还没有配置 Magpie 密钥</h2>
+<p>配置 Magpie 连接后，才能把模型和 MCP 写入工具配置。</p>
+<a class="btn primary" href="/magpie">去配置 Magpie →</a>
+</article>
+{{else if eq .View.Entry.Kind "readonly"}}
+<div class="hero" id="harness-sync-entry-card" data-sync-entry="readonly" role="status"><span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span><div class="htext"><strong>密钥为只读</strong><span>只读密钥只能查看信息和用量，不能用于同步。</span></div><div class="hact"><a class="btn" href="/magpie">更换密钥 →</a></div></div>
+{{else if eq .View.Entry.Kind "disabled"}}
+<div class="hero" id="harness-sync-entry-card" data-sync-entry="disabled" role="status"><span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span><div class="htext"><strong>Magpie 已停用</strong><span>恢复继承配置后才能同步。</span></div><div class="hact"><a class="btn" href="/magpie">去 Magpie →</a></div></div>
+{{else if eq .View.Entry.Kind "page_readonly"}}
+<div class="hero" id="harness-sync-entry-card" data-sync-entry="page_readonly" role="alert"><span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span><div class="htext"><strong>页面只读</strong><span>当前页面只读，不会写入工具配置。</span></div></div>
+{{else if eq .View.Entry.Kind "address_invalid"}}
+<article class="card" id="harness-sync-entry-card" data-sync-entry="address_invalid"><p class="muted">当前 Magpie 地址不能用于配置同步。</p></article>
+{{else if eq .View.Entry.Kind "form"}}
+<section class="sync-step" id="harness-sync-step-preview" data-harness-sync-panel="preview">
+<article class="card">
+<header class="chead"><h2>配置差异</h2><span class="badge" id="harness-sync-diff-count">—</span><span class="spacer"></span>
+<button type="button" class="btn sm" id="harness-sync-repreview">重新预览</button>
+<button type="button" class="btn sm" id="harness-sync-scope-open">调整范围</button>
+</header>
+<p class="sub" id="harness-sync-preview-summary"></p>
+<div class="note warn" id="harness-sync-preview-warning" role="status" hidden></div>
+<div class="note" id="harness-sync-uptodate" role="status" hidden><strong>当前已是最新</strong><span>三个工具的配置与 Magpie 一致，无需写入。</span></div>
+<div class="table-wrap">
+<table class="tbl harness-diff-table" id="harness-sync-diff-table">
+<thead><tr><th>工具</th><th>配置文件</th><th>操作</th><th>本地 → 同步后</th></tr></thead>
+<tbody id="harness-sync-diff-body"></tbody>
+</table>
+</div>
+<details id="harness-sync-unchanged-wrap" hidden>
+<summary id="harness-sync-unchanged-toggle">查看未变化的文件（<span id="harness-sync-unchanged-count">0</span>）</summary>
+<ul class="harness-unchanged-list" id="harness-sync-unchanged-list"></ul>
+</details>
+<p class="muted" id="harness-sync-preview-empty" hidden>没有需要同步的文件。</p>
+<div class="actionbar">
+<span id="harness-sync-preview-bar-text"></span>
+<button type="button" class="btn primary" id="harness-sync-to-confirm">下一步：确认写入 →</button>
+</div>
+</article>
+</section>
+<section class="sync-step" id="harness-sync-step-confirm" data-harness-sync-panel="confirm" hidden>
+<article class="card">
+<header class="chead"><h2>确认写入</h2></header>
+<p class="sub" id="harness-sync-confirm-summary"></p>
+<ul class="harness-confirm-files" id="harness-sync-confirm-files"></ul>
+<div class="note warn" id="harness-sync-claude-warning" role="alert" hidden><strong>Claude Code 将明文写入密钥</strong><span>同步会以明文更新 Claude Code 的本机配置文件：<code>~/.claude/settings.json</code> 与 <code>~/.claude.json</code>。请确认仅当前用户可读这些文件。</span></div>
+<div class="note" id="harness-sync-rebuild-note">写入完成后下次重建容器时，首次启动会按本次确认的范围自动恢复 DSH 与 Codex 配置；Claude Code 不会自动改写。</div>
+<p class="error" id="harness-sync-confirm-error" role="alert" hidden></p>
+<div id="harness-sync-confirm-progress" hidden><strong>正在写入工具配置…</strong><p class="muted" id="harness-sync-confirm-progress-text"></p></div>
+<div class="actionbar">
+<button type="button" class="btn" id="harness-sync-back-preview">← 返回差异预览</button>
+<button type="button" class="btn primary" id="harness-sync-confirm-submit">确认写入</button>
+</div>
+</article>
+</section>
+<section class="sync-step" id="harness-sync-step-result" data-harness-sync-panel="result" hidden>
+<article class="card">
+<header class="chead"><h2>同步结果</h2><span class="badge" id="harness-sync-result-badge">—</span></header>
+<p class="sub" id="harness-sync-result-summary"></p>
+<div class="note warn" id="harness-sync-result-partial" role="alert" hidden></div>
+<div class="table-wrap">
+<table class="tbl"><thead><tr><th>工具</th><th>结果</th><th>说明</th><th>下一步</th></tr></thead>
+<tbody id="harness-sync-result-body"></tbody>
+</table>
+</div>
+<div class="note" id="harness-sync-result-next"></div>
+<div class="actionbar">
+<button type="button" class="btn" id="harness-sync-result-retry" hidden>仅重新预览失败项</button>
+<a class="btn" href="/harness" id="harness-sync-result-back">返回 Harness</a>
+<button type="button" class="btn primary" id="harness-sync-result-again">返回差异预览</button>
+</div>
+</article>
+</section>
+{{end}}
+</div>
+<div id="legacy-sync-flow" hidden>
 <header class="phead">
 <div><h1>配置同步</h1>
 <p class="sub" id="sync-title-line">
@@ -131,7 +237,7 @@
 <label class="choice wrap"><input type="checkbox" id="sync-target-dsh" name="sync-target" value="dsh" data-sync-target="dsh"{{if .View.ScopeTargetChecked "dsh"}} checked{{end}}{{if not .View.DSHProfilesAvailable}} disabled{{end}}>
 <b>DSH</b><span class="sub">{{if .View.DSHProfilesAvailable}}profile：{{range $i, $p := .View.DSHProfiles}}{{if $i}}、{{end}}<code>{{$p}}</code>{{end}}{{else}}没有找到可写入的 profile{{end}}</span></label>
 <label class="choice wrap"><input type="checkbox" id="sync-target-codex" name="sync-target" value="codex" data-sync-target="codex"{{if .View.ScopeTargetChecked "codex"}} checked{{end}}>
-<b>Codex</b><span class="sub">宿主机共享</span></label>
+<b>Codex</b><span class="sub">容器内用户配置</span></label>
 <label class="choice wrap"><input type="checkbox" id="sync-target-claude" name="sync-target" value="claude" data-sync-target="claude"{{if .View.ScopeTargetChecked "claude"}} checked{{end}}>
 <b>Claude Code</b><span class="sub">以明文写入 Key</span></label>
 </div>
@@ -207,6 +313,7 @@
 </div>
 </section>
 {{end}}
+</div>
 </section>
 </main>
 </div>
@@ -229,6 +336,36 @@
 <footer class="dfoot">
 <button type="button" id="sync-confirm-back" autofocus class="btn">返回预览</button>
 <button type="button" id="sync-confirm-submit" class="btn primary">确认写入工具配置 →</button>
+</footer>
+</form>
+</dialog>
+{{end}}
+{{if eq .View.Entry.Kind "form"}}
+<dialog id="harness-sync-scope-drawer" class="modal harness-drawer" aria-labelledby="harness-sync-scope-title">
+<h3 id="harness-sync-scope-title">调整范围</h3>
+<p class="sub">取消勾选只影响本次同步，不会删除已经写入的配置。</p>
+<form method="dialog" id="harness-sync-scope-form">
+<fieldset class="harness-scope-group">
+<legend>目标工具</legend>
+<label class="choice wrap"><input type="checkbox" value="dsh" data-harness-scope-target="dsh"{{if .View.ScopeTargetChecked "dsh"}} checked{{end}}><b>DSH</b><span class="sub" data-harness-scope-count="dsh"></span></label>
+<label class="choice wrap"><input type="checkbox" value="codex" data-harness-scope-target="codex"{{if .View.ScopeTargetChecked "codex"}} checked{{end}}><b>Codex</b><span class="sub" data-harness-scope-count="codex"></span></label>
+<label class="choice wrap"><input type="checkbox" value="claude" data-harness-scope-target="claude"{{if .View.ScopeTargetChecked "claude"}} checked{{end}}><b>Claude Code</b><span class="sub" data-harness-scope-count="claude"></span></label>
+</fieldset>
+<fieldset class="harness-scope-group">
+<legend>同步内容</legend>
+<label class="choice wrap"><input type="checkbox" value="models" data-harness-scope-content="models"{{if .View.ScopeContentChecked "models"}} checked{{end}}><b>模型和网关配置</b></label>
+<label class="choice wrap"><input type="checkbox" value="mcp" data-harness-scope-content="mcp"{{if .View.ScopeContentChecked "mcp"}} checked{{end}}><b>MCP</b></label>
+<label class="choice wrap"><input type="checkbox" id="harness-sync-scope-change-default"{{if .View.ScopeChangeDefaultChecked}} checked{{end}}><b>切换默认模型至</b></label>
+<select id="harness-sync-scope-default-model" aria-label="切换默认模型至"{{if not .View.ScopeChangeDefaultChecked}} disabled{{end}}>
+<option value="">请选择模型</option>
+{{range .View.Models}}<option value="{{.ID}}"{{if $.View.ScopeDefaultModelSelected .ID}} selected{{end}}>{{.ID}}{{if .Name}} · {{.Name}}{{end}}</option>{{end}}
+</select>
+</fieldset>
+<div class="note warn" id="harness-sync-scope-warning" role="status" hidden>缩小自动恢复范围后，下次重建容器时不会恢复被取消的工具。可点击「带回上次范围」恢复之前的确认范围。</div>
+<button type="button" class="btn sm" id="harness-sync-scope-restore" hidden>带回上次范围</button>
+<footer class="dfoot">
+<button type="button" class="btn" id="harness-sync-scope-cancel">取消</button>
+<button type="button" class="btn primary" id="harness-sync-scope-apply">重新预览</button>
 </footer>
 </form>
 </dialog>
