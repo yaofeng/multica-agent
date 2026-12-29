@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+#
+# Install the Multica Web standalone native (systemd --user) distribution.
+# The bundle directory is this script's directory unless --source-dir is given.
+set -euo pipefail
+
+die() { echo "install-standalone: $*" >&2; exit 1; }
+info() { echo "install-standalone: $*"; }
+warn() { echo "install-standalone: warning: $*" >&2; }
+
+# Replace $2 with $1. GNU mv -T and BSD mv -h operate on the destination link
+# itself instead of moving the source inside the directory a symlink points to.
+# A plain `mv -f $tmp current` silently moves $tmp into the version directory
+# referenced by $current while returning 0, leaving current unchanged.
+move_replace() {
+    local src="$1" dest="$2"
+    if [ -d "$dest" ] && [ ! -L "$dest" ]; then
+        return 1
+    fi
+    if ! mv -Tf "$src" "$dest" 2>/dev/null; then
+        if ! mv -fh "$src" "$dest" 2>/dev/null; then
+            rm -f "$dest" || return 1
+            mv -f "$src" "$dest" || return 1
+        fi
+    fi
+}
+
+# Atomically point the symlink at $2 to $1 using a unique temporary link in the
+# same directory, cleaning the temporary link up on every outcome.
+replace_symlink() {
+    local target="$1" dest="$2" dir base tmp_link
+    dir="$(dirname "$dest")"
+    base="$(basename "$dest")"
+    tmp_link="$dir/.${base}.tmp.$$"
+    rm -f "$tmp_link"
+    if ! ln -s "$target" "$tmp_link"; then
+        rm -f "$tmp_link"
+        return 1
+    fi
+    if ! move_replace "$tmp_link" "$dest"; then
+        rm -f "$tmp_link"
+        return 1
+    fi
+    rm -f "$tmp_link"
+}
+
+usage() {
+    cat <<'USAGE'
+usage: install-standalone.sh [--version VERSION] [--source-dir DIR] [--install-dir DIR]
+                             [--profile PROFILE] [--offline] [--skip-cli] [--no-start]
+
+Installs runtime-manager into ~/.local/lib/multica-web/<version>, switches the
+current symlink, creates ~/.local/bin command symlinks, runs web-init (only
+fills missing secrets), installs systemd --user unit files and enables
+multica-web.service. --offline also installs the bundled verified multica CLI
+without network access. --skip-cli keeps the host CLI untouched.
+USAGE
+}
+
+VERSION=""
+SOURCE_DIR=""
+INSTALL_BASE_OVERRIDE=""
+PROFILE="main"
+OFFLINE=0
+SKIP_CLI=0
+NO_START=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --version) [ $# -ge 2 ] || die "--version requires a value"; VERSION="$2"; shift 2 ;;
+        --version=*) VERSION="${1#*=}"; shift ;;
+        --source-dir) [ $# -ge 2 ] || die "--source-dir requires a value"; SOURCE_DIR="$2"; shift 2 ;;
+        --source-dir=*) SOURCE_DIR="${1#*=}"; shift ;;
+        --install-dir) [ $# -ge 2 ] || die "--install-dir requires a value"; INSTALL_BASE_OVERRIDE="$2"; shift 2 ;;
+        --install-dir=*) INSTALL_BASE_OVERRIDE="${1#*=}"; shift ;;
+        --profile) [ $# -ge 2 ] || die "--profile requires a value"; PROFILE="$2"; shift 2 ;;
+        --profile=*) PROFILE="${1#*=}"; shift ;;
+        --offline) OFFLINE=1; shift ;;
+        --skip-cli) SKIP_CLI=1; shift ;;
+        --no-start) NO_START=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown argument: $1 (try --help)" ;;
+    esac
+done
+
+[ -n "${HOME:-}" ] || die "HOME is not set"
+if [ -z "$SOURCE_DIR" ]; then
+    SOURCE_DIR="$(cd "$(dirname "$0")" && pwd)"
+fi
+[ -d "$SOURCE_DIR" ] || die "source directory not found: $SOURCE_DIR"
+if [ -z "$VERSION" ]; then
+    [ -f "$SOURCE_DIR/VERSION" ] || die "--version is required (no VERSION file in bundle)"
+    VERSION="$(tr -d ' \r\n' < "$SOURCE_DIR/VERSION")"
+fi
+case "$VERSION" in
+    ''|*[!0-9A-Za-z._-]*) die "invalid version: $VERSION" ;;
+esac
+case "$PROFILE" in
+    ''|*[!0-9A-Za-z._-]*) die "invalid profile: $PROFILE" ;;
+esac
+[ -f "$SOURCE_DIR/runtime-manager" ] || die "bundle is missing runtime-manager"
+[ -d "$SOURCE_DIR/systemd" ] || die "bundle is missing systemd unit templates"
+[ -f "$SOURCE_DIR/install-standalone.sh" ] || die "bundle is missing install-standalone.sh"
+
+HOME_DIR="$HOME"
+LIB_ROOT="${INSTALL_BASE_OVERRIDE:-$HOME_DIR/.local/lib/multica-web}"
+if [ -n "$INSTALL_BASE_OVERRIDE" ]; then
+    BIN_DIR="$INSTALL_BASE_OVERRIDE/bin"
+    LIB_ROOT="$INSTALL_BASE_OVERRIDE/lib/multica-web"
+else
+    BIN_DIR="${MULTICA_CLI_INSTALL_DIR:-$HOME_DIR/.local/bin}"
+fi
+CONFIG_DIR="$HOME_DIR/.config/multica-web"
+DATA_DIR="$HOME_DIR/.local/share/multica-web"
+UNIT_DIR="$HOME_DIR/.config/systemd/user"
+VERSION_DIR="$LIB_ROOT/$VERSION"
+DAEMON_UNIT="multica-daemon@${PROFILE}.service"
+
+mkdir -p "$LIB_ROOT" "$VERSION_DIR" "$BIN_DIR" "$CONFIG_DIR" "$UNIT_DIR"
+# Secrets, TLS and state directories are created by web-init with 0700; do not
+# pre-populate the host directory before its pristine-deployment check.
+chmod 0700 "$CONFIG_DIR" 2>/dev/null || true
+
+# Install runtime-manager atomically into the version directory.
+tmp_bin="$VERSION_DIR/.runtime-manager.tmp.$$"
+cp "$SOURCE_DIR/runtime-manager" "$tmp_bin"
+chmod 0755 "$tmp_bin"
+move_replace "$tmp_bin" "$VERSION_DIR/runtime-manager" \
+    || { rm -f "$tmp_bin"; die "failed to install runtime-manager into $VERSION_DIR"; }
+if [ -f "$SOURCE_DIR/README.md" ]; then
+    cp "$SOURCE_DIR/README.md" "$VERSION_DIR/README.md"
+    chmod 0644 "$VERSION_DIR/README.md"
+fi
+
+replace_symlink "$VERSION" "$LIB_ROOT/current" \
+    || die "failed to switch $LIB_ROOT/current to $VERSION"
+for name in runtime-manager render-config multica-codex-wrapper multica-dsh-wrapper; do
+    replace_symlink "../lib/multica-web/current/runtime-manager" "$BIN_DIR/$name" \
+        || die "failed to link $BIN_DIR/$name"
+done
+
+# Initialize administrator password, secrets, TLS material and state directory.
+# web-init only fills missing files and never overwrites existing secrets.
+MULTICA_NATIVE_MODE=1 MULTICA_DEPLOY_MODE=native "$VERSION_DIR/runtime-manager" web-init \
+    --host-dir "$CONFIG_DIR" \
+    --secrets-dir "$CONFIG_DIR/secrets" \
+    --tls-dir "$CONFIG_DIR/tls" \
+    --state-dir "$DATA_DIR" >/dev/null
+
+# Optionally install the bundled verified multica CLI into ~/.local/bin.
+if [ "$SKIP_CLI" = "0" ]; then
+    if [ -f "$SOURCE_DIR/multica" ]; then
+        cli_version=""
+        if [ -f "$SOURCE_DIR/multica.version" ]; then
+            cli_version="$(head -n 1 "$SOURCE_DIR/multica.version" | tr -d ' \r\n')"
+        fi
+        if [ -z "$cli_version" ]; then
+            cli_version="${MULTICA_VERSION:-0.17.1}"
+        fi
+        "$VERSION_DIR/runtime-manager" install-cli \
+            --version "$cli_version" \
+            --install-dir "$BIN_DIR" \
+            --offline-dir "$SOURCE_DIR"
+    elif [ "$OFFLINE" = "1" ]; then
+        die "offline bundle is missing the bundled multica binary (use --skip-cli to install without it)"
+    else
+        warn "bundle has no bundled multica binary; keeping existing host CLI"
+    fi
+fi
+
+sed_escape() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'; }
+render_unit() {
+    local src="$1" dst="$2"
+    local h p hst du bd
+    h="$(sed_escape "$HOME_DIR")"
+    p="$(sed_escape "$PROFILE")"
+    hst="$(sed_escape "$(hostname 2>/dev/null || echo multica-host)")"
+    du="$(sed_escape "$DAEMON_UNIT")"
+    bd="$(sed_escape "$BIN_DIR")"
+    sed -e "s|@HOME@|$h|g" \
+        -e "s|@PROFILE@|$p|g" \
+        -e "s|@HOSTNAME@|$hst|g" \
+        -e "s|@DAEMON_UNIT@|$du|g" \
+        -e "s|@BIN_DIR@|$bd|g" \
+        "$src" > "$dst.tmp.$$"
+    chmod 0644 "$dst.tmp.$$"
+    move_replace "$dst.tmp.$$" "$dst" || { rm -f "$dst.tmp.$$"; die "failed to install unit file $dst"; }
+}
+render_unit "$SOURCE_DIR/systemd/multica-web.service" "$UNIT_DIR/multica-web.service"
+render_unit "$SOURCE_DIR/systemd/multica-daemon@.service" "$UNIT_DIR/multica-daemon@.service"
+
+if [ "$NO_START" = "1" ]; then
+    info "installed version $VERSION at $VERSION_DIR (service start skipped)"
+    exit 0
+fi
+
+SYSTEMCTL="${SYSTEMCTL:-systemctl}"
+if command -v "$SYSTEMCTL" >/dev/null 2>&1; then
+    if "$SYSTEMCTL" --user daemon-reload; then
+        if "$SYSTEMCTL" --user enable --now multica-web.service; then
+            info "enabled and started multica-web.service"
+        else
+            warn "could not enable/start multica-web.service; run: systemctl --user enable --now multica-web.service"
+        fi
+    else
+        warn "systemd --user is not available; run manually after login: systemctl --user daemon-reload && systemctl --user enable --now multica-web.service"
+    fi
+else
+    warn "systemctl not found; enable multica-web.service manually on a systemd host"
+fi
+cat <<INFO
+install-standalone: installed version $VERSION at $VERSION_DIR
+install-standalone: admin password file: $CONFIG_DIR/admin-password.txt (read it locally; keep it private)
+install-standalone: Web console: http://127.0.0.1:18443 (use SSH port forwarding if remote)
+install-standalone: for headless hosts run: sudo loginctl enable-linger $(id -un 2>/dev/null || echo user)
+install-standalone: start the managed daemon from the Web page or: systemctl --user enable --now $DAEMON_UNIT
+INFO

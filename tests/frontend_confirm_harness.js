@@ -4386,7 +4386,7 @@
     }
     assert(syncHasAttr(cards, "data-sync-blocked", "true"), "blocked file row missing data-sync-blocked");
     assert(syncHasAttr(cards, "data-sync-refusal", "parse"), "blocked file row missing refusal tag");
-    assert(env.el("sync-preview-bar-text").textContent === "2 款工具 · 3 个文件有变化；另有 1 款暂不能写入。预览不会写入文件。", "preview bar text: " + env.el("sync-preview-bar-text").textContent);
+    assert(env.el("sync-preview-bar-text").textContent === "2 款工具 · 3 个文件有变化；另有 1 款暂不能写入。预览不会写入文件。部分工具的任务密钥需重新核对。", "preview bar text: " + env.el("sync-preview-bar-text").textContent);
     assert(!env.el("sync-check-scope").hidden && !env.el("sync-check-scope").disabled, "check scope button not available");
 
     env.el("sync-back-scope").click();

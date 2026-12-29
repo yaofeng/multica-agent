@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -43,8 +44,18 @@ type cliRunResult struct {
 }
 
 func multicaCLIPath(cfg Config) (string, error) {
-	if strings.TrimSpace(cfg.MulticaCLI) != "" {
-		return cfg.MulticaCLI, nil
+	if raw := strings.TrimSpace(cfg.MulticaCLI); raw != "" {
+		if !filepath.IsAbs(raw) {
+			return "", errors.New("MULTICA_CLI_PATH 必须是绝对路径")
+		}
+		info, err := os.Stat(raw)
+		if err != nil || !info.Mode().IsRegular() {
+			return "", errors.New("MULTICA_CLI_PATH 必须指向普通可执行文件")
+		}
+		if info.Mode().Perm()&0o111 == 0 {
+			return "", errors.New("MULTICA_CLI_PATH 指向的文件不可执行")
+		}
+		return raw, nil
 	}
 	path, err := cfg.LookPath("multica")
 	if err != nil || strings.TrimSpace(path) == "" {

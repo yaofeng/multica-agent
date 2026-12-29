@@ -584,7 +584,7 @@ func InitializeSecrets(cfg Config, layout InitLayout) error {
 	}
 
 	for _, dir := range []string{layout.HostDir, layout.SecretsDir, layout.TLSDir, layout.StateDir} {
-		if err := ensurePrivateDir(dir); err != nil {
+		if err := ensureStrictPrivateDir(dir); err != nil {
 			return fmt.Errorf("directory %s: %w", dir, err)
 		}
 	}
@@ -710,7 +710,7 @@ func RotateAdminCertificate(cfg Config, layout InitLayout) error {
 			return fmt.Errorf("reading existing private key %s: %w", keyPath, err)
 		}
 	}
-	if err := ensurePrivateDir(layout.TLSDir); err != nil {
+	if err := ensureStrictPrivateDir(layout.TLSDir); err != nil {
 		return fmt.Errorf("TLS directory: %w", err)
 	}
 	certPEM, keyPEM, err := GenerateAdminCertificate(cfg.Now(), cfg.AllowedHosts...)
@@ -780,7 +780,7 @@ func RotateAdminPassword(cfg Config, layout InitLayout) error {
 	// and state directories may belong to other roles and must not be created,
 	// tightened or otherwise have their metadata changed by rotation.
 	for _, dir := range []string{layout.HostDir, layout.SecretsDir} {
-		if err := ensurePrivateDir(dir); err != nil {
+		if err := ensureStrictPrivateDir(dir); err != nil {
 			return fmt.Errorf("directory %s: %w", dir, err)
 		}
 	}

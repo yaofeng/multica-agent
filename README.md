@@ -143,6 +143,12 @@ Web 接管模式下，受管 daemon 通过镜像内 wrapper 在每次任务启�
 
 容器重启后，Magpie 接管模式会在后台核对已确认范围中的 DSH/Codex 配置，结果与时间显示在同步页「来源」卡片。若容器重建导致 Claude Code 的 `~/.claude.json` 丢失或 MCP 条目不一致，同步页会显示黄色提示，勾选 Claude Code 并重新预览确认即可恢复。
 
+## 4.1 独立部署（宿主机原生 + systemd --user）
+
+除容器形态外，也支持在宿主机以普通用户直接运行 `runtime-manager`，复用宿主已有 Claude Code / Codex / DSH 配置与 `multica` CLI，daemon 由 `systemd --user`（`multica-daemon@<profile>.service`）独立托管，Web 重启不影响 daemon。原生模式通过 `MULTICA_NATIVE_MODE=1` 或 `MULTICA_DEPLOY_MODE=native` 显式启用，默认容器模式行为保持不变。
+
+构建离线发布包：`scripts/build-standalone.sh --version <ver>`；安装：解压后执行 `./install-standalone.sh --version <ver> --offline`。详细目录布局、升级/回滚/卸载、CLI 离线安装、符号链接拒绝口径与安全边界见 [docs/standalone.md](docs/standalone.md)。
+
 ## 5. 配置与常用命令
 
 ### 常用环境变量
@@ -294,3 +300,4 @@ IMAGE=multica-runtime:ppy56-candidate tests/verify-image.sh
 | [运维、配置与部署](docs/operations.md) | 离线素材与版本锁、镜像内容与挂载、GPU、`gh`、DSH profile、Magpie 配置、更新与镜像发布 |
 | [开发与测试](docs/development.md) | 仓库结构、单元测试、端到端验证脚本与镜像验证 |
 | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 界面内联 SVG 图标来源与 Lucide 许可 |
+- [docs/standalone.md](docs/standalone.md)：宿主机原生独立部署、systemd --user 托管与离线发布包

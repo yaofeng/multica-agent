@@ -86,6 +86,7 @@ type WorkspaceView struct {
 }
 
 type MulticaPageView struct {
+	NativeMode        bool                 `json:"-"`
 	Status            MulticaStatusView    `json:"status"`
 	Profile           string               `json:"profile"`
 	ProfileFixed      bool                 `json:"profile_fixed"`
@@ -1207,7 +1208,7 @@ func (c *RuntimeController) buildPageView(probeVersion bool) MulticaPageView {
 func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon bool) MulticaPageView {
 	cfg := c.cfg
 	profile := NormalizeRuntimeProfile(cfg.Profile)
-	view := MulticaPageView{Profile: profile, ProfileFixed: true}
+	view := MulticaPageView{NativeMode: cfg.NativeMode, Profile: profile, ProfileFixed: true}
 	view.AllowedTargets = append([]string(nil), cfg.AllowedTargets...)
 	view.AllowedTargetsSet = len(cfg.AllowedTargets) > 0
 	if probeVersion {
@@ -1291,7 +1292,7 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 		saved := snapshot.Connections.Multica.Saved
 		if saved != nil {
 			view.Saved = MulticaSavedView{
-				Configured: true, Source: "Web 管理 · 重建后保留", Target: saved.Target.String(),
+				Configured: true, Source: webManagedSourceLabel(cfg.NativeMode), Target: saved.Target.String(),
 				TargetRaw: saved.Target.String(), Profile: profile, Credential: "已配置",
 				CredentialVersion: saved.CredentialVersion,
 			}
@@ -1309,7 +1310,7 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 			if effective != nil {
 				daemonTarget = effective.Target
 				view.Effective = MulticaEffectiveView{
-					Active: true, Source: "Web 管理 · 重建后保留", SourceKey: "web",
+					Active: true, Source: webManagedSourceLabel(cfg.NativeMode), SourceKey: "web",
 					Target: effective.Target.String(), Profile: profile,
 					CredentialVersion: effective.CredentialVersion,
 					CredentialID:      CredentialID(effective.CredentialField, effective.CredentialVersion),
@@ -1383,7 +1384,11 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 		c.fillRecoveryOrDisabled(&view)
 	}
 	if view.Daemon.Running && view.Status.Mode != ConnectionModeDisabled {
-		view.DaemonImpact = "停止操作只会结束 Web 自己启动的 daemon 子进程。"
+		if c.daemon != nil && c.daemon.backendName() == DaemonBackendSystemd {
+			view.DaemonImpact = "停止与重启只作用于受管的 systemd user unit，不会影响外部运行的 daemon。"
+		} else {
+			view.DaemonImpact = "停止操作只会结束 Web 自己启动的 daemon 子进程。"
+		}
 	}
 	return view
 }
@@ -1668,6 +1673,13 @@ func (c *RuntimeController) fillStatus(view *MulticaPageView, snapshot State, pr
 	}
 	current := c.loginFingerprint(snapshot, profileCfg, mode)
 	if c.daemon.Running() {
+		if !view.Daemon.Owned && c.daemon.backendName() == DaemonBackendSystemd {
+			view.Status.State = MulticaStateRunning
+			view.Status.Label = "外部 daemon 运行中"
+			view.Status.Reason = "检测到外部 daemon 正在运行，它不是本页托管的 systemd user unit。"
+			view.Status.NextStep = "请先在原终端停止外部 daemon，再从本页启动受管 daemon。"
+			return
+		}
 		if c.daemon.StartedForMismatch(current) {
 			view.Status.State = MulticaStateRestart
 			view.Status.Label = "待重启"
@@ -1713,6 +1725,8 @@ func (c *RuntimeController) fillStatus(view *MulticaPageView, snapshot State, pr
 	view.Status.Label = "待登录"
 	if view.Effective.Active {
 		view.Status.NextStep = "继承凭据已配置；启动时自动登录与 daemon 尚未完成，可重试启动。"
+	} else if c.cfg.NativeMode {
+		view.Status.NextStep = "请在宿主终端执行 multica --profile " + NormalizeRuntimeProfile(c.cfg.Profile) + " login 后刷新，或在 Web 保存连接。"
 	} else {
 		view.Status.NextStep = "请配置 profile 登录、MULTICA_TOKEN 或 /run/secrets/multica_pat，或在 Web 保存连接。"
 	}
@@ -1807,8 +1821,10 @@ func (c *RuntimeController) shutdown(grace time.Duration) {
 		// leave the reserved daemon finalization budget untouched.
 		writesDone := c.waitInFlightWrites(writeDeadline)
 		// 3. Stop the owned daemon inside the reserved budget.
+		// In systemd backend mode the daemon is an independent user service:
+		// restarting or stopping the Web service must not stop it.
 		stopConfirmed := true
-		if c.daemon != nil {
+		if c.daemon != nil && !c.daemon.systemd() {
 			if err := c.daemon.StopUntil(deadline); err != nil {
 				stopConfirmed = false
 			}

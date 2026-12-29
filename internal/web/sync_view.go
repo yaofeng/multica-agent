@@ -138,6 +138,7 @@ type SyncResultView struct {
 }
 
 type SyncPageView struct {
+	NativeMode           bool               `json:"-"`
 	Entry                SyncEntryView      `json:"entry"`
 	Source               SyncSourceView     `json:"source"`
 	KeyAvailability      []SyncToolKeyView  `json:"key_availability,omitempty"`
@@ -163,15 +164,16 @@ type SyncSelectionView struct {
 }
 
 type SyncPreviewView struct {
-	Selection  SyncSelectionView   `json:"selection"`
-	Targets    []render.TargetPlan `json:"targets"`
-	Warnings   []string            `json:"warnings,omitempty"`
-	KeyStatus  string              `json:"key_status,omitempty"`
-	Source     SyncSourceView      `json:"source"`
-	Changes    int                 `json:"changes"`
-	TotalFiles int                 `json:"total_files"`
-	HasChanges bool                `json:"has_changes"`
-	Blocked    bool                `json:"blocked"`
+	Selection       SyncSelectionView   `json:"selection"`
+	Targets         []render.TargetPlan `json:"targets"`
+	Warnings        []string            `json:"warnings,omitempty"`
+	KeyStatus       string              `json:"key_status,omitempty"`
+	Source          SyncSourceView      `json:"source"`
+	Changes         int                 `json:"changes"`
+	TotalFiles      int                 `json:"total_files"`
+	HasChanges      bool                `json:"has_changes"`
+	RecheckRequired bool                `json:"recheck_required,omitempty"`
+	Blocked         bool                `json:"blocked"`
 }
 
 type SyncPreviewResponse struct {
@@ -496,8 +498,8 @@ func syncModeSource(cfg Config, snapshot State, resolved magpieResolvedBinding) 
 	mode = magpieModeOf(snapshot)
 	switch mode {
 	case ConnectionModeTakeover:
-		modeLabel = "Web 管理 · 重建后保留"
-		keySource = "Web 管理 · 重建后保留"
+		modeLabel = webManagedSourceLabel(cfg.NativeMode)
+		keySource = webManagedSourceLabel(cfg.NativeMode)
 		if saved := snapshot.Connections.Magpie.Saved; saved != nil {
 			if saved.Target.Validate() == nil {
 				target = saved.Target
@@ -1241,9 +1243,53 @@ func syncTaskWrittenPresentation(item SyncItemResult, name string) string {
 	return desc
 }
 
+const symlinkRefusalPhrase = "检测到符号链接路径，为避免越界写入已拒绝同步"
+
+func isSymlinkRefusal(class, reason string) bool {
+	lower := strings.ToLower(reason)
+	if !strings.Contains(lower, "symlink") && !strings.Contains(reason, "符号链接") {
+		return false
+	}
+	if class == "" {
+		return true
+	}
+	return class == string(render.RefusalPath)
+}
+
+func planHasSymlinkRefusal(plan *render.SyncPlan) bool {
+	if plan == nil {
+		return false
+	}
+	for _, target := range plan.Targets {
+		if isSymlinkRefusal(target.BlockedClass, target.BlockedReason) {
+			return true
+		}
+		for _, refusal := range target.Refusals {
+			if isSymlinkRefusal(string(refusal.Class), refusal.Reason) {
+				return true
+			}
+		}
+		for _, file := range target.Files {
+			if file.Refusal != nil && isSymlinkRefusal(string(file.Refusal.Class), file.Refusal.Reason) {
+				return true
+			}
+		}
+	}
+	for _, warning := range plan.Warnings {
+		lower := strings.ToLower(warning)
+		if strings.Contains(lower, "symlink") || strings.Contains(warning, "符号链接") {
+			return true
+		}
+	}
+	return false
+}
+
 func fillSyncItemPresentation(item *SyncItemResult) {
 	if item.Description == "" {
 		item.Description = syncItemPresentation(*item)
+	}
+	if isSymlinkRefusal(item.Class, item.Reason) && !strings.Contains(item.Description, symlinkRefusalPhrase) {
+		item.Description = strings.TrimRight(item.Description, "。；; ") + "；" + symlinkRefusalPhrase + "。"
 	}
 	if item.NextStep == "" {
 		item.NextStep = syncResultNextStep(*item)
@@ -1450,7 +1496,7 @@ func syncDSHProfileEligible(directory string) bool {
 }
 
 func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
-	view := SyncPageView{}
+	view := SyncPageView{NativeMode: c.cfg.NativeMode}
 	view.DSHProfiles, view.DSHProfilesAvailable = c.syncDSHProfiles()
 	blocked := c.magpieOperationBlocked()
 	var snapshot State
@@ -1504,6 +1550,15 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 		view.LastSync.AtText = formatted.Display
 		view.LastSync.AtTitle = formatted.Title
 		view.LastSync.AtDatetime = formatted.Datetime
+		if view.NativeMode {
+			for index := range view.LastSync.Items {
+				view.LastSync.Items[index].Description = strings.ReplaceAll(
+					view.LastSync.Items[index].Description,
+					"容器内的 MCP 文件在容器重建后会丢失。",
+					"",
+				)
+			}
+		}
 	}
 	view.PendingSync = c.syncPendingForSnapshot(snapshot)
 	if view.PendingSync {
@@ -1711,6 +1766,18 @@ func syncPreviewView(selection syncSelection, plan *render.SyncPlan, source Sync
 		KeyStatus: plan.KeyStatus,
 		Source:    source,
 	}
+	if planHasSymlinkRefusal(plan) {
+		found := false
+		for _, warning := range preview.Warnings {
+			if strings.Contains(warning, symlinkRefusalPhrase) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			preview.Warnings = append(preview.Warnings, symlinkRefusalPhrase+"。")
+		}
+	}
 	for _, target := range plan.Targets {
 		preview.TotalFiles += len(target.Files)
 		preview.Changes += target.ChangedFiles
@@ -1719,5 +1786,25 @@ func syncPreviewView(selection syncSelection, plan *render.SyncPlan, source Sync
 		}
 	}
 	preview.HasChanges = preview.Changes > 0
+	preview.RecheckRequired = syncPreviewRecheckRequired(plan)
 	return preview
+}
+
+// syncPreviewRecheckRequired reports whether a writable task tool (DSH or
+// Codex) still needs its task-key binding re-verified even though no file
+// content changes are pending. This lets the user confirm a no-op sync to run
+// the address read-back and clear a stale blocked/unverified binding.
+func syncPreviewRecheckRequired(plan *render.SyncPlan) bool {
+	if plan == nil {
+		return false
+	}
+	for _, target := range plan.Targets {
+		if !isTaskTool(target.Tool) || target.Blocked {
+			continue
+		}
+		if target.KeyStatus != "" && target.KeyStatus != ToolKeyStatusAvailable {
+			return true
+		}
+	}
+	return false
 }

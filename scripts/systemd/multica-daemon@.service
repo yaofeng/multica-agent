@@ -1,0 +1,23 @@
+[Unit]
+Description=Multica daemon (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=@HOME@
+Environment=MULTICA_NATIVE_MODE=1
+Environment=MULTICA_DEPLOY_MODE=native
+Environment=MULTICA_PROFILE=%i
+Environment=PATH=@BIN_DIR@:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-@HOME@/.config/multica-web/daemon.env
+ExecStart=@BIN_DIR@/multica --profile %i daemon start --foreground --no-auto-update --workspaces-root @HOME@/.multica-runs --device-name @HOSTNAME@
+KillMode=control-group
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

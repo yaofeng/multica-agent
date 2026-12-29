@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	claudeMCPLostMessage  = "容器重建后，Claude Code 的容器内 MCP 配置已丢失，需要重新同步。"
-	claudeMCPLostNextStep = "勾选 Claude Code 的 MCP 并重新预览确认（Claude 每次写入都需单独授权）。"
-	claudeMCPLostAction   = SyncReconcileActionPreview
+	claudeMCPLostMessage       = "容器重建后，Claude Code 的容器内 MCP 配置已丢失，需要重新同步。"
+	nativeClaudeMCPLostMessage = "Claude Code 的 MCP 配置已丢失，需要重新同步。"
+	claudeMCPLostNextStep      = "勾选 Claude Code 的 MCP 并重新预览确认（Claude 每次写入都需单独授权）。"
+	claudeMCPLostAction        = SyncReconcileActionPreview
 )
 
 // syncRuntimeHome resolves HOME the same way syncRenderConfig hands it to the
@@ -80,6 +81,9 @@ func (c *RuntimeController) syncClaudeMCPView(snapshot State) *SyncClaudeMCPView
 	if baseURL == "" || validateClaudeMCPBaseURL(baseURL) != nil || !claudeMCPConfigIntact(syncRuntimeHome(c.cfg), baseURL) {
 		view.Lost = true
 		view.Message = claudeMCPLostMessage
+		if c.cfg.NativeMode {
+			view.Message = nativeClaudeMCPLostMessage
+		}
 		view.NextStep = claudeMCPLostNextStep
 		view.Action = claudeMCPLostAction
 	}

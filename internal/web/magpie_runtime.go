@@ -59,6 +59,7 @@ type MagpieEffectiveView struct {
 }
 
 type MagpiePageView struct {
+	NativeMode           bool                `json:"-"`
 	Status               MagpieStatusView    `json:"status"`
 	Mode                 string              `json:"mode"`
 	Target               string              `json:"target,omitempty"`
@@ -870,6 +871,7 @@ func magpieModelsViewFromRender(models []render.Model, now time.Time) *MagpieMod
 func (c *RuntimeController) magpiePageView() MagpiePageView {
 	cfg := c.cfg.withDefaults()
 	view := MagpiePageView{
+		NativeMode:        cfg.NativeMode,
 		AllowedTargets:    append([]string(nil), cfg.AllowedTargets...),
 		AllowedTargetsSet: len(cfg.AllowedTargets) > 0,
 		KeySource:         "未配置",
@@ -991,14 +993,14 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 		view.Target = DisplayMagpieTarget(saved.Target)
 		view.TargetInput = view.Target
 		view.KeyConfigured = saved.CredentialField != "" && saved.CredentialVersion > 0
-		view.KeySource = "Web 管理 · 重建后保留"
+		view.KeySource = webManagedSourceLabel(c.cfg.NativeMode)
 		if view.KeyConfigured {
 			view.Status.Reason = "密钥：已配置"
 		} else {
 			view.Status.Reason = "密钥：未配置"
 		}
 		view.Effective = MagpieEffectiveView{
-			Active: view.KeyConfigured, Source: "Web 管理 · 重建后保留",
+			Active: view.KeyConfigured, Source: webManagedSourceLabel(c.cfg.NativeMode),
 			Target: view.Target, KeyConfigured: view.KeyConfigured,
 		}
 		view.AutoRefresh = view.KeyConfigured

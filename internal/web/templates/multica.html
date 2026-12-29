@@ -96,6 +96,7 @@
 </div>
 {{end}}
 {{if .View.LoginDisabledReason}}<p class="muted" id="login-disabled-reason">{{.View.LoginDisabledReason}}</p>{{end}}
+{{if and .View.NativeMode (not .View.Status.VersionVerified)}}<div class="row wrap" id="install-cli-row"><button type="button" id="install-cli" class="btn sm">安装已验证版本到 ~/.local/bin</button><span class="muted" id="install-cli-status"></span></div>{{end}}
 
 <div class="workspace-row" id="workspace-row">
 <label class="field" for="workspace-select"><span>CLI 默认工作区</span>

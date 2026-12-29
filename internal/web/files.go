@@ -18,7 +18,35 @@ func defaultUsername() string {
 	return "unknown"
 }
 
+// ensurePrivateDir validates dir without weakening or rewriting an existing
+// directory's permissions. Only directories created by this call are set to
+// 0700; pre-existing host directories (for example ~/.claude or
+// ~/.multica/profiles/<profile>) keep their original mode.
 func ensurePrivateDir(dir string) error {
+	if dir == "" {
+		return fmt.Errorf("directory is empty")
+	}
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink directory")
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("not a directory")
+		}
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o700)
+}
+
+// ensureStrictPrivateDir is used only for Web-owned secret/TLS/state
+// directories whose permissions belong to this service. Existing directories
+// are tightened to 0700; host Harness directories never go through it.
+func ensureStrictPrivateDir(dir string) error {
 	if dir == "" {
 		return fmt.Errorf("directory is empty")
 	}
