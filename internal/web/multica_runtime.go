@@ -1405,12 +1405,18 @@ func (v MulticaPageView) ShowMismatchHint() bool {
 	return v.SavedEffectiveMismatch() || v.Status.State == MulticaStateRestart
 }
 
-// MismatchLabel returns the compact mismatch wording.
+// MismatchLabel returns the compact mismatch wording. "仍使用旧登录" is only
+// shown when an old effective login actually still exists and is running (or
+// the daemon is waiting for a restart); a first-time pending login without
+// any effective login stays simply "待登录".
 func (v MulticaPageView) MismatchLabel() string {
 	if v.Status.State == MulticaStateRestart {
 		return "仍使用旧登录"
 	}
 	if v.SavedEffectiveMismatch() {
+		if !v.Effective.Active || !v.Daemon.Running {
+			return "待登录"
+		}
 		return "待登录 · 仍使用旧登录"
 	}
 	return ""
@@ -1433,9 +1439,17 @@ func (v MulticaPageView) ShowStartService() bool {
 	}
 }
 
-// ShowLoginPrimary reports whether the primary action is the login button.
+// LoginReady reports whether the web login action is available and a saved
+// connection exists to log in with. Inherited, disabled, unverified-CLI,
+// read-only, or not-yet-configured states are not ready.
+func (v MulticaPageView) LoginReady() bool {
+	return !v.LoginDisabled() && v.Saved.Configured
+}
+
+// ShowLoginPrimary reports whether the primary action is the enabled login
+// button. Disabled login states keep "修改连接" as the primary action instead.
 func (v MulticaPageView) ShowLoginPrimary() bool {
-	return v.Status.State == MulticaStateNeedLogin && !v.ShowStartService()
+	return v.Status.State == MulticaStateNeedLogin && !v.ShowStartService() && v.LoginReady()
 }
 
 // ShowEditPrimary reports whether "修改连接" is the primary header action.

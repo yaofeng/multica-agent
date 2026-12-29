@@ -46,15 +46,36 @@ func TestMulticaSingleCardPrimaryActionSelection(t *testing.T) {
 			wantMarkup: `id="daemon-start" class="btn primary"`,
 		},
 		{
-			name: "need login without effective login emphasizes login",
+			name: "saved connection without effective login emphasizes login",
+			mutate: func(v *MulticaPageView) {
+				v.Status = MulticaStatusView{State: MulticaStateNeedLogin, Label: "待登录", Mode: ConnectionModeTakeover, VersionVerified: true}
+				v.Effective = MulticaEffectiveView{Source: "无", SourceKey: "none"}
+				v.Daemon.Running = false
+			},
+			wantLogin:  true,
+			wantMarkup: `id="open-login-primary" class="btn primary"`,
+		},
+		{
+			name: "first entry inherited without effective login emphasizes edit connection",
+			mutate: func(v *MulticaPageView) {
+				v.Status = MulticaStatusView{State: MulticaStateNeedLogin, Label: "待登录", Mode: ConnectionModeInherited, VersionVerified: true}
+				v.Saved = MulticaSavedView{Source: "无", Credential: "未配置"}
+				v.Effective = MulticaEffectiveView{Source: "无", SourceKey: "none"}
+				v.Daemon.Running = false
+			},
+			wantEdit:   true,
+			wantMarkup: `id="open-multica-edit" class="btn primary"`,
+		},
+		{
+			name: "takeover without saved connection or effective login emphasizes edit connection",
 			mutate: func(v *MulticaPageView) {
 				v.Status = MulticaStatusView{State: MulticaStateNeedLogin, Label: "待登录", Mode: ConnectionModeTakeover, VersionVerified: true}
 				v.Saved = MulticaSavedView{Source: "无", Credential: "未配置"}
 				v.Effective = MulticaEffectiveView{Source: "无", SourceKey: "none"}
 				v.Daemon.Running = false
 			},
-			wantLogin:  true,
-			wantMarkup: `id="open-login-primary" class="btn primary"`,
+			wantEdit:   true,
+			wantMarkup: `id="open-multica-edit" class="btn primary"`,
 		},
 		{
 			name: "running service emphasizes edit connection",
@@ -102,6 +123,12 @@ func TestMulticaSingleCardPrimaryActionSelection(t *testing.T) {
 			if !strings.Contains(html, tc.wantMarkup) {
 				t.Errorf("rendered page missing %q:\n%s", tc.wantMarkup, html)
 			}
+			if strings.Contains(html, `id="open-login-primary"`) && view.LoginDisabled() {
+				t.Errorf("disabled login was rendered as primary action:\n%s", html)
+			}
+			if view.LoginDisabled() && !tc.wantLogin && strings.Contains(html, `id="open-login-primary" class="btn primary"`) {
+				t.Errorf("unready login rendered as primary action:\n%s", html)
+			}
 		})
 	}
 
@@ -118,6 +145,29 @@ func TestMulticaSingleCardPrimaryActionSelection(t *testing.T) {
 		html := executeTestPage(t, "multica", multicaPageData{View: view, CSRF: "csrf", Now: now})
 		if !strings.Contains(html, "待登录 · 仍使用旧登录") || strings.Contains(html, `id="restart-effective"`) {
 			t.Errorf("saved mismatch hint rendering wrong:\n%s", html)
+		}
+
+		// A saved connection with no effective login must not claim an old login
+		// is still in use.
+		noEffective := view
+		noEffective.Effective = MulticaEffectiveView{Source: "无", SourceKey: "none"}
+		noEffective.Daemon.Running = false
+		if !noEffective.ShowMismatchHint() || noEffective.MismatchLabel() != "待登录" {
+			t.Errorf("no-effective-login mismatch label = %q", noEffective.MismatchLabel())
+		}
+		noEffectiveHTML := executeTestPage(t, "multica", multicaPageData{View: noEffective, CSRF: "csrf", Now: now})
+		if !strings.Contains(noEffectiveHTML, `<div class="warn" id="connection-mismatch"><strong>待登录</strong>`) {
+			t.Errorf("no-effective-login hint missing plain 待登录:\n%s", noEffectiveHTML)
+		}
+		if strings.Contains(noEffectiveHTML, "仍使用旧登录") {
+			t.Errorf("no-effective-login hint still claimed 仍使用旧登录:\n%s", noEffectiveHTML)
+		}
+
+		// An effective old login whose daemon is not running is not "仍使用旧登录".
+		stoppedOld := view
+		stoppedOld.Daemon.Running = false
+		if stoppedOld.MismatchLabel() != "待登录" {
+			t.Errorf("stopped daemon mismatch label = %q, want 待登录", stoppedOld.MismatchLabel())
 		}
 
 		view.Status.State = MulticaStateRestart
@@ -215,8 +265,14 @@ func TestMulticaWorkspaceSelectAndReadOnlyStates(t *testing.T) {
 			t.Fatalf("unverified CLI login reason = %q", view.LoginDisabledReason())
 		}
 		html := executeTestPage(t, "multica", multicaPageData{View: view, CSRF: "csrf", Now: now})
-		if !strings.Contains(html, `id="open-login-primary" class="btn primary" disabled`) {
-			t.Errorf("unverified CLI did not disable login primary:\n%s", html)
+		if strings.Contains(html, `id="open-login-primary"`) {
+			t.Errorf("unverified CLI rendered a login primary button:\n%s", html)
+		}
+		if !strings.Contains(html, `id="open-multica-edit" class="btn primary"`) {
+			t.Errorf("unverified CLI did not emphasize edit connection:\n%s", html)
+		}
+		if !strings.Contains(html, `id="open-login" class="menuitem" disabled>重新登录</button>`) {
+			t.Errorf("unverified CLI did not disable menu login:\n%s", html)
 		}
 		if !strings.Contains(html, `id="login-disabled-reason">Multica CLI 版本过旧。（需要 0.17 或更高）；网页登录已禁用，旧入口不受影响。`) {
 			t.Errorf("unverified CLI reason missing:\n%s", html)

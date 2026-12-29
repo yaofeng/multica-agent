@@ -590,6 +590,9 @@ func TestMagpieTableAndRetryStyles(t *testing.T) {
 	}
 	css := string(raw)
 	for _, want := range []string{
+		`@media(min-width:1101px) and (max-width:1339px)`,
+		`.magpie-query .grid.g3{grid-template-columns:repeat(2,minmax(0,1fr))}`,
+		`.magpie-query .grid.g3 > .magpie-usage{grid-column:1 / -1}`,
 		`.magpie-usage .tbl{font-size:13px}`,
 		`.magpie-usage .tbl th,.magpie-usage .tbl td{padding-left:6px;padding-right:6px}`,
 		`.magpie-usage .tbl th:first-child,.magpie-usage .tbl td:first-child{padding-left:0}`,

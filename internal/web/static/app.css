@@ -303,6 +303,10 @@ progress.pbar.err::-moz-progress-bar{background:var(--er)}
 .logout-form{margin:0;display:flex}
 .logout-form .btn{width:100%}
 .title-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+@media(min-width:1101px) and (max-width:1339px){
+  .magpie-query .grid.g3{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .magpie-query .grid.g3 > .magpie-usage{grid-column:1 / -1}
+}
 @media(max-width:1100px){
   .grid.g2,.grid.g3,.tiles,.split,.kv.cols2,.kv.cols3,.kv.cols4{grid-template-columns:minmax(0,1fr)}
   .side{border-left:0;border-top:1px solid var(--ln);padding-left:0;padding-top:16px}
