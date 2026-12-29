@@ -478,9 +478,11 @@ func magpieFormatTokens(text string) string {
 	return magpieGroupThousands(scaled.String()) + "M"
 }
 
-// magpieFormatTokensM renders large token counts in whole M units without
-// thousands separators (for example 2317635698 -> "2318M"). Counts below one
-// million fall back to the page's dynamic K/M formatting.
+// magpieFormatTokensM renders top-model token counts in whole M units,
+// rounding to the nearest million without thousands separators (for example
+// 4535171 -> "5M", 500000 -> "1M"). Valid numeric strings below one million
+// also remain in M units ("0M" or "1M"); unknown, empty, or non-numeric values
+// fall back to their original display.
 func magpieFormatTokensM(text string) string {
 	if text == "" || text == MagpieUnknownText {
 		return text
@@ -491,16 +493,12 @@ func magpieFormatTokensM(text string) string {
 	}
 	for _, r := range digits {
 		if r < '0' || r > '9' {
-			return magpieFormatTokens(text)
+			return text
 		}
 	}
 	value, ok := new(big.Int).SetString(digits, 10)
 	if !ok {
 		return text
-	}
-	million := big.NewInt(1000000)
-	if value.Cmp(million) < 0 {
-		return magpieFormatTokens(text)
 	}
 	return magpieRoundDivInt(value, 1000000).String() + "M"
 }

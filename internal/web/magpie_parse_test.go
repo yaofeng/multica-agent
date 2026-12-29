@@ -494,7 +494,7 @@ func TestMagpieUsageLimitAndTopNumbersAreGrouped(t *testing.T) {
 	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
 	for _, want := range []string{
 		"1,204 次", "105M tokens", "1,234.57", "5K", "1K",
-		"10K tokens", "tokens 104,857,600 / 200,000,000", "1,234.57 / 2,000.00",
+		"0M tokens", "tokens 104,857,600 / 200,000,000", "1,234.57 / 2,000.00",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("grouped query HTML missing %q:\n%s", want, html)
@@ -549,15 +549,34 @@ func TestMagpieNumberFormatters(t *testing.T) {
 	tokenCases := map[string]string{
 		"":              "",
 		"未知":            "未知",
-		"260":           "260",
-		"10,000":        "10K",
+		"0":             "0M",
+		"1":             "0M",
+		"260":           "0M",
+		"10,000":        "0M",
+		"499999":        "0M",
+		"499,999":       "0M",
+		"500000":        "1M",
+		"500,000":       "1M",
 		"999999":        "1M",
 		"1000000":       "1M",
 		"1303683":       "1M",
+		"1499999":       "1M",
+		"1500000":       "2M",
+		"4535171":       "5M",
+		"4,535,171":     "5M",
+		"5499999":       "5M",
+		"5500000":       "6M",
 		"6818759":       "7M",
+		"10499999":      "10M",
+		"10500000":      "11M",
 		"97810334":      "98M",
+		"99499999":      "99M",
+		"99500000":      "100M",
 		"2317635698":    "2318M",
 		"2,317,635,698": "2318M",
+		"1,234.5":       "1,234.5",
+		"12K":           "12K",
+		"bad":           "bad",
 	}
 	for input, want := range tokenCases {
 		if got := magpieFormatTokensM(input); got != want {
@@ -572,7 +591,8 @@ func TestMagpieTopModelTokensUseWholeMillions(t *testing.T) {
 	  "topModels": [
 	    {"model": "deepseek-v4.1-flash-1214", "tokens": 2317635698},
 	    {"model": "deepseek-v4.1-flash-1017", "tokens": 1621649067},
-	    {"model": "small/model", "tokens": 10000}
+	    {"model": "small/model", "tokens": 499999},
+	    {"model": "boundary/model", "tokens": 500000}
 	  ]
 	}`)
 	view, failure := parseMagpieQueryResponse(raw, time.Date(2026, 12, 23, 8, 30, 0, 0, time.UTC))
@@ -580,12 +600,12 @@ func TestMagpieTopModelTokensUseWholeMillions(t *testing.T) {
 		t.Fatalf("parse failure = %+v", failure)
 	}
 	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
-	for _, want := range []string{"2318M tokens", "1622M tokens", "10K tokens"} {
+	for _, want := range []string{"2318M tokens", "1622M tokens", "0M tokens", "1M tokens"} {
 		if !strings.Contains(html, want) {
 			t.Errorf("top models HTML missing %q:\n%s", want, html)
 		}
 	}
-	for _, unwanted := range []string{"2,317,635,698 tokens", "1,621,649,067 tokens", "10,000 tokens"} {
+	for _, unwanted := range []string{"2,317,635,698 tokens", "1,621,649,067 tokens", "499,999 tokens", "500,000 tokens"} {
 		if strings.Contains(html, unwanted) {
 			t.Errorf("top models HTML still contains raw count %q:\n%s", unwanted, html)
 		}
