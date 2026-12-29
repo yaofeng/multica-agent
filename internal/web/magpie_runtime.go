@@ -17,7 +17,7 @@ const (
 	MagpieStateRecovery     = "manual_recovery"
 
 	MagpieTakeoverNoScopeText             = "已接管 Magpie。目前还没有已确认的同步范围，工具配置不会被改动。"
-	MagpieClaudeStartupSkipText           = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在工具同步中单独确认。"
+	MagpieClaudeStartupSkipText           = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在配置同步中单独确认。"
 	MagpieClaudeStartupSkipPrefix         = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在"
 	MagpieClaudeStartupSkipSuffix         = "中单独确认。"
 	MagpieClaudeStartupAddressInvalidText = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要写入时，请部署者修改 MAGPIE_BASE_URL，改用可经代理访问的地址后再同步。"
@@ -80,6 +80,7 @@ type MagpiePageView struct {
 	ClaudeStartupLink    bool                `json:"-"`
 	ReadOnlyTag          string              `json:"read_only_tag,omitempty"`
 	ReadOnlyNote         string              `json:"read_only_note,omitempty"`
+	AutoRefresh          bool                `json:"auto_refresh,omitempty"`
 	Query                *MagpieQueryView    `json:"query,omitempty"`
 	QueryFailure         *FailureInfo        `json:"query_failure,omitempty"`
 	Models               *MagpieModelsView   `json:"models,omitempty"`
@@ -1002,6 +1003,7 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 			Active: view.KeyConfigured, Source: webManagedSourceLabel(c.cfg.NativeMode),
 			Target: view.Target, KeyConfigured: view.KeyConfigured,
 		}
+		view.AutoRefresh = view.KeyConfigured
 	case ConnectionModeInherited:
 		raw := strings.TrimSpace(cfg.Env("MAGPIE_BASE_URL"))
 		keyConfigured := strings.TrimSpace(cfg.Env("MAGPIE_API_KEY")) != ""
@@ -1046,6 +1048,7 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 				view.ClaudeStartupLink = false
 			}
 			view.StartupRender = c.magpieStartupRenderForPage(mode, raw)
+			view.AutoRefresh = keyConfigured && addressValid
 		}
 	}
 	if mode == ConnectionModeInherited || mode == ConnectionModeTakeover {

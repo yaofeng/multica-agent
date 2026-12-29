@@ -83,12 +83,12 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 	if syncSelectionHas(selection.Contents, "models") {
 		if modelsFailure != nil {
 			copied := *modelsFailure
-			copied.NextStep = "请先在本页点击「刷新模型」后重试。"
+			copied.NextStep = "请稍后重试，系统会自动刷新模型目录；也可以只同步 MCP。"
 			prepared.Failure = &copied
 			return prepared
 		}
 		if modelsSnapshot.RenderModels == nil {
-			info := magpieFailure("尚未刷新模型", "尚未刷新模型目录，无法写入模型配置。", "请先在本页点击「刷新模型」。")
+			info := magpieFailure("尚未刷新模型", "尚未刷新模型目录，无法写入模型配置。", "请稍后重试，系统会自动刷新模型目录。")
 			prepared.Failure = &info
 			return prepared
 		}

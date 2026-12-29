@@ -774,7 +774,7 @@ func TestResponseDoesNotCachePlaceholderPages(t *testing.T) {
 		if strings.Contains(rec.Body.String(), "尚未开放") {
 			t.Fatalf("%s rendered placeholder copy", path)
 		}
-		if path == "/sync" && !strings.Contains(rec.Body.String(), "工具同步") {
+		if path == "/sync" && !strings.Contains(rec.Body.String(), "配置同步") {
 			t.Fatalf("%s real sync page content missing", path)
 		}
 	}

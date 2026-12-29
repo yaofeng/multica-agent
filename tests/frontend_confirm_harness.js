@@ -413,10 +413,22 @@
     env.el("connection-discard", "BUTTON");
     env.el("connection-save", "BUTTON");
     env.el("open-login", "BUTTON");
+    env.el("open-login-primary", "BUTTON");
+    env.el("login-progress").hidden = true;
     env.el("action-error");
     env.el("action-status");
     env.el("step-list", "OL");
     env.el("login-empty");
+    env.el("login-retry-actions").hidden = true;
+    env.el("retry-login", "BUTTON").hidden = true;
+    env.el("retry-workspace", "BUTTON").hidden = true;
+    env.el("retry-daemon", "BUTTON").hidden = true;
+    env.el("login-edit-connection", "BUTTON").hidden = true;
+    env.el("open-more", "BUTTON");
+    env.el("more-menu", "DIV").hidden = true;
+    env.el("restart-effective", "BUTTON");
+    env.el("inherited-restore", "BUTTON");
+    env.el("inherited-edit", "BUTTON");
     env.el("workspace-error");
     env.el("workspace-select", "SELECT");
     env.el("workspace-query", "BUTTON");
@@ -425,9 +437,6 @@
     env.el("daemon-start", "BUTTON");
     env.el("daemon-stop", "BUTTON");
     env.el("daemon-restart", "BUTTON");
-    env.el("retry-step-1", "BUTTON");
-    env.el("retry-step-2", "BUTTON");
-    env.el("retry-step-3", "BUTTON");
     env.el("cleanup-retry", "BUTTON");
     env.el("cleanup-error");
     env.el("open-clear", "BUTTON");
@@ -461,9 +470,9 @@
       env.el("magpie-clear", "BUTTON");
       env.el("magpie-restore", "BUTTON");
       env.el("magpie-query-button", "BUTTON");
-      env.el("magpie-models-button", "BUTTON");
       env.el("magpie-query-result");
       env.el("magpie-models-result");
+      env.el("magpie-key-models-wrap");
       env.el("magpie-model-search", "INPUT");
       env.el("magpie-model-search-empty").hidden = true;
       env.el("magpie-title-line", "P").innerHTML = '<i class="led ok"></i>已接管';
@@ -471,8 +480,6 @@
       env.el("magpie-status-title-src").innerHTML = '<i class="led ok"></i>已接管';
       var gatewayVersion = env.el("magpie-gateway-version", "B");
       gatewayVersion.textContent = "尚未查询";
-      env.el("magpie-top-models", "DIV").hidden = true;
-      env.el("magpie-top-models-content");
       env.el("open-magpie-edit", "BUTTON");
       env.el("magpie-edit-drawer", "ASIDE").hidden = true;
       env.el("magpie-edit-scrim").hidden = true;
@@ -518,8 +525,9 @@
       env.el("sync-source-key").textContent = syncOptions.queryReady === false ? "尚未查询" : "可调用 · 12-23 08:00 查询";
       env.el("sync-source-models").textContent = syncOptions.modelsReady === false ? "尚未刷新" : "1 个模型 · 12-23 08:00 更新";
       env.el("sync-source-error").hidden = true;
-      env.el("sync-query-link", "BUTTON");
-      env.el("sync-models-link", "BUTTON");
+      env.el("sync-source-retry", "BUTTON").hidden = true;
+      env.el("sync-source-auto-hint", "SPAN").hidden = true;
+      syncPage.setAttribute("data-auto-refresh", syncOptions.autoRefresh ? "true" : "false");
       var reconcileBlock = env.el("sync-reconcile", "DIV");
       env.el("sync-reconcile-label", "SPAN").textContent = "重启自动核对";
       reconcileBlock.setAttribute("data-sync-reconcile", "");
@@ -1634,7 +1642,7 @@
 
   // ---- Magpie page scenarios ----
 
-  function magpieFragmentResponse(queryHtml, modelsHtml, statusHtml) {
+  function magpieFragmentResponse(queryHtml, modelsHtml, statusHtml, keyModelsHtml) {
     return {
       status: 200,
       data: {
@@ -1645,9 +1653,23 @@
         view: { status: { state: "takeover", label: "已接管", mode: "takeover" }, target: "https://magpie.example" },
         status_html: statusHtml || "<p>status</p>",
         query_html: queryHtml || "<p>query</p>",
-        models_html: modelsHtml || "<p>models</p>"
+        models_html: modelsHtml || "<p>models</p>",
+        key_models_html: keyModelsHtml || ""
       }
     };
+  }
+
+  function clickMagpieRetry(env, kind) {
+    var page = env.el("magpie-page");
+    page.dispatchEvent({
+      type: "click",
+      target: {
+        parentNode: page,
+        getAttribute: function (name) {
+          return name === "data-magpie-retry" ? kind : null;
+        }
+      }
+    });
   }
 
   scenario("magpie query and models progress clears its own old result without clobbering the other", async function () {
@@ -1673,7 +1695,7 @@
     assert(env.el("magpie-query-result").innerHTML === "", "query progress did not clear old query result");
     assertContains(env.el("magpie-query-result").textContent, "正在查询密钥", "query progress text missing");
     assert(env.el("magpie-query-button").disabled === true, "query button not disabled while pending");
-    env.el("magpie-models-button").click();
+    clickMagpieRetry(env, "models");
     await env.flush();
     assertContains(env.el("magpie-models-result").innerHTML, "NEW_MODELS", "models result not applied");
     assertNotContains(env.el("magpie-models-result").innerHTML, "WRONG_QUERY", "models response applied query fragment");
@@ -2818,7 +2840,7 @@
     await env.advance(4000);
     assert(env.requestsTo("/api/magpie/startup-render").length === 6, "restarted startup polling did not stop after three failures");
     assertContains(body.textContent, "无法连接管理服务，请重试。", "magpie failure notice missing before models refresh");
-    env.el("magpie-models-button").click();
+    clickMagpieRetry(env, "models");
     await env.flush();
     assert(body.getAttribute("data-startup-render-status") === "running", "models response did not restore running state");
     assertContains(body.innerHTML, "RUNNING_AFTER_MODELS", "models response did not replace status panel");
@@ -3097,41 +3119,30 @@
     assert(env.requests.length === 0, "model search triggered network requests");
   });
 
-  scenario("magpie query success syncs top models side and clears it on failure", async function () {
+  scenario("magpie query success updates merged key models fragment and clears stale copy on failure", async function () {
     var env = createEnv({ magpie: true });
     var calls = 0;
     env.respond = function (req) {
       if (req.path === "/api/magpie/key/query") {
         calls++;
         if (calls === 1) {
-          return magpieFragmentResponse("<div class=\"magpie-top-models-src\">TOP_NEW</div><p>QUERY_OK</p>", "<p>M</p>", "<p>S</p>");
+          return magpieFragmentResponse("<p>QUERY_OK</p>", "<p>M</p>", "<p>S</p>", "<section id=\"magpie-key-models\">KEY_NEW</section>");
         }
-        return { status: 500, data: { error: "查询失败" } };
+        return magpieFragmentResponse("<p>QUERY_FAILED</p>", "<p>M</p>", "<p>S</p>", "<section id=\"magpie-key-models\">KEY_FAIL</section>");
       }
       return { status: 404, data: {} };
     };
     env.load();
-    var content = env.el("magpie-top-models-content");
-    var panel = env.el("magpie-top-models");
-    assert(panel.hidden, "top models side did not start hidden without query result");
-    content.innerHTML = "TOP_OLD";
-    env.el("magpie-query-result").querySelector = function (selector) {
-      if (selector !== ".magpie-top-models-src") {
-        return null;
-      }
-      if (env.el("magpie-query-result").innerHTML.indexOf("QUERY_OK") !== -1) {
-        return { innerHTML: "TOP_NEW" };
-      }
-      return null;
-    };
+    var wrap = env.el("magpie-key-models-wrap");
+    wrap.innerHTML = "KEY_OLD";
     env.el("magpie-query-button").click();
     await env.flush();
-    assert(content.innerHTML === "TOP_NEW", "top models side not synced from successful query: " + content.innerHTML);
-    assert(!panel.hidden, "top models side not shown after query success");
+    assertContains(wrap.innerHTML, "KEY_NEW", "key models wrap not synced from successful query: " + wrap.innerHTML);
+    assertNotContains(wrap.innerHTML, "KEY_OLD", "stale key models remained after query success");
     env.el("magpie-query-button").click();
     await env.flush();
-    assertContains(content.innerHTML, "近 30 天暂无模型使用记录。", "top models side not cleared on query failure");
-    assert(panel.hidden, "top models side not hidden after query failure");
+    assertContains(wrap.innerHTML, "KEY_FAIL", "key models wrap not synced from query failure fragment: " + wrap.innerHTML);
+    assertContains(env.el("magpie-query-result").innerHTML, "QUERY_FAILED", "query failure fragment not applied");
   });
 
 
@@ -3585,7 +3596,7 @@
     assert(polls === 1, "magpie 409 busy polling did not stop after server success");
   });
 
-  scenario("magpie query result updates title gateway version and top models visibility", async function () {
+  scenario("magpie query result updates title gateway version and merged key models", async function () {
     var env = createEnv({ magpie: true });
     var calls = 0;
     env.respond = function (req) {
@@ -3601,8 +3612,9 @@
               models: null,
               view: { status: { state: "takeover", label: "已接管", mode: "takeover" }, target: "https://magpie.example" },
               status_html: "<p>STATUS</p>",
-              query_html: "<div class=\"magpie-title-src\">QUERY_TITLE</div><div class=\"magpie-gateway-version-src\">v2.0</div><div class=\"magpie-top-models-src\"><div>TOP_NEW</div></div><p>QUERY_OK</p>",
-              models_html: "<p>M</p>"
+              query_html: "<div class=\"magpie-title-src\">QUERY_TITLE</div><div class=\"magpie-gateway-version-src\">v2.0</div><p>QUERY_OK</p>",
+              models_html: "<p>M</p>",
+              key_models_html: "<section id=\"magpie-key-models\">KEY_NEW</section>"
             }
           };
         }
@@ -3614,8 +3626,7 @@
     var queryResult = env.el("magpie-query-result");
     var titleLine = env.el("magpie-title-line");
     var version = env.el("magpie-gateway-version");
-    var panel = env.el("magpie-top-models");
-    var content = env.el("magpie-top-models-content");
+    var keyModelsWrap = env.el("magpie-key-models-wrap");
     queryResult.querySelector = function (selector) {
       if (this.innerHTML.indexOf("QUERY_OK") === -1) {
         return null;
@@ -3626,9 +3637,6 @@
       if (selector === ".magpie-gateway-version-src") {
         return { textContent: "v2.0" };
       }
-      if (selector === ".magpie-top-models-src") {
-        return { innerHTML: "<div>TOP_NEW</div>" };
-      }
       return null;
     };
     env.el("magpie-query-button").click();
@@ -3636,14 +3644,13 @@
     assertContains(titleLine.innerHTML, "密钥「新密钥」", "query success did not update title line");
     assertNotContains(titleLine.innerHTML, "只读", "query title repeated readonly marker in title row");
     assert(version.textContent === "v2.0", "query success did not update gateway version: " + version.textContent);
-    assert(!panel.hidden, "query success did not show top models panel");
-    assert(content.innerHTML === "<div>TOP_NEW</div>", "query success did not sync top models content");
+    assertContains(keyModelsWrap.innerHTML, "KEY_NEW", "query success did not sync merged key models: " + keyModelsWrap.innerHTML);
     env.el("magpie-query-button").click();
     await env.flush();
     assert(titleLine.innerHTML === env.el("magpie-status-title-src").innerHTML, "query failure did not restore title line from status");
     assert(version.textContent === "查询失败", "query failure did not set gateway version to failure: " + version.textContent);
-    assert(panel.hidden, "query failure did not hide top models panel");
-    assertContains(content.innerHTML, "近 30 天暂无模型使用记录。", "query failure did not reset top models content");
+    assertContains(keyModelsWrap.innerHTML, "密钥查询失败", "query failure did not replace merged key models with failure hint");
+    assertNotContains(keyModelsWrap.innerHTML, "KEY_NEW", "query failure kept stale key models");
   });
 
   scenario("magpie query server failure sets gateway version to 查询失败", async function () {
@@ -3658,18 +3665,16 @@
     var queryResult = env.el("magpie-query-result");
     var titleLine = env.el("magpie-title-line");
     var version = env.el("magpie-gateway-version");
-    var panel = env.el("magpie-top-models");
-    var content = env.el("magpie-top-models-content");
+    var keyModelsWrap = env.el("magpie-key-models-wrap");
     assert(version.textContent === "尚未查询", "initial gateway version was not 尚未查询: " + version.textContent);
     titleLine.innerHTML = "STALE_TITLE";
-    panel.hidden = false;
-    content.innerHTML = "STALE_TOP";
+    keyModelsWrap.innerHTML = "STALE_KEY";
     env.el("magpie-query-button").click();
     await env.flush();
     assert(version.textContent === "查询失败", "server failure did not set gateway version to 查询失败: " + version.textContent);
     assert(titleLine.innerHTML === env.el("magpie-status-title-src").innerHTML, "server failure did not restore title line from status");
-    assert(panel.hidden, "server failure did not hide top models panel");
-    assertContains(content.innerHTML, "近 30 天暂无模型使用记录。", "server failure did not reset top models content");
+    assertContains(keyModelsWrap.innerHTML, "密钥查询失败", "server failure did not reset key models content");
+    assertNotContains(keyModelsWrap.innerHTML, "STALE_KEY", "server failure kept stale key models content");
     var errorBox = queryResult.children[0];
     assert(errorBox && errorBox.className === "error", "server failure did not render local error box");
     assertContains(queryResult.textContent, "服务端错误：合成查询失败", "server failure message missing");
@@ -3701,7 +3706,8 @@
             view: { status: { state: "takeover", label: "已接管", mode: "takeover" }, target: "https://magpie.example" },
             status_html: statusHtml,
             query_html: queryHtml,
-            models_html: ""
+            models_html: "",
+            key_models_html: "<section id=\"magpie-key-models\">KEY_FAIL_FRAGMENT</section>"
           }
         };
       }
@@ -3713,11 +3719,9 @@
     var titleLine = env.el("magpie-title-line");
     var statusTitle = env.el("magpie-status-title-src");
     var version = env.el("magpie-gateway-version");
-    var panel = env.el("magpie-top-models");
-    var content = env.el("magpie-top-models-content");
+    var keyModelsWrap = env.el("magpie-key-models-wrap");
     titleLine.innerHTML = "STALE_TITLE";
-    panel.hidden = false;
-    content.innerHTML = "STALE_TOP";
+    keyModelsWrap.innerHTML = "STALE_KEY";
     queryResult.querySelector = function (selector) {
       if (this.innerHTML !== queryHtml) {
         return null;
@@ -3728,17 +3732,13 @@
       if (selector === ".magpie-gateway-version-src") {
         return { textContent: "查询失败" };
       }
-      if (selector === ".magpie-top-models-src") {
-        return null;
-      }
       return null;
     };
     env.el("magpie-query-button").click();
     await env.flush();
     assert(version.textContent === "查询失败", "server failure fragment did not set gateway version to 查询失败: " + version.textContent);
     assert(titleLine.innerHTML === statusTitle.innerHTML, "server failure fragment did not restore the status title line");
-    assert(panel.hidden, "server failure fragment did not hide the top models panel");
-    assertContains(content.innerHTML, "近 30 天暂无模型使用记录。", "server failure fragment did not reset top models content");
+    assertContains(keyModelsWrap.innerHTML, "KEY_FAIL_FRAGMENT", "server failure fragment did not apply merged key models fragment");
     assert(queryResult.innerHTML === queryHtml, "query result did not keep the server query_html fragment: " + queryResult.innerHTML);
     assertContains(queryResult.innerHTML, 'class="error card"', "server failure fragment missing the server error card");
     assertContains(queryResult.innerHTML, 'data-magpie-retry="query"', "server failure fragment missing retry button");
@@ -3761,18 +3761,16 @@
     var queryResult = env.el("magpie-query-result");
     var titleLine = env.el("magpie-title-line");
     var version = env.el("magpie-gateway-version");
-    var panel = env.el("magpie-top-models");
-    var content = env.el("magpie-top-models-content");
+    var keyModelsWrap = env.el("magpie-key-models-wrap");
     assert(version.textContent === "尚未查询", "initial gateway version was not 尚未查询: " + version.textContent);
     titleLine.innerHTML = "STALE_TITLE";
-    panel.hidden = false;
-    content.innerHTML = "STALE_TOP";
+    keyModelsWrap.innerHTML = "STALE_KEY";
     env.el("magpie-query-button").click();
     await env.flush();
     assert(version.textContent === "查询失败", "network failure did not set gateway version to 查询失败: " + version.textContent);
     assert(titleLine.innerHTML === env.el("magpie-status-title-src").innerHTML, "network failure did not restore title line from status");
-    assert(panel.hidden, "network failure did not hide top models panel");
-    assertContains(content.innerHTML, "近 30 天暂无模型使用记录。", "network failure did not reset top models content");
+    assertContains(keyModelsWrap.innerHTML, "密钥查询失败", "network failure did not reset key models content");
+    assertNotContains(keyModelsWrap.innerHTML, "STALE_KEY", "network failure kept stale key models content");
     var errorBox = queryResult.children[0];
     assert(errorBox && errorBox.className === "error", "network failure did not render local error box");
     assertContains(queryResult.textContent, "无法连接管理服务，请重试。", "network failure message missing");
@@ -4313,7 +4311,7 @@
     env.el("sync-target-dsh").checked = true;
     env.el("sync-content-models").checked = true;
     env.el("sync-content-models").dispatchEvent({ type: "change" });
-    assert(env.el("sync-scope-reason").textContent === "请先查询密钥，确认密钥可调用。", "no-query reason: " + env.el("sync-scope-reason").textContent);
+    assert(env.el("sync-scope-reason").textContent === "正在自动查询密钥，请稍候。", "no-query reason: " + env.el("sync-scope-reason").textContent);
     assert(env.el("sync-preview-button").disabled, "preview enabled before query");
 
     var env2 = createEnv({ sync: { queryReady: true, modelsReady: false } });
@@ -4322,7 +4320,7 @@
     env2.el("sync-target-dsh").checked = true;
     env2.el("sync-content-models").checked = true;
     env2.el("sync-content-models").dispatchEvent({ type: "change" });
-    assert(env2.el("sync-scope-reason").textContent === "请先刷新模型目录，或只同步 MCP。", "no-models reason: " + env2.el("sync-scope-reason").textContent);
+    assert(env2.el("sync-scope-reason").textContent === "正在自动刷新模型目录，请稍候或只同步 MCP。", "no-models reason: " + env2.el("sync-scope-reason").textContent);
     assert(env2.el("sync-preview-button").disabled, "preview enabled without models snapshot");
     env2.el("sync-content-models").checked = false;
     env2.el("sync-content-mcp").checked = true;
@@ -4380,7 +4378,7 @@
       "~/.dsh/profiles/multica/cordis.patch.yml", "宿主机共享", "仅容器内",
       "新增 1", "新增　gateway", "https://old.example → https://magpie.example",
       "凭据将更新（明文）",
-      "任务密钥可用性：需重新同步。请在工具同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。",
+      "任务密钥可用性：需重新同步。请在配置同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。",
       "将写入明文 Key：~/.claude/settings.json、~/.claude.json。容器内的 MCP 文件在容器重建后会丢失。"
     ];
     for (var j = 0; j < expected.length; j++) {
@@ -4388,7 +4386,7 @@
     }
     assert(syncHasAttr(cards, "data-sync-blocked", "true"), "blocked file row missing data-sync-blocked");
     assert(syncHasAttr(cards, "data-sync-refusal", "parse"), "blocked file row missing refusal tag");
-    assert(env.el("sync-preview-bar-text").textContent === "2 款工具 · 3 个文件有变化；另有 1 款暂不能写入。预览不会写入文件。", "preview bar text: " + env.el("sync-preview-bar-text").textContent);
+    assert(env.el("sync-preview-bar-text").textContent === "2 款工具 · 3 个文件有变化；另有 1 款暂不能写入。预览不会写入文件。部分工具的任务密钥需重新核对。", "preview bar text: " + env.el("sync-preview-bar-text").textContent);
     assert(!env.el("sync-check-scope").hidden && !env.el("sync-check-scope").disabled, "check scope button not available");
 
     env.el("sync-back-scope").click();
@@ -5248,7 +5246,7 @@
     assert(claudeRow.children[3].textContent === "请检查目录权限、磁盘空间或文件占用情况后重试。", "claude recovered next step cell: " + claudeRow.children[3].textContent);
   });
 
-  scenario("sync time display uses server text before and after refresh", async function () {
+  scenario("sync auto source refresh displays server time text and datetime on load", async function () {
     var view = syncBaseView({
       source: {
         query_ready: true,
@@ -5272,6 +5270,7 @@
       }
     });
     var env = syncScriptedEnv({
+      sync: { queryReady: false, modelsReady: false, autoRefresh: true },
       view: function () { return view; },
       other: function (req) {
         if (req.path === "/api/magpie/key/query" && req.method === "POST") {
@@ -5281,19 +5280,17 @@
       }
     });
     env.load();
-    env.el("sync-source-key").textContent = "可调用 · 12-24 01:15 查询";
-    var before = env.el("sync-source-key").textContent;
-    env.el("sync-query-link").click();
     await env.flush();
+    assert(env.requestsTo("/api/magpie/key/query").length === 1, "auto source refresh did not trigger query: " + env.requestsTo("/api/magpie/key/query").length);
     var after = env.el("sync-source-key").textContent;
-    assert(before === "可调用 · 12-24 01:15 查询" && after === before, "source time changed after refresh: before=" + before + " after=" + after);
+    assertContains(after, "可调用", "source key after auto query: " + after);
+    assertContains(after, "12-24 01:15", "source time text after auto query: " + after);
     var times = syncCollect(env.el("sync-source-key")).filter(function (node) { return node.tagName === "TIME"; });
     assert(times.length === 1 && times[0].getAttribute("datetime") === "2026-12-24T01:15:00Z", "source time datetime preserved: " + (times.length ? times[0].getAttribute("datetime") : "missing"));
     var header = env.el("sync-title-line");
     assertContains(header.textContent, "上次同步 12-24 01:15", "header last sync text: " + header.textContent);
     var headerTimes = syncCollect(header).filter(function (node) { return node.tagName === "TIME"; });
     assert(headerTimes.length === 1 && headerTimes[0].getAttribute("datetime") === "2026-12-24T01:15:00Z", "header last sync datetime: " + (headerTimes.length ? headerTimes[0].getAttribute("datetime") : "missing"));
-    assert(env.el("sync-title-line").textContent.indexOf("上次同步 12-24 01:15") !== -1, "header text changed after query refresh");
   });
 
   scenario("sync page resumes polling a running operation on load", async function () {
@@ -5341,7 +5338,7 @@
       at_text: "",
       status: "skipped",
       action: "preview",
-      summary: "已跳过：连接已变更，请到工具同步页重新预览确认。",
+      summary: "已跳过：连接已变更，请到配置同步页重新预览确认。",
       next_step: "请重新预览并确认范围。"
     }) } });
     envPreview.respond = function () { return { status: 404, data: {} }; };
@@ -5477,7 +5474,7 @@
     var nextStep = "勾选 Claude Code 的 MCP 并重新预览确认（Claude 每次写入都需单独授权）。";
     var env = createEnv({ sync: {
       claudeMCP: syncClaudeMCPView({ synced: true, lost: true, message: message, next_step: nextStep, action: "preview" }),
-      reconcile: syncReconcileView({ at: "", at_text: "", status: "skipped", action: "preview", summary: "已跳过：连接已变更，请到工具同步页重新预览确认。", next_step: "请重新预览确认。" })
+      reconcile: syncReconcileView({ at: "", at_text: "", status: "skipped", action: "preview", summary: "已跳过：连接已变更，请到配置同步页重新预览确认。", next_step: "请重新预览确认。" })
     } });
     env.respond = function () { return { status: 404, data: {} }; };
     env.load();
@@ -5505,6 +5502,121 @@
       assert(!env.el("sync-target-" + tool).checked, "claude loss preview auto-checked " + tool);
     });
     assert(!env.el("sync-claude-checkbox").checked, "claude consent auto-checked");
+  });
+
+  scenario("multica login failed operation shows inline progress and step-specific retries", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm" && req.method === "POST") {
+        return loginConfirmResponse("inline-token");
+      }
+      if (req.path === "/api/multica/confirm/cancel" && req.method === "POST") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/multica/login" && req.method === "POST") {
+        return { status: 202, data: { operation_id: "op-inline", operation: { steps: [] } } };
+      }
+      if (req.path === "/api/multica/operations/op-inline") {
+        return {
+          status: 200,
+          data: {
+            id: "op-inline",
+            kind: "login",
+            status: "failed",
+            steps: [
+              { step: 1, name: "登录并写入 profile", status: "failed", failure: { class: "网络不可达或证书错误", reason: "超时", next_step: "重试登录" } },
+              { step: 2, name: "查询工作区", status: "failed", failure: { class: "网络不可达或证书错误", reason: "超时", next_step: "重试查询" } },
+              { step: 3, name: "启动 daemon", status: "failed", failure: { class: "超时", reason: "超时", next_step: "重试启动" } }
+            ],
+            message: "登录失败，可分别重试失败步骤。"
+          }
+        };
+      }
+      if (req.path === "/api/multica/daemon/start" && req.method === "POST") {
+        return { status: 200, data: { ok: true } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await openLoginRound(env);
+    env.el("confirm-ok").click();
+    await env.flush();
+    assert(!env.el("login-progress").hidden, "inline login progress stayed hidden after operation");
+    assert(!env.el("retry-login").hidden, "failed login step did not offer retry-login");
+    assert(!env.el("retry-workspace").hidden, "failed workspace step did not offer retry-workspace");
+    assert(!env.el("retry-daemon").hidden, "failed daemon step did not offer retry-daemon");
+    assert(env.el("login-edit-connection").hidden, "network failure incorrectly offered edit connection");
+    env.el("retry-daemon").click();
+    await env.flush();
+    assert(env.requestsTo("/api/multica/daemon/start").length === 1, "retry-daemon did not call daemon start");
+    assert(env.requestsTo("/api/multica/login").length === 1, "retry-daemon repeated login step");
+  });
+
+  scenario("multica credential rejection guides to edit connection inline", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/login/confirm" && req.method === "POST") {
+        return loginConfirmResponse("reject-token");
+      }
+      if (req.path === "/api/multica/confirm/cancel" && req.method === "POST") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/multica/login" && req.method === "POST") {
+        return { status: 202, data: { operation_id: "op-reject", operation: { steps: [] } } };
+      }
+      if (req.path === "/api/multica/operations/op-reject") {
+        return {
+          status: 200,
+          data: {
+            id: "op-reject",
+            kind: "login",
+            status: "failed",
+            steps: [
+              { step: 1, name: "登录并写入 profile", status: "failed", failure: { class: "凭据被拒", reason: "401", next_step: "修改连接" } }
+            ],
+            message: "凭据被拒。"
+          }
+        };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    await openLoginRound(env);
+    env.el("confirm-ok").click();
+    await env.flush();
+    assert(env.el("retry-login").hidden, "credential rejection still offered retry login");
+    assert(!env.el("login-edit-connection").hidden, "credential rejection did not offer edit connection");
+    env.el("login-edit-connection").click();
+    assert(!env.el("multica-edit-drawer").hidden, "edit connection button did not open drawer");
+  });
+
+  scenario("multica more menu toggles and Escape closes it", async function () {
+    var env = createEnv();
+    env.load();
+    assert(env.el("more-menu").hidden, "more menu started open");
+    env.el("open-more").click();
+    assert(!env.el("more-menu").hidden, "more menu did not open");
+    assert(env.el("open-more").getAttribute("aria-expanded") === "true", "more menu aria-expanded not true");
+    var prevented = false;
+    env.window.dispatchEvent({ type: "keydown", key: "Escape", preventDefault: function () { prevented = true; } });
+    assert(env.el("more-menu").hidden, "Escape did not close more menu");
+    assert(env.el("open-more").getAttribute("aria-expanded") === "false", "more menu aria-expanded not reset");
+    assert(prevented, "Escape closing more menu did not prevent default");
+  });
+
+  scenario("multica workspace query failure shows inline requery", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/workspaces/query" && req.method === "POST") {
+        return { status: 200, data: { failure: { class: "网络不可达或证书错误", reason: "无法连接", next_step: "稍后重试" } } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("workspace-query").click();
+    await env.flush();
+    assertContains(env.el("workspace-error").textContent, "网络不可达或证书错误", "workspace failure class missing");
+    assert(env.el("workspace-query").textContent === "重新查询", "workspace query button did not change to 重新查询");
   });
 
   async function main() {

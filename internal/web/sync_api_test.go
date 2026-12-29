@@ -708,7 +708,7 @@ func TestSyncEntryBlocksAndValidation(t *testing.T) {
 		if code != http.StatusConflict || payload["failure"] == nil {
 			t.Fatalf("missing models preview code=%d payload=%v", code, payload)
 		}
-		if failure, _ := payload["failure"].(map[string]any); failure == nil || failure["next_step"] != "请先在本页点击「刷新模型」。" {
+		if failure, _ := payload["failure"].(map[string]any); failure == nil || failure["next_step"] != "请稍后重试，系统会自动刷新模型目录。" {
 			t.Fatalf("missing models next_step = %v, want in-page refresh copy", payload["failure"])
 		}
 		// Invalid selections are 400.

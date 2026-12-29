@@ -72,7 +72,7 @@ func verificationRequiredToolKeyEvaluation(detail string) toolKeyEvaluation {
 		Status:   ToolKeyStatusVerificationRequired,
 		Label:    toolKeyEvaluationLabel(ToolKeyStatusVerificationRequired),
 		Detail:   detail,
-		NextStep: "请到工具同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。",
+		NextStep: "请到配置同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。",
 	}
 }
 

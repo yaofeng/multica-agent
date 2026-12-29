@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf-token" content="{{.CSRF}}">
-<title>工具同步 · Multica Runtime</title>
+<title>配置同步 · Multica Runtime</title>
 <link rel="stylesheet" href="/static/app.css">
 <script src="/static/app.js" defer></script>
 </head>
@@ -31,9 +31,9 @@
 <a class="brand" href="/"><span class="logo"><svg class="ico"><use href="#i-box"/></svg></span><span class="brand-name">Multica Runtime</span><span class="chip">本机</span></a>
 <nav class="nav" aria-label="主导航">
 <a href="/"><svg class="ico"><use href="#i-home"/></svg>概览</a>
-<a href="/multica"><svg class="ico"><use href="#i-server"/></svg>Multica{{if .Shell.MulticaDot}}<i class="dot {{.Shell.MulticaDot}}"></i><span class="sr-only">{{if eq .Shell.MulticaDot "ok"}}daemon 运行中{{else}}有待处理提示{{end}}</span>{{end}}</a>
+<a href="/multica"><svg class="ico"><use href="#i-server"/></svg>Multica</a>
 <a href="/magpie"><svg class="ico"><use href="#i-key"/></svg>Magpie{{if .Shell.MagpieDot}}<i class="dot {{.Shell.MagpieDot}}"></i><span class="sr-only">需处理</span>{{end}}</a>
-<a href="/sync" class="on" aria-current="page"><svg class="ico"><use href="#i-sync"/></svg>工具同步</a>
+<a href="/sync" class="on" aria-current="page"><svg class="ico"><use href="#i-sync"/></svg>配置同步</a>
 </nav>
 <div class="sideinfo"><i class="led {{.Shell.StatusTone}}"></i><div><b>{{.Shell.Hostname}}</b><span>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span></div></div>
 <div class="tools">
@@ -43,10 +43,10 @@
 </form>
 </div>
 </header>
-<main class="main" id="sync-page" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-step="{{if .OpenResult}}result{{else}}scope{{end}}" data-entry-kind="{{.View.Entry.Kind}}" data-operation-id="{{if .View.Operation}}{{.View.Operation.ID}}{{end}}" data-operation-running="{{if .View.Pending}}true{{else}}false{{end}}" data-scope-confirmed="{{.View.ScopeConfirmed}}" data-pending-sync="{{.View.PendingSync}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}" data-reconcile-status="{{with .View.Source.Reconcile}}{{.Status}}{{end}}" data-reconcile-action="{{with .View.Source.Reconcile}}{{.Action}}{{end}}" data-reconcile-running="{{with .View.Source.Reconcile}}{{if .Running}}true{{else}}false{{end}}{{end}}" data-claude-mcp-lost="{{with .View.Source.ClaudeMCP}}{{if .Lost}}true{{else}}false{{end}}{{end}}">
+<main class="main" id="sync-page" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-step="{{if .OpenResult}}result{{else}}scope{{end}}" data-entry-kind="{{.View.Entry.Kind}}" data-operation-id="{{if .View.Operation}}{{.View.Operation.ID}}{{end}}" data-operation-running="{{if .View.Pending}}true{{else}}false{{end}}" data-scope-confirmed="{{.View.ScopeConfirmed}}" data-pending-sync="{{.View.PendingSync}}" data-auto-refresh="{{if eq .View.Entry.Kind "form"}}true{{else}}false{{end}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}" data-reconcile-status="{{with .View.Source.Reconcile}}{{.Status}}{{end}}" data-reconcile-action="{{with .View.Source.Reconcile}}{{.Action}}{{end}}" data-reconcile-running="{{with .View.Source.Reconcile}}{{if .Running}}true{{else}}false{{end}}{{end}}" data-claude-mcp-lost="{{with .View.Source.ClaudeMCP}}{{if .Lost}}true{{else}}false{{end}}{{end}}">
 <section class="page">
 <header class="phead">
-<div><h1>工具同步</h1>
+<div><h1>配置同步</h1>
 <p class="sub" id="sync-title-line">
 {{if .View.PendingSync}}<span class="sync-pending-line" data-sync-pending><i class="led warn"></i><strong>待同步</strong></span>{{end}}
 {{if .View.LastSync}}{{$lastTime := syncTime .View.LastSync.At .Now}}<span class="sync-last-line"><i class="led {{.View.LastSyncTone}}"></i>上次同步 <time title="{{$lastTime.Title}}" datetime="{{$lastTime.Datetime}}">{{$lastTime.Display}}</time> · {{.View.LastSyncLabel}}</span>{{else}}<span class="sync-last-line"><i class="led"></i>尚未同步</span>{{end}}
@@ -87,7 +87,7 @@
 {{template "syncReconcileCard" .}}
 {{else if eq .View.Entry.Kind "address_invalid"}}
 <article class="card" id="sync-entry-card" data-sync-entry="address_invalid">
-{{if .View.Entry.Failure}}<p class="muted">{{.View.Entry.Failure.Reason}}</p>{{if .View.Entry.Failure.NextStep}}<p class="muted">下一步：{{.View.Entry.Failure.NextStep}}</p>{{end}}{{else}}<p class="muted">当前 Magpie 地址不能用于工具同步。</p>{{end}}
+{{if .View.Entry.Failure}}<p class="muted">{{.View.Entry.Failure.Reason}}</p>{{if .View.Entry.Failure.NextStep}}<p class="muted">下一步：{{.View.Entry.Failure.NextStep}}</p>{{end}}{{else}}<p class="muted">当前 Magpie 地址不能用于配置同步。</p>{{end}}
 </article>
 {{template "syncReconcileCard" .}}
 {{else}}
@@ -106,8 +106,8 @@
 </div>
 <article class="card" id="sync-source-card">
 <header class="chead"><h2>来源</h2><span class="badge ok" id="sync-source-badge">{{if .View.Source.KeySource}}{{.View.Source.KeySource}}{{else}}未配置{{end}}</span><span class="spacer"></span>
-<button type="button" class="btn lnk" id="sync-query-link" data-sync-source-action="query">查询密钥</button>
-<button type="button" class="btn lnk" id="sync-models-link" data-sync-source-action="models">刷新模型</button>
+<span class="muted sync-source-auto" id="sync-source-auto-hint" hidden></span>
+<button type="button" class="btn sm" id="sync-source-retry" hidden>重试</button>
 </header>
 <dl class="kv cols3">
 <div><dt>服务根地址</dt><dd><code id="sync-source-target">{{if .View.Source.Target}}{{.View.Source.Target}}{{else}}未设置{{end}}</code></dd></div>

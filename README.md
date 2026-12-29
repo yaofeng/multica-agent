@@ -6,21 +6,21 @@
 
 - **是什么**：面向 Linux x86_64 + NVIDIA GPU 的 Multica runtime 镜像，默认运行经典 daemon 模式，可选 Web 管理台。
 - **离线构建**：`scripts/prepare.sh` 在宿主机联网准备 `.deb`、Node.js、npm CLI、Multica CLI、Go、DSH runtime bundle 和 Go vendor；构建阶段不联网，apt 使用 `--network=none` 和本地 `.deb`。
-- **适合谁**：希望复用宿主机 `~/.claude`、`~/.codex`、`~/.dsh` 配置的开发者；需要离线/内网重复构建 runtime 镜像的运维；需要在浏览器管理 Multica、Magpie 和三个编码工具同步的团队。
+- **适合谁**：希望复用宿主机 `~/.claude`、`~/.codex`、`~/.dsh` 配置的开发者；需要离线/内网重复构建 runtime 镜像的运维；需要在浏览器管理 Multica、Magpie 和三个编码配置同步的团队。
 
 ## 2. 功能特性
 
 | 模式 | 主要能力 |
 | --- | --- |
 | 经典模式（默认） | 离线构建；预装 Multica CLI、Claude Code、Codex、DSH；挂载工作区与宿主 CLI 配置；首次启动登录；可选 `gh` 认证、DSH profile 安装、Magpie 模型/MCP 渲染 |
-| Web 管理台（可选） | HTTPS 管理入口（可选内网 Host 白名单 / 明文 HTTP）；概览、Multica、Magpie、工具同步、重启自动核对与 Claude MCP 丢失提示 |
+| Web 管理台（可选） | HTTPS 管理入口（可选内网 Host 白名单 / 明文 HTTP）；概览、Multica、Magpie、配置同步、重启自动核对与 Claude MCP 丢失提示 |
 
 - **概览**：查看运行状态、daemon、最近登录、最近同步、容器、命令行工具与状态存储状态。
-- **Multica**：保存/清除连接、登录、选择工作区、启动/停止/重启 daemon。
-- **Magpie**：保存连接、查询密钥、刷新模型、查看网关用量与额度。
-- **工具同步**：按「选择范围 → 预览差异 → 确认写入 → 同步结果」把 Magpie 模型与 MCP 工具写入 DSH、Codex、Claude Code。
+- **Multica**：单卡片展示后台服务状态与连接摘要，修改连接、登录/重新登录、选择工作区、启动/停止/重启 daemon。
+- **Magpie**：保存连接、自动查询密钥与刷新模型目录、查看网关用量与额度。
+- **配置同步**：按「选择范围 → 预览差异 → 确认写入 → 同步结果」把 Magpie 模型与 MCP 工具写入 DSH、Codex、Claude Code。
 - **重启自动核对**：容器重启后在后台核对已确认的同步范围（仅 Magpie 接管模式，只处理 DSH/Codex）。
-- **Claude MCP 丢失提示**：容器重建导致 `~/.claude.json` 丢失或条目不一致时，在工具同步页提示重新勾选并确认写入。
+- **Claude MCP 丢失提示**：容器重建导致 `~/.claude.json` 丢失或条目不一致时，在配置同步页提示重新勾选并确认写入。
 - **安全保护**：仅回环监听、会话与 CSRF/同源校验、运行锁、Claude 明文写入需单独授权。
 
 ## 3. 快速开始
@@ -113,11 +113,11 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 
 ![Magpie](docs/images/web-magpie.png)
 
-查看连接、密钥状态、网关版本与模型目录，执行「查询密钥」和「刷新模型」。用量与额度来自查询结果；未配置密钥时不会请求网关。
+查看连接、密钥状态、网关版本与模型目录；页面进入时自动查询密钥并刷新模型目录（需要时也可手动「查询密钥」）。用量与额度来自查询结果；未配置密钥时不会请求网关。
 
-### 工具同步
+### 配置同步
 
-![工具同步](docs/images/web-sync-scope.png)
+![配置同步](docs/images/web-sync-scope.png)
 
 按「选择范围 → 预览差异 → 确认写入 → 同步结果」完成配置同步；需要 Magpie 处于接管或继承连接、密钥已配置且可写。
 
@@ -228,10 +228,10 @@ socat TCP-LISTEN:18443,bind=127.0.0.1,reuseaddr,fork TCP:192.168.1.10:18443
 
 - 确认 `MAGPIE_BASE_URL` 是 HTTP 或 HTTPS 根地址（支持 HTTP / HTTPS，带 `/v1` 也可以）且 `MAGPIE_API_KEY` 已配置；回环或未指定地址（如 `127.0.0.1`、`localhost`）会被拒绝。接管模式下明文 HTTP 目标即使解析到公网地址也必须逐字列入 `MULTICA_WEB_ALLOWED_TARGETS`（会明文传输 PAT 或 Magpie 密钥），非公网 HTTPS 目标也需列入；继承模式中已有的环境变量地址视为已核准。
 - Web 接管模式下，任务密钥由受管 daemon 的 wrapper 按任务注入；若同步页显示「需重新同步」或「不可用」，请检查 DSH/Codex 配置回读地址是否与当前网关一致，并重新同步工具配置。同目标换钥无需重新同步；网关变化、同步失败、禁用或解密失败会阻断受影响工具且不会回退 Compose 环境变量。
-- 只读密钥只能查看信息和用量，不能在工具同步写入；在 Web「Magpie」页点击「查询密钥」/「刷新模型」重试，并检查私有 CA（`MULTICA_WEB_MAGPIE_CA_FILE`）。
+- 只读密钥只能查看信息和用量，不能在配置同步写入；在 Web「Magpie」页刷新页面或在配置同步页来源卡片点击「重试」，并检查私有 CA（`MULTICA_WEB_MAGPIE_CA_FILE`）。
 - 失败时页面会显示原因与下一步；渲染与失败分类细节见 [Web 管理台](docs/web-console.md) 和 [运维、配置与部署](docs/operations.md#magpie-模型与-mcp-集成)。
 
-### 工具同步显示「暂不能写入」或「部分完成」？
+### 配置同步显示「暂不能写入」或「部分完成」？
 
 - 「暂不能写入」表示文件无法解析、无法安全修改、路径越界、目录不可写或存在凭据冲突；单个工具受阻不影响其他工具，按原因修正后重新预览即可。
 - 「部分完成」表示至少一个工具可用，但模型列表没取到或部分内容未写入；页面会列出未完成项和下一步。写入前会回读校验，失败时恢复原文件并如实显示。
@@ -239,7 +239,7 @@ socat TCP-LISTEN:18443,bind=127.0.0.1,reuseaddr,fork TCP:192.168.1.10:18443
 ### 容器重建后 Claude Code 的 MCP 配置丢失？
 
 - Claude Code 的 user-scope MCP 配置在容器内 `~/.claude.json`，不在宿主挂载中，容器重建后会丢失；同步页检测到已同步标记但文件缺失或条目不一致时会显示黄色提示。
-- 在「工具同步」勾选 Claude Code 的 MCP，重新预览并确认写入（每次写入都需单独勾选授权）；写入并回读成功后提示自动消失。
+- 在「配置同步」勾选 Claude Code 的 MCP，重新预览并确认写入（每次写入都需单独勾选授权）；写入并回读成功后提示自动消失。
 
 ### 如何升级镜像或更换 Multica CLI 版本？
 
@@ -295,7 +295,7 @@ IMAGE=multica-runtime:ppy56-candidate tests/verify-image.sh
 
 | 文档 | 内容 |
 | --- | --- |
-| [Web 管理台：页面与交互](docs/web-console.md) | 页面结构、启动自动渲染、工具同步、重启自动核对、Claude MCP 丢失提示 |
+| [Web 管理台：页面与交互](docs/web-console.md) | 页面结构、启动自动渲染、配置同步、重启自动核对、Claude MCP 丢失提示 |
 | [Web 管理台：安全、状态与恢复](docs/web-security.md) | 运行锁、状态与接管标记、`web-init`/口令轮换、UID 规则、TLS/私有 CA、端口访问与安全行为 |
 | [运维、配置与部署](docs/operations.md) | 离线素材与版本锁、镜像内容与挂载、GPU、`gh`、DSH profile、Magpie 配置、更新与镜像发布 |
 | [开发与测试](docs/development.md) | 仓库结构、单元测试、端到端验证脚本与镜像验证 |

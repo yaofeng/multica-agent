@@ -31,9 +31,9 @@
 <a class="brand" href="/"><span class="logo"><svg class="ico"><use href="#i-box"/></svg></span><span class="brand-name">Multica Runtime</span><span class="chip">本机</span></a>
 <nav class="nav" aria-label="主导航">
 <a href="/"><svg class="ico"><use href="#i-home"/></svg>概览</a>
-<a href="/multica"><svg class="ico"><use href="#i-server"/></svg>Multica{{if .Shell.MulticaDot}}<i class="dot {{.Shell.MulticaDot}}"></i><span class="sr-only">{{if eq .Shell.MulticaDot "ok"}}daemon 运行中{{else}}有待处理提示{{end}}</span>{{end}}</a>
+<a href="/multica"><svg class="ico"><use href="#i-server"/></svg>Multica</a>
 <a href="/magpie" class="on" aria-current="page"><svg class="ico"><use href="#i-key"/></svg>Magpie{{if .Shell.MagpieDot}}<i class="dot {{.Shell.MagpieDot}}"></i><span class="sr-only">需处理</span>{{end}}</a>
-<a href="/sync"><svg class="ico"><use href="#i-sync"/></svg>工具同步</a>
+<a href="/sync"><svg class="ico"><use href="#i-sync"/></svg>配置同步</a>
 </nav>
 <div class="sideinfo"><i class="led {{.Shell.StatusTone}}"></i><div><b>{{.Shell.Hostname}}</b><span>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span></div></div>
 <div class="tools">
@@ -43,7 +43,7 @@
 </form>
 </div>
 </header>
-<main class="main" id="magpie-page" data-magpie-state="{{.View.Status.State}}" data-target="{{.View.Target}}">
+<main class="main" id="magpie-page" data-magpie-state="{{.View.Status.State}}" data-target="{{.View.Target}}" data-auto-refresh="{{if and .View.AutoRefresh (not .View.Status.LockHeld)}}true{{else}}false{{end}}" data-query-status="{{if .View.Query}}success{{else if .View.QueryFailure}}failure{{else}}none{{end}}" data-models-status="{{if .View.Models}}success{{else if .View.ModelsFailure}}failure{{else}}none{{end}}">
 <section class="page">
 <header class="phead">
 <div><h1>Magpie</h1><p class="sub" id="magpie-title-line">{{template "magpie-title-row" .View}}</p></div>
@@ -89,16 +89,10 @@
 
 <article class="card" id="magpie-models-card">
 <header class="chead"><h2>模型目录</h2><span class="spacer"></span>
-<label class="search"><svg class="ico"><use href="#i-search"/></svg><input id="magpie-model-search" type="search" placeholder="搜索模型" aria-label="搜索模型" autocomplete="off"></label>
-<button type="button" id="magpie-models-button" class="btn sm">刷新模型</button></header>
-<div class="split">
+<label class="search"><svg class="ico"><use href="#i-search"/></svg><input id="magpie-model-search" type="search" placeholder="搜索模型" aria-label="搜索模型" autocomplete="off"></label></header>
 <div id="magpie-models-result" class="models-left">{{template "magpie-models-result" .View}}</div>
-<div class="side" id="magpie-top-models"{{if not .View.Query}} hidden{{end}}>
-<p class="mini">近 30 天常用</p>
-<div id="magpie-top-models-content">{{template "magpie-top-models" .View.Query}}</div>
-</div>
-</div>
 <p class="muted" id="magpie-model-search-empty" hidden>没有匹配的模型。</p>
+<div id="magpie-key-models-wrap">{{template "magpie-key-models" .View}}</div>
 </article>
 </section>
 </main>
@@ -190,7 +184,7 @@
 {{if .NoSyncScopeText}}<p class="muted">{{.NoSyncScopeText}}</p>{{end}}
 {{if .ShowStatusNextStep}}<p class="muted">{{if .ShowStartupFailedBox}}{{.Status.NextStep}}{{else}}下一步：{{.Status.NextStep}}{{end}}</p>{{end}}
 {{if .ShowMergedStatusLine}}<p class="muted">{{.MergedStatusLine}}</p>{{end}}
-{{if .ShowClaudeStartupHint}}<div class="warn">{{if .ClaudeStartupPrefix}}{{.ClaudeStartupPrefix}}<a href="/sync">工具同步</a>{{.ClaudeStartupSuffix}}{{else}}{{.ClaudeStartupText}}{{if .ClaudeStartupLink}} <a href="/sync">工具同步</a>{{end}}{{end}}</div>{{end}}
+{{if .ShowClaudeStartupHint}}<div class="warn">{{if .ClaudeStartupPrefix}}{{.ClaudeStartupPrefix}}<a href="/sync">配置同步</a>{{.ClaudeStartupSuffix}}{{else}}{{.ClaudeStartupText}}{{if .ClaudeStartupLink}} <a href="/sync">配置同步</a>{{end}}{{end}}</div>{{end}}
 {{if .ReadOnlyTag}}<p><span class="tag">{{.ReadOnlyTag}}</span></p>{{end}}
 {{end}}{{end}}
 
@@ -228,7 +222,7 @@
 <thead><tr><th>周期</th><th class="num">请求</th><th class="num">tokens</th><th class="num">估算费用</th></tr></thead>
 <tbody>
 {{range .Query.Usage}}
-<tr data-magpie-period="{{.Key}}"><td><b>{{.Label}}</b></td><td class="num">{{.Calls}} 次</td><td class="num">{{.Total}} tokens</td><td class="num">{{breakCost .Cost}}</td></tr>
+<tr data-magpie-period="{{.Key}}"><td><b>{{.Label}}</b></td><td class="num">{{.Calls}} 次</td><td class="num">{{magpieTokens .Total}} tokens</td><td class="num">{{breakCost .Cost}}</td></tr>
 {{end}}
 </tbody>
 </table></div>
@@ -237,14 +231,18 @@
 <div class="table-wrap"><table class="tbl magpie-usage-breakdown">
 <thead><tr><th>构成</th>{{range .Query.Usage}}<th class="num" data-magpie-period="{{.Key}}">{{.Label}}</th>{{end}}</tr></thead>
 <tbody>
-<tr data-magpie-metric="input"><th scope="row">输入</th>{{range .Query.Usage}}<td class="num">{{.Input}}</td>{{end}}</tr>
-<tr data-magpie-metric="output"><th scope="row">输出</th>{{range .Query.Usage}}<td class="num">{{.Output}}</td>{{end}}</tr>
-<tr data-magpie-metric="cache_read"><th scope="row">缓存读取</th>{{range .Query.Usage}}<td class="num">{{.CacheRead}}</td>{{end}}</tr>
-<tr data-magpie-metric="cache_write"><th scope="row">缓存写入</th>{{range .Query.Usage}}<td class="num">{{.CacheWrite}}</td>{{end}}</tr>
+<tr data-magpie-metric="input"><th scope="row">输入</th>{{range .Query.Usage}}<td class="num">{{magpieTokens .Input}}</td>{{end}}</tr>
+<tr data-magpie-metric="output"><th scope="row">输出</th>{{range .Query.Usage}}<td class="num">{{magpieTokens .Output}}</td>{{end}}</tr>
+<tr data-magpie-metric="cache_read"><th scope="row">缓存读取</th>{{range .Query.Usage}}<td class="num">{{magpieTokens .CacheRead}}</td>{{end}}</tr>
+<tr data-magpie-metric="cache_write"><th scope="row">缓存写入</th>{{range .Query.Usage}}<td class="num">{{magpieTokens .CacheWrite}}</td>{{end}}</tr>
 <tr data-magpie-metric="errors"><th scope="row">错误</th>{{range .Query.Usage}}<td class="num">{{.Errors}}</td>{{end}}</tr>
 </tbody>
 </table></div>
 </div>
+</article>
+<article class="card magpie-top-models" id="magpie-top-models">
+<header class="chead"><h2>近 30 天常用</h2></header>
+<div id="magpie-top-models-content">{{template "magpie-top-models" .Query}}</div>
 </article>
 <article class="card magpie-limits">
 <header class="chead"><h2>额度</h2><span class="cmute">tokens / 费用 / 停止线</span></header>
@@ -260,8 +258,20 @@
 </div>
 {{else}}<p class="muted">未设额度限制</p>{{end}}
 </article>
-<article class="card magpie-key-models">
-<header class="chead"><h2>密钥模型与档位</h2><span class="cmute">{{len .Query.Models}} 个模型</span></header>
+</div>
+</div>
+{{else if .KeyConfigured}}
+<div class="card"><p class="muted">已配置密钥，尚未查询。页面会自动查询名称、用量与额度。</p></div>
+{{else}}
+<div class="card"><p class="muted">配置密钥后才能查询用量与额度。</p></div>
+{{end}}
+{{end}}
+
+{{define "magpie-key-models"}}
+{{if .KeyConfigured}}
+<section class="magpie-key-models" id="magpie-key-models">
+<header class="chead"><h2>密钥模型与档位</h2>{{if .Query}}<span class="cmute">{{len .Query.Models}} 个模型</span>{{end}}</header>
+{{if .Query}}
 {{if .Query.Models}}
 <ul class="list">
 {{range .Query.Models}}<li><code>{{.ID}}</code>{{if and .Label (ne .Label "未知")}}<small>{{.Label}}</small>{{end}}</li>{{end}}
@@ -273,14 +283,12 @@
 {{range .Query.Tiers}}<tr><th>{{.Tier}}</th><td><code>{{.Model}}</code></td></tr>{{end}}
 </tbody></table>
 {{else}}<p class="muted">网关未返回 Claude 档位配置。</p>{{end}}
-</article>
-</div>
-<div class="magpie-top-models-src" hidden>{{template "magpie-top-models" .Query}}</div>
-</div>
-{{else if .KeyConfigured}}
-<div class="card"><p class="muted">已配置密钥，尚未查询。点击「查询密钥」查看名称、用量与额度。</p></div>
+{{else if .QueryFailure}}
+<p class="muted">密钥查询失败，无法显示密钥模型与档位。</p>
 {{else}}
-<div class="card"><p class="muted">配置密钥后才能查询用量与额度。</p></div>
+<p class="muted">尚未查询密钥，无法显示密钥模型与档位。</p>
+{{end}}
+</section>
 {{end}}
 {{end}}
 
@@ -306,7 +314,7 @@
 {{else}}<p class="muted">网关没有返回任何模型。</p>{{end}}
 </div>
 {{else if .KeyConfigured}}
-<p class="muted">已配置密钥，尚未刷新模型目录。点击「刷新模型」查看可用模型、上下文窗口与输出上限。</p>
+<p class="muted">已配置密钥，尚未刷新模型目录。页面会自动刷新可用模型、上下文窗口与输出上限。</p>
 {{else}}
 <p class="muted">配置密钥后才能显示模型目录。</p>
 {{end}}

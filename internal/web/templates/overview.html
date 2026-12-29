@@ -31,9 +31,9 @@
 <a class="brand" href="/"><span class="logo"><svg class="ico"><use href="#i-box"/></svg></span><span class="brand-name">Multica Runtime</span><span class="chip">本机</span></a>
 <nav class="nav" aria-label="主导航">
 <a href="/" class="on" aria-current="page"><svg class="ico"><use href="#i-home"/></svg>概览</a>
-<a href="/multica"><svg class="ico"><use href="#i-server"/></svg>Multica{{if .Shell.MulticaDot}}<i class="dot {{.Shell.MulticaDot}}"></i><span class="sr-only">{{if eq .Shell.MulticaDot "ok"}}daemon 运行中{{else}}有待处理提示{{end}}</span>{{end}}</a>
+<a href="/multica"><svg class="ico"><use href="#i-server"/></svg>Multica</a>
 <a href="/magpie"><svg class="ico"><use href="#i-key"/></svg>Magpie{{if .Shell.MagpieDot}}<i class="dot {{.Shell.MagpieDot}}"></i><span class="sr-only">需处理</span>{{end}}</a>
-<a href="/sync"><svg class="ico"><use href="#i-sync"/></svg>工具同步</a>
+<a href="/sync"><svg class="ico"><use href="#i-sync"/></svg>配置同步</a>
 </nav>
 <div class="sideinfo"><i class="led {{.Shell.StatusTone}}"></i><div><b>{{.Shell.Hostname}}</b><span>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span></div></div>
 <div class="tools">

@@ -349,7 +349,6 @@ type ShellView struct {
 	StatusLabel string
 	StatusTone  string
 	Uptime      string
-	MulticaDot  string
 	MagpieDot   string
 }
 
@@ -358,19 +357,6 @@ func shellStateTone(state string) string {
 		return "ok"
 	}
 	return "warn"
-}
-
-func shellMulticaDotFromView(view *MulticaPageView) string {
-	if view == nil {
-		return ""
-	}
-	if notice := overviewNoticeFor(*view); notice != nil && notice.Priority != "运行正常" {
-		return "warn"
-	}
-	if view.Daemon.Running {
-		return "ok"
-	}
-	return ""
 }
 
 func shellMagpieDotFromView(view *MagpiePageView) string {
@@ -383,19 +369,6 @@ func shellMagpieDotFromView(view *MagpiePageView) string {
 	}
 	if view.StartupRender != nil && (view.StartupRender.Status == magpieStartupStatusPartial || view.StartupRender.Status == magpieStartupStatusFailed) {
 		return "warn"
-	}
-	return ""
-}
-
-func shellMulticaDotFromOverview(card *OverviewMultica) string {
-	if card == nil {
-		return ""
-	}
-	if card.Notice != nil && card.Notice.Priority != "运行正常" {
-		return "warn"
-	}
-	if card.DaemonRunning {
-		return "ok"
 	}
 	return ""
 }
@@ -421,7 +394,6 @@ func shellViewFromOverview(overview Overview) ShellView {
 		StatusLabel: overview.State.Label,
 		StatusTone:  shellStateTone(overview.State.Status),
 		Uptime:      overview.Uptime,
-		MulticaDot:  shellMulticaDotFromOverview(overview.Multica),
 		MagpieDot:   shellMagpieDotFromOverview(overview.Magpie),
 	}
 }
@@ -444,7 +416,6 @@ func (s *Server) shellBase(active string) ShellView {
 
 func (s *Server) shellForMultica(view MulticaPageView) ShellView {
 	shell := s.shellBase("multica")
-	shell.MulticaDot = shellMulticaDotFromView(&view)
 	if s.runtime != nil {
 		magpie := s.runtime.magpiePageView()
 		shell.MagpieDot = shellMagpieDotFromView(&magpie)
@@ -455,18 +426,12 @@ func (s *Server) shellForMultica(view MulticaPageView) ShellView {
 func (s *Server) shellForMagpie(view MagpiePageView) ShellView {
 	shell := s.shellBase("magpie")
 	shell.MagpieDot = shellMagpieDotFromView(&view)
-	if s.runtime != nil {
-		multica := s.runtime.buildPageViewWithOptions(false, false)
-		shell.MulticaDot = shellMulticaDotFromView(&multica)
-	}
 	return shell
 }
 
 func (s *Server) shellForSync() ShellView {
 	shell := s.shellBase("sync")
 	if s.runtime != nil {
-		multica := s.runtime.buildPageViewWithOptions(false, false)
-		shell.MulticaDot = shellMulticaDotFromView(&multica)
 		magpie := s.runtime.magpiePageView()
 		shell.MagpieDot = shellMagpieDotFromView(&magpie)
 	}

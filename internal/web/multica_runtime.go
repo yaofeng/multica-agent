@@ -1393,6 +1393,178 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 	return view
 }
 
+// SavedEffectiveMismatch reports whether Web-saved credentials differ from the
+// login that is currently effective (or no login is effective at all).
+func (v MulticaPageView) SavedEffectiveMismatch() bool {
+	if v.Status.Mode != ConnectionModeTakeover || !v.Saved.Configured {
+		return false
+	}
+	if !v.Effective.Active {
+		return true
+	}
+	return v.Saved.Target != v.Effective.Target || v.Saved.CredentialVersion != v.Effective.CredentialVersion
+}
+
+// ShowMismatchHint reports whether the single mismatch line is shown.
+func (v MulticaPageView) ShowMismatchHint() bool {
+	return v.SavedEffectiveMismatch() || v.Status.State == MulticaStateRestart
+}
+
+// MismatchLabel returns the compact mismatch wording. "仍使用旧登录" is only
+// shown when an old effective login actually still exists and is running (or
+// the daemon is waiting for a restart); a first-time pending login without
+// any effective login stays simply "待登录".
+func (v MulticaPageView) MismatchLabel() string {
+	if v.Status.State == MulticaStateRestart {
+		return "仍使用旧登录"
+	}
+	if v.SavedEffectiveMismatch() {
+		if !v.Effective.Active || !v.Daemon.Running {
+			return "待登录"
+		}
+		return "待登录 · 仍使用旧登录"
+	}
+	return ""
+}
+
+// ShowRestartEffective reports whether the inline restart entry is offered.
+func (v MulticaPageView) ShowRestartEffective() bool {
+	return v.Status.State == MulticaStateRestart
+}
+
+// ShowStartService reports whether the primary action is "启动服务".
+func (v MulticaPageView) ShowStartService() bool {
+	switch v.Status.State {
+	case MulticaStateStopped, MulticaStateDaemonError:
+		return true
+	case MulticaStateNeedLogin:
+		return v.Effective.Active && !v.SavedEffectiveMismatch()
+	default:
+		return false
+	}
+}
+
+// LoginReady reports whether the web login action is available and a saved
+// connection exists to log in with. Inherited, disabled, unverified-CLI,
+// read-only, or not-yet-configured states are not ready.
+func (v MulticaPageView) LoginReady() bool {
+	return !v.LoginDisabled() && v.Saved.Configured
+}
+
+// ShowLoginPrimary reports whether the primary action is the enabled login
+// button. Disabled login states keep "修改连接" as the primary action instead.
+func (v MulticaPageView) ShowLoginPrimary() bool {
+	return v.Status.State == MulticaStateNeedLogin && !v.ShowStartService() && v.LoginReady()
+}
+
+// ShowEditPrimary reports whether "修改连接" is the primary header action.
+func (v MulticaPageView) ShowEditPrimary() bool {
+	return !v.ShowStartService() && !v.ShowLoginPrimary()
+}
+
+// PageReadOnly reports lock or blocked states where mutating controls are read-only.
+func (v MulticaPageView) PageReadOnly() bool {
+	return v.Status.LockHeld || v.Status.Blocked || v.Status.ManualRecovery
+}
+
+// LoginDisabled reports whether web login is disabled and why (version/inherited/read-only).
+func (v MulticaPageView) LoginDisabled() bool {
+	return !v.Status.VersionVerified || v.PageReadOnly() || v.Status.Mode != ConnectionModeTakeover || v.Status.State == MulticaStateDisabled
+}
+
+// LoginDisabledReason returns the inline reason shown when login is disabled.
+func (v MulticaPageView) LoginDisabledReason() string {
+	if !v.Status.VersionVerified {
+		reason := v.Version.Reason
+		if reason == "" {
+			reason = "Multica CLI 版本未通过验证。"
+		}
+		if v.Version.Note != "" {
+			return reason + "（" + v.Version.Note + "）；网页登录已禁用，旧入口不受影响。"
+		}
+		return reason + "；网页登录已禁用，旧入口不受影响。"
+	}
+	if v.PageReadOnly() {
+		return "当前状态只读，网页登录已禁用；请按上方提示恢复后刷新页面。"
+	}
+	if v.Status.Mode != ConnectionModeTakeover {
+		return "当前为继承外部配置；请恢复外部配置或在「修改连接」保存后由 Web 接管，再使用网页登录。"
+	}
+	if v.Status.State == MulticaStateDisabled {
+		return "Multica 已停用；请先恢复外部配置或在「修改连接」保存连接。"
+	}
+	return ""
+}
+
+// SummaryTarget returns the address shown in the single connection summary.
+// A saved Web connection wins so a pending login still summarizes what was
+// configured; the mismatch hint below explains the still-effective old login.
+func (v MulticaPageView) SummaryTarget() string {
+	if v.Saved.Configured && v.Saved.Target != "" {
+		return v.Saved.Target
+	}
+	if v.Effective.Active && v.Effective.Target != "" {
+		return v.Effective.Target
+	}
+	if v.Saved.Target != "" {
+		return v.Saved.Target
+	}
+	return "未配置"
+}
+
+// SummarySource returns the compact connection source shown in the summary.
+func (v MulticaPageView) SummarySource() string {
+	if v.Saved.Configured {
+		return "Web 管理"
+	}
+	if v.Effective.Active {
+		if v.Effective.SourceKey == "web" || strings.HasPrefix(v.Effective.Source, "Web 管理") {
+			return "Web 管理"
+		}
+		if v.Effective.Source != "" && v.Effective.Source != "无" {
+			return v.Effective.Source
+		}
+	}
+	return "未配置"
+}
+
+// ModeLabel returns the hosting mode wording used in technical details.
+func (v MulticaPageView) ModeLabel() string {
+	switch v.Status.Mode {
+	case ConnectionModeTakeover:
+		return "Web 接管"
+	case ConnectionModeDisabled:
+		return "已停用"
+	case ConnectionModeInherited:
+		return "继承外部配置"
+	default:
+		return "未配置"
+	}
+}
+
+// InheritedMode reports whether the page is in inherited external-config mode.
+func (v MulticaPageView) InheritedMode() bool {
+	return v.Status.Mode == ConnectionModeInherited
+}
+
+// WorkspaceQueryFailed reports whether the last workspace query/selection failed.
+func (v MulticaPageView) WorkspaceQueryFailed() bool {
+	return strings.Contains(v.Workspaces.Message, "失败")
+}
+
+// WorkspaceOptionSelected preserves the single-select semantics: unique
+// workspace auto-selected; multiple workspaces preselect only a saved default
+// and otherwise leave the placeholder visible.
+func (v MulticaPageView) WorkspaceOptionSelected(value string) bool {
+	if v.Workspaces.Default != "" {
+		return value == v.Workspaces.Default
+	}
+	if len(v.Workspaces.Options) == 1 {
+		return value == v.Workspaces.Options[0].Value
+	}
+	return false
+}
+
 // RecoveryBannerBody returns the description used below the manual-recovery
 // banner, ensuring the reason and recovery action are separated by exactly one
 // sentence-ending period.

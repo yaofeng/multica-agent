@@ -166,7 +166,7 @@ func TestMagpieGoSyncRequiresValidInheritedAddress(t *testing.T) {
 		magpiePage := syncPageByPath(t, srv, session, "/magpie")
 		for _, want := range []string{
 			`id="magpie-go-sync" href="/sync"`,
-			MagpieClaudeStartupSkipPrefix + `<a href="/sync">工具同步</a>` + MagpieClaudeStartupSkipSuffix,
+			MagpieClaudeStartupSkipPrefix + `<a href="/sync">配置同步</a>` + MagpieClaudeStartupSkipSuffix,
 		} {
 			if !strings.Contains(magpiePage, want) {
 				t.Errorf("valid inherited Magpie page missing %q", want)

@@ -94,6 +94,7 @@ func parsePageTemplate(name string) (*template.Template, error) {
 			}
 			return template.HTML(template.HTMLEscapeString(value))
 		},
+		"magpieTokens":           magpieFormatTokens,
 		"adminTime":              formatAdminTime,
 		"syncTime":               formatSyncTime,
 		"syncResultDescription":  SyncResultRowDescription,

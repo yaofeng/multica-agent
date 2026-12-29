@@ -31,9 +31,9 @@
 <a class="brand" href="/"><span class="logo"><svg class="ico"><use href="#i-box"/></svg></span><span class="brand-name">Multica Runtime</span><span class="chip">本机</span></a>
 <nav class="nav" aria-label="主导航">
 <a href="/"><svg class="ico"><use href="#i-home"/></svg>概览</a>
-<a href="/multica" class="on" aria-current="page"><svg class="ico"><use href="#i-server"/></svg>Multica{{if .Shell.MulticaDot}}<i class="dot {{.Shell.MulticaDot}}"></i><span class="sr-only">{{if eq .Shell.MulticaDot "ok"}}daemon 运行中{{else}}有待处理提示{{end}}</span>{{end}}</a>
+<a href="/multica" class="on" aria-current="page"><svg class="ico"><use href="#i-server"/></svg>Multica</a>
 <a href="/magpie"><svg class="ico"><use href="#i-key"/></svg>Magpie{{if .Shell.MagpieDot}}<i class="dot {{.Shell.MagpieDot}}"></i><span class="sr-only">需处理</span>{{end}}</a>
-<a href="/sync"><svg class="ico"><use href="#i-sync"/></svg>工具同步</a>
+<a href="/sync"><svg class="ico"><use href="#i-sync"/></svg>配置同步</a>
 </nav>
 <div class="sideinfo"><i class="led {{.Shell.StatusTone}}"></i><div><b>{{.Shell.Hostname}}</b><span>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span></div></div>
 <div class="tools">
@@ -43,17 +43,11 @@
 </form>
 </div>
 </header>
-<main class="main" id="multica-page" data-multica-status="{{.View.Status.State}}">
+<main class="main" id="multica-page" data-multica-status="{{.View.Status.State}}" data-readonly="{{if .View.PageReadOnly}}true{{else}}false{{end}}">
 <section class="page">
 <header class="phead">
-<div><h1>Multica 连接</h1><p class="sub"><i class="led {{if .View.Daemon.Running}}ok{{else}}warn{{end}}"></i>{{.View.Status.Label}}{{if .View.Daemon.Detail}} · {{.View.Daemon.Detail}}{{end}}</p></div>
-<div class="pact">
-<button type="button" id="daemon-start" class="btn">启动 daemon</button>
-<button type="button" id="daemon-restart" class="btn">重启 daemon…</button>
-<button type="button" id="daemon-stop" class="btn">停止 daemon…</button>
-</div>
+<div><h1>Multica 连接</h1><p class="sub">本机后台服务与 CLI 工作区</p></div>
 </header>
-<div id="daemon-error" class="error" role="alert" hidden></div>
 {{if .View.Status.ManualRecovery}}
 <div class="hero banner" data-status-state="{{.View.Status.State}}" role="alert">
 <span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
@@ -66,20 +60,100 @@
 </div>
 {{end}}
 
-<article class="card compact" id="effective-card" data-status-state="{{.View.Status.State}}">
-<header class="chead"><h2>当前生效</h2><span class="badge {{if .View.Status.DaemonRunning}}ok{{else if or (eq .View.Status.State "manual_recovery") (eq .View.Status.State "need_login") (eq .View.Status.State "need_restart")}}warn{{end}}">{{.View.Status.Label}}</span><span class="spacer"></span><span class="cmute">profile {{.View.Profile}}（固定，仅展示）</span></header>
-{{if and .View.Status.Reason (not .View.Status.ManualRecovery)}}<p class="muted">原因：{{.View.Status.Reason}}</p>{{end}}
-{{if .View.Status.Failure}}<p class="muted">失败分类：{{.View.Status.Failure.Class}} · {{.View.Status.Failure.Reason}} {{.View.Status.Failure.NextStep}}</p>{{end}}
-{{if and .View.Status.NextStep (not .View.Status.ManualRecovery)}}<p class="muted">下一步：{{.View.Status.NextStep}}</p>{{end}}
-{{if .View.InheritedNote}}<p class="muted" id="inherited-note">{{.View.InheritedNote}}</p>{{end}}
-{{if .View.Version.Reason}}<p class="muted">登录入口说明：{{.View.Version.Reason}}{{if .View.Version.Note}}（{{.View.Version.Note}}）{{end}}</p>{{end}}
+<article class="card" id="multica-card" data-status-state="{{.View.Status.State}}">
+<header class="chead">
+<h2>后台服务</h2>
+<span class="badge {{if .View.Status.DaemonRunning}}ok{{else if or (eq .View.Status.State "manual_recovery") (eq .View.Status.State "need_login") (eq .View.Status.State "need_restart") (eq .View.Status.State "daemon_error") (eq .View.Status.State "stopped")}}warn{{end}}" id="multica-service-status"><i class="led {{if .View.Status.DaemonRunning}}ok{{else}}warn{{end}}"></i><span id="multica-service-status-label">{{.View.Status.Label}}</span></span>
+<span class="spacer"></span>
+<div class="action-group" id="multica-actions">
+{{if .View.ShowLoginPrimary}}<button type="button" id="open-login-primary" class="btn primary" {{if .View.LoginDisabled}}disabled{{end}}>登录</button>{{end}}
+{{if .View.ShowStartService}}<button type="button" id="daemon-start" class="btn primary" {{if .View.PageReadOnly}}disabled{{end}}>启动服务</button>{{end}}
+<button type="button" id="open-multica-edit" class="btn {{if .View.ShowEditPrimary}}primary{{end}}" {{if .View.PageReadOnly}}disabled{{end}}><svg class="ico"><use href="#i-edit"/></svg>修改连接</button>
+<div class="menuwrap">
+<button type="button" id="open-more" class="btn" aria-haspopup="menu" aria-expanded="false" {{if .View.PageReadOnly}}disabled{{end}}>更多 ▾</button>
+<div class="menu" id="more-menu" role="menu" hidden>
+<button type="button" role="menuitem" id="daemon-restart" class="menuitem" {{if .View.PageReadOnly}}disabled{{end}}>重启服务…</button>
+<button type="button" role="menuitem" id="daemon-stop" class="menuitem" {{if .View.PageReadOnly}}disabled{{end}}>停止服务…</button>
+<button type="button" role="menuitem" id="open-login" class="menuitem" {{if .View.LoginDisabled}}disabled{{end}}>重新登录</button>
+<button type="button" role="menuitem" id="open-clear" class="menuitem danger" {{if .View.PageReadOnly}}disabled{{end}}>清除凭据…</button>
+<button type="button" role="menuitem" id="open-restore" class="menuitem" {{if .View.PageReadOnly}}disabled{{end}}>恢复外部配置…</button>
+</div>
+</div>
+</div>
+</header>
+
+<p class="muted connection-summary" id="connection-summary">地址 <code id="connection-summary-target">{{.View.SummaryTarget}}</code> · 来源 <span id="connection-summary-source">{{.View.SummarySource}}</span> · PAT <span id="connection-summary-pat">{{if .View.Saved.Credential}}{{.View.Saved.Credential}}{{else}}未配置{{end}}</span></p>
+{{if and .View.Status.Reason (not .View.Status.ManualRecovery)}}<p class="muted" id="connection-status-reason">{{.View.Status.Reason}}</p>{{end}}
+{{if and .View.Status.NextStep (not .View.Status.ManualRecovery)}}<p class="muted" id="connection-status-next">下一步：{{.View.Status.NextStep}}</p>{{end}}
+{{if .View.Status.Failure}}<p class="muted" id="connection-status-failure">失败分类：{{.View.Status.Failure.Class}} · {{.View.Status.Failure.Reason}} {{.View.Status.Failure.NextStep}}</p>{{end}}
+{{if .View.ShowMismatchHint}}
+<div class="warn" id="connection-mismatch"><strong>{{.View.MismatchLabel}}</strong>{{if .View.ShowRestartEffective}} <button type="button" id="restart-effective" class="btn sm" {{if .View.PageReadOnly}}disabled{{end}}>重启生效</button>{{else}} <span class="muted">已保存连接需完成登录后生效。</span>{{end}}</div>
+{{end}}
+{{if .View.InheritedMode}}
+<div class="notice" id="inherited-guidance"><span>{{if .View.InheritedNote}}{{.View.InheritedNote}} {{end}}可恢复外部配置，或通过「修改连接」由 Web 接管。</span>
+<button type="button" class="btn sm" id="inherited-restore" {{if .View.PageReadOnly}}disabled{{end}}>恢复外部配置</button>
+<button type="button" class="btn sm" id="inherited-edit" {{if .View.PageReadOnly}}disabled{{end}}>Web 接管</button>
+</div>
+{{end}}
+{{if .View.LoginDisabledReason}}<p class="muted" id="login-disabled-reason">{{.View.LoginDisabledReason}}</p>{{end}}
+{{if and .View.NativeMode (not .View.Status.VersionVerified)}}<div class="row wrap" id="install-cli-row"><button type="button" id="install-cli" class="btn sm">安装已验证版本到 ~/.local/bin</button><span class="muted" id="install-cli-status"></span></div>{{end}}
+
+<div class="workspace-row" id="workspace-row">
+<label class="field" for="workspace-select"><span>CLI 默认工作区</span>
+<select id="workspace-select" class="field-input" {{if .View.PageReadOnly}}disabled{{end}}>
+<option value="">未设置（可选）</option>
+{{range .View.Workspaces.Options}}<option value="{{.Value}}"{{if $.View.WorkspaceOptionSelected .Value}} selected{{end}}>{{.Value}}{{if .Name}} · {{.Name}}{{end}}</option>{{end}}
+</select></label>
+<div class="row wrap">
+<button type="button" id="workspace-query" class="btn sm" {{if .View.PageReadOnly}}disabled{{end}}>{{if .View.WorkspaceQueryFailed}}重新查询{{else}}刷新{{end}}</button>
+<button type="button" id="workspace-change" class="btn sm" {{if .View.PageReadOnly}}disabled{{end}}>保存工作区</button>
+</div>
+</div>
+<p class="muted" id="workspace-note">仅影响 CLI 命令，不限制后台服务注册范围。</p>
+{{if .View.Workspaces.SpecifiedUnavailable}}<div class="warn" id="workspace-hint">指定的工作区不可用：{{.View.Workspaces.Specified}}；请重新选择。</div>{{end}}
+{{if .View.Workspaces.Message}}<div class="{{if .View.WorkspaceQueryFailed}}error{{else}}muted{{end}}" id="workspace-message" role="{{if .View.WorkspaceQueryFailed}}alert{{end}}">{{.View.Workspaces.Message}}</div>{{end}}
+<div id="workspace-error" class="error" role="alert" hidden></div>
+
+<div id="action-error" class="error" role="alert" hidden></div>
+<div id="daemon-error" class="error" role="alert" hidden></div>
+<div id="login-progress" class="login-progress" hidden>
+<p class="mini">登录与启动进度</p>
+<ol id="step-list" class="step-list"></ol>
+<p id="action-status" class="notice" role="status" aria-live="polite" hidden></p>
+<div id="login-retry-actions" class="row wrap" hidden>
+<button type="button" id="retry-login" class="btn sm" {{if .View.PageReadOnly}}disabled{{end}}>重试登录</button>
+<button type="button" id="retry-workspace" class="btn sm" {{if .View.PageReadOnly}}disabled{{end}}>重试查询工作区</button>
+<button type="button" id="retry-daemon" class="btn sm" {{if .View.PageReadOnly}}disabled{{end}}>重试启动服务</button>
+<button type="button" id="login-edit-connection" class="btn sm primary" {{if .View.PageReadOnly}}disabled{{end}}>修改连接</button>
+</div>
+</div>
+
+<details class="more" id="connection-details">
+<summary>技术详情与最近登录</summary>
+<dl class="kv cols3" id="connection-details-kv">
+<div><dt>profile</dt><dd><code>{{.View.Profile}}</code>（固定，仅展示）</dd></div>
+<div><dt>凭据版本</dt><dd>{{if .View.Saved.CredentialVersion}}v{{.View.Saved.CredentialVersion}}{{else}}—{{end}}</dd></div>
+<div><dt>凭据来源</dt><dd>{{.View.Saved.Source}}</dd></div>
+<div><dt>CLI 验证</dt><dd>{{if .View.Version.Verified}}已验证{{if .View.Version.Version}} · {{.View.Version.Version}}{{end}}{{else}}未验证{{end}}{{if .View.Version.Note}} · {{.View.Version.Note}}{{end}}</dd></div>
+<div><dt>托管方式</dt><dd>{{.View.ModeLabel}}</dd></div>
+<div><dt>设备</dt><dd>{{if .View.Daemon.Device}}{{.View.Daemon.Device}}{{else}}—{{end}}</dd></div>
+<div><dt>注册数</dt><dd>{{if gt .View.Daemon.Workspaces 0}}{{.View.Daemon.Workspaces}}{{else}}—{{end}}</dd></div>
+<div><dt>版本</dt><dd>{{if .View.Daemon.Version}}{{.View.Daemon.Version}}{{else}}—{{end}}</dd></div>
+<div><dt>退出记录</dt><dd>{{if .View.Daemon.LastExit}}{{.View.Daemon.LastExit}}{{else}}—{{end}}</dd></div>
+<div><dt>最近登录</dt><dd>{{if .View.LastLogin}}{{$login := adminTime .View.LastLogin.At .Now}}<strong>{{.View.LastLogin.Status}}</strong>{{if .View.LastLogin.At}} · <time title="{{$login.Title}}" datetime="{{$login.Datetime}}">{{$login.Display}}</time>{{end}}{{if .View.LastLogin.Detail}} · {{.View.LastLogin.Detail}}{{end}}{{else}}暂无记录{{end}}</dd></div>
+</dl>
+<div id="connection-tech-details" class="more-detail">
+<p class="mini">技术详情</p>
 <dl class="kv cols3">
-<div><dt>生效来源</dt><dd><strong>{{if .View.Effective.Active}}{{.View.Effective.Source}}{{else}}未生效{{end}}</strong></dd></div>
-{{if .View.Effective.Target}}<div><dt>目标</dt><dd><code>{{.View.Effective.Target}}</code></dd></div>{{end}}
-{{if .View.Effective.CredentialID}}<div><dt>凭据版本</dt><dd><code>{{.View.Effective.CredentialID}}</code>（v{{.View.Effective.CredentialVersion}}）</dd></div>{{end}}
-<div><dt>模式</dt><dd>{{if eq .View.Status.Mode "takeover"}}Web 接管{{else if eq .View.Status.Mode "disabled"}}已停用{{else}}继承外部配置{{end}} · daemon {{.View.Daemon.Label}}{{if .View.Version.Verified}} · CLI {{.View.Version.Version}} 已验证{{end}}</dd></div>
-{{if .View.Effective.Detail}}<div><dt>说明</dt><dd class="muted">{{.View.Effective.Detail}}</dd></div>{{end}}
-<div><dt>生效 profile</dt><dd><code>{{.View.Effective.Profile}}</code></dd></div>
+<div><dt>保存地址</dt><dd>{{if .View.Saved.Target}}<code>{{.View.Saved.Target}}</code>{{else}}未配置{{end}}</dd></div>
+<div><dt>生效来源</dt><dd>{{if .View.Effective.Active}}{{.View.Effective.Source}}{{else}}未生效{{end}}</dd></div>
+<div><dt>Multica PAT</dt><dd>{{.View.Saved.Credential}}</dd></div>
+<div><dt>目标 profile</dt><dd><code>{{.View.Profile}}</code></dd></div>
+<div><dt>外部配置</dt><dd>{{if eq .View.Status.Mode "takeover"}}已由 Web 管理接管{{else if eq .View.Status.Mode "disabled"}}已停用{{else}}继承外部配置{{end}}</dd></div>
+{{if .View.Effective.Target}}<div><dt>生效目标</dt><dd><code>{{.View.Effective.Target}}</code></dd></div>{{end}}
+{{if .View.Effective.CredentialID}}<div><dt>生效凭据版本</dt><dd><code>{{.View.Effective.CredentialID}}</code>（v{{.View.Effective.CredentialVersion}}）</dd></div>{{end}}
+<div><dt>受影响文件</dt><dd>profile <code>{{.View.Profile}}</code></dd></div>
+<div><dt>继承来源</dt><dd>profile 登录：{{index .View.SourcesView "profile_login"}} · MULTICA_TOKEN：{{index .View.SourcesView "env_token"}} · {{index .View.SourcesView "secret_file_label"}}：{{index .View.SourcesView "secret_file"}}</dd></div>
 </dl>
 {{if eq .View.Status.Mode "inherited"}}
 <div><p class="mini">继承来源（只显示配置状态）</p>
@@ -89,100 +163,30 @@
 <li>{{index .View.SourcesView "secret_file_label"}}：<b>{{index .View.SourcesView "secret_file"}}</b></li>
 </ul></div>
 {{end}}
-{{if or (gt .View.Daemon.Workspaces 0) .View.Daemon.Version .View.Daemon.Device .View.Daemon.LastExit .View.DaemonImpact}}
-<div id="daemon-card" class="more">
+{{if or (gt .View.Daemon.Workspaces 0) .View.Daemon.Version .View.Daemon.Device .View.Daemon.LastExit .View.Daemon.Detail .View.DaemonImpact}}
+<div id="daemon-card" class="more-detail">
 <p class="mini">daemon 详情</p>
-{{if or (gt .View.Daemon.Workspaces 0) .View.Daemon.Version .View.Daemon.Device}}
 <dl class="kv cols3">
-{{if gt .View.Daemon.Workspaces 0}}<div><dt>工作区</dt><dd>{{.View.Daemon.Workspaces}}</dd></div>{{end}}
-{{if .View.Daemon.Version}}<div><dt>版本</dt><dd>{{.View.Daemon.Version}}</dd></div>{{end}}
-{{if .View.Daemon.Device}}<div><dt>设备</dt><dd>{{.View.Daemon.Device}}</dd></div>{{end}}
+<div><dt>daemon 状态</dt><dd>{{.View.Daemon.Label}}{{if .View.Daemon.Detail}} · {{.View.Daemon.Detail}}{{end}}</dd></div>
+{{if .View.Daemon.Owned}}<div><dt>托管</dt><dd>Web 子进程</dd></div>{{end}}
+{{if .View.Daemon.StartedAt}}<div><dt>启动时间</dt><dd>{{.View.Daemon.StartedAt}}</dd></div>{{end}}
+{{if .View.Daemon.QueriedAt}}<div><dt>查询时间</dt><dd>{{.View.Daemon.QueriedAt}}</dd></div>{{end}}
 </dl>
-{{end}}
 {{if .View.Daemon.LastExit}}<p class="warn">{{.View.Daemon.LastExit}}</p>{{end}}
 {{if .View.DaemonImpact}}<p class="muted">{{.View.DaemonImpact}}</p>{{end}}
 </div>
 {{end}}
-</article>
-
-<div class="grid g2">
-<article class="card" id="login-card">
-<header class="chead"><h2>登录结果</h2><span class="spacer"></span><button type="button" id="open-login" class="btn primary sm" {{if not .View.Status.VersionVerified}}disabled{{end}}>执行登录…</button></header>
-<div id="last-login-card">
-<p class="mini">最近登录</p>
-{{if .View.LastLogin}}{{$login := adminTime .View.LastLogin.At .Now}}<p><strong>{{.View.LastLogin.Status}}</strong>{{if .View.LastLogin.At}} · <time title="{{$login.Title}}" datetime="{{$login.Datetime}}">{{$login.Display}}</time>{{end}}</p><p class="muted">{{.View.LastLogin.Detail}}</p>{{else}}<p class="muted">暂无记录</p>{{end}}
-</div>
-<div id="login-steps" data-operation-id="">
-<p class="muted" id="login-empty">尚未开始登录。</p>
-<ol id="step-list" class="step-list"></ol>
-</div>
-{{if not .View.Status.VersionVerified}}<p class="muted">{{.View.Version.Reason}}（{{.View.Version.Note}}）；未验证版本会禁用登录入口，旧入口不受影响。</p>{{if .View.NativeMode}}<div class="row wrap"><button type="button" id="install-cli" class="btn sm">安装已验证版本到 ~/.local/bin</button><span class="muted" id="install-cli-status"></span></div>{{end}}{{end}}
-<div class="row wrap">
-<button type="button" id="retry-step-1" class="btn sm">重试步骤 1 · 登录</button>
-<button type="button" id="retry-step-2" class="btn sm">重试步骤 2 · 查询工作区</button>
-<button type="button" id="retry-step-3" class="btn sm">重试步骤 3 · 启动 daemon</button>
-</div>
-<p class="muted">步骤 1 成功会保留；步骤 2、3 可分别重试。</p>
-</article>
-
-<article class="card" id="workspace-card">
-<header class="chead"><h2>工作区</h2><span class="cmute">用于 CLI 操作</span></header>
-<p>默认工作区：<strong id="workspace-current">{{if .View.Workspaces.Current}}{{.View.Workspaces.Current}}{{else}}未设置{{end}}</strong>{{if .View.DefaultWorkspace}} <span class="muted">（{{.View.DefaultWorkspace}}）</span>{{end}}</p>
-{{if .View.Workspaces.SpecifiedUnavailable}}<div class="warn" id="workspace-hint">指定的工作区不可用：{{.View.Workspaces.Specified}}；请重新选择。</div>{{end}}
-{{if .View.Workspaces.Message}}<p class="muted" id="workspace-message">{{.View.Workspaces.Message}}</p>{{end}}
-{{if .View.Workspaces.Options}}
-<label class="field" for="workspace-select"><span>选择默认工作区</span>
-<select id="workspace-select" class="field-input">
-<option value="">请选择工作区</option>
-{{range .View.Workspaces.Options}}<option value="{{.Value}}">{{.Value}}{{if .Name}} · {{.Name}}{{end}}</option>{{end}}
-</select></label>
-{{end}}
-<div class="row wrap">
-<button type="button" id="workspace-query" class="btn sm">重新查询工作区</button>
-<button type="button" id="workspace-change" class="btn sm">更改默认工作区…</button>
-</div>
-<p class="muted">默认工作区不限制 daemon 注册范围；指定值优先，唯一工作区自动选中，多个可留空。</p>
-<div id="workspace-error" class="error" role="alert" hidden></div>
-</article>
-</div>
-
-<article class="card" id="saved-card">
-<header class="chead"><h2>已保存的连接</h2><span class="badge">{{if .View.Saved.Configured}}{{.View.Saved.Source}}{{else}}未配置{{end}}</span><span class="spacer"></span><button type="button" id="open-multica-edit" class="btn sm"><svg class="ico"><use href="#i-edit"/></svg>修改连接</button></header>
-<dl class="kv cols3">
-<div><dt>服务根地址</dt><dd>{{if .View.Saved.Target}}<code>{{.View.Saved.Target}}</code>{{else}}未配置{{end}}</dd></div>
-<div><dt>目标 profile</dt><dd><code>{{.View.Profile}}</code></dd></div>
-<div><dt>Multica PAT</dt><dd>{{.View.Saved.Credential}}</dd></div>
-</dl>
-<details class="more"><summary>技术详情</summary>
-<dl class="kv cols3">
-<div><dt>凭据版本</dt><dd>{{if .View.Saved.CredentialVersion}}v{{.View.Saved.CredentialVersion}}{{else}}—{{end}}</dd></div>
-<div><dt>凭据来源</dt><dd>{{.View.Saved.Source}}</dd></div>
-<div><dt>外部配置</dt><dd>{{if eq .View.Status.Mode "takeover"}}已由 Web 管理接管{{else if eq .View.Status.Mode "disabled"}}已停用{{else}}继承外部配置{{end}}</dd></div>
-<div><dt>继承来源</dt><dd>profile 登录：{{index .View.SourcesView "profile_login"}} · MULTICA_TOKEN：{{index .View.SourcesView "env_token"}} · {{index .View.SourcesView "secret_file_label"}}：{{index .View.SourcesView "secret_file"}}</dd></div>
-<div><dt>受影响的文件</dt><dd>profile <code>{{.View.Profile}}</code></dd></div>
-<div><dt>生效来源</dt><dd>{{.View.Effective.Source}}</dd></div>
-</dl>
-</details>
-<footer class="cfoot"><span class="cmute">保存即接管：不会登录、不会启动 daemon，也不会改写宿主 .env。</span><span class="spacer"></span>
-<div id="actions-card" class="action-group">
-<button type="button" id="open-clear" class="btn sm danger">清除凭据…</button>
-<button type="button" id="open-restore" class="btn sm">恢复外部配置…</button>
-</div>
-</footer>
-{{if .View.AllowedTargetsSet}}<p class="muted">部署者核准目标：{{range .View.AllowedTargets}}<code>{{.}}</code> {{end}}</p>{{end}}
-<div id="action-error" class="error" role="alert" hidden></div>
-<div id="action-status" class="notice" role="status" aria-live="polite" hidden></div>
-</article>
-
 {{if .View.ProfileCleanup}}{{if .View.ProfileCleanup.Pending}}
-<article class="card" id="cleanup-card">
-<header class="chead"><h2>profile 清理收尾</h2></header>
-<p class="warn">{{.View.ProfileCleanup.Message}}</p>
+<div id="cleanup-card" class="warn">
+<strong>{{.View.ProfileCleanup.Message}}</strong>
 <p class="muted">profile：{{.View.ProfileCleanup.Profile}}</p>
 <button type="button" id="cleanup-retry" class="btn sm">重试清理 profile 登录</button>
 <div id="cleanup-error" class="error" role="alert" hidden></div>
-</article>
+</div>
 {{end}}{{end}}
+</div>
+</details>
+</article>
 </section>
 </main>
 </div>
@@ -201,6 +205,7 @@
 <p class="muted">PAT 输入框始终为空；留空表示不修改。页面和接口只显示已配置 / 未配置。</p>
 <div id="connection-preview" class="notice" hidden></div>
 <div id="connection-error" class="error" role="alert" hidden></div>
+{{if .View.AllowedTargetsSet}}<p class="muted">部署者核准目标：{{range .View.AllowedTargets}}<code>{{.}}</code> {{end}}。仅核准地址允许保存。</p>{{else}}<p class="muted">未设置部署者核准目标名单；HTTP 目标需由部署者显式核准后才能保存。</p>{{end}}
 <p class="note">保存即接管：不会登录、不会启动 daemon，也不会改写宿主 .env。</p>
 </div>
 <footer class="dfoot">

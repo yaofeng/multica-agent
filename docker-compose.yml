@@ -48,7 +48,7 @@ services:
       # 以及 magpie-web-search / magpie-image-gen / magpie-vision / magpie-hub 四个
       # MCP 工具写入 dsh、Codex 和 Claude Code（幂等）；Claude Code 的完整模型清单
       # 写入 ~/.claude/settings.json 的 modelPicker（replaceBuiltInOptions）。Web
-      # 继承模式启动自动渲染跳过 Claude 的两个文件，需在工具同步页单独确认并授权。
+      # 继承模式启动自动渲染跳过 Claude 的两个文件，需在配置同步页单独确认并授权。
       MAGPIE_BASE_URL: ${MAGPIE_BASE_URL:-}
       MAGPIE_API_KEY: ${MAGPIE_API_KEY:-}
       MAGPIE_DEFAULT_MODEL: ${MAGPIE_DEFAULT_MODEL:-}
