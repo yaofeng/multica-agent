@@ -4574,12 +4574,12 @@ func TestDaemonStatusDropsArbitraryFreeTextAndExtraValues(t *testing.T) {
 	if streams := env.stdout.String() + env.stderr.String(); strings.Contains(streams, "synthetic-") {
 		t.Fatalf("daemon status probe leaked output to server streams: %q", streams)
 	}
-	validBody := "#!/bin/sh\necho '{\"status\":\"stopped\",\"version\":\"multica 0.17.1\",\"device_name\":\"dev-test\",\"workspace_count\":2}'\n"
+	validBody := "#!/bin/sh\necho '{\"status\":\"stopped\",\"version\":\"multica 0.17.1\",\"device_name\":\"dev-test\",\"device_id\":\"device-123\",\"workspace_count\":2}'\n"
 	if err := os.WriteFile(script, []byte(validBody), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	valid, ok := runner.queryStatus(ConnectionModeInherited, CredentialTarget{})
-	if !ok || valid.Status != "stopped" || valid.Version != "0.17.1" || valid.Device != "dev-test" || valid.Workspaces != 2 {
+	if !ok || valid.Status != "stopped" || valid.Version != "0.17.1" || valid.Device != "dev-test" || valid.DeviceID != "device-123" || valid.Workspaces != 2 {
 		t.Fatalf("valid sanitized summary = %+v ok=%v", valid, ok)
 	}
 }

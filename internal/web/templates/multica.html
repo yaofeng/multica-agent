@@ -24,6 +24,7 @@
 <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
 <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></symbol>
 <symbol id="i-edit" viewBox="0 0 24 24"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></symbol>
+<symbol id="i-terminal" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></symbol>
 <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
 </defs></svg>
 <div class="shell">
@@ -98,6 +99,37 @@
 {{if .View.LoginDisabledReason}}<p class="muted" id="login-disabled-reason">{{.View.LoginDisabledReason}}</p>{{end}}
 {{if and .View.NativeMode (not .View.Status.VersionVerified)}}<div class="row wrap" id="install-cli-row"><button type="button" id="install-cli" class="btn sm">安装已验证版本到 ~/.local/bin</button><span class="muted" id="install-cli-status"></span></div>{{end}}
 
+<section class="multica-overview" id="multica-overview" aria-label="连接信息概览">
+<div class="overview-block" id="overview-cli">
+<h3 class="overview-title"><svg class="ico"><use href="#i-terminal"/></svg>CLI 信息</h3>
+<dl class="overview-kv">
+<div><dt>版本</dt><dd id="overview-cli-version">{{if .View.Version.Version}}<code>{{.View.Version.Version}}</code>{{else}}<span class="muted">—</span>{{end}}</dd></div>
+<div><dt>可执行路径</dt><dd id="overview-cli-path">{{if .View.Version.Path}}<code class="overview-path" title="{{.View.Version.Path}}">{{.View.Version.Path}}</code>{{else}}<span class="overview-path muted" title="未找到 Multica CLI 可执行文件">未找到</span>{{end}}</dd></div>
+<div><dt>验证状态</dt><dd id="overview-cli-verify">{{if .View.Version.Verified}}<span class="badge ok">已验证</span>{{else}}<span class="badge warn"{{if .View.Version.Reason}} title="{{.View.Version.Reason}}"{{end}}>未验证</span>{{end}}</dd></div>
+</dl>
+</div>
+<div class="overview-block" id="overview-connection">
+<h3 class="overview-title"><svg class="ico"><use href="#i-server"/></svg>生效连接</h3>
+<dl class="overview-kv">
+<div><dt>生效 profile</dt><dd id="overview-profile"><code>{{.View.OverviewProfile}}</code></dd></div>
+<div><dt>生效来源</dt><dd id="overview-source">{{.View.OverviewSource}}{{with .View.OverviewSourceDetail}}<span class="overview-meta overview-ellipsis" title="{{.}}">{{.}}</span>{{end}}</dd></div>
+<div><dt>服务根地址</dt><dd id="overview-target">{{if eq .View.OverviewServerRoot "—"}}<span class="muted">—</span>{{else if eq .View.OverviewServerRoot "未配置"}}<span class="muted">未配置</span>{{else}}<code class="overview-path" title="{{.View.OverviewServerRoot}}">{{.View.OverviewServerRoot}}</code>{{end}}</dd></div>
+<div><dt>PAT 状态</dt><dd id="overview-pat">{{.View.OverviewPATStatus}}{{with .View.OverviewCredentialSummary}} <span class="overview-meta overview-ellipsis" id="overview-credential" title="{{.}}">{{.}}</span>{{end}}</dd></div>
+</dl>
+</div>
+<div class="overview-block" id="overview-runtime">
+<h3 class="overview-title"><svg class="ico"><use href="#i-cpu"/></svg>运行与设备</h3>
+<dl class="overview-kv">
+<div><dt>后台服务</dt><dd id="overview-daemon"><span class="overview-status"><i class="led {{if .View.Daemon.Running}}ok{{else}}warn{{end}}"></i>{{if .View.Daemon.Label}}{{.View.Daemon.Label}}{{else if .View.Daemon.Running}}运行中{{else}}未运行{{end}}</span></dd></div>
+<div><dt>托管方式</dt><dd id="overview-mode">{{.View.ModeLabel}}</dd></div>
+<div><dt>设备</dt><dd id="overview-device">{{if .View.Daemon.Device}}{{.View.Daemon.Device}}{{else}}<span class="muted">—</span>{{end}}{{with .View.Daemon.DeviceID}}<span class="overview-meta overview-ellipsis" id="overview-device-id" title="设备 ID：{{.}}">ID <code>{{.}}</code></span>{{end}}</dd></div>
+<div><dt>注册工作区</dt><dd id="overview-registered-workspaces">{{if gt .View.Daemon.Workspaces 0}}{{.View.Daemon.Workspaces}} 个{{else}}<span class="muted">—</span>{{end}}</dd></div>
+</dl>
+</div>
+<div class="overview-block overview-workspace" id="overview-workspaces">
+<h3 class="overview-title"><svg class="ico"><use href="#i-box"/></svg>工作区</h3>
+<div class="workspace-split">
+<div class="workspace-control">
 <div class="workspace-row" id="workspace-row">
 <label class="field" for="workspace-select"><span>CLI 默认工作区</span>
 <select id="workspace-select" class="field-input" {{if .View.PageReadOnly}}disabled{{end}}>
@@ -113,6 +145,28 @@
 {{if .View.Workspaces.SpecifiedUnavailable}}<div class="warn" id="workspace-hint">指定的工作区不可用：{{.View.Workspaces.Specified}}；请重新选择。</div>{{end}}
 {{if .View.Workspaces.Message}}<div class="{{if .View.WorkspaceQueryFailed}}error{{else}}muted{{end}}" id="workspace-message" role="{{if .View.WorkspaceQueryFailed}}alert{{end}}">{{.View.Workspaces.Message}}</div>{{end}}
 <div id="workspace-error" class="error" role="alert" hidden></div>
+</div>
+<div class="workspace-overview" id="workspace-overview">
+<dl class="overview-kv overview-kv-split">
+<div><dt>当前 CLI 选择</dt><dd id="workspace-current">{{if .View.Workspaces.Current}}<code title="{{.View.Workspaces.Current}}">{{.View.Workspaces.Current}}</code>{{with .View.WorkspaceCurrentName}} · {{.}}{{end}}{{if .View.Workspaces.Source}}<span class="overview-meta">{{.View.Workspaces.Source}}</span>{{end}}{{else}}<span class="muted">未设置</span>{{end}}</dd></div>
+<div><dt>可选工作区</dt><dd id="workspace-count">{{if .View.Workspaces.Options}}{{len .View.Workspaces.Options}} 个{{else}}<span class="muted">—</span>{{end}}</dd></div>
+</dl>
+<p class="mini overview-mini">工作区列表</p>
+{{if .View.Workspaces.Options}}
+<div class="workspace-pills" id="workspace-pills">
+{{$default := .View.Workspaces.Default}}{{$current := .View.Workspaces.Current}}
+{{range .View.Workspaces.Options}}
+{{$isDefault := and $default (eq .Value $default)}}{{$isCurrent := and $current (eq .Value $current)}}
+<span class="workspace-pill{{if or $isDefault $isCurrent}} is-marked{{end}}" title="{{if .Name}}{{.Name}} · {{end}}{{.Value}}">{{if .Name}}<span class="ws-name">{{.Name}}</span>{{end}}<code class="ws-value">{{.Value}}</code>{{if and $isDefault $isCurrent}}<span class="ws-tag">默认 · 当前</span>{{else if $isDefault}}<span class="ws-tag">默认</span>{{else if $isCurrent}}<span class="ws-tag">当前</span>{{end}}</span>
+{{end}}
+</div>
+{{else}}
+<p class="workspace-empty" id="workspace-overview-empty">{{.View.WorkspaceEmptyLabel}}</p>
+{{end}}
+</div>
+</div>
+</div>
+</section>
 
 <div id="action-error" class="error" role="alert" hidden></div>
 <div id="daemon-error" class="error" role="alert" hidden></div>
@@ -131,15 +185,8 @@
 <details class="more" id="connection-details">
 <summary>技术详情与最近登录</summary>
 <dl class="kv cols3" id="connection-details-kv">
-<div><dt>profile</dt><dd><code>{{.View.Profile}}</code>（固定，仅展示）</dd></div>
-<div><dt>凭据版本</dt><dd>{{if .View.Saved.CredentialVersion}}v{{.View.Saved.CredentialVersion}}{{else}}—{{end}}</dd></div>
 <div><dt>凭据来源</dt><dd>{{.View.Saved.Source}}</dd></div>
-<div><dt>CLI 验证</dt><dd>{{if .View.Version.Verified}}已验证{{if .View.Version.Version}} · {{.View.Version.Version}}{{end}}{{else}}未验证{{end}}{{if .View.Version.Note}} · {{.View.Version.Note}}{{end}}</dd></div>
-<div><dt>托管方式</dt><dd>{{.View.ModeLabel}}</dd></div>
-<div><dt>设备</dt><dd>{{if .View.Daemon.Device}}{{.View.Daemon.Device}}{{else}}—{{end}}</dd></div>
-<div><dt>注册数</dt><dd>{{if gt .View.Daemon.Workspaces 0}}{{.View.Daemon.Workspaces}}{{else}}—{{end}}</dd></div>
-<div><dt>版本</dt><dd>{{if .View.Daemon.Version}}{{.View.Daemon.Version}}{{else}}—{{end}}</dd></div>
-<div><dt>退出记录</dt><dd>{{if .View.Daemon.LastExit}}{{.View.Daemon.LastExit}}{{else}}—{{end}}</dd></div>
+<div><dt>CLI 校验说明</dt><dd>{{if .View.Version.Verified}}{{if .View.Version.Note}}{{.View.Version.Note}}{{else}}已通过版本验证{{end}}{{else}}{{if .View.Version.Reason}}{{.View.Version.Reason}}{{else}}未验证{{end}}{{if .View.Version.Note}} · {{.View.Version.Note}}{{end}}{{end}}</dd></div>
 <div><dt>最近登录</dt><dd>{{if .View.LastLogin}}{{$login := adminTime .View.LastLogin.At .Now}}<strong>{{.View.LastLogin.Status}}</strong>{{if .View.LastLogin.At}} · <time title="{{$login.Title}}" datetime="{{$login.Datetime}}">{{$login.Display}}</time>{{end}}{{if .View.LastLogin.Detail}} · {{.View.LastLogin.Detail}}{{end}}{{else}}暂无记录{{end}}</dd></div>
 </dl>
 <div id="connection-tech-details" class="more-detail">
@@ -147,9 +194,6 @@
 <dl class="kv cols3">
 <div><dt>保存地址</dt><dd>{{if .View.Saved.Target}}<code>{{.View.Saved.Target}}</code>{{else}}未配置{{end}}</dd></div>
 <div><dt>生效来源</dt><dd>{{if .View.Effective.Active}}{{.View.Effective.Source}}{{else}}未生效{{end}}</dd></div>
-<div><dt>Multica PAT</dt><dd>{{.View.Saved.Credential}}</dd></div>
-<div><dt>目标 profile</dt><dd><code>{{.View.Profile}}</code></dd></div>
-<div><dt>外部配置</dt><dd>{{if eq .View.Status.Mode "takeover"}}已由 Web 管理接管{{else if eq .View.Status.Mode "disabled"}}已停用{{else}}继承外部配置{{end}}</dd></div>
 {{if .View.Effective.Target}}<div><dt>生效目标</dt><dd><code>{{.View.Effective.Target}}</code></dd></div>{{end}}
 {{if .View.Effective.CredentialID}}<div><dt>生效凭据版本</dt><dd><code>{{.View.Effective.CredentialID}}</code>（v{{.View.Effective.CredentialVersion}}）</dd></div>{{end}}
 <div><dt>受影响文件</dt><dd>profile <code>{{.View.Profile}}</code></dd></div>
@@ -169,6 +213,7 @@
 <dl class="kv cols3">
 <div><dt>daemon 状态</dt><dd>{{.View.Daemon.Label}}{{if .View.Daemon.Detail}} · {{.View.Daemon.Detail}}{{end}}</dd></div>
 {{if .View.Daemon.Owned}}<div><dt>托管</dt><dd>Web 子进程</dd></div>{{end}}
+{{if .View.Daemon.Version}}<div><dt>daemon 版本</dt><dd>{{.View.Daemon.Version}}</dd></div>{{end}}
 {{if .View.Daemon.StartedAt}}<div><dt>启动时间</dt><dd>{{.View.Daemon.StartedAt}}</dd></div>{{end}}
 {{if .View.Daemon.QueriedAt}}<div><dt>查询时间</dt><dd>{{.View.Daemon.QueriedAt}}</dd></div>{{end}}
 </dl>

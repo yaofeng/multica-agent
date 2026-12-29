@@ -35,6 +35,7 @@ func isVerifiedMulticaCLIVersion(version string) bool {
 type VersionGate struct {
 	Verified bool   `json:"verified"`
 	Version  string `json:"version,omitempty"`
+	Path     string `json:"path,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 	Note     string `json:"note,omitempty"`
 }
@@ -44,7 +45,7 @@ type VersionGate struct {
 func probeMulticaVersion(cfg Config) VersionGate {
 	cfg = cfg.withDefaults()
 	gate := VersionGate{Note: VerifiedMulticaCLIVersionsNote}
-	name := cfg.MulticaCLI
+	name := strings.TrimSpace(cfg.MulticaCLI)
 	if name == "" {
 		path, err := cfg.LookPath("multica")
 		if err != nil || strings.TrimSpace(path) == "" {
@@ -52,6 +53,18 @@ func probeMulticaVersion(cfg Config) VersionGate {
 			return gate
 		}
 		name = path
+		gate.Path = path
+	} else {
+		gate.Path = name
+		if !filepath.IsAbs(name) {
+			resolved, err := cfg.LookPath(name)
+			if err != nil || strings.TrimSpace(resolved) == "" {
+				gate.Path = ""
+				gate.Reason = "CLI 缺失，无法确认版本。"
+				return gate
+			}
+			gate.Path = resolved
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.CLIProbeTimeout)
 	defer cancel()

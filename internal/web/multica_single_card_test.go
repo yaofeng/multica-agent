@@ -21,8 +21,8 @@ func singleCardBaseView() MulticaPageView {
 			"profile_login": "已配置", "env_token": "未配置",
 			"secret_file_label": "挂载 PAT", "secret_file": "未配置",
 		},
-		Version: VersionGate{Verified: true, Version: "0.17.1"},
-		Daemon:  DaemonStatusView{Running: true, Label: "运行中", Version: "0.17.1", Device: "dev-test", Workspaces: 3},
+		Version: VersionGate{Verified: true, Version: "0.17.1", Path: "/usr/local/bin/multica"},
+		Daemon:  DaemonStatusView{Running: true, Label: "运行中", Version: "0.17.1", Device: "dev-test", DeviceID: "device-123", Workspaces: 3},
 	}
 }
 
@@ -311,11 +311,14 @@ func TestMulticaSummaryDetailsAndCleanupEntry(t *testing.T) {
 		`地址 <code id="connection-summary-target">https://saved.example</code>`,
 		`来源 <span id="connection-summary-source">Web 管理</span>`,
 		`PAT <span id="connection-summary-pat">已配置</span>`,
+		`id="multica-overview"`, `id="overview-cli"`, `id="overview-connection"`,
+		`id="overview-runtime"`, `id="overview-workspaces"`, `id="workspace-overview"`,
 		`<summary>技术详情与最近登录</summary>`,
-		"凭据版本", "凭据来源", "CLI 验证", "托管方式", "设备", "注册数", "退出记录", "最近登录",
+		"凭据来源", "CLI 校验说明", "最近登录",
 		`<time title="2026-12-23 09:35:00 UTC" datetime="2026-12-23T09:35:00Z">12-23 09:35</time>`,
 		`id="cleanup-card"`, `id="cleanup-retry"`,
-		`id="connection-tech-details"`, "保存地址", "生效来源", "Multica PAT", "目标 profile", "外部配置",
+		`id="connection-tech-details"`, "保存地址", "生效来源", "受影响文件", "继承来源",
+		"daemon 详情", "daemon 版本",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("single card details missing %q:\n%s", want, html)
