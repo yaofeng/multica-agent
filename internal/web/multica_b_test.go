@@ -5818,6 +5818,9 @@ func TestWorkspaceChangeRequiresOneTimeTokenAndRejectsOtherSessionChange(t *test
 	if code != http.StatusOK {
 		t.Fatalf("session B change status=%d body=%v", code, changed)
 	}
+	if workspaces, ok := changed["workspaces"].(map[string]any); !ok || workspaces["message"] != "默认工作区已更新为 alpha" {
+		t.Fatalf("unset workspace change message = %v, want 默认工作区已更新为 alpha", changed["workspaces"])
+	}
 	// A's token is now stale and must not overwrite B's confirmed workspace.
 	code, payload = apiJSONCall(t, srv, sessionA, csrfA, http.MethodPost, "/api/multica/workspaces/change", map[string]any{"workspace": "beta", "confirm_token": tokenA})
 	if code != http.StatusConflict {
@@ -5836,6 +5839,19 @@ func TestWorkspaceChangeRequiresOneTimeTokenAndRejectsOtherSessionChange(t *test
 	snapshot, _ := srv.runtime.store.Snapshot()
 	if snapshot.Runtime.Workspace == nil || snapshot.Runtime.Workspace.Value != "alpha" {
 		t.Fatalf("workspace selection = %+v, want alpha", snapshot.Runtime.Workspace)
+	}
+	// A later change from a set default keeps the existing old -> new wording.
+	code, previewBeta := apiJSONCall(t, srv, sessionB, csrfB, http.MethodPost, "/api/multica/workspaces/preview", map[string]any{"workspace": "beta"})
+	if code != http.StatusOK || previewBeta["old"] != "alpha" || previewBeta["new"] != "beta" {
+		t.Fatalf("preview beta status=%d body=%v", code, previewBeta)
+	}
+	tokenBeta, _ := previewBeta["confirm_token"].(string)
+	code, changed = apiJSONCall(t, srv, sessionB, csrfB, http.MethodPost, "/api/multica/workspaces/change", map[string]any{"workspace": "beta", "confirm_token": tokenBeta})
+	if code != http.StatusOK {
+		t.Fatalf("change beta status=%d body=%v", code, changed)
+	}
+	if workspaces, ok := changed["workspaces"].(map[string]any); !ok || workspaces["message"] != "默认工作区已更新：alpha → beta" {
+		t.Fatalf("existing workspace change message = %v, want 默认工作区已更新：alpha → beta", changed["workspaces"])
 	}
 }
 

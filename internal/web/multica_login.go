@@ -1193,7 +1193,11 @@ func (c *RuntimeController) changeWorkspaceWithSnapshot(snapshot State, newValue
 	c.workspaces.Specified = newValue
 	c.workspaces.AutoSelected = ""
 	c.workspaces.SpecifiedUnavailable = false
-	c.workspaces.Message = "默认工作区已更新：" + preview.Old + " → " + preview.New
+	if strings.TrimSpace(preview.Old) == "" {
+		c.workspaces.Message = "默认工作区已更新为 " + preview.New
+	} else {
+		c.workspaces.Message = "默认工作区已更新：" + preview.Old + " → " + preview.New
+	}
 	c.workspaceMu.Unlock()
 	return nil
 }

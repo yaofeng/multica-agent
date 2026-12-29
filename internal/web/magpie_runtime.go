@@ -851,10 +851,10 @@ func magpieModelsViewFromRender(models []render.Model, now time.Time) *MagpieMod
 		}
 		entry := MagpieModelEntry{ID: model.ID, Label: label, Context: "未知", MaxOutput: "未知", Modalities: "未知"}
 		if model.ContextWindow != nil && *model.ContextWindow > 0 {
-			entry.Context = magpieDisplayCount(strconv.Itoa(*model.ContextWindow))
+			entry.Context = magpieFormatK(strconv.Itoa(*model.ContextWindow))
 		}
 		if model.MaxTokens != nil && *model.MaxTokens > 0 {
-			entry.MaxOutput = magpieDisplayCount(strconv.Itoa(*model.MaxTokens))
+			entry.MaxOutput = magpieFormatK(strconv.Itoa(*model.MaxTokens))
 		}
 		if len(model.Input) > 0 {
 			parts := make([]string, 0, len(model.Input))

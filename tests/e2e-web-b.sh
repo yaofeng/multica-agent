@@ -1008,7 +1008,7 @@ assert q["status"] == "查询成功" and re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{
 assert q["usage"][0]["calls"] == "2" and q["usage"][0]["errors"] == "1", q["usage"]
 assert q["usage"][0]["total"] == "37" and q["usage"][1]["total"] == "160" and q["usage"][2]["total"] == "260", q["usage"]
 for needle in [
-    "查询成功", "测***", "v1.0-e2e", "2 次", "37 tokens", "US$<wbr>0.0012",
+    "查询成功", "测***", "v1.0-e2e", "2 次", "37 tokens", "0.00",
     '<div class="table-wrap"><table class="tbl magpie-usage-breakdown">',
     '<thead><tr><th>构成</th><th class="num" data-magpie-period="today">今天</th><th class="num" data-magpie-period="7d">近 7 天</th><th class="num" data-magpie-period="30d">近 30 天</th></tr></thead>',
     '<tr data-magpie-metric="input"><th scope="row">输入</th><td class="num">10</td><td class="num">64</td><td class="num">90</td></tr>',
@@ -1016,7 +1016,7 @@ for needle in [
     '<tr data-magpie-metric="cache_read"><th scope="row">缓存读取</th><td class="num">3</td><td class="num">8</td><td class="num">20</td></tr>',
     '<tr data-magpie-metric="cache_write"><th scope="row">缓存写入</th><td class="num">4</td><td class="num">12</td><td class="num">20</td></tr>',
     '<tr data-magpie-metric="errors"><th scope="row">错误</th><td class="num">1</td><td class="num">0</td><td class="num">2</td></tr>',
-    '<tr data-magpie-period="today"><td><b>今天</b></td><td class="num">2 次</td><td class="num">37 tokens</td><td class="num">US$<wbr>0.0012</td></tr>',
+    '<tr data-magpie-period="today"><td><b>今天</b></td><td class="num">2 次</td><td class="num">37 tokens</td><td class="num">0.00</td></tr>',
     "近 7 天", "160 tokens", "近 30 天", "260 tokens",
     "demo/base", "demo/pro", "账户已用 12.5%", "停止线 80%",
 ]:
@@ -1036,20 +1036,20 @@ assert code == 200 and result.get("ok") is True, result
 models = result["models"]["models"]
 assert len(models) == 3, models
 first = [item for item in models if item["id"] == "group/deepseek-v4.1-flash"][0]
-assert first["context"] == "1,048,576" and first["max_output"] == "393,216", first
+assert first["context"] == "1024K" and first["max_output"] == "384K", first
 assert first["modalities"] == "文本、图像", first
 second = [item for item in models if item["id"] == "group/glm-5.3-flash"][0]
 assert second["label"] == "GLM 5.3 Flash" and second["modalities"] == "文本、图像", second
 third = [item for item in models if item["id"] == "nanogpt/z-ai/glm-5.3-uncensored"][0]
-assert third["context"] == "1,048,576" and third["modalities"] == "文本", third
-for needle in ["刷新成功", "上下文 1,048,576", "最大输出 393,216", "文本、图像", "GLM 5.3 Flash"]:
+assert third["context"] == "1024K" and third["modalities"] == "文本", third
+for needle in ["刷新成功", "上下文 1024K", "最大输出 384K", "文本、图像", "GLM 5.3 Flash"]:
     assert needle in result["models_html"], (needle, result["models_html"])
 assert open(state_path, "rb").read() == before_state, "refresh changed state.json"
 assert gateway_lines() == ["GET /v1/magpie/me", "GET /v1/models"], gateway_lines()
 page = get_magpie(client)
 assert page["query"]["status"] == "查询成功" and page["models"]["status"] == "刷新成功", page
 html = page_html(client)
-assert "查询成功" in html and "刷新成功" in html and "上下文 1,048,576" in html
+assert "查询成功" in html and "刷新成功" in html and "上下文 1024K" in html
 assert "近 30 天常用" in html
 assert '<article class="card magpie-top-models" id="magpie-top-models">' in html
 assert key not in html and key2 not in html
@@ -1087,7 +1087,7 @@ assert total["model"] == "" and total["exhausted"] == "未耗尽", total
 assert total["reset_at"] == "未知", total
 for needle in [
     "已耗尽", "重置时间 2026-12-24 00:32:00 UTC+8",
-    "tokens 500 / 1,000", "US$0.2 / US$1", "账户已用 50%", "停止线 95%",
+    "tokens 500 / 1,000", "0.20 / 1.00", "账户已用 50%", "停止线 95%",
     "<b>总额</b> · 未耗尽",
 ]:
     assert needle in result["query_html"], (needle, result["query_html"])
