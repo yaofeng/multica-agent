@@ -434,7 +434,54 @@ func magpieFormatCost(text string, present bool) string {
 	if err != nil {
 		return "未知"
 	}
-	return "US$" + magpieGroupThousands(strconv.FormatFloat(value, 'f', -1, 64))
+	formatted := strconv.FormatFloat(value, 'f', 4, 64)
+	if strings.Contains(formatted, ".") {
+		formatted = strings.TrimRight(formatted, "0")
+		formatted = strings.TrimRight(formatted, ".")
+	}
+	if formatted == "-0" || formatted == "" {
+		formatted = "0"
+	}
+	return "US$" + magpieGroupThousands(formatted)
+}
+
+// magpieFormatTokens renders a token count with a dynamic K/M unit while
+// keeping the result an integer. Counts below 1,000 stay unchanged.
+func magpieFormatTokens(text string) string {
+	if text == "" || text == MagpieUnknownText {
+		return text
+	}
+	digits := strings.ReplaceAll(text, ",", "")
+	if digits == "" {
+		return text
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return text
+		}
+	}
+	value, ok := new(big.Int).SetString(digits, 10)
+	if !ok {
+		return text
+	}
+	thousand := big.NewInt(1000)
+	million := big.NewInt(1000000)
+	if value.Cmp(thousand) < 0 {
+		return digits
+	}
+	if value.Cmp(million) < 0 {
+		scaled := magpieRoundDivInt(value, 1000)
+		if scaled.Cmp(thousand) < 0 {
+			return magpieGroupThousands(scaled.String()) + "K"
+		}
+	}
+	scaled := magpieRoundDivInt(value, 1000000)
+	return magpieGroupThousands(scaled.String()) + "M"
+}
+
+func magpieRoundDivInt(value *big.Int, divisor int64) *big.Int {
+	numerator := new(big.Int).Add(value, big.NewInt(divisor/2))
+	return numerator.Quo(numerator, big.NewInt(divisor))
 }
 
 // magpieGroupThousands inserts a comma every three digits of the integer part

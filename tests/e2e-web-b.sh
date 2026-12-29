@@ -958,7 +958,7 @@ assert "未配置 Magpie" in html and "查询密钥" in html and "尚未开放" 
 assert "配置密钥后才能查询用量与额度。" in html
 assert "配置密钥后才能显示模型目录。" in html
 assert "还没有配置 Magpie 密钥" not in html
-assert '<div class="side" id="magpie-top-models" hidden>' in html
+assert 'id="magpie-top-models"' not in html
 assert '<b id="magpie-gateway-version">尚未查询</b>' in html
 for needle in ['class="shell"', 'id="open-magpie-edit"', 'id="magpie-edit-drawer"', 'id="magpie-model-search"', 'id="magpie-confirm-cancel" autofocus']:
     assert needle in html, needle
@@ -986,7 +986,7 @@ assert gateway_lines() == []
 
 page = save_target(client, target + "/v1/", key, target)
 html_before_query = page_html(client)
-assert '<div class="side" id="magpie-top-models" hidden>' in html_before_query
+assert 'id="magpie-top-models"' not in html_before_query
 assert '<b id="magpie-gateway-version">尚未查询</b>' in html_before_query
 marker = read_json(marker_path)
 assert marker["services"]["magpie"]["mode"] == "takeover", marker
@@ -1028,8 +1028,7 @@ assert "unpriced" not in result["query_html"], result["query_html"]
 assert open(state_path, "rb").read() == before_state, "query changed state.json"
 assert gateway_lines() == ["GET /v1/magpie/me"], gateway_lines()
 html_after_query = page_html(client)
-assert '<div class="side" id="magpie-top-models">' in html_after_query
-assert '<div class="side" id="magpie-top-models" hidden>' not in html_after_query
+assert '<article class="card magpie-top-models" id="magpie-top-models">' in html_after_query
 assert '<b id="magpie-gateway-version">v1.0-e2e</b>' in html_after_query
 
 code, result, text = client.api("POST", "/api/magpie/models/refresh", {})
@@ -1052,8 +1051,7 @@ assert page["query"]["status"] == "查询成功" and page["models"]["status"] ==
 html = page_html(client)
 assert "查询成功" in html and "刷新成功" in html and "上下文 1,048,576" in html
 assert "近 30 天常用" in html
-assert '<div class="side" id="magpie-top-models">' in html
-assert '<div class="side" id="magpie-top-models" hidden>' not in html
+assert '<article class="card magpie-top-models" id="magpie-top-models">' in html
 assert key not in html and key2 not in html
 
 readonly = target + "/readonly"
@@ -1585,7 +1583,7 @@ import api_lib
 
 target = os.environ["MAGPIE_TARGET"]
 key = os.environ["FAKE_MAGPIE_KEY"]
-CLAUDE_SKIP = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在工具同步中单独确认。"
+CLAUDE_SKIP = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在配置同步中单独确认。"
 CLAUDE_PREFIX = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在"
 CLAUDE_SUFFIX = "中单独确认。"
 PARTIAL_SUMMARY = "DSH、Codex 已配置；模型列表没有取到，可用模型清单没有更新。"
@@ -1618,7 +1616,7 @@ assert sr["failure"]["class"] == "模型列表没有取到", sr
 assert sr["failure"]["reason"].startswith(PARTIAL_SUMMARY + "\n详情："), sr
 assert sr["failure"]["next_step"] == PARTIAL_NEXT, sr
 assert "SYNTHETIC_GATEWAY_RAW" not in json.dumps(page), page
-INLINE_CLAUDE = CLAUDE_PREFIX + '<a href="/sync">工具同步</a>' + CLAUDE_SUFFIX
+INLINE_CLAUDE = CLAUDE_PREFIX + '<a href="/sync">配置同步</a>' + CLAUDE_SUFFIX
 code, html = client.request("GET", "/magpie")
 assert code == 200
 for needle in [INLINE_CLAUDE, "部分完成", PARTIAL_SUMMARY, PARTIAL_NEXT, "详情：", 'data-magpie-retry="startup"', "重试", '<div class="warn" role="status" data-magpie-startup="partial">']:
@@ -1714,7 +1712,7 @@ import api_lib
 target = os.environ["MAGPIE_TARGET"]
 key = os.environ["FAKE_MAGPIE_KEY"]
 NO_SYNC = "已接管 Magpie。目前还没有已确认的同步范围，工具配置不会被改动。"
-CLAUDE_SKIP = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在工具同步中单独确认。"
+CLAUDE_SKIP = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在配置同步中单独确认。"
 before = json.load(open("/tmp/e2e/c2-before.json", encoding="utf-8"))
 client = api_lib.login_client()
 time.sleep(1.0)

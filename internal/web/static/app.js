@@ -344,6 +344,18 @@
     var unsavedContinue = document.getElementById("unsaved-continue");
     var unsavedDiscard = document.getElementById("unsaved-discard");
     var loginButton = document.getElementById("open-login");
+    var loginPrimary = document.getElementById("open-login-primary");
+    var loginProgress = document.getElementById("login-progress");
+    var loginRetryActions = document.getElementById("login-retry-actions");
+    var retryLogin = document.getElementById("retry-login");
+    var retryWorkspace = document.getElementById("retry-workspace");
+    var retryDaemon = document.getElementById("retry-daemon");
+    var loginEditConnection = document.getElementById("login-edit-connection");
+    var openMore = document.getElementById("open-more");
+    var moreMenu = document.getElementById("more-menu");
+    var restartEffective = document.getElementById("restart-effective");
+    var inheritedRestore = document.getElementById("inherited-restore");
+    var inheritedEdit = document.getElementById("inherited-edit");
     var actionError = document.getElementById("action-error");
     var actionStatus = document.getElementById("action-status");
     var confirmDialog = document.getElementById("confirm-dialog");
@@ -910,6 +922,13 @@
         }
         return;
       }
+      if (moreMenu && !moreMenu.hidden) {
+        if (event.preventDefault) {
+          event.preventDefault();
+        }
+        closeMoreMenu();
+        return;
+      }
       if (!drawer || drawer.hidden) {
         return;
       }
@@ -1268,9 +1287,74 @@
       return true;
     }
 
+    function setButtonVisible(button, visible) {
+      if (!button) {
+        return;
+      }
+      button.hidden = !visible;
+      if (!visible && button.setAttribute) {
+        button.setAttribute("hidden", "");
+      } else if (visible && button.removeAttribute) {
+        button.removeAttribute("hidden");
+      }
+    }
+
+    function pageReadOnly() {
+      return !!(page.getAttribute && page.getAttribute("data-readonly") === "true");
+    }
+
+    function updateLoginRetryActions(op) {
+      if (!loginRetryActions) {
+        return;
+      }
+      if (pageReadOnly()) {
+        setButtonVisible(retryLogin, false);
+        setButtonVisible(loginEditConnection, false);
+        setButtonVisible(retryWorkspace, false);
+        setButtonVisible(retryDaemon, false);
+        loginRetryActions.hidden = true;
+        if (loginRetryActions.setAttribute) {
+          loginRetryActions.setAttribute("hidden", "");
+        }
+        return;
+      }
+      var failed = {};
+      var step1Failure = null;
+      (op.steps || []).forEach(function (step) {
+        if (step.status === "failed") {
+          failed[step.step] = true;
+          if (step.step === 1 && step.failure) {
+            step1Failure = step.failure;
+          }
+        }
+      });
+      var rejected = !!(step1Failure && (step1Failure.class === "凭据被拒" || step1Failure.class === "目标未获核准"));
+      var canRetryLogin = !!failed[1] && !rejected;
+      var needEdit = !!failed[1] && rejected;
+      var canRetryWorkspace = !!failed[2];
+      var canRetryDaemon = !!failed[3];
+      setButtonVisible(retryLogin, canRetryLogin);
+      setButtonVisible(loginEditConnection, needEdit);
+      setButtonVisible(retryWorkspace, canRetryWorkspace);
+      setButtonVisible(retryDaemon, canRetryDaemon);
+      var any = canRetryLogin || needEdit || canRetryWorkspace || canRetryDaemon;
+      loginRetryActions.hidden = !any;
+      if (any && loginRetryActions.removeAttribute) {
+        loginRetryActions.removeAttribute("hidden");
+      } else if (!any && loginRetryActions.setAttribute) {
+        loginRetryActions.setAttribute("hidden", "");
+      }
+    }
+
     function renderOperation(op) {
       var list = document.getElementById("step-list");
       var empty = document.getElementById("login-empty");
+      if (loginProgress) {
+        loginProgress.hidden = false;
+        if (loginProgress.removeAttribute) {
+          loginProgress.removeAttribute("hidden");
+        }
+      }
       if (!list) {
         return;
       }
@@ -1292,7 +1376,10 @@
       });
       if (op.message) {
         showBox(actionStatus, op.message);
+      } else {
+        showBox(actionStatus, "");
       }
+      updateLoginRetryActions(op);
     }
 
     function pollOperation(id, alreadyDone) {
@@ -1335,8 +1422,16 @@
           if (!isTerminalOperationStatus(op.status)) {
             throw responseUnreadableError();
           }
-          // Reload once so status/cards reflect the completed operation; the
+          if (op.status === "success" && alreadyDone && loginProgress) {
+            loginProgress.hidden = true;
+            if (loginProgress.setAttribute) {
+              loginProgress.setAttribute("hidden", "");
+            }
+          }
+          // Reload once so status/card reflect the completed operation; the
           // random operation ID stays in the URL (never persisted storage).
+          // A failed operation also reloads once (done=1) so the page renders
+          // its inline retry actions without reloading in a loop.
           if (!alreadyDone && window.history && window.history.replaceState) {
             window.history.replaceState(null, "", "/multica?op=" + encodeURIComponent(id) + "&done=1");
             window.setTimeout(function () { window.location.reload(); }, 600);
@@ -1493,15 +1588,25 @@
       });
     }
 
+    function triggerLogin() {
+      closeMoreMenu();
+      startLoginConfirm(false);
+    }
     if (loginButton) {
-      loginButton.addEventListener("click", function () {
+      loginButton.addEventListener("click", triggerLogin);
+    }
+    if (loginPrimary) {
+      loginPrimary.addEventListener("click", triggerLogin);
+    }
+    if (retryLogin) {
+      retryLogin.addEventListener("click", function () {
+        showBox(actionError, "");
         startLoginConfirm(false);
       });
     }
-    var retry1 = document.getElementById("retry-step-1");
-    if (retry1) {
-      retry1.addEventListener("click", function () {
-        startLoginConfirm(true);
+    if (loginEditConnection) {
+      loginEditConnection.addEventListener("click", function () {
+        openConnDrawer();
       });
     }
 
@@ -1542,7 +1647,7 @@
       return confirmWithToken({
         title: removeLogin ? "确认清除凭据并删除 profile 登录" : "确认清除凭据",
         lines: lines,
-        warning: "清除后进入“已停用”，不会自动停止正在运行的 daemon。",
+        warning: "清除后进入“已停用”；清除凭据不会停止后台服务或正在运行的 daemon。",
         checkbox: allowCheckbox ? "同时删除 profile 登录（仅当仍匹配 Web 下发版本）" : "",
         checkboxDisabled: allowCheckbox && !preview.profile_matches_web
       }, token, actionError, flow).then(function (choice) {
@@ -1590,6 +1695,7 @@
     var openClear = document.getElementById("open-clear");
     if (openClear) {
       openClear.addEventListener("click", function () {
+        closeMoreMenu();
         var flow = beginConfirmFlow();
         if (!flow) {
           return;
@@ -1628,6 +1734,7 @@
     var openRestore = document.getElementById("open-restore");
     if (openRestore) {
       openRestore.addEventListener("click", function () {
+        closeMoreMenu();
         var flow = beginConfirmFlow();
         if (!flow) {
           return;
@@ -1697,20 +1804,28 @@
 
     var workspaceError = document.getElementById("workspace-error");
     var workspaceQuery = document.getElementById("workspace-query");
+    function markWorkspaceQueryFailed() {
+      if (workspaceQuery) {
+        workspaceQuery.textContent = "重新查询";
+      }
+    }
     if (workspaceQuery) {
       workspaceQuery.addEventListener("click", function () {
         showBox(workspaceError, "");
         postJSON("/api/multica/workspaces/query", {}).then(function (res) {
           if (!res.ok) {
+            markWorkspaceQueryFailed();
             showBox(workspaceError, res.data.error || "工作区查询失败。");
             return;
           }
           if (res.data.failure) {
+            markWorkspaceQueryFailed();
             showBox(workspaceError, (res.data.failure.class || "") + "：" + (res.data.failure.reason || "") + " " + (res.data.failure.next_step || ""));
             return;
           }
           window.setTimeout(function () { window.location.reload(); }, 300);
         }).catch(function (err) {
+          markWorkspaceQueryFailed();
           showBox(workspaceError, requestFailureMessage(err));
         });
       });
@@ -1792,9 +1907,8 @@
       });
     }
 
-    var retry2 = document.getElementById("retry-step-2");
-    if (retry2) {
-      retry2.addEventListener("click", function () {
+    if (retryWorkspace) {
+      retryWorkspace.addEventListener("click", function () {
         showBox(actionError, "");
         postJSON("/api/multica/workspaces/query", {}).then(function (res) {
           if (!res.ok) {
@@ -1805,7 +1919,7 @@
             showBox(actionError, (res.data.failure.class || "") + "：" + (res.data.failure.reason || "") + " " + (res.data.failure.next_step || ""));
             return;
           }
-          window.setTimeout(function () { window.location.reload(); }, 500);
+          window.location.reload();
         }).catch(function (err) {
           showBox(actionError, requestFailureMessage(err));
         });
@@ -1896,13 +2010,29 @@
         });
       };
     }
+    var daemonStopAction = daemonConfirmedAction("/api/multica/daemon/stop/prepare", "/api/multica/daemon/stop");
+    var daemonRestartAction = daemonConfirmedAction("/api/multica/daemon/restart/prepare", "/api/multica/daemon/restart");
     var daemonStop = document.getElementById("daemon-stop");
     if (daemonStop) {
-      daemonStop.addEventListener("click", daemonConfirmedAction("/api/multica/daemon/stop/prepare", "/api/multica/daemon/stop"));
+      daemonStop.addEventListener("click", function () {
+        closeMoreMenu();
+        daemonStopAction();
+      });
     }
     var daemonRestart = document.getElementById("daemon-restart");
     if (daemonRestart) {
-      daemonRestart.addEventListener("click", daemonConfirmedAction("/api/multica/daemon/restart/prepare", "/api/multica/daemon/restart"));
+      daemonRestart.addEventListener("click", function () {
+        closeMoreMenu();
+        daemonRestartAction();
+      });
+    }
+    if (restartEffective) {
+      restartEffective.addEventListener("click", daemonRestartAction);
+    }
+    if (daemonStart) {
+      daemonStart.addEventListener("click", function () {
+        closeMoreMenu();
+      });
     }
     var cleanupRetry = document.getElementById("cleanup-retry");
     if (cleanupRetry) {
@@ -1920,9 +2050,8 @@
         });
       });
     }
-    var retry3 = document.getElementById("retry-step-3");
-    if (retry3) {
-      retry3.addEventListener("click", function () {
+    if (retryDaemon) {
+      retryDaemon.addEventListener("click", function () {
         showBox(actionError, "");
         postJSON("/api/multica/daemon/start", {}).then(function (res) {
           if (!res.ok) {
@@ -1934,6 +2063,60 @@
           showBox(actionError, executionUncertainMessage(err));
         });
       });
+    }
+
+    function closeMoreMenu() {
+      if (!moreMenu || !openMore) {
+        return;
+      }
+      moreMenu.hidden = true;
+      if (moreMenu.setAttribute) {
+        moreMenu.setAttribute("hidden", "");
+      }
+      openMore.setAttribute("aria-expanded", "false");
+    }
+    function toggleMoreMenu() {
+      if (!moreMenu || !openMore) {
+        return;
+      }
+      var opening = !!moreMenu.hidden;
+      if (opening) {
+        moreMenu.hidden = false;
+        if (moreMenu.removeAttribute) {
+          moreMenu.removeAttribute("hidden");
+        }
+        openMore.setAttribute("aria-expanded", "true");
+      } else {
+        closeMoreMenu();
+      }
+    }
+    if (openMore && moreMenu) {
+      openMore.addEventListener("click", function (event) {
+        if (event && event.stopPropagation) {
+          event.stopPropagation();
+        }
+        toggleMoreMenu();
+      });
+      if (document.addEventListener) {
+        document.addEventListener("click", function (event) {
+          if (moreMenu.hidden) {
+            return;
+          }
+          var target = event ? event.target : null;
+          if (target === openMore || (moreMenu.contains && moreMenu.contains(target))) {
+            return;
+          }
+          closeMoreMenu();
+        });
+      }
+    }
+    if (inheritedRestore && openRestore) {
+      inheritedRestore.addEventListener("click", function () {
+        openRestore.click();
+      });
+    }
+    if (inheritedEdit) {
+      inheritedEdit.addEventListener("click", openConnDrawer);
     }
 
     window.addEventListener("pagehide", function () {
@@ -2368,9 +2551,9 @@
     var connectionError = document.getElementById("magpie-connection-error");
     var actionError = document.getElementById("magpie-action-error");
     var queryButton = document.getElementById("magpie-query-button");
-    var modelsButton = document.getElementById("magpie-models-button");
     var queryResult = document.getElementById("magpie-query-result");
     var modelsResult = document.getElementById("magpie-models-result");
+    var keyModelsWrap = document.getElementById("magpie-key-models-wrap");
     var statusBody = document.getElementById("magpie-status-body");
     var drawer = document.getElementById("magpie-edit-drawer");
     var shell = typeof document.querySelector === "function" ? document.querySelector(".shell") : null;
@@ -2383,8 +2566,6 @@
     var unsavedDiscard = document.getElementById("unsaved-discard");
     var searchInput = document.getElementById("magpie-model-search");
     var searchEmpty = document.getElementById("magpie-model-search-empty");
-    var topModels = document.getElementById("magpie-top-models-content");
-    var topModelsPanel = document.getElementById("magpie-top-models");
     var titleLine = document.getElementById("magpie-title-line");
     var statusTitleSource = document.getElementById("magpie-status-title-src");
     var gatewayVersion = document.getElementById("magpie-gateway-version");
@@ -2631,27 +2812,6 @@
       }
     }
 
-    function syncTopModels() {
-      if (!queryResult || !topModels) {
-        return;
-      }
-      if (typeof queryResult.querySelector !== "function") {
-        return;
-      }
-      var source = queryResult.querySelector(".magpie-top-models-src");
-      if (source) {
-        topModels.innerHTML = nodeContent(source);
-        if (topModelsPanel) {
-          topModelsPanel.hidden = false;
-        }
-      } else {
-        topModels.innerHTML = '<p class="muted">近 30 天暂无模型使用记录。</p>';
-        if (topModelsPanel) {
-          topModelsPanel.hidden = true;
-        }
-      }
-    }
-
     function resetQueryPresentation() {
       if (titleLine && statusTitleSource) {
         titleLine.innerHTML = nodeContent(statusTitleSource);
@@ -2659,11 +2819,8 @@
       if (gatewayVersion) {
         gatewayVersion.textContent = "查询失败";
       }
-      if (topModels) {
-        topModels.innerHTML = '<p class="muted">近 30 天暂无模型使用记录。</p>';
-      }
-      if (topModelsPanel) {
-        topModelsPanel.hidden = true;
+      if (keyModelsWrap) {
+        keyModelsWrap.innerHTML = '<p class="muted">密钥查询失败，无法显示密钥模型与档位。</p>';
       }
     }
 
@@ -2714,10 +2871,12 @@
         var startupRender = data.startup_render || (data.view && data.view.startup_render) || null;
         statusBody.setAttribute("data-startup-render-status", startupRender && startupRender.status ? startupRender.status : "");
       }
+      if (typeof data.key_models_html === "string" && keyModelsWrap) {
+        keyModelsWrap.innerHTML = data.key_models_html;
+      }
       if (kind === "query" && typeof data.query_html === "string" && queryResult) {
         queryResult.innerHTML = data.query_html;
         syncQueryMeta();
-        syncTopModels();
       }
       if (kind === "models" && typeof data.models_html === "string" && modelsResult) {
         modelsResult.innerHTML = data.models_html;
@@ -2901,10 +3060,7 @@
         queryButton.textContent = "查询中…";
       }
       setResultProgress(queryResult, "正在查询密钥…");
-      if (topModelsPanel) {
-        topModelsPanel.hidden = true;
-      }
-      requestJSON("/api/magpie/key/query", {}, 20000).then(function (res) {
+      return requestJSON("/api/magpie/key/query", {}, 20000).then(function (res) {
         if (!res || res.redirect) {
           return;
         }
@@ -2934,15 +3090,11 @@
         return;
       }
       modelsPending = true;
-      if (modelsButton) {
-        modelsButton.disabled = true;
-        modelsButton.textContent = "刷新中…";
-      }
       setResultProgress(modelsResult, "正在刷新模型目录…");
       if (searchEmpty) {
         searchEmpty.hidden = true;
       }
-      requestJSON("/api/magpie/models/refresh", {}, 20000).then(function (res) {
+      return requestJSON("/api/magpie/models/refresh", {}, 20000).then(function (res) {
         if (!res || res.redirect) {
           return;
         }
@@ -2958,10 +3110,6 @@
         localResultError(modelsResult, err && err.requestTimedOut ? "刷新超时，请重试。" : "无法连接管理服务，请重试。", "models");
       }).then(function () {
         modelsPending = false;
-        if (modelsButton) {
-          modelsButton.disabled = false;
-          modelsButton.textContent = "刷新模型";
-        }
       });
     }
 
@@ -3364,9 +3512,6 @@
     if (queryButton) {
       queryButton.addEventListener("click", runQuery);
     }
-    if (modelsButton) {
-      modelsButton.addEventListener("click", runModels);
-    }
     if (clearButton) {
       clearButton.addEventListener("click", function () {
         runConnectionAction("/api/magpie/connection/clear/confirm", "/api/magpie/connection/clear");
@@ -3411,6 +3556,21 @@
     });
     if (statusBody && statusBody.getAttribute("data-startup-render-status") === "running") {
       startStartupPolling();
+    }
+    if (page.getAttribute("data-auto-refresh") === "true") {
+      var autoChain = Promise.resolve();
+      var queryStatus = page.getAttribute("data-query-status") || "none";
+      var modelsStatus = page.getAttribute("data-models-status") || "none";
+      if (queryStatus === "none") {
+        autoChain = autoChain.then(function () {
+          return runQuery();
+        });
+      }
+      if (modelsStatus === "none") {
+        autoChain = autoChain.then(function () {
+          return runModels();
+        });
+      }
     }
     // Leaving with unsaved edits uses the same save/discard prompt as Multica.
     window.addEventListener("beforeunload", function (event) {
@@ -3481,8 +3641,8 @@
     var claudeWarningMessage = document.getElementById("sync-claude-warning-message");
     var claudeWarningNext = document.getElementById("sync-claude-warning-next");
     var claudePreview = document.getElementById("sync-claude-preview");
-    var queryLink = document.getElementById("sync-query-link");
-    var modelsLink = document.getElementById("sync-models-link");
+    var sourceRetry = document.getElementById("sync-source-retry");
+    var sourceAutoHint = document.getElementById("sync-source-auto-hint");
     var defaultRow = document.getElementById("sync-default-row");
     var changeDefaultBox = document.getElementById("sync-change-default");
     var defaultModelSelect = document.getElementById("sync-default-model");
@@ -3550,7 +3710,10 @@
       checkPending: false,
       applyPending: false,
       applying: false,
-      sourcePending: false,
+      queryPending: false,
+      modelsPending: false,
+      queryFailed: false,
+      modelsFailed: false,
       resultRefreshPending: false,
       confirmOpen: false,
       redirecting: false,
@@ -3698,7 +3861,7 @@
 
     function keyStatusHint(status) {
       if (status === "verification_required") {
-        return "任务密钥可用性：需重新同步。请在工具同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。";
+        return "任务密钥可用性：需重新同步。请在配置同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。";
       }
       if (status === "blocked" || status === "missing" || status === "mismatch") {
         return "任务密钥可用性：不可用。请按同步结果重新同步工具配置，回读通过后新启动的任务才会取得密钥。";
@@ -4070,18 +4233,37 @@
         sourceTarget.textContent = source.target || "未设置";
       }
       if (sourceKey) {
-        if (source.query_ready) {
+        if (state.queryPending) {
+          sourceKey.textContent = "正在查询…";
+        } else if (source.query_ready) {
           updateSyncTime(sourceKey, "可调用 · ", source.query_at_text || "", source.query_at_title || "", source.query_at_datetime || "", " 查询");
+        } else if (state.queryFailed) {
+          sourceKey.textContent = "查询失败";
         } else {
           sourceKey.textContent = "尚未查询";
         }
       }
       if (sourceModels) {
-        if (source.models_ready) {
+        if (state.modelsPending) {
+          sourceModels.textContent = "正在刷新…";
+        } else if (source.models_ready) {
           updateSyncTime(sourceModels, (typeof source.models_count === "number" ? source.models_count : 0) + " 个模型 · ", source.models_at_text || "", source.models_at_title || "", source.models_at_datetime || "", " 更新");
+        } else if (state.modelsFailed) {
+          sourceModels.textContent = "刷新失败";
         } else {
           sourceModels.textContent = "尚未刷新";
         }
+      }
+      if (sourceAutoHint) {
+        if (state.queryPending || state.modelsPending) {
+          sourceAutoHint.textContent = state.queryPending ? "正在自动查询密钥…" : "正在自动刷新模型目录…";
+          sourceAutoHint.hidden = false;
+        } else {
+          sourceAutoHint.hidden = true;
+        }
+      }
+      if (sourceRetry) {
+        sourceRetry.hidden = !(state.queryFailed || state.modelsFailed);
       }
     }
 
@@ -4304,60 +4486,93 @@
       updateScopeState();
     }
 
-    function handleSourceAction(kind) {
-      if (state.sourcePending) {
-        return;
+    var sourceChain = Promise.resolve();
+
+    function markSourceFailed(kind) {
+      if (kind === "query") {
+        state.queryFailed = true;
+      } else {
+        state.modelsFailed = true;
       }
-      var actionButton = kind === "query" ? queryLink : modelsLink;
-      if (actionButton && actionButton.disabled) {
-        return;
+    }
+
+    function runSourceAction(kind) {
+      if (kind === "query" ? state.queryPending : state.modelsPending) {
+        return sourceChain;
       }
-      state.sourcePending = true;
-      if (queryLink) {
-        queryLink.disabled = true;
+      if (kind === "query") {
+        state.queryPending = true;
+        state.queryFailed = false;
+      } else {
+        state.modelsPending = true;
+        state.modelsFailed = false;
       }
-      if (modelsLink) {
-        modelsLink.disabled = true;
-      }
-      if (actionButton) {
-        actionButton.textContent = kind === "query" ? "查询中…" : "刷新中…";
-      }
-      showSourceError("");
-      var path = kind === "query" ? "/api/magpie/key/query" : "/api/magpie/models/refresh";
-      syncRequest("POST", path, {}, 20000, false).then(function (res) {
-        if (!res || res.redirect) {
-          return null;
-        }
-        var data = res.data || {};
-        if (res.status !== 200 || data.ok === false || data.failure) {
-          var message = "";
-          if (data.failure) {
-            message = failureText(data.failure);
+      updateSourceCard();
+      updateScopeState();
+      sourceChain = sourceChain.then(function () {
+        showSourceError("");
+        var path = kind === "query" ? "/api/magpie/key/query" : "/api/magpie/models/refresh";
+        return syncRequest("POST", path, {}, 20000, false).then(function (res) {
+          if (!res || res.redirect) {
+            return null;
+          }
+          var data = res.data || {};
+          if (res.status !== 200 || data.ok === false || data.failure) {
+            var message = "";
+            if (data.failure) {
+              message = failureText(data.failure);
+            } else {
+              message = data.error || (kind === "query" ? "查询失败，请重试。" : "刷新失败，请重试。");
+            }
+            showSourceError(message);
+            markSourceFailed(kind);
+            return null;
+          }
+          return loadSyncView().then(function (view) {
+            if (!view) {
+              applyMagpieFallback(kind, data);
+            }
+          });
+        }).catch(function (err) {
+          var timeoutMessage = kind === "query" ? "查询超时，请重试。" : "刷新超时，请重试。";
+          showSourceError(err && err.requestTimedOut ? timeoutMessage : "无法连接管理服务，请重试。");
+          markSourceFailed(kind);
+        }).then(function () {
+          if (kind === "query") {
+            state.queryPending = false;
           } else {
-            message = data.error || (kind === "query" ? "查询失败，请重试。" : "刷新失败，请重试。");
+            state.modelsPending = false;
           }
-          showSourceError(message);
-          return null;
-        }
-        return loadSyncView().then(function (view) {
-          if (!view) {
-            applyMagpieFallback(kind, data);
-          }
+          updateSourceCard();
+          updateScopeState();
         });
-      }).catch(function (err) {
-        var timeoutMessage = kind === "query" ? "查询超时，请重试。" : "刷新超时，请重试。";
-        showSourceError(err && err.requestTimedOut ? timeoutMessage : "无法连接管理服务，请重试。");
-      }).then(function () {
-        state.sourcePending = false;
-        if (queryLink) {
-          queryLink.disabled = false;
-          queryLink.textContent = "查询密钥";
-        }
-        if (modelsLink) {
-          modelsLink.disabled = false;
-          modelsLink.textContent = "刷新模型";
-        }
       });
+      return sourceChain;
+    }
+
+    function ensureSource(contents, includeModels) {
+      var wantModels = !!includeModels || (contents && contents.indexOf && contents.indexOf("models") !== -1);
+      var chain = sourceChain.then(function () {
+        if (!state.queryReady && !state.queryFailed) {
+          return runSourceAction("query");
+        }
+        return null;
+      });
+      chain = chain.then(function () {
+        if (wantModels && !state.modelsReady && !state.modelsFailed) {
+          return runSourceAction("models");
+        }
+        return null;
+      });
+      return chain;
+    }
+
+    function handleSourceRetry() {
+      state.queryFailed = false;
+      state.modelsFailed = false;
+      showSourceError("");
+      var contents = selectedContents();
+      ensureSource(contents, true);
     }
 
     function selectedTargets() {
@@ -4409,10 +4624,16 @@
         return "请至少选择一类同步内容。";
       }
       if (!state.queryReady) {
-        return "请先查询密钥，确认密钥可调用。";
+        if (state.queryFailed) {
+          return "密钥查询失败，请点击来源卡片的重试。";
+        }
+        return state.queryPending ? "正在自动查询密钥，请稍候。" : "正在自动查询密钥，请稍候。";
       }
       if (contents.indexOf("models") !== -1 && !state.modelsReady) {
-        return "请先刷新模型目录，或只同步 MCP。";
+        if (state.modelsFailed) {
+          return "模型目录刷新失败，请点击来源卡片的重试，或只同步 MCP。";
+        }
+        return "正在自动刷新模型目录，请稍候或只同步 MCP。";
       }
       if (contents.indexOf("models") !== -1 && changeDefaultBox && changeDefaultBox.checked) {
         if (!defaultModelSelect || !String(defaultModelSelect.value || "").trim()) {
@@ -4913,7 +5134,16 @@
       }
       var selection = collectSelection();
       showSourceError("");
-      runPreviewRequest(selection, {});
+      state.previewPending = true;
+      updateScopeState();
+      ensureSource(selection.contents, false).then(function () {
+        state.previewPending = false;
+        updateScopeState();
+        if (scopePreviewReason() !== "预览不会写入文件。") {
+          return;
+        }
+        runPreviewRequest(selection, {});
+      });
     }
 
     function handleCheckScope() {
@@ -5551,7 +5781,7 @@
           detail.textContent = status === "available" ? "网关地址回读一致，新启动的 DSH、Codex 任务会按当前连接取得密钥。" : (item.key_detail || "任务密钥不可用，请重新同步工具配置。");
         }
         if (next) {
-          next.textContent = status === "available" ? "" : "请到工具同步页重新预览并写入，回读通过后才会注入任务密钥。";
+          next.textContent = status === "available" ? "" : "请到配置同步页重新预览并写入，回读通过后才会注入任务密钥。";
           next.hidden = status === "available";
         }
       }
@@ -5884,15 +6114,8 @@
     if (checkScopeButton) {
       checkScopeButton.addEventListener("click", handleCheckScope);
     }
-    if (queryLink) {
-      queryLink.addEventListener("click", function () {
-        handleSourceAction("query");
-      });
-    }
-    if (modelsLink) {
-      modelsLink.addEventListener("click", function () {
-        handleSourceAction("models");
-      });
+    if (sourceRetry) {
+      sourceRetry.addEventListener("click", handleSourceRetry);
     }
     if (claudeCheckbox) {
       claudeCheckbox.addEventListener("change", function () {
@@ -6001,8 +6224,12 @@
       }
     });
     updatePageAttrs();
+    updateSourceCard();
     updateScopeNote();
     updateScopeState();
+    if (page.getAttribute("data-auto-refresh") === "true") {
+      ensureSource(null, true);
+    }
     if (resultPanel && !resultPanel.hidden) {
       setActiveStep("result");
     } else if (previewPanel && !previewPanel.hidden) {

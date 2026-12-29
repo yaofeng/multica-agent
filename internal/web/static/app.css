@@ -275,7 +275,8 @@ progress.pbar.err::-moz-progress-bar{background:var(--er)}
 .magpie-usage .tbl th,.magpie-usage .tbl td{padding-left:6px;padding-right:6px}
 .magpie-usage .tbl th:first-child,.magpie-usage .tbl td:first-child{padding-left:0}
 .magpie-usage .tbl th:last-child,.magpie-usage .tbl td:last-child{padding-right:0}
-.magpie-usage > .table-wrap:first-of-type td{white-space:normal;overflow-wrap:normal}
+.magpie-usage > .table-wrap:first-of-type td{white-space:nowrap;overflow-wrap:normal}
+.magpie-usage .tbl td.num{white-space:nowrap;font-variant-numeric:tabular-nums}
 .magpie-usage > .table-wrap:first-of-type td:first-child{white-space:nowrap}
 .magpie-usage-breakdown th,.magpie-usage-breakdown td{white-space:nowrap}
 .magpie-usage-breakdown tbody th{font-size:13px;color:var(--tx2)}
@@ -286,6 +287,11 @@ progress.pbar.err::-moz-progress-bar{background:var(--er)}
 .limit-title{font-size:13px;font-weight:500}
 .magpie-model-row p{margin:2px 0}
 .models-left{min-width:0}
+.magpie-key-models{border-top:1px solid var(--ln);margin-top:4px;padding-top:12px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.magpie-key-models .list{display:flex;flex-wrap:wrap;gap:6px 10px;list-style:none;margin:0;padding:0}
+.magpie-key-models .list li{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;background:var(--srf2);font-size:12.5px}
+.magpie-key-models .tbl.tiers th{width:5em}
+.sync-source-auto{font-size:12.5px}
 .cli-list{margin-top:4px;overflow-x:auto}
 .cli-row .cli-path{word-break:break-all}
 .cli-status{display:inline-flex;align-items:center;font-weight:500}
@@ -319,7 +325,7 @@ progress.pbar.err::-moz-progress-bar{background:var(--er)}
   .btn,.button-link{min-height:40px}
   .btn.sm{min-height:34px}
 }
-/* 阶段 D 工具同步设计附录 */
+/* 阶段 D 配置同步设计附录 */
 .tag.warn{background:var(--wn-bg);color:var(--wn-t)}
 .tag.conflict,.drow.conflict{background:var(--er-bg);color:var(--er-t)}
 .sync-preview > :last-child:nth-child(odd){grid-column:1 / -1}
@@ -359,3 +365,20 @@ button.lnk{border:0;background:transparent;padding:0;min-height:0;box-shadow:non
 #sync-confirm-dialog .warn:where(:not(.dot):not(.led)){margin:8px 0}
 #sync-confirm-dialog .dfoot{margin-top:12px}
 #sync-confirm-writing{margin-top:8px}
+.menuwrap{position:relative}
+.menu{position:absolute;right:0;top:calc(100% + 6px);min-width:176px;padding:6px;background:var(--srf);border:1px solid var(--ln);border-radius:10px;box-shadow:0 14px 32px -14px rgba(16,24,40,.32);display:flex;flex-direction:column;gap:2px;z-index:20}
+.menuitem{display:flex;align-items:center;width:100%;padding:8px 10px;border:0;border-radius:7px;background:transparent;text-align:left;font-size:13px;color:var(--tx);white-space:nowrap}
+.menuitem:hover{background:var(--srf2)}
+.menuitem.danger{color:var(--er-t)}
+.connection-summary{font-size:13px}
+.connection-summary code{overflow-wrap:anywhere}
+#multica-service-status{gap:6px}
+#connection-mismatch,#inherited-guidance{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.workspace-row{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--ln)}
+.workspace-row .field{flex:1;min-width:220px}
+.login-progress{padding:12px 14px;border:1px solid var(--ln);border-radius:10px;background:var(--srf2);display:flex;flex-direction:column;gap:8px}
+.login-progress .mini{margin:0}
+#login-retry-actions .btn{margin-top:0}
+#connection-details{margin-top:2px;padding-top:12px;border-top:1px solid var(--ln)}
+#connection-details .more-detail{margin-top:14px;padding-top:12px;border-top:1px dashed var(--ln)}
+#connection-details .kv{font-size:13px}

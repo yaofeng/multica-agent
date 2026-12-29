@@ -62,7 +62,7 @@ func TestPlanAConsoleTemplatesAndStaticAssets(t *testing.T) {
 	for _, want := range []string{
 		`class="shell"`, `id="open-magpie-edit"`, `id="magpie-edit-drawer"`,
 		`id="magpie-edit-scrim"`, `id="magpie-edit-cancel"`, `id="magpie-model-search"`,
-		`id="magpie-model-search-empty"`, `id="magpie-top-models-content"`, `id="unsaved-dialog"`,
+		`id="magpie-model-search-empty"`, `id="magpie-models-card"`, `id="magpie-key-models-wrap"`, `id="unsaved-dialog"`,
 		`aria-modal="true"`, `aria-label="修改 Magpie 连接"`, `id="magpie-confirm-cancel" autofocus`,
 		`配置密钥后才能查询用量与额度。`, `配置密钥后才能显示模型目录。`,
 	} {
@@ -92,7 +92,7 @@ func TestPlanAConsoleTemplatesAndStaticAssets(t *testing.T) {
 	}
 
 	syncPage := read("sync.html")
-	for _, want := range []string{`class="shell"`, `class="nav"`, `id="sync-page"`, `工具同步`, `href="/"`} {
+	for _, want := range []string{`class="shell"`, `class="nav"`, `id="sync-page"`, `配置同步`, `href="/"`} {
 		if !strings.Contains(syncPage, want) {
 			t.Errorf("sync.html missing marker %q", want)
 		}
@@ -140,7 +140,7 @@ func TestPlanAConsoleTemplatesAndStaticAssets(t *testing.T) {
 	for _, want := range []string{
 		`getElementById("multica-edit-drawer")`, `getElementById("magpie-edit-drawer")`,
 		`getElementById("magpie-model-search")`, `getElementById("unsaved-dialog")`,
-		`getElementById("magpie-top-models-content")`,
+		`getElementById("magpie-key-models-wrap")`,
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js missing Plan A interaction marker %q", want)
@@ -158,7 +158,10 @@ func TestPlanAMulticaPageRendersShellAndEditDrawer(t *testing.T) {
 	body := rec.Body.String()
 	for _, want := range []string{
 		`class="shell"`, `id="open-multica-edit"`, `id="multica-edit-drawer"`,
-		`id="multica-edit-scrim"`, `id="unsaved-dialog"`, `已保存的连接`,
+		`id="multica-edit-scrim"`, `id="unsaved-dialog"`, `id="multica-card"`,
+		`id="connection-summary"`, `id="connection-details"`, `技术详情与最近登录`,
+		`id="open-more"`, `id="more-menu"`, `id="login-progress"`,
+		`仅影响 CLI 命令，不限制后台服务注册范围。`,
 		`保存即接管：不会登录、不会启动 daemon，也不会改写宿主 .env。`,
 		`id="multica-pat"`, `placeholder="请输入 PAT"`, `id="connection-discard" class="btn">取消</button>`,
 	} {
@@ -166,7 +169,12 @@ func TestPlanAMulticaPageRendersShellAndEditDrawer(t *testing.T) {
 			t.Errorf("Multica page missing %q", want)
 		}
 	}
-	for _, forbidden := range []string{`id="dirty-dialog"`, `id="dirty-hint"`, `id="edit-card"`} {
+	for _, forbidden := range []string{
+		`id="dirty-dialog"`, `id="dirty-hint"`, `id="edit-card"`,
+		`id="connection-card"`, `id="saved-card"`, `id="effective-card"`, `id="login-card"`,
+		`id="workspace-card"`, `id="retry-step-1"`, `id="retry-step-2"`, `id="retry-step-3"`,
+		`已保存的连接`, `当前生效`, `登录结果`,
+	} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("Multica page still renders removed markup %q", forbidden)
 		}
@@ -205,9 +213,10 @@ func TestPlanAMagpiePageRendersShellDrawerSearchAndStatus(t *testing.T) {
 	body := rec.Body.String()
 	for _, want := range []string{
 		`class="shell"`, `id="open-magpie-edit"`, `id="magpie-edit-drawer"`,
-		`id="magpie-edit-scrim"`, `id="magpie-model-search"`, `id="magpie-top-models-content"`,
+		`id="magpie-edit-scrim"`, `id="magpie-model-search"`, `id="magpie-models-card"`,
+		`id="magpie-key-models-wrap"`,
 		`id="unsaved-dialog"`, `id="magpie-confirm-cancel" autofocus`,
-		`id="magpie-query-button"`, `id="magpie-models-button"`, `id="magpie-key-state"`,
+		`id="magpie-query-button"`, `id="magpie-key-state"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("Magpie page missing %q", want)
@@ -276,18 +285,6 @@ func TestPlanAShellDotsComeFromExistingRenderedState(t *testing.T) {
 	if got := shellStateTone("read_only"); got != "warn" {
 		t.Errorf("read-only shell tone = %q, want warn", got)
 	}
-	if got := shellMulticaDotFromOverview(&OverviewMultica{DaemonRunning: true, Notice: &OverviewNotice{Priority: "运行正常"}}); got != "ok" {
-		t.Errorf("running Multica dot = %q, want ok", got)
-	}
-	if got := shellMulticaDotFromOverview(&OverviewMultica{DaemonRunning: true, Notice: &OverviewNotice{Priority: "待登录"}}); got != "warn" {
-		t.Errorf("Multica notice dot = %q, want warn", got)
-	}
-	if got := shellMulticaDotFromOverview(&OverviewMultica{}); got != "" {
-		t.Errorf("stopped Multica dot = %q, want empty", got)
-	}
-	if got := shellMulticaDotFromView(nil); got != "" {
-		t.Errorf("nil Multica view dot = %q, want empty", got)
-	}
 	for _, state := range []string{MagpieStateRecovery, MagpieStateDisabled} {
 		if got := shellMagpieDotFromOverview(&OverviewMagpie{State: state}); got != "warn" {
 			t.Errorf("Magpie %s dot = %q, want warn", state, got)
@@ -345,6 +342,8 @@ func TestPlanAButtonsUseSharedButtonStyles(t *testing.T) {
 			case class == "xbtn":
 				exception = true
 			case name == "overview.html" && class == "cli-retry lnk":
+				exception = true
+			case name == "multica.html" && strings.Contains(class, "menuitem"):
 				exception = true
 			}
 			if !exception {

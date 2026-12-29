@@ -230,7 +230,7 @@ func TestMulticaPageHeroBannersAndDaemonDetails(t *testing.T) {
 		html := executeTestPage(t, "multica", multicaPageData{View: view, CSRF: "csrf", Now: now})
 		for _, want := range []string{
 			`id="daemon-card"`,
-			"工作区</dt><dd>2</dd>",
+			"注册数</dt><dd>2</dd>",
 			"版本</dt><dd>0.17.1</dd>",
 			"设备</dt><dd>dev-test</dd>",
 			"上次退出：信号 9",
@@ -260,7 +260,7 @@ func TestMagpiePageStructureAndUnknownLabels(t *testing.T) {
 		`id="magpie-key-state">未配置</b>`,
 		`id="magpie-gateway-version">尚未查询</b>`,
 		`id="magpie-status-body" data-status-state="unconfigured" data-startup-render-status="" hidden`,
-		`<div class="side" id="magpie-top-models" hidden>`,
+		`data-auto-refresh="false"`,
 	} {
 		if !strings.Contains(unconfigured, want) {
 			t.Errorf("unconfigured Magpie page missing %q:\n%s", want, unconfigured)
@@ -290,7 +290,8 @@ func TestMagpiePageStructureAndUnknownLabels(t *testing.T) {
 		`密钥「示***」`,
 		"2026-12-23 16:32 UTC+8 查询成功",
 		`id="magpie-gateway-version">v1.2</b>`,
-		`<div class="side" id="magpie-top-models">`,
+		`<article class="card magpie-top-models" id="magpie-top-models">`,
+		`<section class="magpie-key-models" id="magpie-key-models">`,
 		`<li><code>m1</code></li>`,
 	} {
 		if !strings.Contains(html, want) {
@@ -593,7 +594,9 @@ func TestMagpieTableAndRetryStyles(t *testing.T) {
 		`.magpie-usage .tbl th,.magpie-usage .tbl td{padding-left:6px;padding-right:6px}`,
 		`.magpie-usage .tbl th:first-child,.magpie-usage .tbl td:first-child{padding-left:0}`,
 		`.magpie-usage .tbl th:last-child,.magpie-usage .tbl td:last-child{padding-right:0}`,
-		`.magpie-usage > .table-wrap:first-of-type td{white-space:normal;overflow-wrap:normal}`,
+		`.magpie-usage > .table-wrap:first-of-type td{white-space:nowrap;overflow-wrap:normal}`,
+		`.magpie-usage .tbl td.num{white-space:nowrap;font-variant-numeric:tabular-nums}`,
+		`.magpie-key-models{border-top:1px solid var(--ln);margin-top:4px;padding-top:12px;display:flex;flex-direction:column;gap:10px;min-width:0}`,
 		`.magpie-usage > .table-wrap:first-of-type td:first-child{white-space:nowrap}`,
 		`.magpie-usage-breakdown th,.magpie-usage-breakdown td{white-space:nowrap}`,
 		`.magpie-usage-breakdown tbody th{font-size:13px;color:var(--tx2)}`,

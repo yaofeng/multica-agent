@@ -473,7 +473,7 @@ func TestSyncReconcileSkipMatrix(t *testing.T) {
 		assertSyncHomeUnchanged(t, before, snapshotSyncHome(t, env.cfg.Home))
 		state := mustSyncState(t, srv)
 		record := state.Sync.LastReconcile
-		if record == nil || record.Status != SyncReconcileStatusSkipped || record.Action != SyncReconcileActionPreview || !strings.Contains(record.Reason, "尚未确认工具同步范围") {
+		if record == nil || record.Status != SyncReconcileStatusSkipped || record.Action != SyncReconcileActionPreview || !strings.Contains(record.Reason, "尚未确认配置同步范围") {
 			t.Fatalf("unconfirmed record = %+v", record)
 		}
 	})
