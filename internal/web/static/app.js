@@ -4478,7 +4478,8 @@
     var closeBtn = document.getElementById("harness-version-close");
     var vstate = {
       tool: "", name: "", package: "", current: "", latest: "", previous: "", initial: "",
-      includePre: false, query: "", selected: null, selectedAction: "", loading: false, applying: false, versions: []
+      includePre: false, prereleaseProbed: false, hasPrerelease: false,
+      query: "", selected: null, selectedAction: "", loading: false, applying: false, versions: []
     };
     function vError(msg) {
       if (!errorBox2) return;
@@ -4512,6 +4513,8 @@
       vstate.selectedAction = actionHint === "upgrade" ? "upgrade" : "switch";
       vstate.query = "";
       vstate.includePre = false;
+      vstate.prereleaseProbed = false;
+      vstate.hasPrerelease = false;
       if (search) search.value = "";
       if (preBox) preBox.checked = false;
       vError("");
@@ -4582,7 +4585,11 @@
         return;
       }
       if (!vstate.versions.length) {
-        list.appendChild(make("p", "muted", "没有匹配的版本。"));
+        var emptyText = "没有匹配的版本。";
+        if (!vstate.includePre && !vstate.query && vstate.hasPrerelease) {
+          emptyText = "没有匹配的正式版；含预发布版本，可勾选「显示预发布版本」查看。";
+        }
+        list.appendChild(make("p", "muted", emptyText));
         return;
       }
       for (var i = 0; i < vstate.versions.length; i++) {
@@ -4616,13 +4623,9 @@
         list.appendChild(row);
       }
     }
-    function loadVersions() {
-      if (!vstate.tool || vstate.loading) return;
-      vstate.loading = true;
-      vError("");
-      renderVersionList();
+    function fetchVersions(includePre, probePrerelease) {
       var q = "/api/harness/versions?tool=" + encodeURIComponent(vstate.tool);
-      if (vstate.includePre) q += "&include_prerelease=1";
+      if (includePre) q += "&include_prerelease=1";
       if (vstate.query) q += "&q=" + encodeURIComponent(vstate.query);
       harnessRequest("GET", q, null, 30000).then(function (res) {
         vstate.loading = false;
@@ -4633,7 +4636,24 @@
           return;
         }
         var data = res.data || {};
-        vstate.versions = data.versions || [];
+        var versions = data.versions || [];
+        if (probePrerelease) {
+          vstate.hasPrerelease = versions.length > 0;
+          if (versions.length > 0) {
+            vstate.includePre = true;
+            if (preBox) preBox.checked = true;
+          }
+        }
+        // A tool with only prerelease releases returns an empty default list.
+        // Probe once for prereleases and enable the toggle only if they exist.
+        if (!probePrerelease && !vstate.includePre && !vstate.query && !vstate.prereleaseProbed && versions.length === 0 && !data.error) {
+          vstate.prereleaseProbed = true;
+          vstate.loading = true;
+          renderVersionList();
+          fetchVersions(true, true);
+          return;
+        }
+        vstate.versions = versions;
         if (data.current_version) vstate.current = data.current_version;
         if (data.latest_version) vstate.latest = data.latest_version;
         if (data.previous_version) vstate.previous = data.previous_version;
@@ -4645,6 +4665,13 @@
         vError((err && err.message) || "版本查询失败，请稍后重试。");
         renderVersionList();
       });
+    }
+    function loadVersions() {
+      if (!vstate.tool || vstate.loading) return;
+      vstate.loading = true;
+      vError("");
+      renderVersionList();
+      fetchVersions(vstate.includePre, false);
     }
     var stepDefs = [["prepare", "准备"], ["verify", "校验"], ["switch", "切换"], ["entry", "核对任务入口"]];
     function renderSteps(steps, applying) {
@@ -4683,7 +4710,8 @@
       renderSteps(null, true);
       if (progressDetail) progressDetail.textContent = "正在切换版本，请稍候…";
       harnessRequest("POST", "/api/harness/version/apply", { tool: tool, version: version, action: action }, 300000).then(function (res) {
-        if (!res.ok) {
+        var data = res.data || {};
+        if (!res.ok || data.ok === false) {
           vstate.applying = false;
           if (confirmBtn) confirmBtn.disabled = !vstate.selected || vstate.selected === vstate.current;
           if (search) search.disabled = false;
@@ -4691,13 +4719,12 @@
           if (refreshBtn) refreshBtn.disabled = false;
           if (rollbackBtn) rollbackBtn.disabled = false;
           if (initialBtn) initialBtn.disabled = false;
-          var data = res.data || {};
           renderSteps(data.steps || [], false);
-          vError(data.error || "版本切换失败，已保留原版本。");
-          if (progressDetail) progressDetail.textContent = data.error || "版本切换失败，已保留原版本。";
+          var failure = data.error || "版本切换失败，已保留原版本。";
+          vError(failure);
+          if (progressDetail) progressDetail.textContent = failure;
           return;
         }
-        var data = res.data || {};
         renderSteps(data.steps || [], false);
         if (progressDetail) progressDetail.textContent = "版本切换完成，正在刷新页面…";
         window.setTimeout(function () { window.location.reload(); }, 600);

@@ -5990,6 +5990,22 @@
     };
   }
 
+  function harnessPageApplyFailure(env, responder) {
+    var base = harnessPageResponder(env);
+    env.respond = function (req) {
+      if (req.path === "/api/harness/version/apply" && req.method === "POST") {
+        return responder(req);
+      }
+      return base(req);
+    };
+  }
+
+  function harnessVersionRequests(env, tool) {
+    return env.requests.filter(function (req) {
+      return req.method === "GET" && req.path.indexOf("/api/harness/versions?tool=" + tool) === 0;
+    });
+  }
+
   scenario("harness version drawer opens, titles from data-tool-name, and lists versions", async function () {
     var env = harnessPageEnv("claude", "Claude Code");
     env.respond = harnessPageResponder(env);
@@ -5998,6 +6014,8 @@
     await env.flush(80);
 
     assert(env.drawer.open, "version drawer did not open from manage button");
+    assert(harnessVersionRequests(env, "claude").length === 1, "stable tool should not probe prerelease versions");
+    assert(env.el("harness-version-prerelease").checked === false, "stable tool should not auto-check prerelease");
     assert(env.el("harness-version-tool-name").textContent === "Claude Code",
       "drawer title did not use data-tool-name: " + env.el("harness-version-tool-name").textContent);
     assertContains(env.el("harness-version-current-line").textContent, "2.1.0", "current version line missing");
@@ -6041,6 +6059,199 @@
     assert(applies.length === 1, "upgrade apply request count = " + applies.length);
     assert(applies[0].body.tool === "claude" && applies[0].body.version === "2.2.0" && applies[0].body.action === "upgrade",
       "upgrade apply body = " + JSON.stringify(applies[0].body));
+  });
+
+  scenario("harness DSH prerelease-only drawer auto-checks prerelease and shows empty hint after uncheck", async function () {
+    var env = harnessPageEnv("dsh", "DSH");
+    var card = env.el("harness-card-dsh");
+    card.setAttribute("data-current", "0.3.0-rc.5");
+    card.setAttribute("data-latest", "0.3.0-rc.6");
+    card.setAttribute("data-previous", "0.3.0-rc.4");
+    card.setAttribute("data-initial", "0.3.0-rc.4");
+    env.respond = function (req) {
+      if (req.path.indexOf("/api/harness/versions?tool=dsh") === 0 && req.method === "GET") {
+        var includePre = req.path.indexOf("include_prerelease=1") !== -1;
+        return {
+          status: 200,
+          data: {
+            tool: "dsh",
+            package: "@example/dsh",
+            current_version: "0.3.0-rc.5",
+            latest_version: "0.3.0-rc.6",
+            previous_version: "0.3.0-rc.4",
+            initial_version: "0.3.0-rc.4",
+            include_prerelease: includePre,
+            versions: includePre ? [
+              { version: "0.3.0-rc.6", latest: true },
+              { version: "0.3.0-rc.5", current: true },
+              { version: "0.3.0-rc.4", previous: true, initial: true }
+            ] : []
+          }
+        };
+      }
+      return harnessPageResponder(env)(req);
+    };
+    env.load();
+    env.el("harness-upgrade-dsh").click();
+    await env.flush(120);
+
+    var queries = harnessVersionRequests(env, "dsh");
+    assert(queries.length === 2, "prerelease-only tool should probe prereleases once: " + queries.length);
+    assert(queries[0].path.indexOf("include_prerelease") === -1, "first version query should use default stable scope");
+    assert(queries[1].path.indexOf("include_prerelease=1") !== -1, "probe query should request prereleases");
+    assert(env.el("harness-version-prerelease").checked === true, "prerelease-only tool did not auto-check prerelease toggle");
+    var rows = env.el("harness-version-list").children;
+    assert(rows.length === 3, "prerelease probe did not render versions: " + rows.length);
+    assertContains(rows[0].children[0].textContent, "0.3.0-rc.6", "latest prerelease missing after probe");
+    assertContains(rows[0].children[0].textContent, "最新", "latest badge missing after probe");
+    assert(env.el("harness-version-confirm").disabled === false, "preselected latest was lost after prerelease probe");
+
+    env.el("harness-version-prerelease").checked = false;
+    env.el("harness-version-prerelease").dispatchEvent({ type: "change" });
+    await env.flush(120);
+    assert(env.el("harness-version-prerelease").checked === false, "unchecking prerelease should not auto-check again");
+    assert(harnessVersionRequests(env, "dsh").length === 3, "uncheck should load stable list without probing again");
+    assertContains(env.el("harness-version-list").textContent, "含预发布版本", "empty list should hint prerelease versions");
+  });
+
+  scenario("harness switch failure with ok:false keeps drawer open, shows error, and does not reload", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    harnessPageApplyFailure(env, function (req) {
+      return {
+        status: 200,
+        data: {
+          ok: false,
+          tool: req.body.tool,
+          version: req.body.version,
+          error: "下载或校验安装包失败：安装包完整性校验失败",
+          steps: [
+            { key: "prepare", status: "ok", detail: "目标版本 2.1.5" },
+            { key: "verify", status: "failed", detail: "安装包完整性校验失败" },
+            { key: "switch", status: "pending" },
+            { key: "entry", status: "pending" }
+          ]
+        }
+      };
+    });
+    env.load();
+    env.el("harness-manage-claude").click();
+    await env.flush(80);
+    var rows = env.el("harness-version-list").children;
+    rows[1].children[1].click();
+    await env.flush();
+    env.el("harness-version-confirm").click();
+    await env.flush(80);
+    await env.advance(1000);
+
+    assert(env.drawer.open, "switch failure closed the drawer");
+    assert(!env.el("harness-version-error").hidden, "switch failure error stayed hidden");
+    assertContains(env.el("harness-version-error").textContent, "安装包完整性校验失败", "switch failure error text missing");
+    assertContains(env.el("harness-version-progress-detail").textContent, "安装包完整性校验失败", "switch failure progress text missing error");
+    assertNotContains(env.el("harness-version-progress-detail").textContent, "版本切换完成", "switch failure reported completion");
+    assert(env.reloads === 0, "switch failure reloaded the page");
+    assert(env.el("harness-version-steps").children[1].getAttribute("data-version-step-status") === "failed",
+      "switch failure did not render failed verify step");
+    assert(env.el("harness-version-confirm").disabled === false, "switch failure did not re-enable confirm");
+    assert(env.el("harness-version-search").disabled === false, "switch failure did not re-enable search");
+    assert(env.el("harness-version-prerelease").disabled === false, "switch failure did not re-enable prerelease toggle");
+  });
+
+  scenario("harness upgrade failure with ok:false keeps drawer open, shows error, and does not reload", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    harnessPageApplyFailure(env, function () {
+      return {
+        status: 200,
+        data: {
+          ok: false,
+          error: "查询最新版本失败：registry 不可用",
+          steps: [
+            { key: "prepare", status: "failed", detail: "查询最新版本失败：registry 不可用" },
+            { key: "verify", status: "pending" },
+            { key: "switch", status: "pending" },
+            { key: "entry", status: "pending" }
+          ]
+        }
+      };
+    });
+    env.load();
+    env.el("harness-upgrade-claude").click();
+    await env.flush(80);
+    env.el("harness-version-confirm").click();
+    await env.flush(80);
+    await env.advance(1000);
+
+    assert(env.drawer.open, "upgrade failure closed the drawer");
+    assert(!env.el("harness-version-error").hidden, "upgrade failure error stayed hidden");
+    assertContains(env.el("harness-version-error").textContent, "registry 不可用", "upgrade failure error text missing");
+    assertContains(env.el("harness-version-progress-detail").textContent, "registry 不可用", "upgrade failure progress text missing error");
+    assertNotContains(env.el("harness-version-progress-detail").textContent, "版本切换完成", "upgrade failure reported completion");
+    assert(env.reloads === 0, "upgrade failure reloaded the page");
+    var applies = env.requestsTo("/api/harness/version/apply");
+    assert(applies.length === 1 && applies[0].body.action === "upgrade", "upgrade failure did not submit upgrade action");
+    assert(env.el("harness-version-confirm").disabled === false, "upgrade failure did not re-enable confirm");
+  });
+
+  scenario("harness rollback and restore_initial failures with ok:false show errors without reload", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    env.el("harness-card-claude").setAttribute("data-initial", "1.9.0");
+    var actions = [];
+    harnessPageApplyFailure(env, function (req) {
+      actions.push(req.body.action);
+      if (req.body.action === "rollback") {
+        return {
+          status: 200,
+          data: {
+            ok: false,
+            error: "回退失败：上一版本不可用",
+            steps: [
+              { key: "prepare", status: "failed", detail: "上一版本不可用" },
+              { key: "verify", status: "pending" },
+              { key: "switch", status: "pending" },
+              { key: "entry", status: "pending" }
+            ]
+          }
+        };
+      }
+      return {
+        status: 200,
+        data: {
+          ok: false,
+          error: "恢复镜像初始版失败：初始版本不可用",
+          steps: [
+            { key: "prepare", status: "failed", detail: "初始版本不可用" },
+            { key: "verify", status: "pending" },
+            { key: "switch", status: "pending" },
+            { key: "entry", status: "pending" }
+          ]
+        }
+      };
+    });
+    env.load();
+    env.el("harness-manage-claude").click();
+    await env.flush(80);
+    var rollback = env.el("harness-version-rollback");
+    var initial = env.el("harness-version-initial");
+    assert(rollback.hidden === false, "rollback button should be visible");
+    assert(initial.hidden === false, "restore initial button should be visible");
+
+    rollback.click();
+    await env.flush(80);
+    assert(env.drawer.open, "rollback failure closed the drawer");
+    assertContains(env.el("harness-version-error").textContent, "回退失败", "rollback failure error missing");
+    assertContains(env.el("harness-version-progress-detail").textContent, "回退失败", "rollback failure progress missing error");
+    assertNotContains(env.el("harness-version-progress-detail").textContent, "版本切换完成", "rollback failure reported completion");
+    assert(env.reloads === 0, "rollback failure reloaded the page");
+
+    initial.click();
+    await env.flush(80);
+    await env.advance(1000);
+    assert(env.drawer.open, "restore_initial failure closed the drawer");
+    assertContains(env.el("harness-version-error").textContent, "恢复镜像初始版失败", "restore_initial failure error missing");
+    assertContains(env.el("harness-version-progress-detail").textContent, "恢复镜像初始版失败", "restore_initial failure progress missing error");
+    assertNotContains(env.el("harness-version-progress-detail").textContent, "版本切换完成", "restore_initial failure reported completion");
+    assert(env.reloads === 0, "restore_initial failure reloaded the page");
+    assert(actions.join(",") === "rollback,restore_initial", "rollback/restore actions = " + actions.join(","));
+    assert(rollback.disabled === false && initial.disabled === false, "rollback/restore buttons stayed disabled after failure");
   });
 
   async function main() {
