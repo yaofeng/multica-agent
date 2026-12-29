@@ -598,7 +598,7 @@ button.lnk{border:0;background:transparent;padding:0;min-height:0;box-shadow:non
 .harness-summary-list dd { font-weight: 600; text-align: right; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .harness-summary-list dd strong { font-weight: 700; }
 .harness-key-value.ok { color: var(--ok-t); }
-.harness-key-value.warn { color: #D97706; }
+.harness-key-value.warn { color: #D97706; background: transparent; border: 0; border-radius: 0; padding: 0; margin: 0; font-size: inherit; }
 .harness-key-value.muted { color: var(--tx3); }
 .harness-path-section { padding-top: 16px; border-top: 1px solid #EEF0F5; gap: 10px; }
 .harness-path-section h3 { font-size: 14.5px; font-weight: 700; color: var(--tx); letter-spacing: 0; }
@@ -688,11 +688,16 @@ dialog.harness-side-drawer::backdrop { background: rgba(17,24,39,.28); }
 .harness-impact-route .impact-arrow { color: var(--tx3); font-weight: 500; }
 .harness-impact-route .impact-target { color: var(--ac); }
 #harness-version-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 10px 0 0; padding: 0; }
-#harness-version-steps li { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 9px 10px; border: 1px solid var(--ln); border-radius: 9px; background: #FAFBFC; font-size: 12.5px; min-width: 0; }
+#harness-version-steps li { display: flex; flex-direction: row; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 9px 10px; border: 1px solid var(--ln); border-radius: 9px; background: #FAFBFC; font-size: 12.5px; min-width: 0; }
 #harness-version-steps li > span:first-child { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; background: var(--srf2); font-size: 11px; flex: none; }
 .harness-step-label { font-weight: 600; color: var(--tx2); white-space: nowrap; }
+#harness-version-steps li > .harness-step-dot { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; background: var(--srf2); color: var(--tx3); font-size: 11px; font-weight: 600; flex: none; }
+#harness-version-steps li > .harness-step-label { width: auto; height: auto; border-radius: 0; background: transparent; display: inline; font-size: 12.5px; white-space: nowrap; flex: 0 0 auto; }
 #harness-version-steps li .badge { margin-left: auto; flex: none; }
-#harness-version-steps li .muted { flex: 1 0 100%; font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }
+#harness-version-steps li .muted { flex: 1 0 100%; padding-left: 28px; font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }
+#harness-version-steps li.ok .harness-step-dot { background: var(--ok); color: #fff; }
+#harness-version-steps li.failed .harness-step-dot, #harness-version-steps li.error .harness-step-dot { background: var(--er-t); color: #fff; }
+#harness-version-steps li.running .harness-step-dot, #harness-version-steps li.active .harness-step-dot { background: var(--wn-t); color: #fff; }
 #harness-version-steps li.ok { border-color: #A7F3D0; background: var(--ok-bg); }
 #harness-version-steps li.failed, #harness-version-steps li.error { border-color: #FECACA; background: var(--er-bg); }
 #harness-version-steps li.running, #harness-version-steps li.active { border-color: #FDE68A; background: var(--wn-bg); }
@@ -727,12 +732,12 @@ dialog.harness-side-drawer::backdrop { background: rgba(17,24,39,.28); }
 
 /* Sync flow v2 */
 .harness-sync-page { gap: 18px; }
-#harness-sync-root { display: flex; flex-direction: column; gap: 18px; }
-.harness-sync-head { align-items: flex-start; justify-content: space-between; gap: 20px; flex-wrap: nowrap; }
+#harness-sync-root { display: flex; flex-direction: column; gap: 18px; flex: 1; min-height: 0; }
+.harness-sync-head { align-items: flex-end; justify-content: space-between; gap: 20px; flex-wrap: nowrap; }
 .harness-sync-title h1 { font-size: 26px; line-height: 1.2; font-weight: 700; letter-spacing: -.015em; margin-top: 3px; }
 .harness-sync-head .crumb { margin-bottom: 5px; font-size: 13px; }
 .harness-sync-head .crumb a { color: var(--ac); }
-.harness-stepper { display: flex; align-items: center; flex-wrap: nowrap; row-gap: 0; margin-top: 16px; }
+.harness-stepper { display: flex; align-items: center; flex-wrap: nowrap; row-gap: 0; margin-top: 0; margin-bottom: 2px; }
 .harness-stepper li { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--tx3); font-weight: 500; white-space: nowrap; }
 .harness-stepper li::before { width: 26px; height: 26px; font-size: 12.5px; font-weight: 600; border: 1px solid #D5DAE3; background: #fff; color: var(--tx3); box-shadow: none; }
 .harness-stepper li:not(:last-child)::after { width: 44px; height: 1px; background: #E2E5EC; margin: 0 12px; }
@@ -791,14 +796,15 @@ dialog.harness-side-drawer::backdrop { background: rgba(17,24,39,.28); }
 .harness-unchanged-list li { display: flex; align-items: center; gap: 6px; }
 .harness-preview-hint { display: flex; align-items: flex-start; gap: 8px; padding: 0 4px; font-size: 12.5px; color: var(--tx3); }
 .harness-preview-hint .ico { width: 15px; height: 15px; margin-top: 2px; flex: none; }
-.harness-sticky-bar { position: sticky; bottom: 0; z-index: 5; display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 14px 18px; border-radius: 14px; border: 1px solid #E8EAF0; background: rgba(255,255,255,.96); backdrop-filter: blur(8px); box-shadow: 0 -4px 18px -12px rgba(16,24,40,.18); }
+.harness-sync-step { flex: 1; min-height: 0; }
+.harness-sticky-bar { position: sticky; bottom: 0; margin-top: auto; z-index: 5; display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 14px 18px; border-radius: 14px; border: 1px solid #E8EAF0; background: rgba(255,255,255,.96); backdrop-filter: blur(8px); box-shadow: 0 -4px 18px -12px rgba(16,24,40,.18); }
 .harness-sticky-bar .harness-bar-hint { display: flex; align-items: center; gap: 8px; margin-right: auto; color: var(--tx3); font-size: 13px; min-width: 0; }
 .harness-sticky-bar .harness-bar-hint .ico { width: 15px; height: 15px; flex: none; }
 .harness-sticky-bar .btn { min-height: 40px; padding: 0 16px; border-radius: 10px; font-weight: 600; }
 .harness-sticky-bar .btn.primary { background: var(--ac); border-color: var(--ac); color: #fff; }
 .harness-sticky-bar #harness-sync-result-bar-text { margin-right: auto; }
 
-.harness-confirm-title { padding: 20px 24px 16px; font-size: 19px; line-height: 1.35; font-weight: 700; letter-spacing: -.01em; }
+.harness-confirm-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 12px; margin: 0; padding: 0; font-size: 19px; line-height: 1.35; font-weight: 700; letter-spacing: -.01em; }
 .harness-confirm-table th { padding: 11px 16px; background: #FAFBFD; border-top: 1px solid #EEF0F5; border-bottom: 1px solid #EEF0F5; font-size: 12.5px; white-space: nowrap; }
 .harness-confirm-table td { padding: 16px; vertical-align: middle; font-size: 13px; border-bottom: 1px solid #F1F2F6; }
 .harness-confirm-table th:first-child, .harness-confirm-table td:first-child { padding-left: 24px; }

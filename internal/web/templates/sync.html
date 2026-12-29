@@ -148,12 +148,9 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 </article>
 <div class="harness-claude-warning" id="harness-sync-claude-warning" role="alert" hidden>
 <div class="harness-warning-head"><svg class="ico"><use href="#i-alert"/></svg><strong>Claude Code 会将密钥以明文写入以下文件</strong></div>
-<ul class="harness-warning-files">
-<li><span class="harness-file-ico"><svg class="ico"><use href="#i-lock"/></svg></span><code>~/.claude/settings.json</code><span class="muted">网关密钥</span></li>
-<li><span class="harness-file-ico"><svg class="ico"><use href="#i-lock"/></svg></span><code>~/.claude.json</code><span class="muted">MCP 认证头</span></li>
-</ul>
+<ul class="harness-warning-files" id="harness-sync-claude-warning-files"></ul>
 </div>
-<div class="harness-rebuild-note" id="harness-sync-rebuild-note"><svg class="ico"><use href="#i-clock"/></svg><span>下次重建仍可按本次范围恢复 DSH 和 Codex。Claude Code 需手动同步。</span></div>
+<div class="harness-rebuild-note" id="harness-sync-rebuild-note"><svg class="ico"><use href="#i-clock"/></svg><span id="harness-sync-rebuild-note-text">下次重建时将自动恢复 DSH 和 Codex；Claude Code 需手动同步。</span></div>
 <p class="error" id="harness-sync-confirm-error" role="alert" hidden></p>
 <div class="harness-confirm-progress" id="harness-sync-confirm-progress" hidden><strong>正在写入工具配置…</strong><p class="muted" id="harness-sync-confirm-progress-text"></p></div>
 <div class="actionbar harness-sticky-bar">
@@ -193,7 +190,7 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 </article>
 <div class="harness-next-card" id="harness-sync-result-next">
 <span class="harness-next-icon"><svg class="ico"><use href="#i-info"/></svg></span>
-<div><strong>下次重建容器时</strong><p id="harness-sync-result-next-text">DSH 和 Codex 将在连接和凭据匹配时自动恢复。Claude Code 的密钥不会自动写入，届时需重新同步。</p></div>
+<div><strong>下次重建容器时</strong><p id="harness-sync-result-next-text">下次重建时将自动恢复 DSH 和 Codex；Claude Code 需手动同步。</p></div>
 </div>
 <div class="actionbar harness-sticky-bar">
 <span class="harness-bar-hint" id="harness-sync-result-bar-text">本次同步未更改 CLI 版本。</span>
@@ -399,7 +396,7 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 <dialog id="harness-sync-scope-drawer" class="modal harness-drawer harness-side-drawer" aria-labelledby="harness-sync-scope-title">
 <div class="harness-drawer-form">
 <header class="harness-drawer-head harness-side-head">
-<div><h3 id="harness-sync-scope-title">调整范围</h3><p class="muted">取消勾选只影响本次同步，不会删除已经写入的配置。</p></div>
+<div><h3 id="harness-sync-scope-title">调整范围</h3><p class="muted" id="harness-sync-scope-subtitle">取消勾选不会删除已写入的配置。下次重建时将自动恢复 DSH 和 Codex；Claude Code 需手动同步。</p></div>
 <button type="button" class="btn harness-icon-btn" id="harness-sync-scope-close" aria-label="关闭"><svg class="ico"><use href="#i-x"/></svg></button>
 </header>
 <form method="dialog" id="harness-sync-scope-form" class="harness-scope-form">
@@ -427,8 +424,8 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 </div>
 <p class="error" id="harness-sync-scope-error" role="alert" hidden></p>
 <div class="harness-scope-warning" id="harness-sync-scope-warning" role="status" hidden>
-<div class="harness-warning-head"><svg class="ico"><use href="#i-alert"/></svg><strong>下次重建的自动恢复范围将缩小</strong></div>
-<p id="harness-sync-scope-warning-text">只写入所选工具后，其他工具的现有文件不变，但下次重建时不会自动恢复。</p>
+<div class="harness-warning-head"><svg class="ico"><use href="#i-alert"/></svg><strong id="harness-sync-scope-warning-title">下次重建的自动恢复范围将改变</strong></div>
+<p id="harness-sync-scope-warning-text">下次重建的自动恢复范围以本次确认结果为准；当前已写入的文件不会被删除。</p>
 <button type="button" class="btn harness-link-btn" id="harness-sync-scope-restore" hidden>带回上次范围</button>
 </div>
 </div>

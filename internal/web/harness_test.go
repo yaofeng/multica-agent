@@ -200,8 +200,8 @@ func TestSyncTemplateFormFlowRendersWithoutError(t *testing.T) {
 		`id="harness-sync-root"`, `id="harness-sync-step-preview"`, `id="harness-sync-step-confirm"`,
 		`id="harness-sync-step-result"`, `id="harness-sync-scope-drawer"`, `id="harness-sync-confirm-submit"`,
 		`id="harness-sync-uncompared"`, `id="harness-sync-uncompared-retry"`, "未完成最新信息比对", "重试获取最新信息",
-		`id="harness-sync-claude-warning"`, "本地 → 同步后", "查看未变化的文件",
-		"~/.claude/settings.json", "~/.claude.json", "确认写入", "重新预览",
+		`id="harness-sync-claude-warning"`, `id="harness-sync-claude-warning-files"`, "本地 → 同步后", "查看未变化的文件",
+		`id="harness-sync-rebuild-note-text"`, "确认写入", "重新预览",
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("rendered form sync page missing %q", want)
@@ -242,7 +242,9 @@ func TestHarnessRedirectAndNewSyncFlowMarkup(t *testing.T) {
 	for _, want := range []string{
 		"差异预览", "确认写入", "同步结果",
 		`id="harness-sync-scope-drawer"`, "调整范围", "带回上次范围", "模型和网关配置", "MCP",
-		`id="harness-sync-claude-warning"`, "~/.claude/settings.json", "~/.claude.json",
+		`id="harness-sync-claude-warning"`, `id="harness-sync-claude-warning-files"`,
+		`id="harness-sync-rebuild-note-text"`, `id="harness-sync-scope-warning-title"`,
+		"下次重建时将自动恢复 DSH 和 Codex；Claude Code 需手动同步。",
 		`id="harness-sync-confirm-submit"`, "确认写入", "刷新", "重新预览", "返回 Harness",
 		`id="harness-sync-diff-table"`, "本地 → 同步后", "查看未变化的文件", "仅重新预览失败项",
 	} {
@@ -252,6 +254,11 @@ func TestHarnessRedirectAndNewSyncFlowMarkup(t *testing.T) {
 	}
 	if strings.Contains(tmpl, "宿主机共享") {
 		t.Error("new sync page still contains removed host-shared hint")
+	}
+	for _, stale := range []string{"取消勾选只影响本次同步", "下次重建仍可按本次范围恢复"} {
+		if strings.Contains(tmpl, stale) {
+			t.Errorf("new sync page still contains stale recovery scope copy %q", stale)
+		}
 	}
 	start := strings.Index(tmpl, `id="harness-sync-root"`)
 	end := strings.Index(tmpl, `id="legacy-sync-flow"`)

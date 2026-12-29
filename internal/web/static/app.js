@@ -3708,6 +3708,56 @@
     if (p.indexOf(".claude") >= 0) return "claude";
     return "models";
   }
+  var HARNESS_AUTO_RESTORE_TOOLS = ["dsh", "codex"];
+  function harnessAutoRestoreTools(targets) {
+    var out = [];
+    var list = targets || [];
+    for (var i = 0; i < HARNESS_AUTO_RESTORE_TOOLS.length; i++) {
+      if (list.indexOf(HARNESS_AUTO_RESTORE_TOOLS[i]) >= 0) out.push(HARNESS_AUTO_RESTORE_TOOLS[i]);
+    }
+    return out;
+  }
+  function harnessToolNameList(tools) {
+    var names = [];
+    for (var i = 0; i < (tools || []).length; i++) names.push(harnessToolLabel(tools[i]));
+    if (names.length <= 1) return names.join("");
+    if (names.length === 2) return names[0] + " 和 " + names[1];
+    return names.slice(0, -1).join("、") + " 和 " + names[names.length - 1];
+  }
+  function harnessRecoverySentence(targets) {
+    var auto = harnessAutoRestoreTools(targets);
+    if (auto.length === 2) return "下次重建时将自动恢复 DSH 和 Codex；Claude Code 需手动同步。";
+    if (auto.length === 1) {
+      var missing = auto[0] === "dsh" ? "codex" : "dsh";
+      return "下次重建时将自动恢复 " + harnessToolLabel(auto[0]) + "；" + harnessToolLabel(missing) + " 和 Claude Code 需手动同步。";
+    }
+    return "下次重建时不会自动恢复任何工具；DSH、Codex 和 Claude Code 均需手动同步。";
+  }
+  function sameHarnessToolSet(a, b) {
+    a = a || []; b = b || [];
+    if (a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) if (b.indexOf(a[i]) < 0) return false;
+    return true;
+  }
+  function harnessClaudeWarningFiles(preview) {
+    var out = [], seen = {};
+    var targets = (preview && preview.targets) || [];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].tool !== "claude") continue;
+      var files = targets[i].files || [];
+      for (var j = 0; j < files.length; j++) {
+        if (!files[j].changed) continue;
+        var kind = harnessFileKind(files[j].path);
+        var display = "", label = "";
+        if (kind === "claude-settings") { display = "~/.claude/settings.json"; label = "网关密钥"; }
+        else if (kind === "mcp") { display = "~/.claude.json"; label = "MCP 认证头"; }
+        if (!display || seen[display]) continue;
+        seen[display] = true;
+        out.push({ path: display, label: label });
+      }
+    }
+    return out;
+  }
   function harnessDiffRowCounts(file) {
     var rows = (file && file.rows) || [];
     var modelsAdded = 0, modelsRemoved = 0, mcpRows = 0;
@@ -3810,6 +3860,8 @@
     var confirmSummary = byId("harness-sync-confirm-summary");
     var confirmFiles = byId("harness-sync-confirm-files");
     var claudeWarn = byId("harness-sync-claude-warning");
+    var claudeWarnFiles = byId("harness-sync-claude-warning-files");
+    var rebuildNoteText = byId("harness-sync-rebuild-note-text");
     var confirmError = byId("harness-sync-confirm-error");
     var confirmProgress = byId("harness-sync-confirm-progress");
     var confirmProgressText = byId("harness-sync-confirm-progress-text");
@@ -3831,7 +3883,9 @@
     var resultAgain = byId("harness-sync-result-again");
     var scopeDialog = byId("harness-sync-scope-drawer");
     var scopeWarning = byId("harness-sync-scope-warning");
+    var scopeWarningTitle = byId("harness-sync-scope-warning-title");
     var scopeWarningText = byId("harness-sync-scope-warning-text");
+    var scopeSubtitle = byId("harness-sync-scope-subtitle");
     var scopeRestore = byId("harness-sync-scope-restore");
     var scopeError = byId("harness-sync-scope-error");
     var scopeSelected = byId("harness-sync-scope-selected");
@@ -3874,6 +3928,8 @@
       operationId: "",
       applying: false,
       confirmedTargets: [],
+      confirmedContents: [],
+      resultTargets: null,
       models: [],
       uncompared: [],
       unchangedFiles: [],
@@ -3943,12 +3999,31 @@
     }
     function updateScopeWarning() {
       var sel = readScope();
-      var shrunk = false;
-      for (var i = 0; i < state.confirmedTargets.length; i++) {
-        if (sel.targets.indexOf(state.confirmedTargets[i]) < 0) shrunk = true;
+      var prev = state.confirmedTargets || [];
+      var hasConfirmed = prev.length > 0;
+      var prevAuto = harnessAutoRestoreTools(prev);
+      var nextAuto = harnessAutoRestoreTools(sel.targets);
+      var autoChanged = hasConfirmed && !sameHarnessToolSet(prevAuto, nextAuto);
+      var selectionChanged = hasConfirmed && (!sameHarnessToolSet(prev, sel.targets) || !sameHarnessToolSet(state.confirmedContents || [], sel.contents));
+      if (scopeSubtitle) scopeSubtitle.textContent = "取消勾选不会删除已写入的配置。" + harnessRecoverySentence(sel.targets);
+      if (scopeWarning) scopeWarning.hidden = !autoChanged;
+      if (scopeWarningTitle && autoChanged) {
+        var dropped = [], added = [];
+        for (var i = 0; i < prevAuto.length; i++) if (nextAuto.indexOf(prevAuto[i]) < 0) dropped.push(prevAuto[i]);
+        for (var j = 0; j < nextAuto.length; j++) if (prevAuto.indexOf(nextAuto[j]) < 0) added.push(nextAuto[j]);
+        scopeWarningTitle.textContent = (dropped.length && !added.length) ? "下次重建的自动恢复范围将缩小" : "下次重建的自动恢复范围将改变";
       }
-      if (scopeWarning) scopeWarning.hidden = !shrunk;
-      if (scopeRestore) scopeRestore.hidden = !shrunk;
+      if (scopeWarningText && autoChanged) {
+        var droppedTools = [], addedTools = [];
+        for (var k = 0; k < prevAuto.length; k++) if (nextAuto.indexOf(prevAuto[k]) < 0) droppedTools.push(prevAuto[k]);
+        for (var m = 0; m < nextAuto.length; m++) if (prevAuto.indexOf(nextAuto[m]) < 0) addedTools.push(nextAuto[m]);
+        if (droppedTools.length && !addedTools.length && nextAuto.length > 0) {
+          scopeWarningText.textContent = "确认后，下次重建时将只自动恢复 " + harnessToolNameList(nextAuto) + "；" + harnessToolNameList(droppedTools) + " 不会自动恢复。当前已写入的文件不会被删除，Claude Code 始终需手动同步。";
+        } else {
+          scopeWarningText.textContent = "确认后，" + harnessRecoverySentence(sel.targets) + "当前已写入的文件不会被删除。";
+        }
+      }
+      if (scopeRestore) scopeRestore.hidden = !(autoChanged || selectionChanged);
       updateScopeSelected();
     }
     function updateScopeCounts() {
@@ -4001,6 +4076,7 @@
     function renderPreview(preview, token, unchanged) {
       state.preview = preview;
       state.token = token || "";
+      state.resultTargets = null;
       state.uncompared = [];
       setHidden(uncompared, true);
       setHidden(loading, true);
@@ -4106,8 +4182,7 @@
       var count = 0;
       var tools = {};
       var toolCount = 0;
-      var selected = state.selection.targets || [];
-      var claude = selected.indexOf("claude") >= 0;
+      var selected = (preview && preview.selection && preview.selection.targets) || state.selection.targets || [];
       for (var i = 0; i < (preview && preview.targets ? preview.targets.length : 0); i++) {
         var target = preview.targets[i];
         for (var j = 0; j < (target.files || []).length; j++) {
@@ -4145,12 +4220,26 @@
         clear(confirmSummary);
         if (count > 0) {
           confirmSummary.appendChild(make("strong", "", "将写入 " + count + " 个文件"));
-          confirmSummary.appendChild(make("span", "harness-confirm-sub", " " + toolCount + " 款工具 · Magpie" + (gateway ? " · " + gateway : "")));
+          confirmSummary.appendChild(make("span", "harness-confirm-sub", toolCount + " 款工具 · Magpie" + (gateway ? " · " + gateway : "")));
         } else {
           confirmSummary.textContent = "将写入配置文件";
         }
       }
-      if (claudeWarn) claudeWarn.hidden = !(claude && hasChanges);
+      var warningFiles = harnessClaudeWarningFiles(preview);
+      if (claudeWarnFiles) {
+        clear(claudeWarnFiles);
+        for (var w = 0; w < warningFiles.length; w++) {
+          var wli = make("li", "");
+          var wico = make("span", "harness-file-ico");
+          wico.innerHTML = '<svg class="ico"><use href="#i-lock"></use></svg>';
+          wli.appendChild(wico);
+          wli.appendChild(make("code", "", warningFiles[w].path));
+          wli.appendChild(make("span", "muted", warningFiles[w].label));
+          claudeWarnFiles.appendChild(wli);
+        }
+      }
+      if (claudeWarn) claudeWarn.hidden = !(warningFiles.length && hasChanges);
+      if (rebuildNoteText) rebuildNoteText.textContent = harnessRecoverySentence(selected);
       confirmErrorHidden();
     }
     function confirmErrorHidden() { setHidden(confirmError, true); }
@@ -4368,6 +4457,8 @@
       return harnessRequest("GET", "/api/sync", null, 15000).then(function (res) {
         if (res.ok && res.data && res.data.confirmed_scope && res.data.confirmed_scope.targets) {
           state.confirmedTargets = res.data.confirmed_scope.targets.slice();
+          state.confirmedContents = (res.data.confirmed_scope.contents || []).slice();
+          updateScopeWarning();
         }
         if (res.ok && res.data && res.data.models) {
           var opts = [];
@@ -4411,7 +4502,9 @@
       var detail = "";
       if (item.result === "failed" || item.result === "blocked" || item.result === "restore_failed") detail = item.reason || item.description || "写入失败，请重试";
       else if (item.result === "pending") detail = "正在写入并核对…";
-      else if (item.tool === "claude") detail = "明文密钥已写入，实际生效情况未验证";
+      else if (item.tool === "claude") {
+        return { headline: headline, detail: item.result === "unchanged" ? "内容已是最新，文件没有改动" : "明文密钥已写入，实际生效情况未验证" };
+      }
       else if (item.result === "unchanged") detail = "内容已是最新，文件没有改动";
       else detail = (item.key_status === "available" ? "任务密钥可用" : (item.key_status === "missing" ? "任务密钥不可用" : "任务密钥可用")) + " · 默认模型未变";
       if (item.description) detail = item.description;
@@ -4510,7 +4603,8 @@
         resultPartial.hidden = !(anyFailure && !pending);
         resultPartial.textContent = anyFailure && !pending ? "部分工具写入失败，其余工具不受影响。可点击「仅重新预览失败项」重试。" : "";
       }
-      var nextText = pending ? "写入完成后会核对任务入口。" : "DSH 和 Codex 将在连接和凭据匹配时自动恢复。Claude Code 的密钥不会自动写入，届时需重新同步。";
+      var resultTargets = state.resultTargets || (state.preview && state.preview.selection && state.preview.selection.targets) || state.selection.targets || [];
+      var nextText = pending ? "写入完成后会核对任务入口。" : harnessRecoverySentence(resultTargets);
       if (resultNextText) resultNextText.textContent = nextText;
       else if (resultNext) resultNext.textContent = nextText;
       if (resultRetry) resultRetry.hidden = !(anyFailure && !pending) || failedTools.length === 0;
@@ -4648,6 +4742,7 @@
       scopeRestore.addEventListener("click", function () {
         var sel = readScope();
         sel.targets = state.confirmedTargets.slice();
+        if (state.confirmedContents && state.confirmedContents.length) sel.contents = state.confirmedContents.slice();
         writeScope(sel);
         updateScopeCounts();
       });
@@ -4708,6 +4803,11 @@
       harnessRequest("GET", "/api/sync", null, 15000).then(function (res) {
         if (res.ok && res.data && res.data.last_sync) {
           var ls = res.data.last_sync;
+          state.resultTargets = (ls.targets || (res.data.confirmed_scope && res.data.confirmed_scope.targets) || []).slice();
+          if (res.data.confirmed_scope && res.data.confirmed_scope.targets) {
+            state.confirmedTargets = res.data.confirmed_scope.targets.slice();
+            state.confirmedContents = (res.data.confirmed_scope.contents || []).slice();
+          }
           renderResult(ls.items || [], ls.status, ls.detail || ls.label || "", false);
           if (ls.pending) {
             setApplying(true, "正在写入工具配置…");
@@ -5034,6 +5134,7 @@
         var status = found ? (found.status || "pending") : (applying ? "pending" : "pending");
         li.setAttribute("data-version-step-status", status);
         li.className = "harness-step " + status;
+        li.appendChild(make("span", "harness-step-dot", String(j + 1)));
         li.appendChild(make("span", "harness-step-label", label));
         var statusLabel = status === "ok" || status === "done" ? "完成" : status === "failed" || status === "error" ? "失败" : (status === "running" || status === "active") ? "进行中" : "等待";
         li.appendChild(make("span", "badge " + (status === "ok" || status === "done" ? "ok" : (status === "failed" || status === "error" ? "err" : "warn")), statusLabel));
