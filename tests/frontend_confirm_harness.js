@@ -5702,6 +5702,7 @@
     env.el("harness-sync-diff-count", "SPAN");
     env.el("harness-sync-preview-summary", "P");
     env.el("harness-sync-preview-warning", "DIV").hidden = true;
+    env.el("harness-sync-preview-hint-text", "SPAN");
     env.el("harness-sync-uptodate", "DIV").hidden = true;
     env.el("harness-sync-unchanged-wrap", "DETAILS").hidden = true;
     env.el("harness-sync-unchanged-count", "SPAN");
@@ -5940,6 +5941,126 @@
     assertNotContains(env.el("harness-sync-claude-warning-files").textContent, "网关密钥", "unchanged settings key label still listed");
     assert(env.el("harness-sync-rebuild-note-text").textContent === "下次重建时不会自动恢复任何工具；DSH、Codex 和 Claude Code 均需手动同步。",
       "confirm rebuild note mismatch: " + env.el("harness-sync-rebuild-note-text").textContent);
+    assertContains(env.el("harness-sync-preview-hint-text").textContent, "MCP 已纳入比对。",
+      "MCP-only preview hint did not describe the selected scope");
+    assertNotContains(env.el("harness-sync-preview-hint-text").textContent, "模型与网关",
+      "MCP-only preview hint still claimed models were included");
+  });
+
+  scenario("harness sync preview hint follows selected contents", async function () {
+    var env = harnessSyncEnv();
+    var state = {
+      keyMode: "ok",
+      modelsMode: "ok",
+      previewCalls: 0,
+      previewPath: "/home/ubuntu/.codex/config.toml"
+    };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+    assertContains(env.el("harness-sync-preview-hint-text").textContent, "模型与网关、MCP 均已纳入比对。",
+      "full-scope preview hint mismatch");
+
+    state.preview = harnessSyncPreviewFixture("/home/ubuntu/.codex/config.toml");
+    state.preview.selection.contents = ["models"];
+    env.el("harness-sync-repreview").click();
+    await env.flush(120);
+    assertContains(env.el("harness-sync-preview-hint-text").textContent, "模型与网关已纳入比对。",
+      "models-only preview hint mismatch");
+    assertNotContains(env.el("harness-sync-preview-hint-text").textContent, "MCP 均已纳入比对",
+      "models-only preview hint still claimed MCP was included");
+
+    state.preview = harnessSyncPreviewFixture("/home/ubuntu/.codex/config.toml");
+    state.preview.selection.contents = ["mcp"];
+    env.el("harness-sync-repreview").click();
+    await env.flush(120);
+    assertContains(env.el("harness-sync-preview-hint-text").textContent, "MCP 已纳入比对。",
+      "MCP-only preview hint mismatch");
+    assertNotContains(env.el("harness-sync-preview-hint-text").textContent, "模型与网关",
+      "MCP-only preview hint still claimed models and gateway were included");
+  });
+
+  scenario("harness sync preview and confirm keep diff counts and file roles consistent", async function () {
+    var env = harnessSyncEnv();
+    var preview = syncPreviewFixture([
+      syncTargetPlan("dsh", [syncFilePlan("/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", true, {
+        added: 10,
+        updated: 1,
+        rows: [
+          { kind: "add", label: "模型 gateway/one" },
+          { kind: "add", label: "模型 gateway/two" },
+          { kind: "add", label: "模型 gateway/three" },
+          { kind: "add", label: "模型 gateway/four" },
+          { kind: "mod", label: "模型 gateway/one · 上下文窗口" }
+        ]
+      })]),
+      syncTargetPlan("codex", [
+        syncFilePlan("/home/ubuntu/.codex/models.json", true, {
+          added: 2,
+          updated: 0,
+          rows: [
+            { kind: "add", label: "模型 gateway/two" },
+            { kind: "add", label: "模型 gateway/four" }
+          ]
+        }),
+        syncFilePlan("/home/ubuntu/.codex/config.toml", true, {
+          added: 12,
+          updated: 1,
+          rows: [
+            { kind: "add", label: "默认模型" },
+            { kind: "add", label: "模型提供方" },
+            { kind: "add", label: "MCP magpie-hub" }
+          ]
+        })
+      ])
+    ], {
+      selection: { targets: ["dsh", "codex"], contents: ["models", "mcp"], default_model: "" },
+      source: syncSourceView({ models_count: 4 })
+    });
+    var state = {
+      keyMode: "ok",
+      modelsMode: "ok",
+      previewCalls: 0,
+      preview: preview
+    };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+
+    var diffRows = env.el("harness-sync-diff-body").children;
+    assert(diffRows.length === 3, "expected 3 preview rows, got " + diffRows.length);
+    var dshDiff = diffRows[0].children[3].textContent;
+    assertContains(dshDiff, "0 个模型 → 4 个模型", "DSH model transition mismatch");
+    assertContains(dshDiff, "新增 10 项，更新 1 项", "DSH diff counts should use generic items");
+    assertNotContains(dshDiff, "10 个模型", "DSH diff counts claimed all items were models");
+
+    var modelsDiff = diffRows[1].children[3].textContent;
+    assertContains(modelsDiff, "2 个模型 → 4 个模型", "models.json model transition mismatch");
+    assertContains(modelsDiff, "新增 2 项", "models.json diff counts should use generic items");
+
+    var configDiff = diffRows[2].children[3].textContent;
+    assertContains(configDiff, "更新配置内容", "config.toml should not be summarized by model count");
+    assertNotContains(configDiff, "个模型 →", "config.toml diff headline still claimed a model transition");
+    assertContains(configDiff, "新增 12 项，更新 1 项", "config.toml diff counts should use generic items");
+
+    env.el("harness-sync-to-confirm").click();
+    await env.flush();
+    var confirmRows = env.el("harness-sync-confirm-files").children;
+    assert(confirmRows.length === 3, "expected 3 confirm rows, got " + confirmRows.length);
+    var dshConfirm = confirmRows[0].children[3].textContent;
+    assertContains(dshConfirm, "模型目录", "DSH patch confirm type mismatch");
+    assertContains(dshConfirm, "新增 10 项，更新 1 项", "DSH confirm counts mismatch");
+    assertNotContains(dshConfirm, "10 个模型", "DSH confirm still said 10 models");
+
+    var modelsConfirm = confirmRows[1].children[3].textContent;
+    assertContains(modelsConfirm, "模型目录", "models.json confirm type mismatch");
+    assertContains(modelsConfirm, "新增 2 项", "models.json confirm counts mismatch");
+    assertNotContains(modelsConfirm, "2 个模型", "models.json confirm still said 2 models");
+
+    var configConfirm = confirmRows[2].children[3].textContent;
+    assertContains(configConfirm, "配置文件", "config.toml confirm type mismatch");
+    assertContains(configConfirm, "新增 12 项，更新 1 项", "config.toml confirm counts mismatch");
+    assertNotContains(configConfirm, "12 个模型", "config.toml confirm still said 12 models");
   });
 
   scenario("harness sync hides Claude plaintext warning when no Claude plaintext file is written", async function () {

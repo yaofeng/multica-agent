@@ -3706,7 +3706,23 @@
     if (p.indexOf(".claude.json") >= 0) return "mcp";
     if (p.indexOf(".claude/settings.json") >= 0) return "claude-settings";
     if (p.indexOf(".claude") >= 0) return "claude";
+    if (p.indexOf("models.json") >= 0) return "models";
+    if (p.indexOf("cordis.patch.yml") >= 0) return "dsh-patch";
+    if (/\.toml$/i.test(p)) return "codex-config";
     return "models";
+  }
+  function harnessFileCarriesModels(kind) {
+    return kind === "models" || kind === "dsh-patch" || kind === "claude-settings" || kind === "claude";
+  }
+  function harnessPreviewScopeHint(contents) {
+    var list = contents || [];
+    var hasModels = list.indexOf("models") >= 0;
+    var hasMCP = list.indexOf("mcp") >= 0;
+    var included = "当前没有可比对的同步内容。";
+    if (hasModels && hasMCP) included = "模型与网关、MCP 均已纳入比对。";
+    else if (hasModels) included = "模型与网关已纳入比对。";
+    else if (hasMCP) included = "MCP 已纳入比对。";
+    return included + "保留当前默认模型，Codex 和 Claude Code 保留来源未知的模型。";
   }
   var HARNESS_AUTO_RESTORE_TOOLS = ["dsh", "codex"];
   function harnessAutoRestoreTools(targets) {
@@ -3764,7 +3780,7 @@
     for (var i = 0; i < rows.length; i++) {
       var label = String((rows[i] && rows[i].label) || "");
       var kind = String((rows[i] && rows[i].kind) || "");
-      if (label.indexOf("模型") === 0) {
+      if (/^模型(?: |$)/.test(label)) {
         if (kind === "add") modelsAdded++;
         if (kind === "del") modelsRemoved++;
       }
@@ -3781,7 +3797,7 @@
       var files = (targets[i] && targets[i].files) || [];
       for (var j = 0; j < files.length; j++) {
         var f = files[j] || {};
-        if (harnessFileKind(f.path) === "mcp") continue;
+        if (!harnessFileCarriesModels(harnessFileKind(f.path))) continue;
         var n = (f.added || 0) + (f.updated || 0) + (f.retained || 0) + (f.removed || 0);
         if (n > total) total = n;
       }
@@ -3798,10 +3814,14 @@
       if (!file.existed) return "无配置 → 4 项 MCP";
       return "4 项 MCP";
     }
+    if (!harnessFileCarriesModels(kind)) {
+      return file.existed ? "更新配置内容" : "无配置 → 新建配置";
+    }
     var models = harnessModelCount(preview);
     if (!models) return file.existed ? "已存在配置" : "无配置";
     var counts = harnessDiffRowCounts(file);
     if (!file.existed) return "无配置 → " + models + " 个模型";
+    if (!counts.modelsAdded && !counts.modelsRemoved) return "更新配置内容";
     var oldModels = Math.max(0, models - counts.modelsAdded + counts.modelsRemoved);
     return oldModels + " 个模型 → " + models + " 个模型";
   }
@@ -3848,6 +3868,7 @@
     var diffCount = byId("harness-sync-diff-count");
     var previewSummary = byId("harness-sync-preview-summary");
     var previewWarning = byId("harness-sync-preview-warning");
+    var previewHint = byId("harness-sync-preview-hint-text");
     var upToDate = byId("harness-sync-uptodate");
     var unchangedWrap = byId("harness-sync-unchanged-wrap");
     var unchangedCount = byId("harness-sync-unchanged-count");
@@ -4087,6 +4108,8 @@
       var addedFiles = 0;
       var updatedFiles = 0;
       var changedTools = 0;
+      var previewContents = (preview && preview.selection && preview.selection.contents) || (state.selection && state.selection.contents) || [];
+      if (previewHint) previewHint.textContent = harnessPreviewScopeHint(previewContents);
       if (diffBody) clear(diffBody);
       if (unchangedList) clear(unchangedList);
       var unchangedFiles = [];
@@ -4172,10 +4195,11 @@
         return { type: "模型和网关", detail: (models || 0) + " 个模型、网关地址与密钥" };
       }
       var parts = [];
-      if (file.added) parts.push("新增 " + file.added + " 个模型");
+      if (file.added) parts.push("新增 " + file.added + " 项");
       if (file.updated) parts.push("更新 " + file.updated + " 项");
       if (file.removed) parts.push("删除 " + file.removed + " 项");
-      return { type: kind === "models" ? "模型目录" : "配置文件", detail: parts.length ? parts.join("，") + "，保留当前默认模型" : "更新配置内容，保留当前默认模型" };
+      var type = (kind === "models" || kind === "dsh-patch") ? "模型目录" : "配置文件";
+      return { type: type, detail: parts.length ? parts.join("，") + "，保留当前默认模型" : "更新配置内容，保留当前默认模型" };
     }
     function renderConfirm(preview, hasChanges) {
       if (confirmFiles) clear(confirmFiles);

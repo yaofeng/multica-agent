@@ -806,7 +806,7 @@ dialog.harness-side-drawer::backdrop { background: rgba(17,24,39,.28); }
 
 .harness-confirm-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 12px; margin: 0; padding: 0; font-size: 19px; line-height: 1.35; font-weight: 700; letter-spacing: -.01em; }
 .harness-confirm-table th { padding: 11px 16px; background: #FAFBFD; border-top: 1px solid #EEF0F5; border-bottom: 1px solid #EEF0F5; font-size: 12.5px; white-space: nowrap; }
-.harness-confirm-table td { padding: 16px; vertical-align: middle; font-size: 13px; border-bottom: 1px solid #F1F2F6; }
+.harness-confirm-table td { padding: 13px 16px; vertical-align: middle; font-size: 13px; border-bottom: 1px solid #F1F2F6; }
 .harness-confirm-table th:first-child, .harness-confirm-table td:first-child { padding-left: 24px; }
 .harness-confirm-table th:last-child, .harness-confirm-table td:last-child { padding-right: 24px; }
 .harness-confirm-table tbody tr:last-child td { border-bottom: 0; }
