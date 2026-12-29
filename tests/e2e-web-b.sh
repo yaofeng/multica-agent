@@ -1023,7 +1023,10 @@ for needle in [
     assert needle in result["query_html"], (needle, result["query_html"])
 for period in ("today", "7d", "30d"):
     assert result["query_html"].count('data-magpie-period="%s"' % period) == 2, (period, result["query_html"])
-assert "近 30 天常用" not in result["query_html"], result["query_html"]
+assert '<article class="card magpie-top-models" id="magpie-top-models">' in result["query_html"], result["query_html"]
+assert '<div id="magpie-top-models-content">' in result["query_html"], result["query_html"]
+assert '<ul class="bars top">' in result["query_html"], result["query_html"]
+assert "近 30 天常用" in result["query_html"], result["query_html"]
 assert "unpriced" not in result["query_html"], result["query_html"]
 assert open(state_path, "rb").read() == before_state, "query changed state.json"
 assert gateway_lines() == ["GET /v1/magpie/me"], gateway_lines()
@@ -1102,12 +1105,11 @@ q = result["query"]
 assert q["name"] == "空***" and not q.get("limits") and not q.get("models") and not q.get("top_models"), q
 for item in q["usage"]:
     assert item["total"] == "未知", item
-for needle in [
-    "未设额度限制", "近 30 天暂无模型使用记录。", "这组密钥没有可用模型。",
-    "网关未返回 Claude 档位配置。", "0 个模型",
-]:
+for needle in ["未设额度限制", "近 30 天暂无模型使用记录。"]:
     assert needle in result["query_html"], (needle, result["query_html"])
-assert "密钥模型 0 个" not in result["query_html"], result["query_html"]
+for needle in ["这组密钥没有可用模型。", "网关未返回 Claude 档位配置。", "0 个模型"]:
+    assert needle in result["key_models_html"], (needle, result["key_models_html"])
+assert "密钥模型 0 个" not in result["key_models_html"], result["key_models_html"]
 code, result, text = client.api("POST", "/api/magpie/models/refresh", {})
 assert code == 200 and result.get("ok") is True, result
 assert not result["models"].get("models"), result["models"]
