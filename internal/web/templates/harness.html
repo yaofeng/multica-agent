@@ -23,6 +23,9 @@
 <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
 <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
 <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></symbol>
+<symbol id="i-terminal" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></symbol>
+<symbol id="i-chev" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></symbol>
 <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
 </defs></svg>
 <div class="shell">
@@ -42,94 +45,132 @@
 </form>
 </div>
 </header>
-<main class="main" id="harness-page" data-magpie-state="{{.View.MagpieState}}" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-startup-trigger="{{with .View.Startup}}{{.Trigger}}{{end}}">
-<section class="page">
-<header class="phead">
-<div class="harness-headline">
+<main class="main harness-main" id="harness-page" data-magpie-state="{{.View.MagpieState}}" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-startup-trigger="{{with .View.Startup}}{{.Trigger}}{{end}}">
+<section class="page harness-page">
+<header class="phead harness-headline">
+<div class="harness-headline-main">
 <h1>Harness</h1>
-<p class="sub"><span class="chip harness-env">{{.View.Container}}</span> <span class="harness-magpie-state" data-harness-magpie><i class="led {{if eq .View.MagpieState "takeover"}}ok{{else if eq .View.MagpieState "manual_recovery"}}warn{{end}}"></i>Magpie {{.View.MagpieLabel}}{{if .View.MagpieTarget}} · <code>{{.View.MagpieTarget}}</code>{{end}}</span>{{if .View.GeneratedAt}}{{$det := adminTime .View.GeneratedAt .Now}} <span class="muted">· <time title="{{$det.Title}}" datetime="{{$det.Datetime}}">{{$det.Display}}</time> 检测</span>{{end}}</p>
+<p class="sub harness-subline">
+<span class="harness-env">{{.View.Container}}</span>
+<span class="harness-subsep" aria-hidden="true">|</span>
+<span class="harness-magpie-state" data-harness-magpie><i class="dot {{if eq .View.MagpieState "takeover"}}ok{{else if eq .View.MagpieState "manual_recovery"}}warn{{end}}"></i>Magpie {{.View.MagpieLabel}}{{if .View.MagpieTarget}} · <code>{{.View.MagpieTarget}}</code>{{end}}</span>
+{{if .View.GeneratedAt}}{{$det := adminTime .View.GeneratedAt .Now}}<span class="harness-subsep" aria-hidden="true">|</span><span class="muted"><time title="{{$det.Title}}" datetime="{{$det.Datetime}}">{{$det.Display}}</time> 检测</span>{{end}}
+</p>
 </div>
 <div class="pact harness-actions">
 <button type="button" class="btn" id="harness-refresh-all"><svg class="ico"><use href="#i-sync"/></svg>全部刷新</button>
-<a class="btn primary" id="harness-sync-entry" href="/harness/sync"><svg class="ico"><use href="#i-check"/></svg>同步配置</a>
+<a class="btn primary" id="harness-sync-entry" href="/harness/sync"><svg class="ico"><use href="#i-sync"/></svg>同步配置</a>
 </div>
 </header>
 {{with .View.Startup}}
 <div class="harness-startup-banner tone-{{.Tone}}" id="harness-startup-banner" data-startup-record data-startup-status="{{.Status}}" data-startup-trigger="{{.Trigger}}">
-<span class="hico"><svg class="ico"><use href="#i-info"/></svg></span>
+<span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
 <div class="htext">
-<strong>{{.TriggerText}} · {{.Label}}</strong>
+<strong>{{if .Label}}{{.Label}}{{else}}{{.TriggerText}}{{end}}</strong>
 <span>{{.Summary}}</span>
 </div>
-<button type="button" class="btn sm" id="harness-startup-jump" data-harness-startup-jump>查看启动记录</button>
+<button type="button" class="harness-startup-jump" id="harness-startup-jump" data-harness-startup-jump><svg class="ico"><use href="#i-clock"/></svg>启动记录</button>
 </div>
 {{else}}
-<div class="harness-startup-banner" id="harness-startup-banner" data-startup-record>
-<strong>启动记录</strong><span>暂无启动恢复记录。</span>
+<div class="harness-startup-banner harness-startup-empty" id="harness-startup-banner" data-startup-record>
+<span class="hico"><svg class="ico"><use href="#i-clock"/></svg></span>
+<div class="htext"><strong>启动记录</strong><span>暂无启动恢复记录。</span></div>
 </div>
 {{end}}
 <p class="error" id="harness-refresh-error" role="alert" hidden></p>
 <div class="harness-grid" id="harness-cards">
 {{range .View.Tools}}
-<article class="card harness-card" data-harness-tool="{{.ID}}" data-tool-name="{{.Name}}" data-package="{{.Package}}" data-current="{{.CurrentVersion}}" data-latest="{{.LatestVersion}}" data-previous="{{.PreviousVersion}}" data-initial="{{.InitialVersion}}" data-install-source="{{.InstallSource}}">
-<header class="chead">
-<span class="cico n"><svg class="ico"><use href="{{if eq .ID "claude"}}#i-key{{else if eq .ID "codex"}}#i-server{{else}}#i-cpu{{end}}"/></svg></span>
+<article class="card harness-card" data-harness-tool="{{.ID}}" data-tool-name="{{.Name}}" data-package="{{.Package}}" data-install-source="{{.InstallSource}}" data-current="{{.CurrentVersion}}" data-latest="{{.LatestVersion}}" data-previous="{{.PreviousVersion}}" data-initial="{{.InitialVersion}}" data-cli-path="{{.CLIPath}}" data-task-entry="{{.TaskEntry}}">
+<header class="harness-card-header">
+<span class="harness-tool-icon tool-{{.ID}}"><svg class="ico"><use href="{{if eq .ID "dsh"}}#i-terminal{{else if eq .ID "codex"}}#i-box{{else}}#i-cpu{{end}}"/></svg></span>
+<div class="harness-card-title">
 <h2>{{.Name}}</h2>
-{{if .Executable}}<span class="badge ok" data-harness-exec="{{.ID}}">可执行</span>{{else}}<span class="badge warn" data-harness-exec="{{.ID}}">不可用</span>{{end}}
-{{if .LatestKnown}}{{if ne .LatestVersion .CurrentVersion}}<span class="badge warn">可升级</span>{{else}}<span class="badge ok">已是最新</span>{{end}}{{end}}
-<span class="spacer"></span>
-<code class="harness-package">{{.Package}}</code>
-</header>
-<div class="harness-card-section">
-<div class="harness-meta-row"><span class="harness-label">安装来源</span><span>{{.InstallSource}} · npm</span></div>
-<div class="harness-meta-row"><span class="harness-label">当前版本</span><strong data-harness-current="{{.ID}}">{{if .CurrentVersion}}{{.CurrentVersion}}{{else}}未安装{{end}}</strong>{{if .InitialVersion}}<span class="tag">镜像初始版 {{.InitialVersion}}</span>{{end}}</div>
-<div class="harness-meta-row"><span class="harness-label">最新版本</span><span data-harness-latest="{{.ID}}">{{if .LatestKnown}}{{.LatestVersion}}{{else}}尚未刷新{{end}}</span>{{if .RegistryError}}<span class="tag warn">查询失败</span>{{end}}</div>
+<span class="harness-card-subtitle">{{.InstallSubtitle}}</span>
 </div>
-<div class="harness-card-section">
+<span class="harness-exec-status {{if .Executable}}ok{{else}}warn{{end}}" data-harness-exec="{{.ID}}"><i class="dot {{if .Executable}}ok{{else}}warn{{end}}"></i>{{if .Executable}}可执行{{else}}不可执行{{end}}</span>
+</header>
+<div class="harness-version-panel">
+<div class="harness-version-stat">
+<span class="harness-stat-label">当前版本</span>
+<strong class="harness-stat-value" data-harness-current="{{.ID}}">{{if .CurrentVersion}}{{.CurrentVersion}}{{else}}未安装{{end}}</strong>
+</div>
+<div class="harness-version-stat">
+<span class="harness-stat-label">最新版本</span>
+{{if .LatestKnown}}
+<strong class="harness-stat-value{{if ne .LatestVersion .CurrentVersion}} is-new{{end}}" data-harness-latest="{{.ID}}">{{if .LatestVersion}}{{.LatestVersion}}{{else}}—{{end}}</strong>
+{{else}}
+<span class="harness-stat-value is-empty" data-harness-latest="{{.ID}}">— <small>未刷新</small></span>
+{{end}}
+{{if .RegistryError}}<span class="harness-stat-note">查询失败</span>{{end}}
+</div>
+</div>
+<section class="harness-card-section harness-summary-section">
+<header class="harness-section-head">
 <h3>配置摘要</h3>
-<dl class="kv harness-kv">
-<div><dt>受管配置</dt><dd><strong>{{.Summary.ManagedModels}}</strong> 模型 · <strong>{{.Summary.MCPCount}}</strong> 项 MCP</dd></div>
-<div><dt>默认模型</dt><dd>{{.Summary.DefaultModel}}</dd></div>
-<div><dt>网关</dt><dd>{{if ne .Summary.Gateway "未配置"}}<code>{{.Summary.Gateway}}</code>{{else}}未配置{{end}}</dd></div>
-<div><dt>任务密钥</dt><dd>{{.Summary.KeyStatus}}</dd></div>
+<span class="status-pill {{.SummaryTone}}">{{.SummaryStatus}}</span>
+</header>
+<dl class="harness-summary-list">
+<div><dt>受管配置</dt><dd><strong>{{.Summary.ManagedModels}}</strong> 个模型 · <strong>{{.Summary.MCPCount}}</strong> 项 MCP</dd></div>
+<div><dt>默认模型</dt><dd>{{if .Summary.DefaultModel}}{{.Summary.DefaultModel}}{{else}}未设置{{end}}</dd></div>
+<div><dt>网关</dt><dd class="harness-gateway">{{if ne .Summary.Gateway "未配置"}}<span title="{{.Summary.Gateway}}">{{.Summary.Gateway}}</span>{{else}}未配置{{end}}</dd></div>
+<div><dt>{{if eq .ID "claude"}}文件凭据{{else}}任务密钥{{end}}</dt><dd class="harness-key-value {{.KeyTone}}"><span class="sr-only">{{.Summary.KeyStatus}}</span>{{.KeyLabel}}</dd></div>
 <div><dt>最近恢复</dt><dd>{{if .Summary.LastRestore}}{{.Summary.LastRestore}}{{else}}暂无记录{{end}}</dd></div>
 </dl>
-</div>
-<div class="harness-card-section">
+</section>
+<section class="harness-card-section harness-path-section">
 <h3>运行与配置路径</h3>
-<dl class="kv harness-kv">
-<div><dt>CLI</dt><dd><code>{{.CLIDisplay}}</code></dd></div>
-<div><dt>任务入口</dt><dd><code>{{.TaskEntryText}}</code>{{if .Direct}}<span class="tag">直接调用</span>{{end}}</dd></div>
-<div><dt>配置文件</dt><dd class="harness-files">{{range .Files}}<div class="harness-file{{if .Missing}} missing{{end}}"><code>{{.Display}}</code>{{if .Missing}}<span class="tag warn">文件缺失</span>{{else}}<span class="tag ok">已写入</span>{{end}}</div>{{end}}</dd></div>
-</dl>
+<dl class="harness-path-list">
+<div class="harness-path-item">
+<dt>CLI</dt>
+<dd><code>{{.CLIDisplay}}</code></dd>
 </div>
+<div class="harness-path-item">
+<dt>任务入口 · {{if .Direct}}直接执行{{else}}wrapper{{end}}</dt>
+<dd><code>{{.TaskEntryDisplay}}</code></dd>
+</div>
+<div class="harness-path-item harness-files-item">
+<dt>配置文件{{if .MissingFiles}}<span class="tag warn">文件缺失</span>{{end}}</dt>
+<dd class="harness-files">{{range .Files}}<div class="harness-file{{if .Missing}} missing{{end}}"><code>{{.Display}}</code></div>{{end}}</dd>
+</div>
+</dl>
+</section>
 <footer class="harness-card-actions">
-<button type="button" class="btn sm" data-harness-manage="{{.ID}}">管理版本</button>
-{{if .LatestKnown}}{{if ne .LatestVersion .CurrentVersion}}<button type="button" class="btn sm primary" data-harness-upgrade="{{.ID}}" data-version="{{.LatestVersion}}">升级</button>{{end}}{{end}}
-<button type="button" class="btn sm" data-harness-manage="{{.ID}}" data-mode="all">其他版本</button>
-<button type="button" class="btn ghost sm" data-harness-detail="{{.ID}}">详情</button>
+{{if and .LatestKnown (ne .LatestVersion .CurrentVersion)}}
+<button type="button" class="btn harness-upgrade-btn" data-harness-upgrade="{{.ID}}" data-version="{{.LatestVersion}}"><span class="harness-btn-arrow" aria-hidden="true">↑</span>升级</button>
+<button type="button" class="btn" data-harness-manage="{{.ID}}" data-mode="all">其他版本</button>
+{{else}}
+<button type="button" class="btn" data-harness-manage="{{.ID}}">管理版本</button>
+{{end}}
+<span class="spacer"></span>
+<button type="button" class="harness-detail-link" data-harness-detail="{{.ID}}" aria-expanded="false">详情 <span aria-hidden="true">›</span></button>
 </footer>
-<div class="harness-detail" id="harness-detail-{{.ID}}" hidden>
-<dl class="kv">
-<div><dt>完整 CLI 路径</dt><dd><code>{{.CLIPath}}</code></dd></div>
-<div><dt>任务入口</dt><dd><code>{{.TaskEntry}}</code></dd></div>
-<div><dt>安装来源</dt><dd>{{.InstallSource}}</dd></div>
-<div><dt>上一版本</dt><dd>{{if .PreviousVersion}}{{.PreviousVersion}}{{else}}无{{end}}</dd></div>
-<div><dt>配置路径</dt><dd>{{range .Files}}<div><code>{{.Path}}</code></div>{{end}}</dd></div>
-</dl>
-</div>
 </article>
 {{end}}
 </div>
 
-<section class="card harness-startup-section" id="harness-startup-record">
-<header class="chead"><h2>启动记录</h2><span class="cmute">容器重建后首次启动的自动恢复结果</span></header>
+<details class="card harness-startup-section" id="harness-startup-record">
+<summary class="harness-startup-summary">
+<span class="harness-startup-summary-title"><svg class="ico"><use href="#i-clock"/></svg>启动记录</span>
 {{with .View.Startup}}
-<p class="sub"><strong>{{.TriggerText}}</strong> · {{.Label}}{{if .At}} · <span class="muted">{{.At}}</span>{{end}}{{if .Summary}} · {{.Summary}}{{end}}</p>
+<span class="muted harness-startup-summary-text">{{.Label}}{{if .At}}{{$sat := adminTime .At $.Now}} · <time title="{{$sat.Title}}" datetime="{{$sat.Datetime}}">{{$sat.Display}}</time>{{end}}</span>
+{{else}}
+<span class="muted harness-startup-summary-text">暂无启动恢复记录</span>
+{{end}}
+<span class="harness-startup-chev"><svg class="ico"><use href="#i-chev"/></svg></span>
+</summary>
+<div class="harness-startup-body">
+{{with .View.Startup}}
+<div class="harness-startup-record-head">
+<div><strong>{{.TriggerText}} · {{.Label}}</strong>{{if .Summary}}<p class="muted">{{.Summary}}</p>{{end}}</div>
+{{if .At}}{{$sat := adminTime .At $.Now}}<span class="muted"><time title="{{$sat.Title}}" datetime="{{$sat.Datetime}}">{{$sat.Display}}</time></span>{{end}}
+</div>
 <div class="harness-startup-items">
 {{range .Items}}
 <div class="harness-startup-item tone-{{.Tone}}" data-startup-tool="{{.Tool}}" data-startup-item-status="{{.Status}}">
-<b>{{.Label}}</b><span class="tag {{if eq .Tone "ok"}}ok{{else if eq .Tone "err"}}err{{else if eq .Tone "warn"}}warn{{end}}">{{if eq .Status "restored"}}已恢复{{else if eq .Status "unchanged"}}无需变更{{else if eq .Status "skipped"}}已跳过{{else if eq .Status "failed"}}失败{{else if eq .Status "partial"}}部分完成{{else}}{{.Status}}{{end}}</span>
+<div class="harness-startup-item-main">
+<b>{{.Label}}</b>
+<span class="tag {{if eq .Tone "ok"}}ok{{else if eq .Tone "err"}}err{{else if eq .Tone "warn"}}warn{{end}}">{{if eq .Status "restored"}}已恢复{{else if eq .Status "unchanged"}}无需变更{{else if eq .Status "skipped"}}已跳过{{else if eq .Status "failed"}}失败{{else if eq .Status "partial"}}部分完成{{else}}{{.Status}}{{end}}</span>
+</div>
 <p class="muted">{{.Detail}}</p>
 </div>
 {{end}}
@@ -137,50 +178,128 @@
 {{else}}
 <p class="muted">暂无启动恢复记录。</p>
 {{end}}
-</section>
-{{with .View.LastSync}}
-<section class="card harness-lastsync-section">
-<header class="chead"><h2>最近同步</h2><span class="muted">{{.AtText}}</span><span class="spacer"></span><a class="lnk" href="/harness/sync?result=1">查看同步结果 →</a></header>
-<p class="sub">{{.Label}} · {{.Detail}}</p>
-</section>
-{{end}}
+</div>
+</details>
 </section>
 </main>
 </div>
 
-<dialog id="harness-version-drawer" class="modal harness-drawer" aria-labelledby="harness-version-title">
-<form method="dialog" id="harness-version-form">
-<header class="harness-drawer-head">
-<div><h3 id="harness-version-title">管理 <span id="harness-version-tool-name">版本</span></h3>
-<p class="muted" id="harness-version-current-line"></p></div>
-<button type="button" class="btn ghost sm" id="harness-version-close" aria-label="关闭">×</button>
-</header>
-<div class="harness-drawer-body">
-<div class="harness-version-toolbar">
-<label class="harness-search"><svg class="ico"><use href="#i-search"/></svg><input type="search" id="harness-version-search" placeholder="搜索已发布版本"></label>
-<button type="button" class="btn sm" id="harness-version-refresh">刷新版本</button>
-<label class="harness-check"><input type="checkbox" id="harness-version-prerelease"> 显示预发布版本</label>
+<dialog id="harness-detail-drawer" class="modal harness-drawer harness-side-drawer" aria-labelledby="harness-detail-title">
+<div class="harness-drawer-form">
+<header class="harness-drawer-head harness-side-head">
+<div>
+<h3 id="harness-detail-title">工具详情</h3>
+<p class="muted" id="harness-detail-subtitle">版本、调用链与同步范围</p>
 </div>
+<button type="button" class="harness-icon-btn" id="harness-detail-close" aria-label="关闭详情"><svg class="ico"><use href="#i-x"/></svg></button>
+</header>
+<div class="harness-drawer-body harness-side-body">
+{{range .View.Tools}}
+<section class="harness-detail-panel" id="harness-detail-panel-{{.ID}}" data-harness-detail-panel="{{.ID}}" hidden>
+<div class="harness-detail-identity">
+<span class="harness-tool-icon tool-{{.ID}}"><svg class="ico"><use href="{{if eq .ID "dsh"}}#i-terminal{{else if eq .ID "codex"}}#i-box{{else}}#i-cpu{{end}}"/></svg></span>
+<div><h4>{{.Name}}</h4><code>{{.Package}}</code></div>
+</div>
+<section class="harness-detail-section">
+<h4>版本与安装</h4>
+<dl class="harness-detail-kv">
+<div><dt>包名</dt><dd><code>{{.Package}}</code></dd></div>
+<div><dt>安装来源</dt><dd>{{.InstallSubtitle}}</dd></div>
+<div><dt>当前版本</dt><dd>{{if .CurrentVersion}}{{.CurrentVersion}}{{else}}未安装{{end}}</dd></div>
+<div><dt>最新版本</dt><dd>{{if .LatestKnown}}{{if .LatestVersion}}{{.LatestVersion}}{{else}}—{{end}}{{else}}尚未刷新{{end}}</dd></div>
+<div><dt>镜像初始版</dt><dd>{{if .InitialVersion}}{{.InitialVersion}}{{else}}—{{end}}</dd></div>
+<div><dt>上一可用版</dt><dd>{{if .PreviousVersion}}{{.PreviousVersion}}{{else}}无{{end}}</dd></div>
+</dl>
+</section>
+<section class="harness-detail-section">
+<h4>完整调用链</h4>
+<dl class="harness-detail-kv">
+<div><dt>CLI 入口</dt><dd><code>{{.CLIDisplay}}</code></dd></div>
+<div><dt>任务入口</dt><dd><code>{{.TaskEntryDisplay}}</code><span class="harness-inline-note">{{if .Direct}}直接执行{{else}}wrapper{{end}}</span></dd></div>
+<div><dt>Node 检查</dt><dd><span class="harness-check-state {{if eq .NodeCheck "可用"}}ok{{else}}warn{{end}}">{{.NodeCheck}}</span></dd></div>
+<div><dt>pnpm 检查</dt><dd><span class="harness-check-state {{if eq .PnpmCheck "可用"}}ok{{else}}warn{{end}}">{{.PnpmCheck}}</span></dd></div>
+</dl>
+</section>
+<section class="harness-detail-section">
+<h4>同步范围</h4>
+<dl class="harness-detail-kv">
+<div><dt>默认模型</dt><dd>{{if .Summary.DefaultModel}}{{.Summary.DefaultModel}}{{else}}未设置{{end}}</dd></div>
+<div><dt>受管配置</dt><dd><strong>{{.Summary.ManagedModels}}</strong> 个模型 · <strong>{{.Summary.MCPCount}}</strong> 项 MCP</dd></div>
+<div><dt>最近恢复</dt><dd>{{if .Summary.LastRestore}}{{.Summary.LastRestore}}{{else}}暂无记录{{end}}</dd></div>
+{{with $.View.LastSync}}
+<div><dt>最近同步</dt><dd>{{.Label}}{{if .AtText}} · {{.AtText}}{{end}}</dd></div>
+<div><dt>同步工具</dt><dd>{{range $i, $t := .Targets}}{{if $i}}、{{end}}{{syncToolName $t}}{{end}}</dd></div>
+<div><dt>同步内容</dt><dd>{{range $i, $c := .Contents}}{{if $i}}、{{end}}{{if eq $c "models"}}模型和网关{{else if eq $c "mcp"}}MCP{{else}}{{$c}}{{end}}{{end}}</dd></div>
+{{else}}
+<div><dt>最近同步</dt><dd>暂无手动同步记录</dd></div>
+{{end}}
+</dl>
+</section>
+<section class="harness-detail-section">
+<h4>配置文件</h4>
+<ul class="harness-detail-files">
+{{range .Files}}
+<li class="{{if .Missing}}missing{{end}}"><code>{{.Display}}</code>{{if .Missing}}<span class="tag warn">文件缺失</span>{{else}}<span class="tag ok">已存在</span>{{end}}{{if .Note}}<span class="muted">{{.Note}}</span>{{end}}</li>
+{{end}}
+</ul>
+</section>
+</section>
+{{end}}
+</div>
+</div>
+</dialog>
+
+<dialog id="harness-version-drawer" class="modal harness-drawer harness-side-drawer" aria-labelledby="harness-version-title">
+<form method="dialog" id="harness-version-form" class="harness-drawer-form">
+<header class="harness-drawer-head harness-side-head">
+<div><h3 id="harness-version-title">管理 <span id="harness-version-tool-name">工具</span> 版本</h3></div>
+<button type="button" class="harness-icon-btn" id="harness-version-close" aria-label="关闭"><svg class="ico"><use href="#i-x"/></svg></button>
+</header>
+<div class="harness-drawer-body harness-side-body">
+<div class="harness-version-overview">
+<div>
+<span class="harness-vlabel">当前生效</span>
+<strong class="harness-vcurrent" id="harness-version-current-value">—</strong>
+</div>
+<div>
+<span class="harness-vlabel">程序目录</span>
+<span class="harness-dir-state"><i class="dot ok"></i><span id="harness-version-dir-state">{{.View.User}} 可写 · {{if .View.NativeMode}}本地持久化{{else}}重建后保留{{end}}</span></span>
+</div>
+</div>
+<div class="harness-version-package-row">
+<code id="harness-version-current-line"></code>
+<button type="button" class="lnk" id="harness-version-refresh">刷新版本</button>
+</div>
+<label class="harness-search harness-version-search"><svg class="ico"><use href="#i-search"/></svg><input type="search" id="harness-version-search" placeholder="搜索已发布的版本号"></label>
 <p id="harness-version-error" class="error" role="alert" hidden></p>
-<div id="harness-version-list" class="harness-version-list" role="listbox"></div>
+<div class="harness-vlist-head">
+<strong>选择版本</strong>
+<label class="harness-check"><input type="checkbox" id="harness-version-prerelease"> 显示预发布</label>
+</div>
+<div id="harness-version-list" class="harness-version-list" role="radiogroup" aria-label="选择版本"></div>
+<button type="button" class="harness-more-link" id="harness-version-more" hidden>更多已发布版本 <svg class="ico"><use href="#i-chev"/></svg></button>
 <div class="harness-upgrade-impact" id="harness-upgrade-impact">
 <strong>升级影响</strong>
-<p id="harness-upgrade-impact-text">升级会切换当前版本并重建 CLI 入口；正在运行的任务不受影响，重启工具后生效。配置同步与版本切换互斥。</p>
+<p class="harness-impact-route" id="harness-upgrade-impact-route">— → —</p>
+<p id="harness-upgrade-impact-text">选择一个版本后查看切换影响；切换会保留当前配置并核对任务入口。</p>
 </div>
 <ol class="harness-progress" id="harness-version-steps" hidden>
-<li data-version-step="prepare"><span>1</span>准备</li>
-<li data-version-step="verify"><span>2</span>校验</li>
-<li data-version-step="switch"><span>3</span>切换</li>
-<li data-version-step="entry"><span>4</span>核对任务入口</li>
+<li data-version-step="prepare"><span class="harness-step-dot">1</span><span class="harness-step-label">准备</span></li>
+<li data-version-step="verify"><span class="harness-step-dot">2</span><span class="harness-step-label">校验</span></li>
+<li data-version-step="switch"><span class="harness-step-dot">3</span><span class="harness-step-label">切换</span></li>
+<li data-version-step="entry"><span class="harness-step-dot">4</span><span class="harness-step-label">核对任务入口</span></li>
 </ol>
 <p id="harness-version-progress-detail" class="muted" aria-live="polite"></p>
 </div>
 <footer class="harness-drawer-actions">
-<button type="button" class="btn ghost" id="harness-version-rollback">回退上一可用版</button>
-<button type="button" class="btn ghost" id="harness-version-initial">恢复镜像初始版</button>
-<span class="spacer"></span>
+<div class="harness-drawer-actions-left">
+<button type="button" class="btn ghost sm" id="harness-version-rollback">回退上一可用版</button>
+<button type="button" class="btn ghost sm" id="harness-version-initial">恢复镜像初始版</button>
+</div>
+<div class="harness-drawer-actions-right">
 <button type="button" class="btn" id="harness-version-cancel">取消</button>
 <button type="button" class="btn primary" id="harness-version-confirm" disabled>确认切换</button>
+</div>
 </footer>
 </form>
 </dialog>

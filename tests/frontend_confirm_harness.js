@@ -5691,6 +5691,8 @@
     };
     env.el("harness-sync-loading", "DIV");
     env.el("harness-sync-error", "P").hidden = true;
+    env.el("harness-sync-error-text", "SPAN");
+    env.el("harness-sync-error-retry", "BUTTON").textContent = "重新获取并比对";
     env.el("harness-sync-uncompared", "DIV").hidden = true;
     env.el("harness-sync-uncompared-summary", "SPAN");
     env.el("harness-sync-uncompared-list", "UL");
@@ -5702,6 +5704,7 @@
     env.el("harness-sync-diff-count", "SPAN");
     env.el("harness-sync-preview-summary", "P");
     env.el("harness-sync-preview-warning", "DIV").hidden = true;
+    env.el("harness-sync-preview-hint-text", "SPAN");
     env.el("harness-sync-uptodate", "DIV").hidden = true;
     env.el("harness-sync-unchanged-wrap", "DETAILS").hidden = true;
     env.el("harness-sync-unchanged-count", "SPAN");
@@ -5714,6 +5717,8 @@
     env.el("harness-sync-confirm-summary", "P");
     env.el("harness-sync-confirm-files", "UL");
     env.el("harness-sync-claude-warning", "DIV").hidden = true;
+    env.el("harness-sync-claude-warning-files", "UL");
+    env.el("harness-sync-rebuild-note-text", "SPAN");
     env.el("harness-sync-confirm-error", "P").hidden = true;
     env.el("harness-sync-confirm-progress", "DIV").hidden = true;
     env.el("harness-sync-confirm-progress-text", "P");
@@ -5724,10 +5729,22 @@
     env.el("harness-sync-result-summary", "P");
     env.el("harness-sync-result-partial", "DIV").hidden = true;
     env.el("harness-sync-result-next", "DIV");
+    env.el("harness-sync-result-next-text", "P");
+    env.el("harness-sync-result-stats", "P");
+    env.el("harness-sync-result-summary", "H2");
+    env.el("harness-sync-result-time", "SPAN");
+    env.el("harness-sync-result-banner", "DIV");
+    env.el("harness-sync-result-unchanged", "DETAILS").hidden = true;
+    env.el("harness-sync-result-unchanged-count", "SPAN");
+    env.el("harness-sync-result-unchanged-list", "UL");
     env.el("harness-sync-result-retry", "BUTTON").hidden = true;
     env.el("harness-sync-result-again", "BUTTON");
     var scopeDialog = env.el("harness-sync-scope-drawer", "DIALOG");
-    env.el("harness-sync-scope-warning", "P");
+    env.el("harness-sync-scope-warning", "DIV");
+    env.el("harness-sync-scope-warning-title", "STRONG");
+    env.el("harness-sync-scope-warning-text", "SPAN");
+    env.el("harness-sync-scope-subtitle", "P");
+    env.el("harness-sync-scope-selected", "SPAN");
     env.el("harness-sync-scope-restore", "BUTTON");
     env.el("harness-sync-scope-cancel", "BUTTON");
     env.el("harness-sync-scope-apply", "BUTTON");
@@ -5779,7 +5796,7 @@
   function harnessSyncResponder(env, state) {
     return function (req) {
       if (req.path === "/api/sync" && req.method === "GET") {
-        return { status: 200, data: { confirmed_scope: { targets: ["dsh", "codex", "claude"] } } };
+        return { status: 200, data: { confirmed_scope: state.confirmedScope || { targets: ["dsh", "codex", "claude"], contents: ["models", "mcp"] } } };
       }
       if (req.path === "/api/magpie/key/query" && req.method === "POST") {
         if (state.keyMode === "timeout") return { hang: true };
@@ -5797,7 +5814,7 @@
         state.previewCalls++;
         return {
           status: 200,
-          data: { preview: harnessSyncPreviewFixture(state.previewPath), confirm_token: "harness-token-" + state.previewCalls }
+          data: { preview: state.preview || harnessSyncPreviewFixture(state.previewPath), confirm_token: "harness-token-" + state.previewCalls }
         };
       }
       return { status: 404, data: { error: "unexpected " + req.method + " " + req.path } };
@@ -5897,6 +5914,410 @@
     assertContains(env.el("harness-sync-diff-body").textContent, "~/.codex/config.toml", "source retry did not show new preview");
   });
 
+  scenario("harness sync only Claude MCP lists only ~/.claude.json in plaintext warning", async function () {
+    var env = harnessSyncEnv();
+    var state = {
+      keyMode: "ok",
+      modelsMode: "ok",
+      previewCalls: 0,
+      preview: {
+        selection: { targets: ["claude"], contents: ["mcp"], default_model: "", change_default_model: false },
+        targets: [{
+          tool: "claude", changed_files: 1, files: [
+            { path: "/home/ubuntu/.claude/settings.json", existed: true, changed: false, added: 0, updated: 0, removed: 0 },
+            { path: "/home/ubuntu/.claude.json", existed: true, changed: true, added: 0, updated: 1, removed: 0 }
+          ]
+        }],
+        warnings: [], has_changes: true, changes: 1, total_files: 2, blocked: false
+      }
+    };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+    assert(!env.el("harness-sync-claude-warning").hidden, "claude warning hidden for MCP plaintext file");
+    assert(env.el("harness-sync-claude-warning-files").children.length === 1,
+      "claude warning should list only the changed plaintext file, got " + env.el("harness-sync-claude-warning-files").children.length);
+    assertContains(env.el("harness-sync-claude-warning-files").textContent, "~/.claude.json", "MCP plaintext file missing");
+    assertContains(env.el("harness-sync-claude-warning-files").textContent, "MCP 认证头", "MCP plaintext label missing");
+    assertNotContains(env.el("harness-sync-claude-warning-files").textContent, "settings.json", "unchanged settings file still listed");
+    assertNotContains(env.el("harness-sync-claude-warning-files").textContent, "网关密钥", "unchanged settings key label still listed");
+    assert(env.el("harness-sync-rebuild-note-text").textContent === "下次重建时不会自动恢复任何工具；DSH、Codex 和 Claude Code 均需手动同步。",
+      "confirm rebuild note mismatch: " + env.el("harness-sync-rebuild-note-text").textContent);
+    assertContains(env.el("harness-sync-preview-hint-text").textContent, "MCP 已纳入比对。",
+      "MCP-only preview hint did not describe the selected scope");
+    assertNotContains(env.el("harness-sync-preview-hint-text").textContent, "模型与网关",
+      "MCP-only preview hint still claimed models were included");
+  });
+
+  scenario("harness sync preview hint follows selected contents", async function () {
+    var env = harnessSyncEnv();
+    var state = {
+      keyMode: "ok",
+      modelsMode: "ok",
+      previewCalls: 0,
+      previewPath: "/home/ubuntu/.codex/config.toml"
+    };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+    assertContains(env.el("harness-sync-preview-hint-text").textContent, "模型与网关、MCP 均已纳入比对。",
+      "full-scope preview hint mismatch");
+
+    state.preview = harnessSyncPreviewFixture("/home/ubuntu/.codex/config.toml");
+    state.preview.selection.contents = ["models"];
+    env.el("harness-sync-repreview").click();
+    await env.flush(120);
+    assertContains(env.el("harness-sync-preview-hint-text").textContent, "模型与网关已纳入比对。",
+      "models-only preview hint mismatch");
+    assertNotContains(env.el("harness-sync-preview-hint-text").textContent, "MCP 均已纳入比对",
+      "models-only preview hint still claimed MCP was included");
+
+    state.preview = harnessSyncPreviewFixture("/home/ubuntu/.codex/config.toml");
+    state.preview.selection.contents = ["mcp"];
+    env.el("harness-sync-repreview").click();
+    await env.flush(120);
+    assertContains(env.el("harness-sync-preview-hint-text").textContent, "MCP 已纳入比对。",
+      "MCP-only preview hint mismatch");
+    assertNotContains(env.el("harness-sync-preview-hint-text").textContent, "模型与网关",
+      "MCP-only preview hint still claimed models and gateway were included");
+  });
+
+  scenario("harness sync preview and confirm keep diff counts and file roles consistent", async function () {
+    var env = harnessSyncEnv();
+    var preview = syncPreviewFixture([
+      syncTargetPlan("dsh", [syncFilePlan("/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", true, {
+        added: 10,
+        updated: 1,
+        rows: [
+          { kind: "add", label: "模型 gateway/one" },
+          { kind: "add", label: "模型 gateway/two" },
+          { kind: "add", label: "模型 gateway/three" },
+          { kind: "add", label: "模型 gateway/four" },
+          { kind: "mod", label: "模型 gateway/one · 上下文窗口" }
+        ]
+      })]),
+      syncTargetPlan("codex", [
+        syncFilePlan("/home/ubuntu/.codex/models.json", true, {
+          added: 2,
+          updated: 0,
+          rows: [
+            { kind: "add", label: "模型 gateway/two" },
+            { kind: "add", label: "模型 gateway/four" }
+          ]
+        }),
+        syncFilePlan("/home/ubuntu/.codex/config.toml", true, {
+          added: 12,
+          updated: 1,
+          rows: [
+            { kind: "add", label: "默认模型" },
+            { kind: "add", label: "模型提供方" },
+            { kind: "add", label: "MCP magpie-hub" }
+          ]
+        })
+      ])
+    ], {
+      selection: { targets: ["dsh", "codex"], contents: ["models", "mcp"], default_model: "" },
+      source: syncSourceView({ models_count: 4 })
+    });
+    var state = {
+      keyMode: "ok",
+      modelsMode: "ok",
+      previewCalls: 0,
+      preview: preview
+    };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+
+    var diffRows = env.el("harness-sync-diff-body").children;
+    assert(diffRows.length === 3, "expected 3 preview rows, got " + diffRows.length);
+    var dshDiff = diffRows[0].children[3].textContent;
+    assertContains(dshDiff, "0 个模型 → 4 个模型", "DSH model transition mismatch");
+    assertContains(dshDiff, "新增 10 项，更新 1 项", "DSH diff counts should use generic items");
+    assertNotContains(dshDiff, "10 个模型", "DSH diff counts claimed all items were models");
+
+    var modelsDiff = diffRows[1].children[3].textContent;
+    assertContains(modelsDiff, "2 个模型 → 4 个模型", "models.json model transition mismatch");
+    assertContains(modelsDiff, "新增 2 项", "models.json diff counts should use generic items");
+
+    var configDiff = diffRows[2].children[3].textContent;
+    assertContains(configDiff, "更新配置内容", "config.toml should not be summarized by model count");
+    assertNotContains(configDiff, "个模型 →", "config.toml diff headline still claimed a model transition");
+    assertContains(configDiff, "新增 12 项，更新 1 项", "config.toml diff counts should use generic items");
+
+    env.el("harness-sync-to-confirm").click();
+    await env.flush();
+    var confirmRows = env.el("harness-sync-confirm-files").children;
+    assert(confirmRows.length === 3, "expected 3 confirm rows, got " + confirmRows.length);
+    var dshConfirm = confirmRows[0].children[3].textContent;
+    assertContains(dshConfirm, "模型目录", "DSH patch confirm type mismatch");
+    assertContains(dshConfirm, "新增 10 项，更新 1 项", "DSH confirm counts mismatch");
+    assertNotContains(dshConfirm, "10 个模型", "DSH confirm still said 10 models");
+
+    var modelsConfirm = confirmRows[1].children[3].textContent;
+    assertContains(modelsConfirm, "模型目录", "models.json confirm type mismatch");
+    assertContains(modelsConfirm, "新增 2 项", "models.json confirm counts mismatch");
+    assertNotContains(modelsConfirm, "2 个模型", "models.json confirm still said 2 models");
+
+    var configConfirm = confirmRows[2].children[3].textContent;
+    assertContains(configConfirm, "配置文件", "config.toml confirm type mismatch");
+    assertContains(configConfirm, "新增 12 项，更新 1 项", "config.toml confirm counts mismatch");
+    assertNotContains(configConfirm, "12 个模型", "config.toml confirm still said 12 models");
+  });
+
+  scenario("harness sync hides Claude plaintext warning when no Claude plaintext file is written", async function () {
+    var env = harnessSyncEnv();
+    var state = {
+      keyMode: "ok",
+      modelsMode: "ok",
+      previewCalls: 0,
+      previewPath: "/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml",
+      preview: {
+        selection: { targets: ["dsh", "claude"], contents: ["models", "mcp"], default_model: "", change_default_model: false },
+        targets: [
+          { tool: "dsh", changed_files: 1, files: [{ path: "/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", existed: true, changed: true, added: 0, updated: 1, removed: 0, retained: 1 }] },
+          { tool: "claude", changed_files: 0, files: [
+            { path: "/home/ubuntu/.claude/settings.json", existed: true, changed: false, added: 0, updated: 0, removed: 0 },
+            { path: "/home/ubuntu/.claude.json", existed: true, changed: false, added: 0, updated: 0, removed: 0 }
+          ] }
+        ],
+        warnings: [], has_changes: true, changes: 1, total_files: 3, blocked: false
+      }
+    };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+    assert(env.el("harness-sync-claude-warning").hidden, "claude warning shown without changed Claude plaintext files");
+    assert(env.el("harness-sync-claude-warning-files").children.length === 0, "stale claude warning rows remained");
+    assert(env.el("harness-sync-rebuild-note-text").textContent === "下次重建时将自动恢复 DSH；Codex 和 Claude Code 需手动同步。",
+      "confirm rebuild note mismatch without Codex: " + env.el("harness-sync-rebuild-note-text").textContent);
+  });
+
+  scenario("harness sync scope warning tracks auto-recovery tools and keeps drawer copy consistent", async function () {
+    var env = harnessSyncEnv();
+    var state = {
+      keyMode: "ok",
+      modelsMode: "ok",
+      previewCalls: 0,
+      confirmedScope: { targets: ["dsh", "codex", "claude"], contents: ["models", "mcp"] },
+      previewPath: "/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml"
+    };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+    env.el("harness-sync-scope-open").click();
+    await env.flush();
+
+    var claudeBox = env.el("harness-scope-target-claude", "INPUT");
+    claudeBox.checked = false;
+    claudeBox.dispatchEvent({ type: "change" });
+    assert(env.el("harness-sync-scope-warning").hidden, "warning shown when only Claude was removed from auto-recovery");
+    assertContains(env.el("harness-sync-scope-subtitle").textContent, "下次重建时将自动恢复 DSH 和 Codex；Claude Code 需手动同步。",
+      "drawer subtitle did not describe actual auto-recovery scope");
+
+    var codexBox = env.el("harness-scope-target-codex", "INPUT");
+    codexBox.checked = false;
+    codexBox.dispatchEvent({ type: "change" });
+    assert(!env.el("harness-sync-scope-warning").hidden, "warning hidden after dropping Codex from auto-recovery");
+    assert(env.el("harness-sync-scope-warning-title").textContent === "下次重建的自动恢复范围将缩小",
+      "scope warning title mismatch: " + env.el("harness-sync-scope-warning-title").textContent);
+    assertContains(env.el("harness-sync-scope-warning-text").textContent, "只自动恢复 DSH", "scope warning missing remaining auto-recovery tool");
+    assertContains(env.el("harness-sync-scope-warning-text").textContent, "Codex 不会自动恢复", "scope warning missing dropped tool");
+    assertContains(env.el("harness-sync-scope-subtitle").textContent, "下次重建时将自动恢复 DSH；Codex 和 Claude Code 需手动同步。",
+      "drawer subtitle mismatch after dropping Codex");
+    assert(!env.el("harness-sync-scope-restore").hidden, "restore button hidden while auto-recovery scope shrunk");
+
+    env.el("harness-sync-scope-restore").click();
+    assert(env.el("harness-scope-target-codex", "INPUT").checked, "restore did not re-check Codex");
+    assert(env.el("harness-scope-target-claude", "INPUT").checked, "restore did not re-check Claude");
+    assert(env.el("harness-sync-scope-warning").hidden, "warning remained after restoring previous scope");
+  });
+
+  scenario("harness sync result simplifies Claude description and reuses recovery scope copy", async function () {
+    var env = harnessSyncEnv();
+    var base = harnessSyncResponder(env, {
+      keyMode: "ok", modelsMode: "ok", previewCalls: 0,
+      preview: {
+        selection: { targets: ["dsh", "claude"], contents: ["models", "mcp"], default_model: "", change_default_model: false },
+        source: syncSourceView({ models_count: 3 }),
+        targets: [
+          { tool: "dsh", changed_files: 1, files: [{ path: "/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", existed: true, changed: true, added: 0, updated: 1, removed: 0, retained: 1 }] },
+          { tool: "claude", changed_files: 2, files: [
+            { path: "/home/ubuntu/.claude/settings.json", existed: true, changed: true, added: 0, updated: 1, removed: 0 },
+            { path: "/home/ubuntu/.claude.json", existed: true, changed: true, added: 0, updated: 1, removed: 0 }
+          ] }
+        ],
+        warnings: [], has_changes: true, changes: 3, total_files: 3, blocked: false
+      }
+    });
+    env.respond = function (req) {
+      if (req.path === "/api/sync/apply" && req.method === "POST") {
+        return { status: 200, data: { operation_id: "op-sync-1" } };
+      }
+      if (req.path === "/api/sync/operations/op-sync-1" && req.method === "GET") {
+        return {
+          status: 200,
+          data: {
+            id: "op-sync-1", status: "done",
+            result: {
+              status: "done",
+              targets: [
+                { tool: "dsh", result: "written", key_status: "available", files: ["/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml"], description: "DSH 配置已写入。" },
+                { tool: "claude", result: "written", key_status: "available", files: ["/home/ubuntu/.claude/settings.json", "/home/ubuntu/.claude.json"], description: "已写入明文 Key：~/.claude/settings.json、~/.claude.json。回读通过 · 生效未验证。运行新进程后才会读取密钥。" }
+              ]
+            }
+          }
+        };
+      }
+      return base(req);
+    };
+    env.load();
+    await env.flush(120);
+    env.el("harness-sync-to-confirm").click();
+    env.el("harness-sync-confirm-submit").click();
+    await env.flush(200);
+    var claudeRow = env.el("harness-sync-result-body").children[1];
+    assert(claudeRow && claudeRow.getAttribute("data-harness-result-tool") === "claude", "claude result row missing");
+    var configText = claudeRow.children[3].textContent;
+    assertContains(configText, "3 个模型 · 4 项 MCP", "claude result should show both model and MCP counts when both are written");
+    assertContains(configText, "明文密钥已写入，实际生效情况未验证", "claude result simplification missing");
+    assertNotContains(configText, "settings.json", "claude result repeated file paths");
+    assertNotContains(configText, "运行新进程", "claude result kept verbose server description");
+    assert(env.el("harness-sync-result-next-text").textContent === "下次重建时将自动恢复 DSH；Codex 和 Claude Code 需手动同步。",
+      "result next text mismatch: " + env.el("harness-sync-result-next-text").textContent);
+  });
+
+  scenario("harness sync 403 confirm_invalid re-previews once without the old token", async function () {
+    var env = harnessSyncEnv();
+    var base = harnessSyncResponder(env, {
+      keyMode: "ok", modelsMode: "ok", previewCalls: 0, previewPath: "/home/ubuntu/.codex/config.toml"
+    });
+    var previewBodies = [];
+    env.respond = function (req) {
+      if (req.path === "/api/sync/preview" && req.method === "POST") {
+        previewBodies.push(req.body);
+        if (req.body.confirm_token) {
+          return { status: 403, data: { code: "confirm_invalid", error: "确认已失效，请重新预览。" } };
+        }
+        return {
+          status: 200,
+          data: { preview: harnessSyncPreviewFixture("/home/ubuntu/.codex/config.toml"), confirm_token: "fresh-token-" + previewBodies.length }
+        };
+      }
+      return base(req);
+    };
+    env.load();
+    await env.flush(120);
+    assert(previewBodies.length === 1 && !previewBodies[0].confirm_token, "initial preview should not carry a confirm token");
+    env.el("harness-sync-scope-open").click();
+    await env.flush();
+    env.el("harness-sync-scope-apply").click();
+    await env.flush(200);
+    assert(previewBodies.length === 3, "403 confirm_invalid should re-preview once, got " + previewBodies.length + " preview calls");
+    assert(previewBodies[1].confirm_token === "fresh-token-1", "scope re-preview did not carry the active token");
+    assert(!previewBodies[2].confirm_token, "auto retry still carried the invalid token");
+    assert(env.el("harness-sync-error").hidden, "error banner shown after successful confirm_invalid retry");
+    assert(!env.el("harness-sync-step-preview").hidden, "preview panel hidden after successful confirm_invalid retry");
+    assert(!env.el("harness-sync-to-confirm").hidden, "confirm entry hidden after successful confirm_invalid retry");
+    assertContains(env.el("harness-sync-preview-warning").textContent, "确认已失效", "confirm_invalid retry warning missing");
+  });
+
+  scenario("harness sync error state keeps retry entry and limits invalid-token retries", async function () {
+    var env = harnessSyncEnv();
+    var base = harnessSyncResponder(env, {
+      keyMode: "ok", modelsMode: "ok", previewCalls: 0, previewPath: "/home/ubuntu/.codex/config.toml"
+    });
+    var previewBodies = [];
+    var failNoToken = false;
+    env.respond = function (req) {
+      if (req.path === "/api/sync/preview" && req.method === "POST") {
+        previewBodies.push(req.body);
+        if (req.body.confirm_token) {
+          return { status: 403, data: { code: "confirm_invalid", error: "确认已失效，请重新预览。" } };
+        }
+        if (failNoToken) {
+          return { status: 403, data: { code: "confirm_invalid", error: "确认已失效，请重新预览。" } };
+        }
+        return {
+          status: 200,
+          data: { preview: harnessSyncPreviewFixture("/home/ubuntu/.codex/config.toml"), confirm_token: "fresh-token-" + previewBodies.length }
+        };
+      }
+      return base(req);
+    };
+    env.load();
+    await env.flush(120);
+    env.el("harness-sync-scope-open").click();
+    await env.flush();
+    failNoToken = true;
+    env.el("harness-sync-scope-apply").click();
+    await env.flush(200);
+    assert(previewBodies.length === 3, "invalid token should auto retry at most once, got " + previewBodies.length + " preview calls");
+    assert(!env.el("harness-sync-error").hidden, "error banner stayed hidden after failed retry");
+    assertContains(env.el("harness-sync-error-text").textContent, "确认已失效", "error banner message missing");
+    assert(env.el("harness-sync-step-preview").hidden, "preview panel visible in error state");
+    assert(env.el("harness-sync-error-retry").hidden === false, "error banner lost its retry button");
+    assertContains(env.el("harness-sync-error-retry").textContent, "重新获取并比对", "error retry button label mismatch");
+
+    failNoToken = false;
+    env.el("harness-sync-error-retry").click();
+    await env.flush(200);
+    assert(previewBodies.length === 4, "error retry button did not start a new preview");
+    assert(!previewBodies[3].confirm_token, "error retry should drop the old confirm token");
+    assert(env.el("harness-sync-error").hidden, "error banner stayed visible after retry succeeded");
+    assert(!env.el("harness-sync-step-preview").hidden, "preview panel stayed hidden after retry succeeded");
+  });
+
+  scenario("harness sync MCP-only result omits model count and shows MCP summary", async function () {
+    var env = harnessSyncEnv();
+    var preview = {
+      selection: { targets: ["claude"], contents: ["mcp"], default_model: "", change_default_model: false },
+      source: syncSourceView({ models_count: 3 }),
+      targets: [{
+        tool: "claude", changed_files: 1, files: [
+          { path: "/home/ubuntu/.claude/settings.json", existed: true, changed: false, added: 0, updated: 0, removed: 0 },
+          { path: "/home/ubuntu/.claude.json", existed: true, changed: true, added: 0, updated: 1, removed: 0 }
+        ]
+      }],
+      warnings: [], has_changes: true, changes: 1, total_files: 2, blocked: false
+    };
+    var base = harnessSyncResponder(env, { keyMode: "ok", modelsMode: "ok", previewCalls: 0, preview: preview });
+    env.respond = function (req) {
+      if (req.path === "/api/sync/apply" && req.method === "POST") {
+        return { status: 200, data: { operation_id: "op-sync-mcp" } };
+      }
+      if (req.path === "/api/sync/operations/op-sync-mcp" && req.method === "GET") {
+        return {
+          status: 200,
+          data: {
+            id: "op-sync-mcp", status: "done",
+            result: {
+              status: "done",
+              targets: [
+                { tool: "claude", result: "written", key_status: "available", files: ["/home/ubuntu/.claude.json"], description: "已写入明文 Key：~/.claude.json。回读通过 · 生效未验证。运行新进程后才会读取密钥。" }
+              ]
+            }
+          }
+        };
+      }
+      return base(req);
+    };
+    env.load();
+    await env.flush(120);
+    env.el("harness-sync-to-confirm").click();
+    env.el("harness-sync-confirm-submit").click();
+    await env.flush(200);
+    var claudeRow = env.el("harness-sync-result-body").children[0];
+    assert(claudeRow && claudeRow.getAttribute("data-harness-result-tool") === "claude", "claude result row missing");
+    var filesText = claudeRow.children[2].textContent;
+    var configText = claudeRow.children[3].textContent;
+    assertContains(filesText, "~/.claude.json", "MCP result file column missing written file");
+    assertContains(configText, "4 项 MCP", "MCP-only result summary missing MCP count");
+    assertNotContains(configText, "3 个模型", "MCP-only result summary still showed model count");
+    assertNotContains(configText, "个模型", "MCP-only result summary still mentioned models");
+    assertContains(configText, "明文密钥已写入，实际生效情况未验证", "MCP-only Claude description mismatch");
+  });
+
   function harnessPageEnv(tool, displayName) {
     var env = createEnv({});
     var page = env.el("harness-page", "MAIN");
@@ -5931,13 +6352,16 @@
     var drawer = new FakeDialog(env, "harness-version-drawer");
     env.elements["harness-version-drawer"] = drawer;
     env.el("harness-version-tool-name", "SPAN");
-    env.el("harness-version-current-line", "P");
+    env.el("harness-version-current-value", "STRONG");
+    env.el("harness-version-current-line", "CODE");
     env.el("harness-version-list", "DIV");
     env.el("harness-version-error", "P").hidden = true;
     env.el("harness-version-search", "INPUT");
     env.el("harness-version-prerelease", "INPUT");
     env.el("harness-version-refresh", "BUTTON");
+    env.el("harness-version-more", "BUTTON").hidden = true;
     env.el("harness-upgrade-impact-text", "P");
+    env.el("harness-upgrade-impact-route", "P");
     env.el("harness-version-steps", "OL").hidden = true;
     env.el("harness-version-progress-detail", "P");
     env.el("harness-version-confirm", "BUTTON").disabled = true;
@@ -5945,7 +6369,13 @@
     env.el("harness-version-rollback", "BUTTON").hidden = true;
     env.el("harness-version-initial", "BUTTON").hidden = true;
     env.el("harness-version-close", "BUTTON");
+    var detailDrawer = new FakeDialog(env, "harness-detail-drawer");
+    env.elements["harness-detail-drawer"] = detailDrawer;
+    env.el("harness-detail-close", "BUTTON");
+    env.el("harness-detail-subtitle", "P");
+    env.el("harness-detail-panel-" + tool, "SECTION").hidden = true;
     env.drawer = drawer;
+    env.detailDrawer = detailDrawer;
     return env;
   }
 
@@ -6020,20 +6450,32 @@
       "drawer title did not use data-tool-name: " + env.el("harness-version-tool-name").textContent);
     assertContains(env.el("harness-version-current-line").textContent, "2.1.0", "current version line missing");
     assertContains(env.el("harness-version-current-line").textContent, "@example/claude", "package line missing");
+    assert(env.el("harness-version-current-value").textContent === "2.1.0", "large current version missing");
     var rows = env.el("harness-version-list").children;
     assert(rows.length === 4, "version list rendered " + rows.length + " rows");
-    assertContains(rows[0].children[0].textContent, "最新", "latest badge missing");
-    assertContains(rows[2].children[0].textContent, "当前", "current badge missing");
-    assert(rows[2].children[1].disabled === true, "current version action should be disabled");
-    var explicitButton = rows[1].children[1];
-    assert(explicitButton.getAttribute("data-select-action") === "switch",
-      "explicit non-latest newer version should use switch action: " + explicitButton.getAttribute("data-select-action"));
-    assertContains(explicitButton.textContent, "升级", "explicit newer version label should read 升级");
+    assert(rows[0].getAttribute("role") === "radio", "version row should be a radio row");
+    assert(rows[0].children[0].className === "harness-version-radio", "version radio circle missing");
+    assertContains(rows[0].children[1].textContent, "latest", "latest tag missing");
+    assertContains(rows[0].children[1].textContent, "最新", "latest accessible tag missing");
+    assertContains(rows[0].children[2].textContent, "在线安装", "latest status missing");
+    assertContains(rows[2].children[1].textContent, "当前版本", "current tag missing");
+    assertContains(rows[2].children[2].textContent, "可重装", "current status missing");
+    assertContains(rows[3].children[1].textContent, "镜像初始版", "initial tag missing");
+    assertContains(rows[3].children[2].textContent, "离线可用", "initial status missing");
+    for (var ri = 0; ri < rows.length; ri++) {
+      for (var ci = 0; ci < rows[ri].children.length; ci++) {
+        assert(rows[ri].children[ci].tagName !== "BUTTON", "version row should not contain per-row action button");
+      }
+    }
 
-    explicitButton.click();
+    rows[1].click();
     await env.flush();
     assert(env.el("harness-version-confirm").disabled === false, "confirm stayed disabled after selecting explicit version");
+    assertContains(rows[1].className, "on", "selected row should be highlighted");
     assertContains(env.el("harness-upgrade-impact-text").textContent, "2.1.5", "impact text did not mention selected version");
+    assertContains(env.el("harness-upgrade-impact-route").textContent, "2.1.0", "impact route missing current version");
+    assertContains(env.el("harness-upgrade-impact-route").textContent, "2.1.5", "impact route missing target version");
+    assertContains(env.el("harness-version-confirm").textContent, "确认切换至 2.1.5", "switch confirm label mismatch");
     env.el("harness-version-confirm").click();
     await env.flush(80);
     var applies = env.requestsTo("/api/harness/version/apply");
@@ -6053,6 +6495,8 @@
     assert(env.el("harness-version-tool-name").textContent === "Claude Code", "upgrade drawer title mismatch");
     assert(env.el("harness-version-confirm").disabled === false, "latest version was not preselected for upgrade");
     assertContains(env.el("harness-upgrade-impact-text").textContent, "2.2.0", "upgrade impact did not mention latest");
+    assertContains(env.el("harness-version-confirm").textContent, "确认升级至 2.2.0", "upgrade confirm label mismatch");
+    assertContains(env.el("harness-upgrade-impact-route").textContent, "2.2.0", "upgrade route missing target");
     env.el("harness-version-confirm").click();
     await env.flush(80);
     var applies = env.requestsTo("/api/harness/version/apply");
@@ -6102,8 +6546,8 @@
     assert(env.el("harness-version-prerelease").checked === true, "prerelease-only tool did not auto-check prerelease toggle");
     var rows = env.el("harness-version-list").children;
     assert(rows.length === 3, "prerelease probe did not render versions: " + rows.length);
-    assertContains(rows[0].children[0].textContent, "0.3.0-rc.6", "latest prerelease missing after probe");
-    assertContains(rows[0].children[0].textContent, "最新", "latest badge missing after probe");
+    assertContains(rows[0].children[1].textContent, "0.3.0-rc.6", "latest prerelease missing after probe");
+    assertContains(rows[0].children[1].textContent, "最新", "latest badge missing after probe");
     assert(env.el("harness-version-confirm").disabled === false, "preselected latest was lost after prerelease probe");
 
     env.el("harness-version-prerelease").checked = false;
@@ -6112,6 +6556,22 @@
     assert(env.el("harness-version-prerelease").checked === false, "unchecking prerelease should not auto-check again");
     assert(harnessVersionRequests(env, "dsh").length === 3, "uncheck should load stable list without probing again");
     assertContains(env.el("harness-version-list").textContent, "含预发布版本", "empty list should hint prerelease versions");
+  });
+
+  scenario("harness detail link opens right-side detail drawer and closes", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    env.el("harness-detail-panel-claude").hidden = true;
+    env.respond = harnessPageResponder(env);
+    env.load();
+    env.el("harness-detail-claude").click();
+    assert(env.detailDrawer.open, "detail drawer did not open from detail link");
+    assert(env.el("harness-detail-panel-claude").hidden === false, "detail panel stayed hidden");
+    assertContains(env.el("harness-detail-subtitle").textContent, "Claude Code", "detail subtitle missing tool name");
+    assert(env.el("harness-detail-claude").getAttribute("aria-expanded") === "true", "detail link aria-expanded not true");
+    env.el("harness-detail-close").click();
+    await env.flush();
+    assert(!env.detailDrawer.open, "detail drawer did not close");
+    assert(env.el("harness-detail-claude").getAttribute("aria-expanded") === "false", "detail link aria-expanded not reset");
   });
 
   scenario("harness switch failure with ok:false keeps drawer open, shows error, and does not reload", async function () {
@@ -6137,7 +6597,7 @@
     env.el("harness-manage-claude").click();
     await env.flush(80);
     var rows = env.el("harness-version-list").children;
-    rows[1].children[1].click();
+    rows[1].click();
     await env.flush();
     env.el("harness-version-confirm").click();
     await env.flush(80);
@@ -6151,6 +6611,12 @@
     assert(env.reloads === 0, "switch failure reloaded the page");
     assert(env.el("harness-version-steps").children[1].getAttribute("data-version-step-status") === "failed",
       "switch failure did not render failed verify step");
+    var failedStep = env.el("harness-version-steps").children[1];
+    assert(failedStep.children[0].className === "harness-step-dot", "version step dot class missing: " + failedStep.children[0].className);
+    assert(failedStep.children[0].textContent === "2", "version step dot number mismatch: " + failedStep.children[0].textContent);
+    assert(failedStep.children[1].className === "harness-step-label", "version step label class missing: " + failedStep.children[1].className);
+    assert(failedStep.children[1].textContent === "校验", "version step label mismatch: " + failedStep.children[1].textContent);
+    assertContains(failedStep.children[2].className, "badge", "version step status badge missing");
     assert(env.el("harness-version-confirm").disabled === false, "switch failure did not re-enable confirm");
     assert(env.el("harness-version-search").disabled === false, "switch failure did not re-enable search");
     assert(env.el("harness-version-prerelease").disabled === false, "switch failure did not re-enable prerelease toggle");
