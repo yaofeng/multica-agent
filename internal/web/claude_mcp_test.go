@@ -223,22 +223,23 @@ func TestClaudeMCPMarkerOnlySetOnRealMCPWriteAndNeverClearedByOtherWrites(t *tes
 		}
 	})
 
-	t.Run("skipped claude apply leaves marker unchanged", func(t *testing.T) {
+	t.Run("claude apply without separate consent writes config and updates marker", func(t *testing.T) {
 		g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
 		setup := setupTakeoverConfirmedSync(t, g, []string{"claude"}, []string{"mcp"}, "", true, nil)
 		configPath := filepath.Join(setup.env.cfg.Home, ".claude.json")
 		if err := os.Remove(configPath); err != nil {
 			t.Fatal(err)
 		}
+		assertClaudeMCPView(t, fetchSyncPageView(t, setup.srv, setup.session), true)
 		applySyncTestScope(t, setup.srv, setup.session, setup.csrf, []string{"claude"}, []string{"mcp"}, "", false)
-		if _, err := os.Stat(configPath); !os.IsNotExist(err) {
-			t.Fatalf("apply without consent wrote .claude.json: %v", err)
+		if _, err := os.Stat(configPath); err != nil {
+			t.Fatalf("apply without separate consent did not write .claude.json: %v", err)
 		}
 		state := mustSyncState(t, setup.srv)
 		if !state.Sync.ClaudeMCPSynced || state.Sync.ClaudeMCPBaseURL != g.target {
-			t.Fatalf("skipped apply changed marker: synced:%v base:%q", state.Sync.ClaudeMCPSynced, state.Sync.ClaudeMCPBaseURL)
+			t.Fatalf("claude apply marker: synced:%v base:%q", state.Sync.ClaudeMCPSynced, state.Sync.ClaudeMCPBaseURL)
 		}
-		assertClaudeMCPView(t, fetchSyncPageView(t, setup.srv, setup.session), true)
+		assertClaudeMCPView(t, fetchSyncPageView(t, setup.srv, setup.session), false)
 	})
 
 	t.Run("unchanged claude MCP preview leaves marker unchanged", func(t *testing.T) {

@@ -17,9 +17,9 @@ const (
 	MagpieStateRecovery     = "manual_recovery"
 
 	MagpieTakeoverNoScopeText             = "已接管 Magpie。目前还没有已确认的同步范围，工具配置不会被改动。"
-	MagpieClaudeStartupSkipText           = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在配置同步中单独确认。"
+	MagpieClaudeStartupSkipText           = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在配置同步中预览并确认写入。"
 	MagpieClaudeStartupSkipPrefix         = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在"
-	MagpieClaudeStartupSkipSuffix         = "中单独确认。"
+	MagpieClaudeStartupSkipSuffix         = "中预览并确认写入。"
 	MagpieClaudeStartupAddressInvalidText = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要写入时，请部署者修改 MAGPIE_BASE_URL，改用可经代理访问的地址后再同步。"
 	MagpieClearImpactText                 = "删除页面保存的 Magpie 地址和密钥，并停止管理 Magpie。已经写入工具配置的内容不会被改动，之后启动时不再自动配置工具。"
 	MagpieRestoreImpactText               = "改回使用容器环境变量里的 Magpie 地址和密钥。恢复后会立即按环境变量自动配置工具，Claude 的密钥除外。"

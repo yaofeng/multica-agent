@@ -626,9 +626,6 @@
       env.el("sync-confirm-range", "P");
       env.el("sync-confirm-files", "P");
       env.el("sync-confirm-blocked", "P").hidden = true;
-      env.el("sync-claude-consent", "DIV").hidden = true;
-      env.el("sync-claude-consent-text", "P");
-      env.el("sync-claude-checkbox", "INPUT").checked = false;
       env.el("sync-confirm-impact", "P");
       env.el("sync-confirm-error", "P").hidden = true;
       env.el("sync-confirm-writing", "DIV").hidden = true;
@@ -638,7 +635,7 @@
       env.el("sync-confirm-submit", "BUTTON");
       env.attachTo("sync-confirm-dialog", [
         "sync-confirm-form", "sync-confirm-title", "sync-confirm-static", "sync-confirm-range",
-        "sync-confirm-files", "sync-confirm-blocked", "sync-claude-consent", "sync-claude-checkbox",
+        "sync-confirm-files", "sync-confirm-blocked",
         "sync-confirm-impact", "sync-confirm-error", "sync-confirm-writing", "sync-write-steps",
         "sync-write-notice", "sync-confirm-back", "sync-confirm-submit"
       ]);
@@ -4137,7 +4134,7 @@
       return "内容已是最新，文件没有改动。";
     }
     if (item.result === "skipped") {
-      return item.tool === "claude" ? "本次未授权明文写入，文件没有改动。" : "暂不能写入，文件没有改动。";
+      return "暂不能写入，文件没有改动。";
     }
     if (item.result === "blocked") { return "暂不能写入，文件没有改动。"; }
     if (item.result === "unwritten") { return "写入失败。文件没有改动。"; }
@@ -4401,7 +4398,7 @@
     assert(cards.children.length === 3, "preview cards = " + cards.children.length);
     var expected = [
       "DSH", "Codex", "Claude Code",
-      "1 个文件有变化", "暂不能写入", "待授权",
+      "1 个文件有变化", "暂不能写入",
       "~/.dsh/profiles/multica/cordis.patch.yml", "宿主机共享", "仅容器内",
       "新增 1", "新增　gateway", "https://old.example → https://magpie.example",
       "凭据将更新（明文）",
@@ -4411,6 +4408,7 @@
     for (var j = 0; j < expected.length; j++) {
       assertContains(cardsText, expected[j], "preview card copy[" + j + "]=" + expected[j]);
     }
+    assertNotContains(cardsText, "待授权", "Claude preview card still shows pending authorization badge");
     assert(syncHasAttr(cards, "data-sync-blocked", "true"), "blocked file row missing data-sync-blocked");
     assert(syncHasAttr(cards, "data-sync-refusal", "parse"), "blocked file row missing refusal tag");
     assert(env.el("sync-preview-bar-text").textContent === "2 款工具 · 3 个文件有变化；另有 1 款暂不能写入。预览不会写入文件。部分工具的任务密钥需重新核对。", "preview bar text: " + env.el("sync-preview-bar-text").textContent);
@@ -4634,30 +4632,25 @@
     assert(cancels.length === 1 && cancels[0].body.confirm_token === "sync-token-2", "fresh token not canceled: " + JSON.stringify(cancels));
   });
 
-  scenario("sync consent toggles impact and Claude-only unchecked disables submit", async function () {
+  scenario("sync confirm writes Claude without separate consent", async function () {
     var env = syncScriptedEnv();
     env.load();
     syncSelect(env, ["dsh", "codex", "claude"], ["mcp"]);
     await syncPreviewAndCheck(env);
-    assert(env.syncDialog.open, "dialog not open for consent test");
-    assert(!env.el("sync-claude-consent").hidden, "Claude consent block hidden with Claude changes");
-    assert(!env.el("sync-claude-checkbox").checked, "Claude consent checkbox checked by default");
+    assert(env.syncDialog.open, "dialog not open for confirm test");
+    assert(env.elements["sync-claude-consent"] === undefined, "separate Claude consent block rendered");
+    assert(env.elements["sync-claude-checkbox"] === undefined, "separate Claude consent checkbox rendered");
     assertContains(env.el("sync-confirm-range").textContent, "https://magpie.example · DSH、Codex、Claude Code · MCP · 保留默认模型", "confirm range");
     assert(env.el("sync-confirm-files").textContent === "写入 DSH、Codex、Claude Code 的 4 个文件。不中断运行中的任务，重启工具后生效。", "confirm files: " + env.el("sync-confirm-files").textContent);
     assert(env.el("sync-confirm-blocked").hidden, "confirm blocked hidden text shown");
-    assert(env.el("sync-confirm-impact").textContent === "不写 Claude Code：写入 DSH、Codex 的 2 个文件。", "unchecked impact: " + env.el("sync-confirm-impact").textContent);
-    assert(env.el("sync-confirm-submit").textContent === "确认写入 2 款工具 →", "unchecked submit: " + env.el("sync-confirm-submit").textContent);
-    assert(!env.el("sync-confirm-submit").disabled, "submit disabled with DSH/Codex writable");
-    env.el("sync-claude-checkbox").checked = true;
-    env.el("sync-claude-checkbox").dispatchEvent({ type: "change" });
-    assert(env.el("sync-confirm-impact").textContent === "写入 3 款工具的 4 个文件。", "checked impact: " + env.el("sync-confirm-impact").textContent);
-    assert(env.el("sync-confirm-submit").textContent === "确认写入 3 款工具 →", "checked submit: " + env.el("sync-confirm-submit").textContent);
+    assert(env.el("sync-confirm-impact").textContent === "写入 3 款工具的 4 个文件。", "impact: " + env.el("sync-confirm-impact").textContent);
+    assert(env.el("sync-confirm-submit").textContent === "确认写入 3 款工具 →", "submit: " + env.el("sync-confirm-submit").textContent);
+    assert(!env.el("sync-confirm-submit").disabled, "submit disabled with writable targets");
     var prevented = env.syncDialog.pressEscape();
     assert(prevented, "dialog Esc was not prevented");
     await env.flush();
     await env.advance(0);
     assert(!env.syncDialog.open, "Esc did not close confirm dialog");
-    assert(!env.el("sync-claude-checkbox").checked, "Esc did not clear Claude consent");
     assert(!env.el("shell").hasAttribute("inert"), "Esc did not release shell inert");
     assert(!env.el("sync-step-preview").hidden && env.el("sync-step-scope").hidden, "Esc did not return to preview");
     var cancels = env.requestsTo("/api/sync/confirm/cancel");
@@ -4668,15 +4661,12 @@
     syncSelect(twoTarget, ["dsh", "codex"], ["mcp"]);
     await syncPreviewAndCheck(twoTarget);
     assert(twoTarget.syncDialog.open, "two-tool dialog not open");
-    assert(twoTarget.el("sync-claude-consent").hidden, "Claude consent block visible without Claude changes");
     assert(twoTarget.el("sync-confirm-impact").textContent === "写入 2 款工具的 2 个文件。", "two-tool impact: " + twoTarget.el("sync-confirm-impact").textContent);
     assert(twoTarget.el("sync-confirm-submit").textContent === "确认写入 2 款工具 →", "two-tool submit: " + twoTarget.el("sync-confirm-submit").textContent);
     assert(!twoTarget.el("sync-confirm-submit").disabled, "two-tool submit disabled");
-    twoTarget.el("sync-claude-checkbox").checked = true;
     twoTarget.syncDialog.nativeClose();
     await twoTarget.flush();
     assert(!twoTarget.syncDialog.open, "native close did not close confirm dialog");
-    assert(!twoTarget.el("sync-claude-checkbox").checked, "native close did not clear consent");
     assert(!twoTarget.el("shell").hasAttribute("inert"), "native close did not release shell inert");
     var twoCancels = twoTarget.requestsTo("/api/sync/confirm/cancel");
     assert(twoCancels.length === 1 && twoCancels[0].body.confirm_token === "sync-token-1", "native close cancel: " + JSON.stringify(twoCancels));
@@ -4689,16 +4679,9 @@
     syncSelect(claudeEnv, ["claude"], ["mcp"]);
     await syncPreviewAndCheck(claudeEnv);
     assert(claudeEnv.syncDialog.open, "Claude-only dialog not open");
-    assert(!claudeEnv.el("sync-claude-consent").hidden, "Claude-only consent block hidden");
-    assert(!claudeEnv.el("sync-claude-checkbox").checked, "Claude-only consent checked by default");
-    assert(claudeEnv.el("sync-confirm-impact").textContent === "只选择了 Claude Code，勾选授权后才能写入。", "Claude-only unchecked impact: " + claudeEnv.el("sync-confirm-impact").textContent);
-    assert(claudeEnv.el("sync-confirm-submit").disabled, "Claude-only submit enabled without consent");
-    assert(claudeEnv.el("sync-confirm-submit").textContent === "确认写入 1 款工具 →", "Claude-only unchecked submit: " + claudeEnv.el("sync-confirm-submit").textContent);
-    claudeEnv.el("sync-claude-checkbox").checked = true;
-    claudeEnv.el("sync-claude-checkbox").dispatchEvent({ type: "change" });
-    assert(claudeEnv.el("sync-confirm-impact").textContent === "写入 1 款工具的 2 个文件。", "Claude-only checked impact: " + claudeEnv.el("sync-confirm-impact").textContent);
-    assert(!claudeEnv.el("sync-confirm-submit").disabled, "Claude-only submit stayed disabled after consent");
-    assert(claudeEnv.el("sync-confirm-submit").textContent === "确认写入 1 款工具 →", "Claude-only checked submit: " + claudeEnv.el("sync-confirm-submit").textContent);
+    assert(claudeEnv.el("sync-confirm-impact").textContent === "写入 1 款工具的 2 个文件。", "Claude-only impact: " + claudeEnv.el("sync-confirm-impact").textContent);
+    assert(!claudeEnv.el("sync-confirm-submit").disabled, "Claude-only submit disabled");
+    assert(claudeEnv.el("sync-confirm-submit").textContent === "确认写入 1 款工具 →", "Claude-only submit: " + claudeEnv.el("sync-confirm-submit").textContent);
   });
 
   scenario("sync apply double click writes once with inert dialog and progress result", async function () {
@@ -4725,20 +4708,17 @@
     syncSelect(env, ["dsh", "codex", "claude"], ["mcp"]);
     await syncPreviewAndCheck(env);
     assert(env.syncDialog.open, "dialog not open before apply");
-    env.el("sync-claude-checkbox").checked = true;
-    env.el("sync-claude-checkbox").dispatchEvent({ type: "change" });
     env.el("sync-confirm-submit").click();
     env.el("sync-confirm-submit").click();
     await env.flush();
     var applies = env.requestsTo("/api/sync/apply");
     assert(applies.length === 1, "double click issued apply " + applies.length + " times");
     assert(applies[0].body.confirm_token === "sync-token-1", "apply token = " + JSON.stringify(applies[0].body));
-    assert(applies[0].body.claude_consent === true, "apply consent = " + JSON.stringify(applies[0].body));
+    assert(applies[0].body.claude_consent === undefined, "apply body = " + JSON.stringify(applies[0].body));
     assert(env.syncDialog.open, "dialog closed while writing");
     assert(env.el("sync-confirm-title").textContent === "正在写入…", "writing title: " + env.el("sync-confirm-title").textContent);
     assert(env.el("sync-confirm-static").hidden, "static confirm content visible while writing");
     assert(!env.el("sync-confirm-writing").hidden, "writing block hidden while writing");
-    assert(!env.el("sync-claude-checkbox").checked, "consent checkbox not cleared after apply started");
     assert(env.el("sync-confirm-back").disabled, "back enabled while writing");
     assert(env.el("sync-confirm-submit").disabled, "submit enabled while writing");
     assert(env.el("shell").hasAttribute("inert"), "shell not inert while writing");
@@ -4796,7 +4776,7 @@
     assert(env.el("sync-confirm-error").textContent === "另一个操作正在进行，请稍后重试。", "busy 409 error: " + env.el("sync-confirm-error").textContent);
     assert(!env.el("sync-confirm-back").disabled, "busy 409 left back disabled");
     assert(!env.el("sync-confirm-submit").disabled, "busy 409 left submit disabled");
-    assert(env.el("sync-confirm-submit").textContent === "确认写入 2 款工具 →", "busy 409 submit text: " + env.el("sync-confirm-submit").textContent);
+    assert(env.el("sync-confirm-submit").textContent === "确认写入 3 款工具 →", "busy 409 submit text: " + env.el("sync-confirm-submit").textContent);
     assert(env.el("sync-step-result").hidden, "busy 409 showed result step");
     assert(env.el("shell").hasAttribute("inert"), "busy 409 dropped shell inert");
     assert(env.requestsTo("/api/sync/preview").length === 2, "busy 409 unexpectedly re-previewed: " + env.requestsTo("/api/sync/preview").length);
@@ -5051,7 +5031,7 @@
     await syncPreviewAndCheck(env);
     assert(env.syncDialog.open, "confirm dialog not open for focus trap");
     assertDrawerFocusLoop(env, "sync-confirm-dialog", [
-      "sync-claude-checkbox", "sync-confirm-back", "sync-confirm-submit"
+      "sync-confirm-back", "sync-confirm-submit"
     ]);
     assert(env.syncDialog.open, "focus loop closed the confirm dialog");
     assert(env.el("shell").hasAttribute("inert"), "focus loop dropped shell inert");
@@ -5059,7 +5039,7 @@
     assert(env.el("sync-confirm-submit").disabled === false, "focus loop left submit disabled");
   });
 
-  scenario("sync Claude preview and consent list actual changed files", async function () {
+  scenario("sync Claude preview notes actual changed files without separate consent", async function () {
     var onlySettings = syncTargetPlan("claude", [
       syncFilePlan("/home/ubuntu/.claude/settings.json", true, {
         updated: 1,
@@ -5078,11 +5058,13 @@
     var cardText = env.el("sync-preview-cards").textContent;
     assertContains(cardText, "将写入明文 Key：~/.claude/settings.json。", "Claude settings-only preview list");
     assertNotContains(cardText, "容器内的 MCP 文件在容器重建后会丢失。", "Claude settings-only preview container note");
+    assertNotContains(cardText, "待授权", "Claude settings-only preview shows 待授权");
     env.el("sync-check-scope").click();
     await env.flush();
     assert(env.syncDialog.open, "Claude settings-only check did not open dialog");
-    assert(env.el("sync-claude-consent-text").textContent === "将写入明文 Key：~/.claude/settings.json。", "Claude settings-only consent text: " + env.el("sync-claude-consent-text").textContent);
-    assertNotContains(env.el("sync-claude-consent-text").textContent, "容器内的 MCP 文件在容器重建后会丢失。", "Claude settings-only consent container note");
+    assert(env.el("sync-confirm-impact").textContent === "写入 1 款工具的 1 个文件。", "Claude settings-only impact: " + env.el("sync-confirm-impact").textContent);
+    assert(!env.el("sync-confirm-submit").disabled, "Claude settings-only submit disabled");
+    assert(env.elements["sync-claude-consent"] === undefined && env.elements["sync-claude-checkbox"] === undefined, "separate Claude consent controls rendered");
 
     var both = syncClaudeTarget();
     var bothPreview = syncPreviewFixture([both], {
@@ -5096,9 +5078,6 @@
     var bothText = env2.el("sync-preview-cards").textContent;
     assertContains(bothText, "将写入明文 Key：~/.claude/settings.json、~/.claude.json。", "Claude both-files preview list");
     assertContains(bothText, "容器内的 MCP 文件在容器重建后会丢失。", "Claude both-files preview container note");
-    env2.el("sync-check-scope").click();
-    await env2.flush();
-    assert(env2.el("sync-claude-consent-text").textContent === "将写入明文 Key：~/.claude/settings.json、~/.claude.json。容器内的 MCP 文件在容器重建后会丢失。", "Claude both-files consent text: " + env2.el("sync-claude-consent-text").textContent);
   });
 
   scenario("sync preview format-only and unlisted diff rows", async function () {
@@ -5248,8 +5227,6 @@
     env.load();
     syncSelect(env, ["claude"], ["mcp"]);
     await syncPreviewAndCheck(env);
-    env.el("sync-claude-checkbox").checked = true;
-    env.el("sync-claude-checkbox").dispatchEvent({ type: "change" });
     env.el("sync-confirm-submit").click();
     await env.flush();
     await env.advance(500);
@@ -5498,7 +5475,7 @@
 
   scenario("sync Claude MCP loss hint preview does not auto-check or write", async function () {
     var message = "容器重建后，Claude Code 的容器内 MCP 配置已丢失，需要重新同步。";
-    var nextStep = "勾选 Claude Code 的 MCP 并重新预览确认（Claude 每次写入都需单独授权）。";
+    var nextStep = "勾选 Claude Code 的 MCP 并重新预览确认。";
     var env = createEnv({ sync: {
       claudeMCP: syncClaudeMCPView({ synced: true, lost: true, message: message, next_step: nextStep, action: "preview" }),
       reconcile: syncReconcileView({ at: "", at_text: "", status: "skipped", action: "preview", summary: "已跳过：连接已变更，请到配置同步页重新预览确认。", next_step: "请重新预览确认。" })
@@ -5528,7 +5505,6 @@
     ["dsh", "codex", "claude"].forEach(function (tool) {
       assert(!env.el("sync-target-" + tool).checked, "claude loss preview auto-checked " + tool);
     });
-    assert(!env.el("sync-claude-checkbox").checked, "claude consent auto-checked");
   });
 
   scenario("multica login failed operation shows inline progress and step-specific retries", async function () {

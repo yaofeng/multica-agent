@@ -223,7 +223,8 @@ func TestSyncPreviewZeroWritesAndApplyFlow(t *testing.T) {
 		}
 	}
 
-	// Apply without Claude consent: DSH and Codex write, Claude is skipped.
+	// Apply with only the normal scope confirmation: Claude writes without a
+	// separate plaintext-key authorization step.
 	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": response.ConfirmToken})
 	if code != http.StatusOK {
 		t.Fatalf("apply code=%d payload=%v", code, payload)
@@ -246,7 +247,7 @@ func TestSyncPreviewZeroWritesAndApplyFlow(t *testing.T) {
 		item, _ := raw.(map[string]any)
 		resultByTool[item["tool"].(string)] = item
 	}
-	if resultByTool["dsh"]["result"] != "written" || resultByTool["codex"]["result"] != "written" || resultByTool["claude"]["result"] != "skipped" {
+	if resultByTool["dsh"]["result"] != "written" || resultByTool["codex"]["result"] != "written" || resultByTool["claude"]["result"] != "written" {
 		t.Fatalf("operation targets = %v", resultByTool)
 	}
 	if _, err := os.Stat(filepath.Join(env.cfg.Home, ".dsh", "profiles", "multica", "cordis.patch.yml")); err != nil {
@@ -254,56 +255,6 @@ func TestSyncPreviewZeroWritesAndApplyFlow(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(filepath.Join(env.cfg.Home, ".dsh", "profiles", "multica", "cordis.patch.yml")); err != nil || !strings.Contains(string(raw), "demo/base") || strings.Contains(string(raw), syncTestKey) {
 		t.Fatalf("DSH config content unexpected err=%v", err)
-	}
-	if _, err := os.Stat(filepath.Join(env.cfg.Home, ".claude", "settings.json")); !os.IsNotExist(err) {
-		t.Fatalf("Claude settings written without consent: %v", err)
-	}
-	state := mustSyncState(t, srv)
-	if state.Sync.Connection == nil || state.Sync.Connection.Mode != ConnectionModeInherited || DisplayMagpieTarget(state.Sync.Connection.Target) != g.target || !state.Sync.ChangeDefault || state.Sync.DefaultModel != "demo/base" || state.Sync.ConfirmedAt == "" {
-		t.Fatalf("state sync = %+v", state.Sync)
-	}
-	if len(state.Sync.Targets) != 3 || len(state.Sync.Contents) != 2 {
-		t.Fatalf("state sync selection = %+v", state.Sync)
-	}
-	if state.LastSync == nil || state.LastSync.Pending || state.LastSync.Status != "partial" || len(state.LastSync.Items) != 3 {
-		t.Fatalf("state last sync = %+v", state.LastSync)
-	}
-	if state.LastSync.Items[2].Tool != "claude" || state.LastSync.Items[2].Result != "skipped" {
-		t.Fatalf("state claude item = %+v", state.LastSync.Items[2])
-	}
-	rawState := readSyncStateRaw(t, env.cfg.StateFile)
-	if strings.Contains(rawState, syncTestKey) || strings.Contains(rawState, "key_hash") || strings.Contains(rawState, "keyHash") {
-		t.Fatal("state.json leaked key material")
-	}
-	view = decodeSyncPage(t, apiJSONCallGet(t, srv, session, "/api/sync"))
-	if !view.ScopeConfirmed || view.ConfirmedScope == nil || view.LastSync == nil || view.LastSync.Status != "partial" || view.Entry.GoSync {
-		t.Fatalf("view after apply = %+v", view)
-	}
-
-	// Confirm Claude scope with consent: Claude writes, DSH/Codex are unchanged.
-	code, payload = syncPreviewCall(t, srv, session, csrf, syncBody([]string{"dsh", "codex", "claude"}, []string{"models", "mcp"}, "demo/base", ""))
-	if code != http.StatusOK {
-		t.Fatalf("second preview code=%d payload=%v", code, payload)
-	}
-	response = decodeSyncPreview(t, payload)
-	if response.ConfirmToken == "" {
-		t.Fatalf("second preview missing token: %+v", response)
-	}
-	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": response.ConfirmToken, "claude_consent": true})
-	if code != http.StatusOK {
-		t.Fatalf("second apply code=%d payload=%v", code, payload)
-	}
-	opID, _ = payload["operation_id"].(string)
-	op = waitSyncOperation(t, srv, session, csrf, opID)
-	result, _ = op["result"].(map[string]any)
-	targets, _ = result["targets"].([]any)
-	resultByTool = map[string]map[string]any{}
-	for _, raw := range targets {
-		item, _ := raw.(map[string]any)
-		resultByTool[item["tool"].(string)] = item
-	}
-	if resultByTool["dsh"]["result"] != "unchanged" || resultByTool["codex"]["result"] != "unchanged" || resultByTool["claude"]["result"] != "written" {
-		t.Fatalf("second operation targets = %v", resultByTool)
 	}
 	claudeRaw, err := os.ReadFile(filepath.Join(env.cfg.Home, ".claude", "settings.json"))
 	if err != nil || !strings.Contains(string(claudeRaw), syncTestKey) {
@@ -334,6 +285,27 @@ func TestSyncPreviewZeroWritesAndApplyFlow(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(env.cfg.Home, ".claude.json")); err != nil {
 		t.Fatalf("Claude MCP config not written: %v", err)
+	}
+	state := mustSyncState(t, srv)
+	if state.Sync.Connection == nil || state.Sync.Connection.Mode != ConnectionModeInherited || DisplayMagpieTarget(state.Sync.Connection.Target) != g.target || !state.Sync.ChangeDefault || state.Sync.DefaultModel != "demo/base" || state.Sync.ConfirmedAt == "" {
+		t.Fatalf("state sync = %+v", state.Sync)
+	}
+	if len(state.Sync.Targets) != 3 || len(state.Sync.Contents) != 2 {
+		t.Fatalf("state sync selection = %+v", state.Sync)
+	}
+	if state.LastSync == nil || state.LastSync.Pending || state.LastSync.Status != "written" || len(state.LastSync.Items) != 3 {
+		t.Fatalf("state last sync = %+v", state.LastSync)
+	}
+	if state.LastSync.Items[2].Tool != "claude" || state.LastSync.Items[2].Result != "written" {
+		t.Fatalf("state claude item = %+v", state.LastSync.Items[2])
+	}
+	rawState := readSyncStateRaw(t, env.cfg.StateFile)
+	if strings.Contains(rawState, syncTestKey) || strings.Contains(rawState, "key_hash") || strings.Contains(rawState, "keyHash") {
+		t.Fatal("state.json leaked key material")
+	}
+	view = decodeSyncPage(t, apiJSONCallGet(t, srv, session, "/api/sync"))
+	if !view.ScopeConfirmed || view.ConfirmedScope == nil || view.LastSync == nil || view.LastSync.Status != "written" || view.Entry.GoSync {
+		t.Fatalf("view after apply = %+v", view)
 	}
 
 	// Repeating the same scope is a no-op: no token and no file mtime change.
@@ -589,7 +561,7 @@ func TestSyncApplyTokenRulesConflictConsentAndSessionIsolation(t *testing.T) {
 		t.Fatalf("token reuse code=%d payload=%v, want 403 confirm_invalid", code, payload)
 	}
 
-	// Claude-only selection without consent never writes Claude files.
+	// Claude-only selection writes Claude files with only the normal scope confirmation.
 	claudeSettings := filepath.Join(env.cfg.Home, ".claude", "settings.json")
 	_ = os.Remove(claudeSettings)
 	_ = os.Remove(filepath.Join(env.cfg.Home, ".claude.json"))
@@ -601,7 +573,6 @@ func TestSyncApplyTokenRulesConflictConsentAndSessionIsolation(t *testing.T) {
 	if claudeToken == "" {
 		t.Fatal("missing claude token")
 	}
-	before := snapshotSyncHome(t, env.cfg.Home)
 	code, payload = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/sync/apply", map[string]any{"confirm_token": claudeToken})
 	if code != http.StatusOK {
 		t.Fatalf("claude apply code=%d payload=%v", code, payload)
@@ -609,12 +580,18 @@ func TestSyncApplyTokenRulesConflictConsentAndSessionIsolation(t *testing.T) {
 	op = waitSyncOperation(t, srv, session, csrf, payload["operation_id"].(string))
 	result, _ := op["result"].(map[string]any)
 	targets, _ := result["targets"].([]any)
-	if len(targets) != 1 || targets[0].(map[string]any)["result"] != "skipped" {
-		t.Fatalf("claude-only no consent result = %v", result)
+	if len(targets) != 1 || targets[0].(map[string]any)["result"] != "written" {
+		t.Fatalf("claude-only apply result = %v", result)
 	}
-	assertSyncHomeUnchanged(t, before, snapshotSyncHome(t, env.cfg.Home))
+	for _, path := range []string{claudeSettings, filepath.Join(env.cfg.Home, ".claude.json")} {
+		raw, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(raw), syncTestKey) {
+			t.Fatalf("claude-only apply did not write %s: err=%v", path, err)
+		}
+	}
 
-	// Expired tokens are stale (409).
+	// Expired tokens are stale (409). Remove a Claude file so preview has a change to authorize.
+	_ = os.Remove(claudeSettings)
 	code, payload = syncPreviewCall(t, srv, session, csrf, syncBody([]string{"claude"}, []string{"models", "mcp"}, "demo/base", ""))
 	if code != http.StatusOK {
 		t.Fatalf("expiring preview code=%d payload=%v", code, payload)

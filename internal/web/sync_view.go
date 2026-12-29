@@ -1200,9 +1200,6 @@ func syncItemPresentation(item SyncItemResult) string {
 		}
 		return "内容已是最新，文件没有改动。"
 	case SyncResultSkipped:
-		if item.Tool == "claude" {
-			return "本次未授权明文写入，文件没有改动。"
-		}
 		return "暂不能写入，文件没有改动。"
 	case SyncResultRecovered:
 		desc := "写入中途失败，已改动的原文件已恢复。"

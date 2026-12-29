@@ -345,9 +345,6 @@ progress.pbar.err::-moz-progress-bar{background:var(--er)}
 .sync-result-table th:nth-child(1){width:11em}
 .sync-result-table th:nth-child(2){width:8.5em}
 .sync-result-table td:nth-child(2){white-space:nowrap}
-#sync-claude-consent b{display:block}
-#sync-claude-consent p{margin:4px 0 0}
-#sync-claude-consent label{margin-top:8px}
 .page .actionbar{position:sticky;bottom:0}
 button.lnk{border:0;background:transparent;padding:0;min-height:0;box-shadow:none;cursor:pointer}
 .link-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
