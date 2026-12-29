@@ -48,7 +48,7 @@ services:
       # 以及 magpie-web-search / magpie-image-gen / magpie-vision / magpie-hub 四个
       # MCP 工具写入 dsh、Codex 和 Claude Code（幂等）；Claude Code 的完整模型清单
       # 写入 ~/.claude/settings.json 的 modelPicker（replaceBuiltInOptions）。Web
-      # 继承模式启动自动渲染跳过 Claude 的两个文件，需在配置同步页单独确认并授权。
+      # 继承模式启动自动渲染跳过 Claude 的两个文件，需在 Harness 同步配置流程中确认写入。
       MAGPIE_BASE_URL: ${MAGPIE_BASE_URL:-}
       MAGPIE_API_KEY: ${MAGPIE_API_KEY:-}
       MAGPIE_DEFAULT_MODEL: ${MAGPIE_DEFAULT_MODEL:-}
@@ -58,12 +58,11 @@ services:
       - ${WORKSPACE_DIR:-${HOME}/workspace}:/workspace
       # Multica profile 状态（token、daemon id、run 元数据）保存在 ./data
       - ./data/multica:/home/ubuntu/.multica
-      # 复用宿主机的 CLI 凭据/配置（读写）
-      # 宿主机上的 Magpie 渲染若也写入 ~/.claude/settings.json，可能覆盖容器写入的
-      # modelPicker；请以容器渲染为准或重新同步。
-      - ${HOME}/.claude:/home/ubuntu/.claude
-      - ${HOME}/.codex:/home/ubuntu/.codex
-      - ${HOME}/.dsh:/home/ubuntu/.dsh
+      # Harness 版本目录与当前版本选择跨容器重建持久化；镜像初始版仍可从
+      # /opt/multica-harness/initial 离线恢复。工具配置（~/.dsh、~/.codex、
+      # ~/.claude）不再挂载宿主机目录，重建后首次启动按已确认范围自动恢复
+      # DSH/Codex 配置，Claude Code 只提示并等待手动确认同步。
+      - multica-harness:/home/ubuntu/.local/share/multica-harness
       # 如需让 agent 使用你的 Git 身份或 SSH key，取消以下两行注释：
       # - ${HOME}/.gitconfig:/home/ubuntu/.gitconfig:ro
       # - ${HOME}/.ssh:/home/ubuntu/.ssh:ro
@@ -73,3 +72,6 @@ services:
     tty: true
     # 正常退出（例如尚未登录）会主动停止容器；异常崩溃则重启几次后停止。
     restart: "on-failure:5"
+
+volumes:
+  multica-harness:

@@ -51,6 +51,7 @@ type Server struct {
 	multicaTmpl    *template.Template
 	magpieTmpl     *template.Template
 	syncTmpl       *template.Template
+	harnessTmpl    *template.Template
 	handler        http.Handler
 }
 
@@ -171,6 +172,10 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	harnessTmpl, err := parsePageTemplate("harness")
+	if err != nil {
+		return nil, err
+	}
 	store, runtime, stateErr := newRuntimeCore(cfg, true)
 	s := &Server{
 		cfg:            cfg,
@@ -187,6 +192,7 @@ func New(cfg Config) (*Server, error) {
 		multicaTmpl:    multicaTmpl,
 		magpieTmpl:     magpieTmpl,
 		syncTmpl:       syncTmpl,
+		harnessTmpl:    harnessTmpl,
 		confirm:        NewConfirmManager(cfg.Now),
 	}
 	s.handler = s.buildHandler()
@@ -293,7 +299,14 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/magpie/startup-render", s.handleMagpieStartupRenderStatus)
 	mux.HandleFunc("POST /api/magpie/startup-render/retry", s.handleMagpieStartupRetry)
 	mux.HandleFunc("POST /api/magpie/confirm/cancel", s.handleConfirmCancel)
-	mux.HandleFunc("GET /sync", s.handleSyncPage)
+	mux.HandleFunc("GET /sync", s.handleSyncRedirect)
+	mux.HandleFunc("GET /harness", s.handleHarnessPage)
+	mux.HandleFunc("GET /harness/sync", s.handleHarnessSyncPage)
+	mux.HandleFunc("GET /api/harness", s.handleHarnessAPI)
+	mux.HandleFunc("POST /api/harness/refresh", s.handleHarnessRefresh)
+	mux.HandleFunc("GET /api/harness/versions", s.handleHarnessVersions)
+	mux.HandleFunc("POST /api/harness/version/apply", s.handleHarnessVersionApply)
+	mux.HandleFunc("GET /api/harness/startup", s.handleHarnessStartupAPI)
 	staticFS, err := fs.Sub(webAssets, "static")
 	if err == nil {
 		mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
@@ -668,6 +681,35 @@ func (s *Server) handleOverviewCLIAPI(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(probeCLI(s.cfg.withDefaults(), name))
 }
 
+// handleSyncRedirect preserves the legacy /sync entry (including ?result=1)
+// by redirecting to the standalone Harness sync flow.
+func (s *Server) handleSyncRedirect(w http.ResponseWriter, r *http.Request) {
+	target := "/harness/sync"
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
+func (s *Server) handleHarnessSyncPage(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.sessionFromRequest(r)
+	if !ok {
+		if s.hasSessionCookie(r) {
+			s.clearCookie(w, sessionCookieName)
+		}
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	view := s.runtime.syncPageView(session.id)
+	s.renderTemplate(w, http.StatusOK, s.syncTmpl, syncPageData{
+		View:       view,
+		Shell:      s.shellForHarness(),
+		CSRF:       session.csrfToken,
+		Now:        s.cfg.Now(),
+		OpenResult: r.URL.Query().Get("result") == "1",
+	})
+}
+
 func (s *Server) handleSyncPage(w http.ResponseWriter, r *http.Request) {
 	session, ok := s.sessionFromRequest(r)
 	if !ok {
@@ -749,6 +791,10 @@ func (s *Server) serveContext(ctx context.Context, onReady func()) error {
 // service cancellation) so its own write/render locks cannot collide with the
 // supervised startup work.
 func startRuntimeStartup(runtime *RuntimeController, ctx context.Context) {
+	runtime.ensureHarnessContainerStart()
+	if _, err := ensureHarnessInitialized(runtime.cfg.withDefaults()); err != nil {
+		fmt.Fprintf(runtime.cfg.Stderr, "[web] harness init: %v\n", err)
+	}
 	autoDone := make(chan struct{})
 	go func() {
 		defer close(autoDone)
@@ -773,6 +819,9 @@ func startRuntimeStartup(runtime *RuntimeController, ctx context.Context) {
 			return
 		}
 		runtime.startupSyncReconcile()
+		if ctx.Err() == nil && runtime.rootContext().Err() == nil && !runtime.shutting.Load() {
+			runtime.recordHarnessStartup(runtime.harnessStartupTrigger())
+		}
 	}()
 }
 

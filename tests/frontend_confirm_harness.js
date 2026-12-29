@@ -4399,7 +4399,7 @@
     var expected = [
       "DSH", "Codex", "Claude Code",
       "1 个文件有变化", "暂不能写入",
-      "~/.dsh/profiles/multica/cordis.patch.yml", "宿主机共享", "仅容器内",
+      "~/.dsh/profiles/multica/cordis.patch.yml", "容器内用户配置", "仅容器内",
       "新增 1", "新增　gateway", "https://old.example → https://magpie.example",
       "凭据将更新（明文）",
       "任务密钥可用性：需重新同步。请在配置同步页重新预览并写入 DSH、Codex，回读通过后新启动的任务才会取得密钥。",

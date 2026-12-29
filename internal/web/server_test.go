@@ -765,7 +765,7 @@ func TestResponseDoesNotCachePlaceholderPages(t *testing.T) {
 	session, _ := loginSession(t, srv)
 	// /multica, /magpie and /sync are all real pages; no placeholder template
 	// remains in the embedded set.
-	for _, path := range []string{"/magpie", "/sync"} {
+	for _, path := range []string{"/magpie", "/harness/sync"} {
 		rec := performRequest(srv, http.MethodGet, path, nil, nil, session)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s status = %d", path, rec.Code)
@@ -774,7 +774,7 @@ func TestResponseDoesNotCachePlaceholderPages(t *testing.T) {
 		if strings.Contains(rec.Body.String(), "尚未开放") {
 			t.Fatalf("%s rendered placeholder copy", path)
 		}
-		if path == "/sync" && !strings.Contains(rec.Body.String(), "配置同步") {
+		if path == "/harness/sync" && !strings.Contains(rec.Body.String(), "配置同步") {
 			t.Fatalf("%s real sync page content missing", path)
 		}
 	}

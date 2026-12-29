@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,6 +47,10 @@ const (
 	DefaultDaemonStopGrace  = 10 * time.Second
 	DefaultDaemonStartGrace = 500 * time.Millisecond
 	DefaultMagpieTimeout    = 10 * time.Second
+	DefaultHarnessDir       = "/home/ubuntu/.local/share/multica-harness"
+	DefaultHarnessImageDir  = "/opt/multica-harness/initial"
+	DefaultHarnessRegistry  = "https://registry.npmmirror.com"
+	DefaultHarnessTimeout   = 20 * time.Second
 	// MaxMagpieTimeout keeps server-side Magpie requests clearly below the
 	// frontend's 20s request wait so a raised override cannot make the page
 	// time out before the server reports a failure.
@@ -93,6 +98,14 @@ type Config struct {
 	CLIInstallDir      string
 	CLIOfflineDir      string
 	CLIDownloadBaseURL string
+
+	// Harness manages the user-level CLI versions and configuration summary.
+	HarnessDir         string
+	HarnessImageDir    string
+	HarnessRegistry    string
+	HarnessStartupFile string
+	ContainerInitFile  string
+	HarnessHTTPClient  *http.Client
 
 	Env           func(string) string
 	Environ       func() []string
@@ -385,6 +398,33 @@ func LoadConfig() Config {
 	if downloadBase == "" {
 		downloadBase = DefaultCLIDownloadBase
 	}
+	harnessDir := envValue("MULTICA_HARNESS_DIR")
+	if harnessDir == "" {
+		if native {
+			harnessDir = filepath.Join(home, ".local", "share", "multica-harness")
+		} else {
+			harnessDir = DefaultHarnessDir
+		}
+	}
+	harnessImageDir := envValue("MULTICA_HARNESS_IMAGE_DIR")
+	if harnessImageDir == "" {
+		harnessImageDir = DefaultHarnessImageDir
+	}
+	harnessRegistry := envValue("MULTICA_HARNESS_REGISTRY")
+	if harnessRegistry == "" {
+		harnessRegistry = envValue("NPM_CONFIG_REGISTRY")
+	}
+	if harnessRegistry == "" {
+		harnessRegistry = DefaultHarnessRegistry
+	}
+	harnessStartupFile := envValue("MULTICA_HARNESS_STARTUP_FILE")
+	if harnessStartupFile == "" {
+		harnessStartupFile = filepath.Join(dataDir, "harness-startup.json")
+	}
+	containerInitFile := envValue("MULTICA_CONTAINER_INIT_FILE")
+	if containerInitFile == "" {
+		containerInitFile = filepath.Join(home, ".local", "state", "multica-runtime", "container-init.json")
+	}
 	now := time.Now
 	return Config{
 		ListenAddr:         listen,
@@ -416,6 +456,11 @@ func LoadConfig() Config {
 		CLIInstallDir:      cliInstallDir,
 		CLIOfflineDir:      envValue("MULTICA_CLI_OFFLINE_DIR"),
 		CLIDownloadBaseURL: downloadBase,
+		HarnessDir:         harnessDir,
+		HarnessImageDir:    harnessImageDir,
+		HarnessRegistry:    harnessRegistry,
+		HarnessStartupFile: harnessStartupFile,
+		ContainerInitFile:  containerInitFile,
 		Env:                os.Getenv,
 		Environ:            os.Environ,
 		SessionIdle:        envBoundedDuration("MULTICA_WEB_SESSION_IDLE", DefaultSessionIdle, DefaultSessionIdle),
@@ -544,6 +589,37 @@ func (c Config) withDefaults() Config {
 	}
 	if c.CLIDownloadBaseURL == "" {
 		c.CLIDownloadBaseURL = DefaultCLIDownloadBase
+	}
+	if c.HarnessDir == "" {
+		if native {
+			c.HarnessDir = filepath.Join(c.Home, ".local", "share", "multica-harness")
+		} else {
+			c.HarnessDir = DefaultHarnessDir
+		}
+	}
+	if c.HarnessImageDir == "" {
+		c.HarnessImageDir = DefaultHarnessImageDir
+	}
+	if c.HarnessRegistry == "" {
+		value := ""
+		if c.Env != nil {
+			value = strings.TrimSpace(c.Env("NPM_CONFIG_REGISTRY"))
+		}
+		if value != "" {
+			c.HarnessRegistry = value
+		} else {
+			c.HarnessRegistry = DefaultHarnessRegistry
+		}
+	}
+	c.HarnessRegistry = strings.TrimRight(strings.TrimSpace(c.HarnessRegistry), "/")
+	if c.HarnessStartupFile == "" {
+		c.HarnessStartupFile = filepath.Join(c.DataDir, "harness-startup.json")
+	}
+	if c.ContainerInitFile == "" {
+		c.ContainerInitFile = filepath.Join(c.Home, ".local", "state", "multica-runtime", "container-init.json")
+	}
+	if c.HarnessHTTPClient == nil {
+		c.HarnessHTTPClient = &http.Client{Timeout: DefaultHarnessTimeout}
 	}
 	if c.SessionIdle <= 0 {
 		c.SessionIdle = DefaultSessionIdle

@@ -1264,7 +1264,7 @@ assert record.get("at_datetime", "").startswith("20"), record
 items = record.get("items") or []
 assert [(item["tool"], item["result"]) for item in items] == [("dsh", "unchanged"), ("codex", "written")], items
 
-html = api_lib.get_page(client, "/sync")
+html = api_lib.get_page(client, "/harness/sync")
 api_lib.save_page("sync-after-restart.html", html)
 for needle in [
     'id="sync-reconcile"',
@@ -1376,7 +1376,7 @@ assert source_claude.get("lost") is True and source_claude.get("message") == LOS
 assert not os.path.exists(os.path.join(HOME, ".claude.json")), ".claude.json survived force-recreate"
 assert os.path.exists(os.path.join(HOME, ".claude", "settings.json")), "settings bind mount missing"
 
-html = api_lib.get_page(client, "/sync")
+html = api_lib.get_page(client, "/harness/sync")
 api_lib.save_page("sync-claude-loss.html", html)
 for needle in [
     'data-claude-mcp-lost="true"',
@@ -1428,7 +1428,7 @@ for name, suffix in [
     assert entry.get("url") == TARGET + suffix, (name, entry)
 view = api_lib.get_sync(client)
 assert (view.get("claude_mcp") or {}).get("lost") is False, view.get("claude_mcp")
-html = api_lib.get_page(client, "/sync")
+html = api_lib.get_page(client, "/harness/sync")
 api_lib.save_page("sync-claude-restored.html", html)
 assert 'data-claude-mcp-lost="false"' in html, "loss attr not cleared"
 assert LOST not in html, "loss warning still rendered"
@@ -1541,7 +1541,7 @@ assert record.get("trigger") == "startup", record
 assert record.get("reason") == REASON, record
 assert record.get("summary") == "已跳过：" + REASON, record
 assert record.get("action") == "preview", record
-html = api_lib.get_page(client, "/sync")
+html = api_lib.get_page(client, "/harness/sync")
 api_lib.save_page("sync-binding-changed.html", html)
 for needle in [
     'data-reconcile-status="skipped"',

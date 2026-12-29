@@ -140,7 +140,7 @@ func TestHTTPModeCookieAttributesOriginAndPages(t *testing.T) {
 		t.Fatalf("HTTP login did not clear pre-session cookie with Secure=false: %+v", clearedPre)
 	}
 
-	for _, path := range []string{"/", "/api/overview", "/api/overview/cli/multica", "/multica", "/api/multica", "/magpie", "/api/magpie", "/sync", "/api/sync"} {
+	for _, path := range []string{"/", "/api/overview", "/api/overview/cli/multica", "/multica", "/api/multica", "/magpie", "/api/magpie", "/harness/sync", "/api/sync"} {
 		rec := performRequest(srv, http.MethodGet, path, nil, map[string]string{"Host": host}, session)
 		if rec.Code != http.StatusOK {
 			t.Errorf("HTTP GET %s status = %d, want 200 body=%.200s", path, rec.Code, rec.Body.String())

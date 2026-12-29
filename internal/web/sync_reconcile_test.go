@@ -279,7 +279,7 @@ func TestSyncReconcileStartupRepairsOfflineAndIsIdempotent(t *testing.T) {
 	if view.Reconcile == nil || view.Reconcile.Summary != "DSH 已补齐变更，Codex 已补齐变更" || view.Reconcile.Status != SyncReconcileStatusOK {
 		t.Fatalf("repair view = %+v", view.Reconcile)
 	}
-	html := syncPageHTML(t, srv, setup.session, "/sync")
+	html := syncPageHTML(t, srv, setup.session, "/harness/sync")
 	for _, want := range []string{`data-reconcile-status="ok"`, "重启自动核对", "DSH 已补齐变更，Codex 已补齐变更", `<time title=`, `datetime="`} {
 		if !strings.Contains(html, want) {
 			t.Errorf("sync page missing %q", want)
@@ -399,7 +399,7 @@ func TestSyncReconcileDefaultModelMissingFromSnapshotWarnsAndContinues(t *testin
 	if view.Reconcile == nil || len(view.Reconcile.Warnings) != 1 || view.Reconcile.Warnings[0] != wantWarning {
 		t.Fatalf("view warnings = %+v", view.Reconcile)
 	}
-	html := syncPageHTML(t, srv, setup.session, "/sync")
+	html := syncPageHTML(t, srv, setup.session, "/harness/sync")
 	if !strings.Contains(html, wantWarning) {
 		t.Fatal("sync page missing default model warning")
 	}
@@ -426,7 +426,7 @@ func TestSyncReconcileSkipsInheritedAndDisabled(t *testing.T) {
 		if view.Reconcile == nil || view.Reconcile.Status != SyncReconcileStatusSkipped || view.Reconcile.Reason != syncReconcileNonTakeoverText || view.Reconcile.Summary != syncReconcileNonTakeoverText {
 			t.Fatalf("inherited reconcile view = %+v", view.Reconcile)
 		}
-		html := syncPageHTML(t, srv, session, "/sync")
+		html := syncPageHTML(t, srv, session, "/harness/sync")
 		if !strings.Contains(html, "重启自动核对") || !strings.Contains(html, syncReconcileNonTakeoverText) {
 			t.Fatal("inherited sync page missing non-takeover reconcile note")
 		}
@@ -504,7 +504,7 @@ func TestSyncReconcileSkipMatrix(t *testing.T) {
 		if view.Reconcile == nil || view.Reconcile.Action != SyncReconcileActionPreview || view.Reconcile.Summary != "已跳过："+syncReconcileBindingChanged || view.Reconcile.NextStep == "" {
 			t.Fatalf("binding mismatch view = %+v", view.Reconcile)
 		}
-		html := syncPageHTML(t, setup.srv, setup.session, "/sync")
+		html := syncPageHTML(t, setup.srv, setup.session, "/harness/sync")
 		if !strings.Contains(html, "已跳过："+syncReconcileBindingChanged) || !strings.Contains(html, "去预览") {
 			t.Fatal("binding mismatch HTML missing preview guidance")
 		}
@@ -551,7 +551,7 @@ func TestSyncReconcileSkipMatrix(t *testing.T) {
 		if record == nil || record.Status != SyncReconcileStatusSkipped || record.Action != SyncReconcileActionPreview || record.Reason != syncReconcileMissingSnapshot {
 			t.Fatalf("missing snapshot record = %+v", record)
 		}
-		html := syncPageHTML(t, setup.srv, setup.session, "/sync")
+		html := syncPageHTML(t, setup.srv, setup.session, "/harness/sync")
 		if !strings.Contains(html, syncReconcileMissingSnapshot) || !strings.Contains(html, "去预览") {
 			t.Fatal("missing snapshot HTML missing preview guidance")
 		}
@@ -598,7 +598,7 @@ func TestSyncReconcileSkipsOnLockRecoveryPendingAndReadOnly(t *testing.T) {
 			!strings.Contains(view.Reconcile.Reason, "运行锁") || !strings.Contains(view.Reconcile.NextStep, "等待另一个入口") {
 			t.Fatalf("lock busy view = %+v", view.Reconcile)
 		}
-		html := syncPageHTML(t, setup.srv, setup.session, "/sync")
+		html := syncPageHTML(t, setup.srv, setup.session, "/harness/sync")
 		if !strings.Contains(html, "重启自动核对") || !strings.Contains(html, view.Reconcile.Reason) || !strings.Contains(html, view.Reconcile.NextStep) {
 			t.Fatal("lock busy sync page missing round reconcile reason/next step")
 		}

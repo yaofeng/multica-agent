@@ -911,7 +911,7 @@ assert magpie_view["status"]["state"] == "unconfigured", magpie_view["status"]
 assert magpie_view["status"]["label"] == "未配置 Magpie", magpie_view["status"]
 assert magpie_view.get("key_configured") is False and not magpie_view.get("go_sync"), magpie_view
 assert not magpie_view.get("query") and not magpie_view.get("models"), magpie_view
-sync_no_key = get_page(client, "/sync")
+sync_no_key = get_page(client, "/harness/sync")
 save_page("sync-no-key.html", sync_no_key)
 for needle in [
     'data-entry-kind="no_key"',
@@ -979,7 +979,7 @@ assert sync_view["entry"]["failure"]["class"] == "尚未查询", sync_view["entr
 assert sync_view["entry"]["ready"] is False and sync_view["entry"]["blocked"] is True, sync_view["entry"]
 assert sync_view["source"]["mode"] == "takeover" and sync_view["source"]["target"] == TARGET, sync_view["source"]
 assert sync_view["source"]["key_configured"] is True and sync_view["source"]["query_ready"] is False, sync_view["source"]
-sync_before_query = get_page(client, "/sync")
+sync_before_query = get_page(client, "/harness/sync")
 save_page("sync-before-query.html", sync_before_query)
 for needle in [
     'data-entry-kind="form"',
@@ -1284,7 +1284,7 @@ assert sync_view["dsh_profiles"] == ["multica"] and sync_view["dsh_profiles_avai
 option_ids = [item["id"] for item in sync_view.get("models", [])]
 assert DEFAULT_MODEL in option_ids and "group/deepseek-v4.1-flash" in option_ids, option_ids
 
-sync_ready = get_page(client, "/sync")
+sync_ready = get_page(client, "/harness/sync")
 save_page("sync-ready.html", sync_ready)
 for needle in [
     'data-entry-kind="form"',
@@ -1546,7 +1546,7 @@ assert overview["sync"].get("written_count") == 3 and overview["sync"].get("targ
 magpie = get_magpie(client)
 assert not magpie.get("go_sync") and not magpie.get("no_sync_scope_text"), magpie
 
-sync_after_apply = get_page(client, "/sync")
+sync_after_apply = get_page(client, "/harness/sync")
 save_page("sync-after-apply.html", sync_after_apply)
 for needle in [
     'data-entry-kind="form"',
@@ -1563,7 +1563,7 @@ assert ' id="sync-scope-note" hidden>' not in sync_after_apply
 for elem_id in ["sync-target-dsh", "sync-target-codex", "sync-target-claude", "sync-content-models", "sync-content-mcp", "sync-change-default"]:
     assert_checked(sync_after_apply, elem_id, True)
 
-sync_result = get_page(client, "/sync?result=1")
+sync_result = get_page(client, "/harness/sync?result=1")
 save_page("sync-result.html", sync_result)
 for needle in [
     'data-step="result"',
@@ -1666,7 +1666,7 @@ tile = sync_tile(overview_after_mcp)
 assert tile_attr_value(tile, "data-sync-status") == "written", tile
 assert "1 款已写入" in tile and "Codex" in tile, tile
 assert "data-sync-pending" not in tile, tile
-sync_after_mcp = get_page(client, "/sync")
+sync_after_mcp = get_page(client, "/harness/sync")
 save_page("sync-after-mcp.html", sync_after_mcp)
 for needle in [
     'data-scope-confirmed="true"',
@@ -1762,7 +1762,7 @@ assert sync_view["confirmed_scope"]["targets"] == ["codex"] and sync_view["confi
 assert sync_view["last_sync"]["status"] == "written" and sync_view["last_sync"]["written_count"] == 1, sync_view["last_sync"]
 assert sync_view["last_sync"]["targets"] == ["codex"], sync_view["last_sync"]
 
-sync_readonly = get_page(client, "/sync")
+sync_readonly = get_page(client, "/harness/sync")
 save_page("sync-readonly.html", sync_readonly)
 for needle in [
     'data-entry-kind="readonly"',
@@ -1921,7 +1921,7 @@ assert payload["pending_sync"] is True and payload["pending_sync_text"] == "待�
 assert payload.get("confirmed_scope") and payload["confirmed_scope"]["targets"] == ["codex"], payload["confirmed_scope"]
 assert payload.get("last_sync") and payload["last_sync"]["written_count"] == 1, payload["last_sync"]
 
-sync_locked = get_page(client, "/sync")
+sync_locked = get_page(client, "/harness/sync")
 save_page("sync-locked.html", sync_locked)
 for needle in [
     'data-entry-kind="page_readonly"',

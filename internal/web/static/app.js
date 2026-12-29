@@ -3620,9 +3620,1040 @@
     });
   }
 
+  function harnessCSRF() {
+    var meta = typeof document.querySelector === "function" ? document.querySelector('meta[name="csrf-token"]') : null;
+    return meta ? meta.getAttribute("content") || "" : "";
+  }
+
+  function harnessRequest(method, path, body, timeoutMs) {
+    var limit = typeof timeoutMs === "number" ? timeoutMs : 30000;
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var AbortCtor = (window && window.AbortController) || (typeof AbortController !== "undefined" ? AbortController : null);
+      var controller = AbortCtor ? new AbortCtor() : null;
+      var timer = window.setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        var err = new Error("请求超时，请稍后重试。");
+        err.timeout = true;
+        reject(err);
+        if (controller) { try { controller.abort(); } catch (e) {} }
+      }, limit);
+      function done(result) {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(result);
+      }
+      var headers = { "Accept": "application/json" };
+      var options = { method: method || "GET", credentials: "same-origin", headers: headers };
+      if (method === "POST") {
+        headers["Content-Type"] = "application/json";
+        headers["X-CSRF-Token"] = harnessCSRF();
+        options.body = JSON.stringify(body || {});
+      }
+      if (controller) options.signal = controller.signal;
+      var req;
+      try { req = fetch(path, options); } catch (e) { reject(e); return; }
+      Promise.resolve(req).then(function (response) {
+        if (response.status === 401) {
+          window.location.assign("/");
+          done({ status: 401, ok: false, data: {} });
+          return null;
+        }
+        var parser;
+        try { parser = response.json(); } catch (e) { parser = Promise.reject(e); }
+        return Promise.resolve(parser).then(function (data) {
+          done({ status: response.status, ok: !!response.ok, data: data || {} });
+        }, function () {
+          done({ status: response.status, ok: !!response.ok, data: {} });
+        });
+      }).catch(function (err) {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        reject(err);
+      });
+    });
+  }
+
+  function initHarnessSync(page) {
+    var root = document.getElementById("harness-sync-root");
+    if (!root) return;
+    var entryKind = root.getAttribute("data-entry-kind") || page.getAttribute("data-entry-kind");
+    var loading = document.getElementById("harness-sync-loading");
+    var errorBox = document.getElementById("harness-sync-error");
+    if (entryKind && entryKind !== "form") {
+      if (loading) loading.hidden = true;
+      return;
+    }
+    function byId(id) { return document.getElementById(id); }
+    var panels = {
+      preview: byId("harness-sync-step-preview"),
+      confirm: byId("harness-sync-step-confirm"),
+      result: byId("harness-sync-step-result")
+    };
+    var tabs = {};
+    var tabNodes = root.querySelectorAll ? root.querySelectorAll("[data-harness-sync-step]") : [];
+    for (var ti = 0; ti < tabNodes.length; ti++) tabs[tabNodes[ti].getAttribute("data-harness-sync-step")] = tabNodes[ti];
+    var diffBody = byId("harness-sync-diff-body");
+    var diffCount = byId("harness-sync-diff-count");
+    var previewSummary = byId("harness-sync-preview-summary");
+    var previewWarning = byId("harness-sync-preview-warning");
+    var upToDate = byId("harness-sync-uptodate");
+    var unchangedWrap = byId("harness-sync-unchanged-wrap");
+    var unchangedCount = byId("harness-sync-unchanged-count");
+    var unchangedList = byId("harness-sync-unchanged-list");
+    var previewEmpty = byId("harness-sync-preview-empty");
+    var previewBar = byId("harness-sync-preview-bar-text");
+    var toConfirm = byId("harness-sync-to-confirm");
+    var repreviewBtn = byId("harness-sync-repreview");
+    var scopeOpen = byId("harness-sync-scope-open");
+    var confirmSummary = byId("harness-sync-confirm-summary");
+    var confirmFiles = byId("harness-sync-confirm-files");
+    var claudeWarn = byId("harness-sync-claude-warning");
+    var confirmError = byId("harness-sync-confirm-error");
+    var confirmProgress = byId("harness-sync-confirm-progress");
+    var confirmProgressText = byId("harness-sync-confirm-progress-text");
+    var confirmSubmit = byId("harness-sync-confirm-submit");
+    var backPreview = byId("harness-sync-back-preview");
+    var resultBody = byId("harness-sync-result-body");
+    var resultBadge = byId("harness-sync-result-badge");
+    var resultSummary = byId("harness-sync-result-summary");
+    var resultPartial = byId("harness-sync-result-partial");
+    var resultNext = byId("harness-sync-result-next");
+    var resultRetry = byId("harness-sync-result-retry");
+    var resultAgain = byId("harness-sync-result-again");
+    var scopeDialog = byId("harness-sync-scope-drawer");
+    var scopeWarning = byId("harness-sync-scope-warning");
+    var scopeRestore = byId("harness-sync-scope-restore");
+    var scopeCancel = byId("harness-sync-scope-cancel");
+    var scopeApply = byId("harness-sync-scope-apply");
+    var changeDefaultBox = byId("harness-sync-scope-change-default");
+    var defaultModelSelect = byId("harness-sync-scope-default-model");
+    var toolLabels = { dsh: "DSH", codex: "Codex", claude: "Claude Code" };
+    function toolLabel(tool) { return toolLabels[tool] || tool || ""; }
+    function clear(el) { if (el) el.textContent = ""; }
+    function setHidden(el, hidden) { if (el) el.hidden = !!hidden; }
+    function setText(el, text) { if (el) el.textContent = text == null ? "" : String(text); }
+    function make(tag, cls, text) { var el = document.createElement(tag); if (cls) el.className = cls; if (text != null) el.textContent = String(text); return el; }
+    function shortPath(path) {
+      var text = path ? String(path) : "";
+      var markers = ["/.claude.json", "/.claude/", "/.codex/", "/.dsh/", "/.claude", "/.codex", "/.dsh"];
+      for (var i = 0; i < markers.length; i++) { var idx = text.indexOf(markers[i]); if (idx >= 0) return "~" + text.slice(idx); }
+      return text;
+    }
+    function showRootError(msg) {
+      if (!errorBox) return;
+      errorBox.textContent = msg || "";
+      errorBox.hidden = !msg;
+    }
+    function setStep(step) {
+      for (var name in panels) {
+        if (!Object.prototype.hasOwnProperty.call(panels, name)) continue;
+        setHidden(panels[name], name !== step);
+        if (tabs[name]) {
+          if (name === step) { tabs[name].className = "on"; tabs[name].setAttribute("aria-current", "step"); }
+          else { tabs[name].className = ""; tabs[name].removeAttribute("aria-current"); }
+        }
+      }
+      if (loading) loading.hidden = true;
+    }
+    var state = {
+      selection: { targets: [], contents: ["models", "mcp"], default_model: "", change_default_model: false, overwrite_unmanaged: false },
+      preview: null,
+      token: "",
+      operationId: "",
+      applying: false,
+      confirmedTargets: [],
+      models: [],
+      pollTimer: null,
+      pollGeneration: 0
+    };
+    var modelOpts = defaultModelSelect ? defaultModelSelect.options || [] : [];
+    for (var mi = 0; mi < modelOpts.length; mi++) {
+      var mv = modelOpts[mi].value;
+      if (mv) state.models.push(mv);
+    }
+
+    function scopeBoxes(attr) {
+      var nodes = scopeDialog && scopeDialog.querySelectorAll ? scopeDialog.querySelectorAll("[" + attr + "]") : [];
+      var list = [];
+      for (var i = 0; i < nodes.length; i++) list.push(nodes[i]);
+      return list;
+    }
+    var targetBoxes = scopeBoxes("data-harness-scope-target");
+    var contentBoxes = scopeBoxes("data-harness-scope-content");
+    function readScope() {
+      var targets = [];
+      for (var i = 0; i < targetBoxes.length; i++) if (targetBoxes[i].checked) targets.push(targetBoxes[i].value);
+      var contents = [];
+      for (var j = 0; j < contentBoxes.length; j++) if (contentBoxes[j].checked) contents.push(contentBoxes[j].value);
+      var changeDefault = !!(changeDefaultBox && changeDefaultBox.checked);
+      return {
+        targets: targets,
+        contents: contents,
+        default_model: changeDefault && defaultModelSelect ? defaultModelSelect.value : "",
+        change_default_model: changeDefault,
+        overwrite_unmanaged: false
+      };
+    }
+    function writeScope(sel) {
+      var targets = (sel && sel.targets) || [];
+      var contents = (sel && sel.contents) || [];
+      for (var i = 0; i < targetBoxes.length; i++) targetBoxes[i].checked = targets.indexOf(targetBoxes[i].value) >= 0;
+      for (var j = 0; j < contentBoxes.length; j++) contentBoxes[j].checked = contents.indexOf(contentBoxes[j].value) >= 0;
+      var changeDefault = !!(sel && sel.change_default_model);
+      if (changeDefaultBox) changeDefaultBox.checked = changeDefault;
+      if (defaultModelSelect) {
+        defaultModelSelect.disabled = !changeDefault;
+        if (sel && sel.default_model) defaultModelSelect.value = sel.default_model;
+      }
+      updateScopeWarning();
+    }
+    function updateScopeWarning() {
+      if (!scopeWarning) return;
+      var sel = readScope();
+      var shrunk = false;
+      for (var i = 0; i < state.confirmedTargets.length; i++) {
+        if (sel.targets.indexOf(state.confirmedTargets[i]) < 0) shrunk = true;
+      }
+      scopeWarning.hidden = !shrunk;
+      if (scopeRestore) scopeRestore.hidden = !shrunk;
+    }
+    function updateScopeCounts() {
+      var preview = state.preview;
+      for (var i = 0; i < targetBoxes.length; i++) {
+        var tool = targetBoxes[i].value;
+        var count = 0;
+        if (preview && preview.targets) {
+          for (var j = 0; j < preview.targets.length; j++) {
+            if (preview.targets[j].tool === tool) count = preview.targets[j].changed_files || 0;
+          }
+        }
+        var holder = scopeDialog && scopeDialog.querySelector ? scopeDialog.querySelector('[data-harness-scope-count="' + tool + '"]') : null;
+        if (holder) setText(holder, count > 0 ? count + " 个文件变化" : "无变化");
+      }
+    }
+    function opLabel(file) {
+      if (!file.existed && (file.added || 0) > 0) return "新建";
+      if (file.existed && (file.removed || 0) > 0 && !(file.added || 0) && !(file.updated || 0)) return "删除";
+      return "更新";
+    }
+    function afterText(file) {
+      var parts = [];
+      if (file.added) parts.push("新增 " + file.added + " 项");
+      if (file.updated) parts.push("更新 " + file.updated + " 项");
+      if (file.removed) parts.push("删除 " + file.removed + " 项");
+      if (file.generate_on_write) parts.push("写入时生成");
+      return parts.length ? parts.join("，") : (file.note || "已与 Magpie 一致");
+    }
+    function fileCounts(plan) { return "本地 " + (plan.existed ? "已有" : "缺失") + " → 同步后 " + (plan.generate_on_write ? "生成配置" : "一致"); }
+    function renderPreview(preview, token, unchanged) {
+      state.preview = preview;
+      state.token = token || "";
+      setHidden(loading, true);
+      setStep("preview");
+      showRootError("");
+      var changed = 0;
+      if (diffBody) clear(diffBody);
+      if (unchangedList) clear(unchangedList);
+      var unchangedFiles = [];
+      var warnings = (preview && preview.warnings) || [];
+      var blockedReason = "";
+      for (var i = 0; i < (preview && preview.targets ? preview.targets.length : 0); i++) {
+        var target = preview.targets[i];
+        if (target.blocked) blockedReason = target.blocked_reason || (target.refusals && target.refusals[0] && target.refusals[0].reason) || "配置无法安全写入";
+        for (var j = 0; j < (target.files || []).length; j++) {
+          var file = target.files[j];
+          if (!file.changed) { unchangedFiles.push({ tool: target.tool, file: file }); continue; }
+          changed++;
+          if (!diffBody) continue;
+          var tr = document.createElement("tr");
+          tr.setAttribute("data-harness-diff-tool", target.tool);
+          tr.setAttribute("data-harness-diff-path", file.path || "");
+          tr.appendChild(make("td", "", toolLabel(target.tool)));
+          var tdPath = make("td", "");
+          var code = make("code", "", shortPath(file.path));
+          code.title = file.path || "";
+          tdPath.appendChild(code);
+          if (file.blocked && file.refusal) tdPath.appendChild(make("span", "badge err", file.refusal.reason || "无法写入"));
+          tr.appendChild(tdPath);
+          tr.appendChild(make("td", "", opLabel(file)));
+          tr.appendChild(make("td", "", afterText(file) + " · " + fileCounts(file)));
+          diffBody.appendChild(tr);
+        }
+      }
+      if (diffCount) diffCount.textContent = changed + " 个文件变化";
+      var hasChanges = !!(preview && preview.has_changes) && changed > 0;
+      if (previewSummary) {
+        if (hasChanges) previewSummary.textContent = "共 " + changed + " 个配置文件需要更新，确认后同步到所选工具。";
+        else if (preview && preview.recheck_required) previewSummary.textContent = "文件状态已变化，需要重新预览核对。";
+        else previewSummary.textContent = blockedReason || "所有工具配置均已是最新，无需写入。";
+      }
+      if (upToDate) upToDate.hidden = hasChanges || !!blockedReason;
+      if (previewEmpty) previewEmpty.hidden = hasChanges || !!blockedReason;
+      if (previewWarning) {
+        var warnText = blockedReason || warnings.join(" ");
+        previewWarning.hidden = !warnText;
+        previewWarning.textContent = warnText;
+      }
+      if (unchangedWrap) unchangedWrap.hidden = unchangedFiles.length === 0;
+      if (unchangedCount) unchangedCount.textContent = String(unchangedFiles.length);
+      if (unchangedList) {
+        for (var u = 0; u < unchangedFiles.length; u++) {
+          var li = make("li", "");
+          li.appendChild(make("b", "", toolLabel(unchangedFiles[u].tool) + " · "));
+          var c = make("code", "", shortPath(unchangedFiles[u].file.path));
+          c.title = unchangedFiles[u].file.path || "";
+          li.appendChild(c);
+          unchangedList.appendChild(li);
+        }
+      }
+      if (previewBar) previewBar.textContent = hasChanges ? "确认后将写入以上 " + changed + " 个文件。" : "";
+      if (toConfirm) toConfirm.hidden = !hasChanges || !!blockedReason;
+      updateScopeCounts();
+      renderConfirm(preview, hasChanges);
+    }
+    function previewSelectionAndWarnings(preview) { return false; }
+    function renderConfirm(preview, hasChanges) {
+      if (confirmFiles) clear(confirmFiles);
+      var count = 0;
+      var selected = state.selection.targets || [];
+      var claude = selected.indexOf("claude") >= 0;
+      for (var i = 0; i < (preview && preview.targets ? preview.targets.length : 0); i++) {
+        var target = preview.targets[i];
+        for (var j = 0; j < (target.files || []).length; j++) {
+          var file = target.files[j];
+          if (!file.changed) continue;
+          count++;
+          if (!confirmFiles) continue;
+          var li = make("li", "");
+          li.setAttribute("data-harness-confirm-tool", target.tool);
+          li.appendChild(make("b", "", toolLabel(target.tool) + " · "));
+          var code = make("code", "", shortPath(file.path));
+          code.title = file.path || "";
+          li.appendChild(code);
+          li.appendChild(make("span", "badge", opLabel(file)));
+          confirmFiles.appendChild(li);
+        }
+      }
+      if (confirmSummary) confirmSummary.textContent = "将写入 " + count + " 个配置文件。";
+      if (claudeWarn) claudeWarn.hidden = !(claude && hasChanges);
+      confirmErrorHidden();
+    }
+    function confirmErrorHidden() { setHidden(confirmError, true); }
+    function showConfirmError(msg) {
+      if (!confirmError) return;
+      confirmError.textContent = msg || "";
+      confirmError.hidden = !msg;
+    }
+    function setApplying(on, text) {
+      state.applying = !!on;
+      if (confirmSubmit) confirmSubmit.disabled = !!on;
+      if (repreviewBtn) repreviewBtn.disabled = !!on;
+      if (scopeOpen) scopeOpen.disabled = !!on;
+      setHidden(confirmProgress, !on);
+      if (text && confirmProgressText) confirmProgressText.textContent = text;
+    }
+
+    function cancelToken() {
+      if (!state.token) return;
+      var token = state.token;
+      state.token = "";
+      harnessRequest("POST", "/api/sync/confirm/cancel", { confirm_token: token }, 10000).catch(function () {});
+    }
+    function ensureSource() {
+      // Entry into the sync flow always refreshes the key usage and model
+      // catalog first so the diff below is based on the latest gateway data.
+      return harnessRequest("POST", "/api/magpie/key/query", {}, 15000).catch(function () {}).then(function () {
+        return harnessRequest("POST", "/api/magpie/models/refresh", {}, 20000).catch(function () {});
+      });
+    }
+    function runPreview(selection, token) {
+      state.selection = selection;
+      showRootError("");
+      setHidden(loading, false);
+      if (repreviewBtn) repreviewBtn.disabled = true;
+      var body = {
+        targets: selection.targets,
+        contents: selection.contents,
+        default_model: selection.change_default_model ? selection.default_model : "",
+        overwrite_unmanaged: !!selection.overwrite_unmanaged
+      };
+      if (token) body.confirm_token = token;
+      return harnessRequest("POST", "/api/sync/preview", body, 45000).then(function (res) {
+        if (repreviewBtn) repreviewBtn.disabled = false;
+        if (!res.ok) {
+          var data = res.data || {};
+          var msg = data.error || data.message || (data.failure && (data.failure.reason || data.failure.class)) || "预览失败，请稍后重试。";
+          if (token && res.status === 409 && (data.code === "confirm_expired" || data.code === "sync_changed")) {
+            return runPreview(selection, "").then(function (again) {
+              if (previewWarning && again) {
+                previewWarning.hidden = false;
+                previewWarning.textContent = "预览已过期，已重新分析差异。请核对后再次确认写入。";
+              }
+              return again;
+            });
+          }
+          setHidden(loading, true);
+          showRootError(msg);
+          return null;
+        }
+        if (res.data && res.data.preview) {
+          writeScope(res.data.preview.selection || selection);
+          renderPreview(res.data.preview, res.data.confirm_token || "", !!res.data.unchanged);
+          if (res.data.message) setHidden(loading, true);
+        }
+        return res.data;
+      }, function (err) {
+        if (repreviewBtn) repreviewBtn.disabled = false;
+        setHidden(loading, true);
+        showRootError((err && err.message) || "预览请求失败，请稍后重试。");
+        return null;
+      });
+    }
+    function initialSelection() {
+      var targets = [];
+      for (var i = 0; i < targetBoxes.length; i++) targets.push(targetBoxes[i].value);
+      if (!targets.length) targets = ["dsh", "codex", "claude"];
+      var contents = [];
+      for (var j = 0; j < contentBoxes.length; j++) contents.push(contentBoxes[j].value);
+      if (!contents.length) contents = ["models", "mcp"];
+      var changeDefault = !!(changeDefaultBox && changeDefaultBox.checked);
+      return {
+        targets: targets,
+        contents: contents,
+        default_model: changeDefault && defaultModelSelect ? defaultModelSelect.value : "",
+        change_default_model: changeDefault,
+        overwrite_unmanaged: false
+      };
+    }
+    function loadConfirmedScope() {
+      return harnessRequest("GET", "/api/sync", null, 15000).then(function (res) {
+        if (res.ok && res.data && res.data.confirmed_scope && res.data.confirmed_scope.targets) {
+          state.confirmedTargets = res.data.confirmed_scope.targets.slice();
+        }
+        if (res.ok && res.data && res.data.models) {
+          var opts = [];
+          for (var i = 0; i < res.data.models.length; i++) if (res.data.models[i].id) opts.push(res.data.models[i].id);
+          if (defaultModelSelect && opts.length > state.models.length) {
+            defaultModelSelect.innerHTML = "";
+            var first = make("option", "", "请选择模型"); first.value = ""; defaultModelSelect.appendChild(first);
+            for (var k = 0; k < opts.length; k++) { var o = make("option", "", opts[k]); o.value = opts[k]; defaultModelSelect.appendChild(o); }
+          }
+        }
+      }, function () {});
+    }
+    function toSelectionFromTargets(targets) {
+      var sel = initialSelection();
+      sel.targets = targets.slice();
+      if (state.preview && state.preview.selection) {
+        sel.contents = (state.preview.selection.contents || sel.contents).slice();
+        sel.change_default_model = !!state.preview.selection.change_default_model;
+        sel.default_model = state.preview.selection.default_model || "";
+      }
+      return sel;
+    }
+    function showConfirm() {
+      if (!state.preview || !state.preview.has_changes) return;
+      setStep("confirm");
+      confirmErrorHidden();
+    }
+    function renderResult(items, status, detail, pending) {
+      setStep("result");
+      if (resultBody) clear(resultBody);
+      var anyFailure = false;
+      var failedTools = [];
+      for (var i = 0; i < (items || []).length; i++) {
+        var item = items[i];
+        var ok = item.result === "written" || item.result === "unchanged" || item.result === "recovered";
+        if (!ok) { anyFailure = true; failedTools.push(item.tool); }
+        if (!resultBody) continue;
+        var tr = document.createElement("tr");
+        tr.setAttribute("data-harness-result-tool", item.tool || "");
+        tr.setAttribute("data-harness-result-status", item.result || "");
+        tr.appendChild(make("td", "", toolLabel(item.tool)));
+        var tdStatus = make("td", "");
+        var label = item.result === "written" ? "已写入" : item.result === "unchanged" ? "无需更新" : item.result === "recovered" ? "已恢复" : item.result === "pending" ? "写入中" : item.result === "failed" ? "失败" : (item.result || "未知");
+        tdStatus.appendChild(make("span", "badge " + (ok ? "ok" : (pending ? "warn" : "err")), label));
+        tr.appendChild(tdStatus);
+        tr.appendChild(make("td", "", item.description || item.reason || ""));
+        tr.appendChild(make("td", "", item.next_step || ""));
+        resultBody.appendChild(tr);
+      }
+      var allOk = !anyFailure && !!items && items.length > 0;
+      if (resultBadge) {
+        resultBadge.textContent = pending ? "写入中" : (allOk ? "完成" : (items && items.length ? "部分完成" : "无结果"));
+        resultBadge.className = "badge " + (pending ? "warn" : (allOk ? "ok" : "err"));
+      }
+      if (resultSummary) resultSummary.textContent = detail || (pending ? "正在写入工具配置，请稍候…" : (allOk ? "所选工具的配置已写入并完成回读核对。" : "部分工具未能写入，请查看结果后重试失败项。"));
+      if (resultPartial) {
+        resultPartial.hidden = !(anyFailure && !pending);
+        resultPartial.textContent = anyFailure && !pending ? "部分工具写入失败，其余工具不受影响。可点击「仅重新预览失败项」重试。" : "";
+      }
+      if (resultNext) resultNext.textContent = pending ? "写入完成后会核对任务入口。" : "下次重建容器时，首次启动会按本次确认的范围自动恢复 DSH 与 Codex 配置；Claude Code 不会自动改写。";
+      if (resultRetry) resultRetry.hidden = !(anyFailure && !pending) || failedTools.length === 0;
+      state.failedTools = failedTools;
+    }
+    function pollOperation(opId) {
+      state.pollGeneration++;
+      var gen = state.pollGeneration;
+      if (state.pollTimer) window.clearTimeout(state.pollTimer);
+      function tick() {
+        harnessRequest("GET", "/api/sync/operations/" + encodeURIComponent(opId), null, 15000).then(function (res) {
+          if (gen !== state.pollGeneration) return;
+          if (!res.ok) {
+            setApplying(false);
+            showConfirmError("无法读取写入进度，请刷新结果。");
+            return;
+          }
+          var op = res.data || {};
+          if (op.status === "done") {
+            setApplying(false, "");
+            var r = op.result || {};
+            renderResult(r.targets || [], r.status || op.status, r.detail || op.message || "", false);
+            if (op.message && r.status === "done") {}
+            return;
+          }
+          if (op.status === "failed") {
+            setApplying(false, "");
+            var rr = op.result || {};
+            renderResult(rr.targets || [], rr.status || "failed", op.message || "同步失败，请重试。", false);
+            return;
+          }
+          var steps = op.steps || [];
+          var active = "";
+          for (var i = 0; i < steps.length; i++) if (steps[i].status === "writing" || steps[i].status === "verifying") active = steps[i].name || steps[i].tool;
+          if (confirmProgressText) confirmProgressText.textContent = active ? "正在处理 " + active + "…" : "正在写入工具配置…";
+          state.pollTimer = window.setTimeout(tick, 500);
+        }, function () {
+          if (gen !== state.pollGeneration) return;
+          state.pollTimer = window.setTimeout(tick, 1000);
+        });
+      }
+      tick();
+    }
+    function confirmApply() {
+      if (state.applying) return;
+      if (!state.token) {
+        showConfirmError("确认已过期，请重新预览。");
+        return;
+      }
+      showConfirmError("");
+      setApplying(true, "正在准备写入…");
+      var token = state.token;
+      harnessRequest("POST", "/api/sync/apply", { confirm_token: token }, 30000).then(function (res) {
+        if (!res.ok) {
+          setApplying(false);
+          var data = res.data || {};
+          var msg = data.error || data.message || (data.failure && (data.failure.reason || data.failure.class)) || "写入失败，请重新预览后重试。";
+          if (res.status === 409 && (data.code === "confirm_expired" || data.code === "sync_changed" || data.code === "operation_conflict")) {
+            state.token = "";
+            showConfirmError(msg);
+            return;
+          }
+          showConfirmError(msg);
+          return;
+        }
+        state.token = "";
+        var opId = res.data.operation_id || "";
+        if (!opId) {
+          setApplying(false);
+          showConfirmError("未返回写入任务，请刷新结果。");
+          return;
+        }
+        state.operationId = opId;
+        setApplying(true, "正在写入工具配置…");
+        pollOperation(opId);
+      }, function (err) {
+        setApplying(false);
+        showConfirmError((err && err.message) || "写入请求失败，请稍后重试。");
+      });
+    }
+    function openScope() {
+      if (!scopeDialog) return;
+      var sel = state.preview && state.preview.selection ? state.preview.selection : state.selection;
+      writeScope(sel);
+      updateScopeCounts();
+      if (typeof scopeDialog.showModal === "function") {
+        if (!scopeDialog.open) scopeDialog.showModal();
+      } else {
+        scopeDialog.setAttribute("open", "");
+      }
+    }
+    function closeScope() {
+      if (!scopeDialog) return;
+      if (typeof scopeDialog.close === "function") {
+        if (scopeDialog.open) scopeDialog.close();
+      } else {
+        scopeDialog.removeAttribute("open");
+      }
+    }
+
+    if (changeDefaultBox) {
+      changeDefaultBox.addEventListener("change", function () {
+        if (defaultModelSelect) defaultModelSelect.disabled = !changeDefaultBox.checked;
+      });
+    }
+    if (repreviewBtn) {
+      repreviewBtn.addEventListener("click", function () {
+        if (state.applying) return;
+        var sel = state.preview && state.preview.selection ? state.preview.selection : state.selection;
+        runPreview(sel, state.token);
+      });
+    }
+    if (scopeOpen) scopeOpen.addEventListener("click", openScope);
+    if (scopeCancel) scopeCancel.addEventListener("click", function (e) { if (e && e.preventDefault) e.preventDefault(); closeScope(); });
+    if (scopeRestore) {
+      scopeRestore.addEventListener("click", function () {
+        var sel = readScope();
+        sel.targets = state.confirmedTargets.slice();
+        writeScope(sel);
+        updateScopeCounts();
+      });
+    }
+    if (scopeApply) {
+      scopeApply.addEventListener("click", function (e) {
+        if (e && e.preventDefault) e.preventDefault();
+        var sel = readScope();
+        if (!sel.targets.length) {
+          if (scopeWarning) { scopeWarning.textContent = "请至少选择一个目标工具。"; scopeWarning.hidden = false; }
+          return;
+        }
+        if (!sel.contents.length) {
+          if (scopeWarning) { scopeWarning.textContent = "请至少选择一项同步内容。"; scopeWarning.hidden = false; }
+          return;
+        }
+        if (sel.change_default_model && !sel.default_model) {
+          if (scopeWarning) { scopeWarning.textContent = "请选择默认模型。"; scopeWarning.hidden = false; }
+          return;
+        }
+        closeScope();
+        runPreview(sel, state.token);
+      });
+    }
+    if (toConfirm) toConfirm.addEventListener("click", showConfirm);
+    if (backPreview) backPreview.addEventListener("click", function () { setStep("preview"); showConfirmError(""); });
+    if (confirmSubmit) confirmSubmit.addEventListener("click", confirmApply);
+    if (resultAgain) resultAgain.addEventListener("click", function () {
+      var sel = state.preview && state.preview.selection ? state.preview.selection : state.selection;
+      setStep("preview");
+      runPreview(sel, "");
+    });
+    if (resultRetry) {
+      resultRetry.addEventListener("click", function () {
+        var sel = toSelectionFromTargets(state.failedTools || []);
+        if (!sel.targets.length) return;
+        runPreview(sel, "");
+      });
+    }
+    var dialogOpen = function () { return scopeDialog && (scopeDialog.open || (scopeDialog.hasAttribute && scopeDialog.hasAttribute("open"))); };
+    window.addEventListener("keydown", function (event) {
+      if (!event || !dialogOpen()) return;
+      if (event.key === "Escape") {
+        if (event.preventDefault) event.preventDefault();
+        closeScope();
+      }
+    });
+    window.addEventListener("pagehide", function () {
+      state.pollGeneration++;
+      if (state.pollTimer) window.clearTimeout(state.pollTimer);
+      cancelToken();
+    });
+
+    var params = typeof URLSearchParams !== "undefined" ? new URLSearchParams(window.location.search || "") : null;
+    if (params && params.get("result") === "1") {
+      setStep("result");
+      setHidden(loading, true);
+      harnessRequest("GET", "/api/sync", null, 15000).then(function (res) {
+        if (res.ok && res.data && res.data.last_sync) {
+          var ls = res.data.last_sync;
+          renderResult(ls.items || [], ls.status, ls.detail || ls.label || "", false);
+          if (ls.pending) {
+            setApplying(true, "正在写入工具配置…");
+            renderResult(ls.items || [], ls.status, "正在写入工具配置…", true);
+            if (res.data.operation && res.data.operation.id) pollOperation(res.data.operation.id);
+          }
+        } else {
+          renderResult([], "", "尚无同步结果。", false);
+        }
+      }, function () {
+        renderResult([], "", "无法读取同步结果，请稍后重试。", false);
+      });
+      return;
+    }
+
+    state.selection = initialSelection();
+    writeScope(state.selection);
+    loadConfirmedScope();
+    ensureSource().then(function () {
+      return runPreview(state.selection, "");
+    });
+  }
+
+  function initHarness() {
+    var page = document.getElementById("harness-page");
+    if (!page) return;
+    var errorBox = document.getElementById("harness-refresh-error");
+    function setError(msg) {
+      if (!errorBox) return;
+      errorBox.textContent = msg || "";
+      errorBox.hidden = !msg;
+    }
+    var refreshAll = document.getElementById("harness-refresh-all");
+    if (refreshAll) {
+      refreshAll.addEventListener("click", function () {
+        if (refreshAll.disabled) return;
+        refreshAll.disabled = true;
+        setError("");
+        harnessRequest("POST", "/api/harness/refresh", {}, 30000).then(function (res) {
+          refreshAll.disabled = false;
+          if (!res.ok) {
+            setError((res.data && res.data.error) || "刷新失败，请稍后重试。");
+            return;
+          }
+          window.location.reload();
+        }, function (err) {
+          refreshAll.disabled = false;
+          setError((err && err.message) || "刷新失败，请稍后重试。");
+        });
+      });
+    }
+    var dialog = document.getElementById("harness-version-drawer");
+    var titleTool = document.getElementById("harness-version-tool-name");
+    var currentLine = document.getElementById("harness-version-current-line");
+    var pkgLine = null;
+    var list = document.getElementById("harness-version-list");
+    var errorBox2 = document.getElementById("harness-version-error");
+    var search = document.getElementById("harness-version-search");
+    var preBox = document.getElementById("harness-version-prerelease");
+    var refreshBtn = document.getElementById("harness-version-refresh");
+    var impact = document.getElementById("harness-upgrade-impact-text");
+    var stepsList = document.getElementById("harness-version-steps");
+    var progressDetail = document.getElementById("harness-version-progress-detail");
+    var confirmBtn = document.getElementById("harness-version-confirm");
+    var cancelBtn = document.getElementById("harness-version-cancel");
+    var rollbackBtn = document.getElementById("harness-version-rollback");
+    var initialBtn = document.getElementById("harness-version-initial");
+    var closeBtn = document.getElementById("harness-version-close");
+    var vstate = {
+      tool: "", name: "", package: "", current: "", latest: "", previous: "", initial: "",
+      includePre: false, query: "", selected: null, selectedAction: "", loading: false, applying: false, versions: []
+    };
+    function vError(msg) {
+      if (!errorBox2) return;
+      errorBox2.textContent = msg || "";
+      errorBox2.hidden = !msg;
+    }
+    function isPre(v) { return String(v || "").indexOf("-") >= 0; }
+    function cmpVersion(a, b) {
+      function parse(v) {
+        var m = String(v || "").match(/^v?(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?(?:-([0-9A-Za-z.-]+))?/);
+        if (!m) return { nums: [0, 0, 0], pre: "" };
+        return { nums: [parseInt(m[1] || "0", 10), parseInt(m[2] || "0", 10), parseInt(m[3] || "0", 10)], pre: m[4] || "" };
+      }
+      var pa = parse(a), pb = parse(b);
+      for (var i = 0; i < 3; i++) if (pa.nums[i] !== pb.nums[i]) return pa.nums[i] - pb.nums[i];
+      if (pa.pre === pb.pre) return 0;
+      if (!pa.pre) return 1;
+      if (!pb.pre) return -1;
+      return pa.pre < pb.pre ? -1 : 1;
+    }
+    function openDrawer(card, actionHint) {
+      if (!card || !dialog) return;
+      vstate.tool = card.getAttribute("data-harness-tool") || "";
+      vstate.name = card.getAttribute("data-harness-name") || vstate.tool;
+      vstate.package = card.getAttribute("data-package") || "";
+      vstate.current = card.getAttribute("data-current") || "";
+      vstate.latest = card.getAttribute("data-latest") || "";
+      vstate.previous = card.getAttribute("data-previous") || "";
+      vstate.initial = card.getAttribute("data-initial") || "";
+      vstate.selected = actionHint === "upgrade" && vstate.latest && vstate.latest !== vstate.current ? vstate.latest : null;
+      vstate.selectedAction = actionHint === "upgrade" ? "upgrade" : "switch";
+      vstate.query = "";
+      vstate.includePre = false;
+      if (search) search.value = "";
+      if (preBox) preBox.checked = false;
+      vError("");
+      if (titleTool) titleTool.textContent = vstate.name;
+      if (currentLine) currentLine.textContent = "当前版本 " + (vstate.current || "未知") + (vstate.package ? " · " + vstate.package : "");
+      if (list) list.innerHTML = "";
+      if (progressDetail) progressDetail.textContent = "";
+      renderSteps(null, false);
+      if (stepsList) stepsList.hidden = true;
+      if (progressDetail) progressDetail.textContent = "";
+      if (confirmBtn) confirmBtn.disabled = true;
+      updateImpact();
+      if (rollbackBtn) {
+        rollbackBtn.hidden = !(vstate.previous && vstate.previous !== vstate.current);
+        rollbackBtn.setAttribute("data-version", vstate.previous || "");
+      }
+      if (initialBtn) {
+        initialBtn.hidden = !(vstate.initial && vstate.initial !== vstate.current);
+        initialBtn.setAttribute("data-version", vstate.initial || "");
+      }
+      if (typeof dialog.showModal === "function") { if (!dialog.open) dialog.showModal(); }
+      else dialog.setAttribute("open", "");
+      loadVersions();
+    }
+    function closeDrawer() {
+      if (!dialog) return;
+      if (vstate.applying) return;
+      if (typeof dialog.close === "function") { if (dialog.open) dialog.close(); }
+      else dialog.removeAttribute("open");
+    }
+    function actionFor(version) {
+      if (version === vstate.current) return "";
+      if (version === vstate.initial && vstate.initial !== vstate.current) return "restore_initial";
+      if (cmpVersion(version, vstate.current) > 0) return "upgrade";
+      return "switch";
+    }
+    function actionLabel(action, version) {
+      if (action === "restore_initial") return "恢复镜像初始版";
+      if (action === "upgrade") return "升级";
+      if (action === "rollback") return "回退";
+      return cmpVersion(version, vstate.current) < 0 ? "降级" : "切换";
+    }
+    function selectVersion(version, action) {
+      if (vstate.applying) return;
+      vstate.selected = version;
+      vstate.selectedAction = action || actionFor(version) || "switch";
+      updateImpact();
+      renderVersionList();
+    }
+    function updateImpact() {
+      if (!impact) return;
+      if (confirmBtn) confirmBtn.disabled = !vstate.selected || vstate.selected === vstate.current || vstate.applying;
+      if (vstate.selected && vstate.selected !== vstate.current) {
+        impact.textContent = "将 " + vstate.name + " 从 " + (vstate.current || "未知") + " 切换至 " + vstate.selected + "。切换期间任务入口短暂不可用；失败会自动回退到原版本。";
+      } else if (vstate.selected === vstate.current) {
+        impact.textContent = "当前已是该版本。";
+      } else {
+        impact.textContent = "选择一个版本后查看切换影响；切换会保留当前配置并核对任务入口。";
+      }
+    }
+    function renderVersionList() {
+      if (!list) return;
+      list.innerHTML = "";
+      if (vstate.loading) {
+        list.appendChild(make("p", "muted", "正在查询可用版本…"));
+        return;
+      }
+      if (!vstate.versions.length) {
+        list.appendChild(make("p", "muted", "没有匹配的版本。"));
+        return;
+      }
+      for (var i = 0; i < vstate.versions.length; i++) {
+        var item = vstate.versions[i];
+        var v = item.version || item;
+        var row = make("div", "harness-version-row");
+        row.setAttribute("data-version", v);
+        if (v === vstate.selected) row.className += " on";
+        var info = make("div", "harness-version-info");
+        info.appendChild(make("b", "", v));
+        if (item.latest || v === vstate.latest) info.appendChild(make("span", "badge ok", "最新"));
+        if (v === vstate.current) info.appendChild(make("span", "badge", "当前"));
+        if (v === vstate.previous) info.appendChild(make("span", "badge", "前可用"));
+        if (v === vstate.initial) info.appendChild(make("span", "badge", "镜像初始版"));
+        row.appendChild(info);
+        var btn = make("button", "btn sm", "");
+        btn.type = "button";
+        if (v === vstate.current) {
+          btn.textContent = "当前版本";
+          btn.disabled = true;
+        } else {
+          var act = actionFor(v);
+          btn.textContent = actionLabel(act, v);
+          btn.setAttribute("data-select-version", v);
+          btn.setAttribute("data-select-action", act);
+          (function (version, action) {
+            btn.addEventListener("click", function () { selectVersion(version, action); });
+          })(v, act);
+        }
+        row.appendChild(btn);
+        list.appendChild(row);
+      }
+    }
+    function loadVersions() {
+      if (!vstate.tool || vstate.loading) return;
+      vstate.loading = true;
+      vError("");
+      renderVersionList();
+      var q = "/api/harness/versions?tool=" + encodeURIComponent(vstate.tool);
+      if (vstate.includePre) q += "&include_prerelease=1";
+      if (vstate.query) q += "&q=" + encodeURIComponent(vstate.query);
+      harnessRequest("GET", q, null, 30000).then(function (res) {
+        vstate.loading = false;
+        if (!res.ok) {
+          vstate.versions = [];
+          vError((res.data && res.data.error) || "版本查询失败，请检查 registry 后重试。");
+          renderVersionList();
+          return;
+        }
+        var data = res.data || {};
+        vstate.versions = data.versions || [];
+        if (data.current_version) vstate.current = data.current_version;
+        if (data.latest_version) vstate.latest = data.latest_version;
+        if (data.previous_version) vstate.previous = data.previous_version;
+        if (data.initial_version) vstate.initial = data.initial_version;
+        if (data.error) vError(data.error);
+        renderVersionList();
+      }, function (err) {
+        vstate.loading = false;
+        vError((err && err.message) || "版本查询失败，请稍后重试。");
+        renderVersionList();
+      });
+    }
+    var stepDefs = [["prepare", "准备"], ["verify", "校验"], ["switch", "切换"], ["entry", "核对任务入口"]];
+    function renderSteps(steps, applying) {
+      if (!stepsList) return;
+      stepsList.hidden = false;
+      stepsList.innerHTML = "";
+      var byKey = {};
+      for (var i = 0; i < (steps || []).length; i++) byKey[steps[i].key || steps[i].name] = steps[i];
+      for (var j = 0; j < stepDefs.length; j++) {
+        var key = stepDefs[j][0], label = stepDefs[j][1];
+        var found = byKey[key] || (steps || [])[j] || null;
+        var li = document.createElement("li");
+        li.setAttribute("data-version-step", key);
+        var status = found ? (found.status || "pending") : (applying ? "pending" : "pending");
+        li.setAttribute("data-version-step-status", status);
+        li.className = "harness-step " + status;
+        li.appendChild(make("span", "harness-step-label", label));
+        var statusLabel = status === "ok" || status === "done" ? "完成" : status === "failed" || status === "error" ? "失败" : (status === "running" || status === "active") ? "进行中" : "等待";
+        li.appendChild(make("span", "badge " + (status === "ok" || status === "done" ? "ok" : (status === "failed" || status === "error" ? "err" : "warn")), statusLabel));
+        if (found && found.detail) li.appendChild(make("span", "muted", found.detail));
+        stepsList.appendChild(li);
+      }
+    }
+    function applyVersion(tool, version, action) {
+      if (vstate.applying) return;
+      if (!version) { vError("请选择版本。"); return; }
+      vstate.applying = true;
+      vError("");
+      if (confirmBtn) confirmBtn.disabled = true;
+      if (stepsList) stepsList.hidden = false;
+      if (search) search.disabled = true;
+      if (preBox) preBox.disabled = true;
+      if (refreshBtn) refreshBtn.disabled = true;
+      if (rollbackBtn) rollbackBtn.disabled = true;
+      if (initialBtn) initialBtn.disabled = true;
+      renderSteps(null, true);
+      if (progressDetail) progressDetail.textContent = "正在切换版本，请稍候…";
+      harnessRequest("POST", "/api/harness/version/apply", { tool: tool, version: version, action: action }, 300000).then(function (res) {
+        if (!res.ok) {
+          vstate.applying = false;
+          if (confirmBtn) confirmBtn.disabled = !vstate.selected || vstate.selected === vstate.current;
+          if (search) search.disabled = false;
+          if (preBox) preBox.disabled = false;
+          if (refreshBtn) refreshBtn.disabled = false;
+          if (rollbackBtn) rollbackBtn.disabled = false;
+          if (initialBtn) initialBtn.disabled = false;
+          var data = res.data || {};
+          renderSteps(data.steps || [], false);
+          vError(data.error || "版本切换失败，已保留原版本。");
+          if (progressDetail) progressDetail.textContent = data.error || "版本切换失败，已保留原版本。";
+          return;
+        }
+        var data = res.data || {};
+        renderSteps(data.steps || [], false);
+        if (progressDetail) progressDetail.textContent = "版本切换完成，正在刷新页面…";
+        window.setTimeout(function () { window.location.reload(); }, 600);
+      }, function (err) {
+        vstate.applying = false;
+        if (confirmBtn) confirmBtn.disabled = !vstate.selected || vstate.selected === vstate.current;
+        if (search) search.disabled = false;
+        if (preBox) preBox.disabled = false;
+        if (refreshBtn) refreshBtn.disabled = false;
+        if (rollbackBtn) rollbackBtn.disabled = false;
+        if (initialBtn) initialBtn.disabled = false;
+        vError((err && err.message) || "版本切换请求失败，已保留原版本。");
+      });
+    }
+
+    var manageButtons = page.querySelectorAll ? page.querySelectorAll("[data-harness-manage]") : [];
+    for (var mb = 0; mb < manageButtons.length; mb++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          var card = btn.closest ? btn.closest("[data-harness-tool]") : null;
+          openDrawer(card, "switch");
+        });
+      })(manageButtons[mb]);
+    }
+    var upgradeButtons = page.querySelectorAll ? page.querySelectorAll("[data-harness-upgrade]") : [];
+    for (var ub = 0; ub < upgradeButtons.length; ub++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          var card = btn.closest ? btn.closest("[data-harness-tool]") : null;
+          openDrawer(card, "upgrade");
+        });
+      })(upgradeButtons[ub]);
+    }
+    var detailButtons = page.querySelectorAll ? page.querySelectorAll("[data-harness-detail]") : [];
+    for (var db = 0; db < detailButtons.length; db++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          var card = btn.closest ? btn.closest("[data-harness-tool]") : null;
+          var panel = card && card.querySelector ? card.querySelector(".harness-detail") : null;
+          if (panel) {
+            panel.hidden = !panel.hidden;
+            btn.setAttribute("aria-expanded", panel.hidden ? "false" : "true");
+          }
+        });
+      })(detailButtons[db]);
+    }
+    var startupJump = page.querySelectorAll ? page.querySelectorAll("[data-harness-startup-jump]") : [];
+    for (var sj = 0; sj < startupJump.length; sj++) {
+      startupJump[sj].addEventListener("click", function () {
+        var target = document.getElementById("harness-startup-record");
+        if (target && target.scrollIntoView) target.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+    if (search) {
+      var searchTimer = null;
+      search.addEventListener("input", function () {
+        if (searchTimer) window.clearTimeout(searchTimer);
+        searchTimer = window.setTimeout(function () { vstate.query = search.value.trim(); loadVersions(); }, 250);
+      });
+    }
+    if (preBox) {
+      preBox.addEventListener("change", function () { vstate.includePre = !!preBox.checked; loadVersions(); });
+    }
+    if (refreshBtn) refreshBtn.addEventListener("click", function () { if (!vstate.loading) loadVersions(); });
+    if (cancelBtn) cancelBtn.addEventListener("click", closeDrawer);
+    if (closeBtn) closeBtn.addEventListener("click", closeDrawer);
+    if (rollbackBtn) {
+      rollbackBtn.addEventListener("click", function () {
+        var v = rollbackBtn.getAttribute("data-version") || vstate.previous;
+        if (v) applyVersion(vstate.tool, v, "rollback");
+      });
+    }
+    if (initialBtn) {
+      initialBtn.addEventListener("click", function () {
+        var v = initialBtn.getAttribute("data-version") || vstate.initial;
+        if (v) applyVersion(vstate.tool, v, "restore_initial");
+      });
+    }
+    if (confirmBtn) {
+      confirmBtn.addEventListener("click", function () {
+        if (!vstate.selected) { vError("请选择要切换的版本。"); return; }
+        applyVersion(vstate.tool, vstate.selected, vstate.selectedAction || "switch");
+      });
+    }
+    if (dialog) {
+      dialog.addEventListener("close", function () { if (!vstate.applying) vError(""); });
+    }
+    window.addEventListener("pagehide", function () { vstate.applying = false; });
+  }
+
   function initSync() {
     var page = document.getElementById("sync-page");
     if (!page) {
+      return;
+    }
+    if (page.getAttribute("data-harness-flow") === "true") {
+      initHarnessSync(page);
       return;
     }
     var nativeMode = page.getAttribute("data-native-mode") === "1";
@@ -4729,7 +5760,7 @@
         }
         return { label: "仅容器内", className: "tag warn" };
       }
-      return { label: "宿主机共享", className: "tag" };
+      return { label: "容器内用户配置", className: "tag" };
     }
 
     function renderPreviewNotice(preview) {
@@ -6403,6 +7434,7 @@
   initOverview();
   initOverviewMagpie();
   initMultica();
+  initHarness();
   initSync();
   initMagpie();
 })();

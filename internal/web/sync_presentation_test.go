@@ -25,7 +25,7 @@ func TestSyncTimeSurfacesUseServerFormattedFields(t *testing.T) {
 	if view.Source.ModelsAtText != "12-24 09:15" || view.Source.ModelsAtDatetime != "2026-12-24T09:15:00+08:00" || !strings.Contains(view.Source.ModelsAtTitle, "2026-12-24 09:15:00") {
 		t.Fatalf("source models formatted time = %+v", view.Source)
 	}
-	page := syncPageHTML(t, srv, session, "/sync")
+	page := syncPageHTML(t, srv, session, "/harness/sync")
 	for _, want := range []string{
 		`可调用 · <time title="2026-12-24 09:15:00 UTC&#43;8" datetime="2026-12-24T09:15:00&#43;08:00">12-24 09:15</time> 查询`,
 		`1 个模型 · <time title="2026-12-24 09:15:00 UTC&#43;8" datetime="2026-12-24T09:15:00&#43;08:00">12-24 09:15</time> 更新`,
@@ -55,7 +55,7 @@ func TestSyncTimeSurfacesUseServerFormattedFields(t *testing.T) {
 	if view.LastSync == nil || view.LastSync.AtText != "12-24 09:15" || view.LastSync.AtDatetime != "2026-12-24T09:15:00+08:00" || !strings.Contains(view.LastSync.AtTitle, "2026-12-24 09:15:00") {
 		t.Fatalf("last sync formatted time = %+v", view.LastSync)
 	}
-	resultPage := syncPageHTML(t, srv, session, "/sync?result=1")
+	resultPage := syncPageHTML(t, srv, session, "/harness/sync?result=1")
 	for _, want := range []string{
 		`上次同步 <time title="2026-12-24 09:15:00 UTC&#43;8" datetime="2026-12-24T09:15:00&#43;08:00">12-24 09:15</time>`,
 		`data-result-pending="false"`,
@@ -80,7 +80,7 @@ func TestSyncPageViewResumesRunningOperation(t *testing.T) {
 	if view.Operation == nil || view.Operation.ID != op.ID || view.Operation.Status != "running" || !view.Pending {
 		t.Fatalf("sync API view operation = %+v pending=%v", view.Operation, view.Pending)
 	}
-	page := syncPageHTML(t, srv, session, "/sync")
+	page := syncPageHTML(t, srv, session, "/harness/sync")
 	for _, want := range []string{
 		`id="sync-page"`,
 		`data-operation-id="` + op.ID + `"`,
@@ -102,7 +102,7 @@ func encodeSyncPresentationForTest(t *testing.T, srv *Server, session *http.Cook
 	srv.runtime.ops.updateOperation(opID, func(op *Operation) {
 		op.Status = "done"
 	})
-	return syncPageHTML(t, srv, session, "/sync")
+	return syncPageHTML(t, srv, session, "/harness/sync")
 }
 
 func TestMagpieGoSyncRequiresValidInheritedAddress(t *testing.T) {
@@ -165,15 +165,15 @@ func TestMagpieGoSyncRequiresValidInheritedAddress(t *testing.T) {
 		}
 		magpiePage := syncPageByPath(t, srv, session, "/magpie")
 		for _, want := range []string{
-			`id="magpie-go-sync" href="/sync"`,
-			MagpieClaudeStartupSkipPrefix + `<a href="/sync">配置同步</a>` + MagpieClaudeStartupSkipSuffix,
+			`id="magpie-go-sync" href="/harness/sync"`,
+			MagpieClaudeStartupSkipPrefix + `<a href="/harness/sync">配置同步</a>` + MagpieClaudeStartupSkipSuffix,
 		} {
 			if !strings.Contains(magpiePage, want) {
 				t.Errorf("valid inherited Magpie page missing %q", want)
 			}
 		}
 		overviewPage := syncPageByPath(t, srv, session, "/")
-		if !strings.Contains(overviewPage, `id="overview-go-sync" href="/sync"`) {
+		if !strings.Contains(overviewPage, `id="overview-go-sync" href="/harness/sync"`) {
 			t.Error("valid inherited overview missing 去同步")
 		}
 		syncView := decodeSyncPage(t, apiJSONCallGet(t, srv, session, "/api/sync"))
@@ -391,7 +391,7 @@ func TestSyncPreviewAndApplyUseLocalTargetPolicyWithoutDNS(t *testing.T) {
 			if !view.Entry.Ready || !view.Entry.AddressValid || !view.Source.AddressValid || view.Entry.Failure != nil {
 				t.Fatalf("sync page entry = %+v source=%+v", view.Entry, view.Source)
 			}
-			page := syncPageByPath(t, srv, session, "/sync")
+			page := syncPageByPath(t, srv, session, "/harness/sync")
 			if !strings.Contains(page, `data-entry-kind="form"`) || strings.Contains(page, `data-entry-kind="address_invalid"`) {
 				t.Fatalf("sync page did not render the form for a locally valid takeover domain")
 			}

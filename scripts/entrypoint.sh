@@ -162,6 +162,18 @@ cleanup_web_env() {
 
 cmd="${1:-daemon}"
 
+# Harness tools resolve through the user-writable directory first so daemon,
+# terminal, wrappers and Web admin all pick the same version. The image's
+# preinstalled CLIs remain available under /opt/multica-harness/initial as the
+# offline-restorable initial version. Selection state lives in this directory
+# and is persisted by the compose volume across container rebuilds.
+HARNESS_DIR="${MULTICA_HARNESS_DIR:-$HOME/.local/share/multica-harness}"
+export PATH="${HARNESS_DIR}/bin:${PATH}"
+if command -v runtime-manager >/dev/null 2>&1; then
+    runtime-manager harness-init >/dev/null 2>&1 \
+        || warn "Harness initialization failed; preinstalled CLI versions remain available."
+fi
+
 # Web mode is an explicit, separate entry path: it runs first and never
 # renders tool configuration, logs in, starts the daemon or dispatches the
 # old command modes. It only cleans up the environment, initializes gh auth
