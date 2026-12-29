@@ -5136,7 +5136,7 @@
     assertContains(formatNode.textContent, "仅格式变化", "format-only tag");
     assertContains(formatNode.textContent, "条目内容相同，只统一格式和顺序。", "format-only note");
     assertNotContains(formatNode.textContent, "有变化", "format-only generic changed tag");
-    assertContains(unlistedNode.textContent, "差异行只列出前 80 项，另有 20 项未列出；新增、更新的数量是完整的。", "unlisted diff note");
+    assertContains(unlistedNode.textContent, "差异行只列出前 80 项，另有 20 项未列出；新增、更新、删除的数量是完整的。", "unlisted diff note");
   });
 
   scenario("sync preview bar counts writable tools and hides all-blocked check", async function () {

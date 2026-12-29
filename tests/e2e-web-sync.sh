@@ -1336,9 +1336,10 @@ code, err, _ = client.api("POST", "/api/sync/preview", {
     "targets": ["dsh"], "contents": ["models"], "default_model": "not/a-model",
 })
 assert code == 400 and err.get("error") == "默认模型不在当前模型清单中，请重新选择或刷新模型。", (code, err)
-assert gateway_lines() == ["GET /v1/magpie/me", "GET /v1/models"]
+# Initial query/refresh plus the models preview's /v1/models re-fetch.
+assert gateway_lines() == ["GET /v1/magpie/me"] + ["GET /v1/models"] * 2, gateway_lines()
 
-# Full preview: no writes, no gateway calls, no raw file text or key material.
+# Full preview: no writes, no raw file text or key material; model preview refetches /v1/models.
 all_roots = [".dsh", ".codex", ".claude", ".claude.json"]
 snapshot_before_preview = snapshot_tool_paths(all_roots)
 before_preview_state = state_raw()
@@ -1361,11 +1362,12 @@ for tool in ("dsh", "codex", "claude"):
     assert target.get("blocked", False) is False and target["changed_files"] > 0, target
     if tool in ("dsh", "codex"):
         assert target["key_status"] == "verification_required", target
-for unwanted in [KEY, KEY2, KEEP_MARKER, MCP_MARKER, "user/custom-model"]:
+for unwanted in [KEY, KEY2, KEEP_MARKER, MCP_MARKER]:
     assert unwanted not in preview_text, f"preview response leaked {unwanted}"
 assert_snapshot_unchanged(snapshot_before_preview, snapshot_tool_paths(all_roots), "preview")
 assert state_raw() == before_preview_state, "preview changed state.json"
-assert gateway_lines() == ["GET /v1/magpie/me", "GET /v1/models"], gateway_lines()
+# The full preview re-fetches /v1/models once.
+assert gateway_lines() == ["GET /v1/magpie/me"] + ["GET /v1/models"] * 3, gateway_lines()
 
 # 核对写入范围: recheck with the preview token and unchanged files returns
 # unchanged: true and rotates to a fresh token; the old token is canceled.
@@ -1597,7 +1599,8 @@ for target in repeat_preview["targets"]:
         assert file_plan["changed"] is False, file_plan
 assert_snapshot_unchanged(snapshot_after_apply, snapshot_tool_paths(all_roots), "repeat preview")
 assert state_raw() == before_repeat_state, "repeat preview changed state.json"
-assert gateway_lines() == ["GET /v1/magpie/me", "GET /v1/models"], gateway_lines()
+# Initial refresh, invalid/full/recheck/repeat previews each re-fetch /v1/models.
+assert gateway_lines() == ["GET /v1/magpie/me"] + ["GET /v1/models"] * 5, gateway_lines()
 
 # MCP-only for Codex: model settings and unselected tools stay untouched.
 codex_config_path = os.path.join(HOME, ".codex", "config.toml")

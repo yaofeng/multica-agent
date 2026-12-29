@@ -1205,7 +1205,7 @@ for name, suffix in [
     entry = servers.get(name) or {}
     assert entry.get("url") == TARGET + suffix, (name, entry)
 api_lib.save_json("claude-before.json", api_lib.snapshot_paths([".claude", ".claude.json"]))
-api_lib.save_json("gateway-before.json", {"lines": len(lines_before)})
+api_lib.save_json("gateway-before.json", {"lines": len(api_lib.gateway_lines())})
 api_lib.save_previous_reconcile_at(api_lib.previous_reconcile_at(client))
 
 # Corrupt Codex managed configuration and remove snapshot models from the
