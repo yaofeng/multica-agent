@@ -322,7 +322,7 @@ func TestRuntimeGateForwardsSIGTERMToChildProcessGroup(t *testing.T) {
 trap 'echo term > %q; exit 0' TERM
 touch %q
 while :; do
-  [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$START_PPID" ] || exit 1
+  kill -0 "$START_PPID" 2>/dev/null || exit 1
   sleep 0.05
 done
 `, termLog, ready)
@@ -4801,8 +4801,11 @@ if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   echo start >> %q
   trap 'echo term >> %q; trap "" TERM' TERM
   echo $$ > %q
+  # Probe the parent with the shell builtin: an external helper like ps runs
+  # in the daemon process group and would be killed by the group SIGTERM,
+  # making this fake daemon exit early instead of surviving the TERM wait.
   while :; do
-    [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$START_PPID" ] || exit 1
+    kill -0 "$START_PPID" 2>/dev/null || exit 1
     sleep 0.05
   done
 fi
@@ -4882,6 +4885,60 @@ exit 0
 	}
 	if err := syscall.Kill(-pid, 0); err != syscall.ESRCH {
 		t.Fatalf("daemon process group still exists after shutdown: %v", err)
+	}
+	lock, err := AcquireRuntimeLock(env.cfg.Home)
+	if err != nil {
+		t.Fatalf("runtime lock still held after shutdown: %v", err)
+	}
+	lock.Release()
+}
+
+func TestStartDaemonReportsShuttingDownWhenShutdownBeginsDuringStartGrace(t *testing.T) {
+	srv, env := startBEnv(t, func(env *testEnv) {
+		writeFakeMultica(t, env.cfg.MulticaCLI, `if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
+  trap '' TERM
+  while :; do
+    sleep 0.05
+  done
+fi
+exit 0`)
+		env.cfg.DaemonStartGrace = 150 * time.Millisecond
+		env.cfg.DaemonStopGrace = 600 * time.Millisecond
+	})
+	target, _ := ParseCredentialTarget("https://example.test")
+	saveTestConnection(t, srv, target.String(), "pat-start-shutdown")
+	profilePath, _ := profileConfigPath(env.cfg.Home, "main")
+	if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profilePath, []byte(fmt.Sprintf(`{"token":"pat-start-shutdown","server_url":%q}`, target.String())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	originalBeforeStart := srv.runtime.daemon.beforeStart
+	srv.runtime.daemon.beforeStart = func() {
+		if originalBeforeStart != nil {
+			originalBeforeStart()
+		}
+		srv.runtime.shutting.Store(true)
+		close(entered)
+	}
+	err := srv.runtime.startDaemonOwned()
+	if !errors.Is(err, errServiceShuttingDown) {
+		t.Fatalf("start during shutdown = %v, want shutting down", err)
+	}
+	select {
+	case <-entered:
+	default:
+		t.Fatal("daemon start did not reach the start grace window")
+	}
+	if !srv.runtime.daemon.Running() {
+		t.Fatal("daemon was not started before shutdown was observed")
+	}
+	registerDaemonBusyLoopCleanup(t, srv.runtime.daemon)
+	srv.Close()
+	if srv.runtime.daemon.Running() {
+		t.Fatal("daemon still running after shutdown")
 	}
 	lock, err := AcquireRuntimeLock(env.cfg.Home)
 	if err != nil {
@@ -5131,7 +5188,7 @@ if [ "$3" = "daemon" ] && [ "$4" = "start" ]; then
   echo $$ > %q
   trap '' TERM
   while :; do
-    [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$START_PPID" ] || exit 1
+    kill -0 "$START_PPID" 2>/dev/null || exit 1
     sleep 0.05
   done
 fi
