@@ -4539,6 +4539,33 @@
       previewNotice.hidden = false;
     }
 
+    function targetNeedsKeyRecheck(target) {
+      if (!target || target.blocked) {
+        return false;
+      }
+      if (target.tool !== "dsh" && target.tool !== "codex") {
+        return false;
+      }
+      var status = target.key_status || "";
+      return status !== "" && status !== "available";
+    }
+
+    function previewNeedsKeyRecheck(preview) {
+      if (!preview) {
+        return false;
+      }
+      if (preview.recheck_required) {
+        return true;
+      }
+      var targets = preview.targets || [];
+      for (var i = 0; i < targets.length; i++) {
+        if (targetNeedsKeyRecheck(targets[i])) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     function previewCardBadge(target) {
       if (target.blocked) {
         return { label: "暂不能写入", className: "badge warn" };
@@ -4733,14 +4760,28 @@
           writable++;
         }
       }
-      if (preview && preview.has_changes) {
-        var text = writable + " 款工具 · " + (preview.changes || 0) + " 个文件有变化";
-        if (blocked > 0) {
-          text += "；另有 " + blocked + " 款暂不能写入";
+      var hasChanges = !!(preview && preview.has_changes);
+      var needsRecheck = previewNeedsKeyRecheck(preview);
+      if (hasChanges || needsRecheck) {
+        var text;
+        if (hasChanges) {
+          text = writable + " 款工具 · " + (preview.changes || 0) + " 个文件有变化";
+          if (blocked > 0) {
+            text += "；另有 " + blocked + " 款暂不能写入";
+          }
+          text += "。预览不会写入文件。";
+          if (needsRecheck) {
+            text += "部分工具的任务密钥需重新核对。";
+          }
+        } else {
+          text = "所选工具文件已是最新，但任务密钥尚未通过核对；确认后将重新核对地址，不会修改文件。";
+          if (blocked > 0) {
+            text += "另有 " + blocked + " 款暂不能写入。";
+          }
         }
-        text += "。预览不会写入文件。";
         previewBarText.textContent = message || text;
         if (checkScopeButton) {
+          checkScopeButton.textContent = hasChanges ? "核对写入范围 →" : "确认并核对 →";
           checkScopeButton.hidden = !state.token;
           checkScopeButton.disabled = !state.token;
         }
@@ -4753,6 +4794,7 @@
         }
         previewBarText.textContent = message || emptyText;
         if (checkScopeButton) {
+          checkScopeButton.textContent = "核对写入范围 →";
           checkScopeButton.hidden = true;
           checkScopeButton.disabled = true;
         }
@@ -4937,7 +4979,7 @@
         state.previewPending = false;
         state.checkPending = false;
         updateScopeState();
-        if (checkScopeButton && state.preview && state.preview.has_changes && state.token && !checkScopeButton.hidden) {
+        if (checkScopeButton && state.preview && (state.preview.has_changes || previewNeedsKeyRecheck(state.preview)) && state.token && !checkScopeButton.hidden) {
           checkScopeButton.disabled = false;
         }
         if (followUp) {
@@ -5018,6 +5060,7 @@
       var targets = previewTargets();
       var active = [];
       var blockedTargets = [];
+      var recheckTargets = [];
       for (var i = 0; i < targets.length; i++) {
         var target = targets[i];
         if (target.blocked) {
@@ -5025,6 +5068,9 @@
           continue;
         }
         if ((target.changed_files || 0) > 0) {
+          active.push(target);
+        } else if (targetNeedsKeyRecheck(target)) {
+          recheckTargets.push(target);
           active.push(target);
         }
       }
@@ -5049,6 +5095,7 @@
         targets: targets,
         active: active,
         blockedTargets: blockedTargets,
+        recheckTargets: recheckTargets,
         claudeTarget: claudeTarget,
         consent: consent,
         writeTargets: writeTargets,
@@ -5064,8 +5111,22 @@
       return names.join("、");
     }
 
+    function changedTargetsOf(info) {
+      var changed = [];
+      for (var i = 0; i < info.active.length; i++) {
+        if ((info.active[i].changed_files || 0) > 0) {
+          changed.push(info.active[i]);
+        }
+      }
+      return changed;
+    }
+
     function updateConfirmImpact() {
       var info = computeConfirmSummary();
+      var recheckOnly = info.files === 0 && info.recheckTargets.length > 0;
+      if (confirmTitle && !state.applying) {
+        confirmTitle.textContent = recheckOnly ? "确认并核对任务密钥？" : "确认写入工具配置？";
+      }
       if (claudeConsent) {
         claudeConsent.hidden = !info.claudeTarget;
       }
@@ -5081,8 +5142,14 @@
           } else {
             confirmImpact.textContent = "不写 Claude Code：没有需要写入的文件。";
           }
+        } else if (recheckOnly) {
+          confirmImpact.textContent = "文件已是最新，本次只重新核对 " + targetNames(info.recheckTargets) + " 的任务密钥地址，不改动文件。";
         } else if (info.writeTargets.length > 0) {
-          confirmImpact.textContent = "写入 " + info.writeTargets.length + " 款工具的 " + info.files + " 个文件。";
+          var impactText = "写入 " + info.writeTargets.length + " 款工具的 " + info.files + " 个文件。";
+          if (info.recheckTargets.length > 0) {
+            impactText += "同时核对 " + targetNames(info.recheckTargets) + " 的任务密钥地址。";
+          }
+          confirmImpact.textContent = impactText;
         } else {
           confirmImpact.textContent = "没有需要写入的文件。";
         }
@@ -5090,7 +5157,7 @@
       if (confirmSubmit) {
         confirmSubmit.disabled = state.applying || info.writeTargets.length === 0;
         var count = info.writeTargets.length > 0 ? info.writeTargets.length : Math.max(info.active.length, 1);
-        confirmSubmit.textContent = "确认写入 " + count + " 款工具 →";
+        confirmSubmit.textContent = recheckOnly ? "确认并核对 " + count + " 款工具 →" : "确认写入 " + count + " 款工具 →";
       }
     }
 
@@ -5105,8 +5172,14 @@
         for (var i = 0; i < info.active.length; i++) {
           totalFiles += info.active[i].changed_files || 0;
         }
-        if (info.active.length > 0) {
-          confirmFiles.textContent = "写入 " + targetNames(info.active) + " 的 " + totalFiles + " 个文件。不中断运行中的任务，重启工具后生效。";
+        if (totalFiles > 0) {
+          if (info.recheckTargets.length > 0) {
+            confirmFiles.textContent = "写入 " + targetNames(changedTargetsOf(info)) + " 的 " + totalFiles + " 个文件。同时重新核对 " + targetNames(info.recheckTargets) + " 的任务密钥地址。不中断运行中的任务，重启工具后生效。";
+          } else {
+            confirmFiles.textContent = "写入 " + targetNames(changedTargetsOf(info)) + " 的 " + totalFiles + " 个文件。不中断运行中的任务，重启工具后生效。";
+          }
+        } else if (info.recheckTargets.length > 0) {
+          confirmFiles.textContent = "文件已是最新，确认后重新核对 " + targetNames(info.recheckTargets) + " 的任务密钥地址，不改动文件。";
         } else {
           confirmFiles.textContent = "没有需要写入的文件。";
         }

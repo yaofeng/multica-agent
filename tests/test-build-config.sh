@@ -357,6 +357,12 @@ grep -Fq 'ensure_web_parent_dir' "$START" || fail "start.sh must leave the share
 grep -Fq -- '--log-driver none' "$START" || fail "start.sh password read command must disable the Docker log driver"
 grep -Fq "never chmods or chowns a pre-existing directory" "$START" || fail "start.sh must never chmod/chown pre-existing directories, including under root"
 test -x "$ROOT/tests/test-start-web-dirs.sh" || fail "tests/test-start-web-dirs.sh must exist"
+test -x "$ROOT/tests/test-install-standalone.sh" || fail "tests/test-install-standalone.sh must exist"
+INSTALLER="$ROOT/scripts/install-standalone.sh"
+grep -Fq 'mv -Tf' "$INSTALLER" || fail "install-standalone.sh must replace current with no-target-directory mv"
+if grep -Eq 'mv -f "\$LIB_ROOT/current\.tmp' "$INSTALLER"; then
+    fail "install-standalone.sh must not mv a temporary link onto current without --no-target-directory"
+fi
 if grep -Fq 'admin-password.digest' "$START"; then
     fail "start.sh still uses the old single-file digest layout"
 fi

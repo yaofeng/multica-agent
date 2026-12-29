@@ -8,6 +8,42 @@ die() { echo "install-standalone: $*" >&2; exit 1; }
 info() { echo "install-standalone: $*"; }
 warn() { echo "install-standalone: warning: $*" >&2; }
 
+# Replace $2 with $1. GNU mv -T and BSD mv -h operate on the destination link
+# itself instead of moving the source inside the directory a symlink points to.
+# A plain `mv -f $tmp current` silently moves $tmp into the version directory
+# referenced by $current while returning 0, leaving current unchanged.
+move_replace() {
+    local src="$1" dest="$2"
+    if [ -d "$dest" ] && [ ! -L "$dest" ]; then
+        return 1
+    fi
+    if ! mv -Tf "$src" "$dest" 2>/dev/null; then
+        if ! mv -fh "$src" "$dest" 2>/dev/null; then
+            rm -f "$dest" || return 1
+            mv -f "$src" "$dest" || return 1
+        fi
+    fi
+}
+
+# Atomically point the symlink at $2 to $1 using a unique temporary link in the
+# same directory, cleaning the temporary link up on every outcome.
+replace_symlink() {
+    local target="$1" dest="$2" dir base tmp_link
+    dir="$(dirname "$dest")"
+    base="$(basename "$dest")"
+    tmp_link="$dir/.${base}.tmp.$$"
+    rm -f "$tmp_link"
+    if ! ln -s "$target" "$tmp_link"; then
+        rm -f "$tmp_link"
+        return 1
+    fi
+    if ! move_replace "$tmp_link" "$dest"; then
+        rm -f "$tmp_link"
+        return 1
+    fi
+    rm -f "$tmp_link"
+}
+
 usage() {
     cat <<'USAGE'
 usage: install-standalone.sh [--version VERSION] [--source-dir DIR] [--install-dir DIR]
@@ -88,19 +124,18 @@ chmod 0700 "$CONFIG_DIR" 2>/dev/null || true
 tmp_bin="$VERSION_DIR/.runtime-manager.tmp.$$"
 cp "$SOURCE_DIR/runtime-manager" "$tmp_bin"
 chmod 0755 "$tmp_bin"
-mv -f "$tmp_bin" "$VERSION_DIR/runtime-manager"
+move_replace "$tmp_bin" "$VERSION_DIR/runtime-manager" \
+    || { rm -f "$tmp_bin"; die "failed to install runtime-manager into $VERSION_DIR"; }
 if [ -f "$SOURCE_DIR/README.md" ]; then
     cp "$SOURCE_DIR/README.md" "$VERSION_DIR/README.md"
     chmod 0644 "$VERSION_DIR/README.md"
 fi
 
-ln -sfn "$VERSION" "$LIB_ROOT/current.tmp.$$"
-mv -f "$LIB_ROOT/current.tmp.$$" "$LIB_ROOT/current" 2>/dev/null || {
-    rm -f "$LIB_ROOT/current"
-    ln -s "$VERSION" "$LIB_ROOT/current"
-}
+replace_symlink "$VERSION" "$LIB_ROOT/current" \
+    || die "failed to switch $LIB_ROOT/current to $VERSION"
 for name in runtime-manager render-config multica-codex-wrapper multica-dsh-wrapper; do
-    ln -sfn "../lib/multica-web/current/runtime-manager" "$BIN_DIR/$name"
+    replace_symlink "../lib/multica-web/current/runtime-manager" "$BIN_DIR/$name" \
+        || die "failed to link $BIN_DIR/$name"
 done
 
 # Initialize administrator password, secrets, TLS material and state directory.
@@ -148,7 +183,7 @@ render_unit() {
         -e "s|@BIN_DIR@|$bd|g" \
         "$src" > "$dst.tmp.$$"
     chmod 0644 "$dst.tmp.$$"
-    mv -f "$dst.tmp.$$" "$dst"
+    move_replace "$dst.tmp.$$" "$dst" || { rm -f "$dst.tmp.$$"; die "failed to install unit file $dst"; }
 }
 render_unit "$SOURCE_DIR/systemd/multica-web.service" "$UNIT_DIR/multica-web.service"
 render_unit "$SOURCE_DIR/systemd/multica-daemon@.service" "$UNIT_DIR/multica-daemon@.service"

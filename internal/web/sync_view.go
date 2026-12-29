@@ -164,15 +164,16 @@ type SyncSelectionView struct {
 }
 
 type SyncPreviewView struct {
-	Selection  SyncSelectionView   `json:"selection"`
-	Targets    []render.TargetPlan `json:"targets"`
-	Warnings   []string            `json:"warnings,omitempty"`
-	KeyStatus  string              `json:"key_status,omitempty"`
-	Source     SyncSourceView      `json:"source"`
-	Changes    int                 `json:"changes"`
-	TotalFiles int                 `json:"total_files"`
-	HasChanges bool                `json:"has_changes"`
-	Blocked    bool                `json:"blocked"`
+	Selection       SyncSelectionView   `json:"selection"`
+	Targets         []render.TargetPlan `json:"targets"`
+	Warnings        []string            `json:"warnings,omitempty"`
+	KeyStatus       string              `json:"key_status,omitempty"`
+	Source          SyncSourceView      `json:"source"`
+	Changes         int                 `json:"changes"`
+	TotalFiles      int                 `json:"total_files"`
+	HasChanges      bool                `json:"has_changes"`
+	RecheckRequired bool                `json:"recheck_required,omitempty"`
+	Blocked         bool                `json:"blocked"`
 }
 
 type SyncPreviewResponse struct {
@@ -1782,5 +1783,25 @@ func syncPreviewView(selection syncSelection, plan *render.SyncPlan, source Sync
 		}
 	}
 	preview.HasChanges = preview.Changes > 0
+	preview.RecheckRequired = syncPreviewRecheckRequired(plan)
 	return preview
+}
+
+// syncPreviewRecheckRequired reports whether a writable task tool (DSH or
+// Codex) still needs its task-key binding re-verified even though no file
+// content changes are pending. This lets the user confirm a no-op sync to run
+// the address read-back and clear a stale blocked/unverified binding.
+func syncPreviewRecheckRequired(plan *render.SyncPlan) bool {
+	if plan == nil {
+		return false
+	}
+	for _, target := range plan.Targets {
+		if !isTaskTool(target.Tool) || target.Blocked {
+			continue
+		}
+		if target.KeyStatus != "" && target.KeyStatus != ToolKeyStatusAvailable {
+			return true
+		}
+	}
+	return false
 }
