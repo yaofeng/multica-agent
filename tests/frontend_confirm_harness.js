@@ -5671,6 +5671,232 @@
     assert(env.reloads === 1, "workspace change did not reload after success");
   });
 
+  function harnessSyncEnv() {
+    var env = createEnv({});
+    var page = env.el("sync-page", "MAIN");
+    page.setAttribute("data-harness-flow", "true");
+    page.setAttribute("data-entry-kind", "form");
+    var root = env.el("harness-sync-root", "DIV");
+    root.setAttribute("data-entry-kind", "form");
+    root.setAttribute("data-native-mode", "0");
+    var tabs = [
+      env.el("harness-sync-step-tab-preview", "LI"),
+      env.el("harness-sync-step-tab-confirm", "LI"),
+      env.el("harness-sync-step-tab-result", "LI")
+    ];
+    var tabNames = ["preview", "confirm", "result"];
+    tabs.forEach(function (tab, index) { tab.setAttribute("data-harness-sync-step", tabNames[index]); });
+    root.querySelectorAll = function (selector) {
+      return selector === "[data-harness-sync-step]" ? tabs : [];
+    };
+    env.el("harness-sync-loading", "DIV");
+    env.el("harness-sync-error", "P").hidden = true;
+    env.el("harness-sync-uncompared", "DIV").hidden = true;
+    env.el("harness-sync-uncompared-summary", "SPAN");
+    env.el("harness-sync-uncompared-list", "UL");
+    env.el("harness-sync-uncompared-retry", "BUTTON");
+    env.el("harness-sync-step-preview", "SECTION");
+    env.el("harness-sync-step-confirm", "SECTION").hidden = true;
+    env.el("harness-sync-step-result", "SECTION").hidden = true;
+    env.el("harness-sync-diff-body", "TBODY");
+    env.el("harness-sync-diff-count", "SPAN");
+    env.el("harness-sync-preview-summary", "P");
+    env.el("harness-sync-preview-warning", "DIV").hidden = true;
+    env.el("harness-sync-uptodate", "DIV").hidden = true;
+    env.el("harness-sync-unchanged-wrap", "DETAILS").hidden = true;
+    env.el("harness-sync-unchanged-count", "SPAN");
+    env.el("harness-sync-unchanged-list", "UL");
+    env.el("harness-sync-preview-empty", "P").hidden = true;
+    env.el("harness-sync-preview-bar-text", "SPAN");
+    env.el("harness-sync-to-confirm", "BUTTON");
+    env.el("harness-sync-repreview", "BUTTON");
+    env.el("harness-sync-scope-open", "BUTTON");
+    env.el("harness-sync-confirm-summary", "P");
+    env.el("harness-sync-confirm-files", "UL");
+    env.el("harness-sync-claude-warning", "DIV").hidden = true;
+    env.el("harness-sync-confirm-error", "P").hidden = true;
+    env.el("harness-sync-confirm-progress", "DIV").hidden = true;
+    env.el("harness-sync-confirm-progress-text", "P");
+    env.el("harness-sync-confirm-submit", "BUTTON");
+    env.el("harness-sync-back-preview", "BUTTON");
+    env.el("harness-sync-result-body", "TBODY");
+    env.el("harness-sync-result-badge", "SPAN");
+    env.el("harness-sync-result-summary", "P");
+    env.el("harness-sync-result-partial", "DIV").hidden = true;
+    env.el("harness-sync-result-next", "DIV");
+    env.el("harness-sync-result-retry", "BUTTON").hidden = true;
+    env.el("harness-sync-result-again", "BUTTON");
+    var scopeDialog = env.el("harness-sync-scope-drawer", "DIALOG");
+    env.el("harness-sync-scope-warning", "P");
+    env.el("harness-sync-scope-restore", "BUTTON");
+    env.el("harness-sync-scope-cancel", "BUTTON");
+    env.el("harness-sync-scope-apply", "BUTTON");
+    env.el("harness-sync-scope-change-default", "INPUT");
+    env.el("harness-sync-scope-default-model", "SELECT");
+    var targetNodes = ["dsh", "codex", "claude"].map(function (tool) {
+      var node = env.el("harness-scope-target-" + tool, "INPUT");
+      node.setAttribute("data-harness-scope-target", "");
+      node.value = tool;
+      node.checked = true;
+      return node;
+    });
+    var contentNodes = ["models", "mcp"].map(function (content) {
+      var node = env.el("harness-scope-content-" + content, "INPUT");
+      node.setAttribute("data-harness-scope-content", "");
+      node.value = content;
+      node.checked = true;
+      return node;
+    });
+    scopeDialog.querySelectorAll = function (selector) {
+      if (selector === "[data-harness-scope-target]") { return targetNodes; }
+      if (selector === "[data-harness-scope-content]") { return contentNodes; }
+      return [];
+    };
+    scopeDialog.querySelector = function () { return null; };
+    return env;
+  }
+
+  function harnessSyncPreviewFixture(path) {
+    return {
+      selection: { targets: ["dsh", "codex", "claude"], contents: ["models", "mcp"], default_model: "", change_default_model: false },
+      targets: [
+        {
+          tool: "dsh", changed_files: 1, files: [{
+            path: path, existed: true, changed: true, added: 0, updated: 1, removed: 0, retained: 1
+          }]
+        },
+        { tool: "codex", changed_files: 0, files: [] },
+        { tool: "claude", changed_files: 0, files: [] }
+      ],
+      warnings: [],
+      has_changes: true,
+      changes: 1,
+      total_files: 1,
+      blocked: false
+    };
+  }
+
+  function harnessSyncResponder(env, state) {
+    return function (req) {
+      if (req.path === "/api/sync" && req.method === "GET") {
+        return { status: 200, data: { confirmed_scope: { targets: ["dsh", "codex", "claude"] } } };
+      }
+      if (req.path === "/api/magpie/key/query" && req.method === "POST") {
+        if (state.keyMode === "timeout") return { hang: true };
+        if (state.keyMode === "server-error") return { status: 502, data: { error: "key gateway unavailable" } };
+        if (state.keyMode === "ok-false") return { status: 200, data: { ok: false, failure: { class: "服务端错误", reason: "Magpie 网关返回了服务端错误。" } } };
+        return { status: 200, data: { ok: true } };
+      }
+      if (req.path === "/api/magpie/models/refresh" && req.method === "POST") {
+        if (state.modelsMode === "5xx") return { status: 502, data: { error: "models upstream unavailable" } };
+        if (state.modelsMode === "ok-false") return { status: 200, data: { ok: false, failure: { class: "服务端错误", reason: "Magpie 网关返回了服务端错误。" } } };
+        return { status: 200, data: { ok: true } };
+      }
+      if (req.path === "/api/sync/preview" && req.method === "POST") {
+        if (state.previewFailure) return { status: 409, data: state.previewFailure };
+        state.previewCalls++;
+        return {
+          status: 200,
+          data: { preview: harnessSyncPreviewFixture(state.previewPath), confirm_token: "harness-token-" + state.previewCalls }
+        };
+      }
+      return { status: 404, data: { error: "unexpected " + req.method + " " + req.path } };
+    };
+  }
+
+  scenario("harness sync key query timeout marks uncompared items, blocks confirm, and retries with new snapshot", async function () {
+    var env = harnessSyncEnv();
+    var state = {
+      keyMode: "timeout",
+      modelsMode: "ok",
+      previewCalls: 0,
+      previewPath: "/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml"
+    };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.advance(15000);
+    assert(env.requestsTo("/api/sync/preview").length === 0, "preview was requested despite key query timeout");
+    assert(!env.el("harness-sync-uncompared").hidden, "uncompared panel stayed hidden after key timeout");
+    assertContains(env.el("harness-sync-uncompared-list").textContent, "DSH · 任务密钥状态", "key timeout uncompared entry missing DSH");
+    assertContains(env.el("harness-sync-uncompared-list").textContent, "Codex · 任务密钥状态", "key timeout uncompared entry missing Codex");
+    assertContains(env.el("harness-sync-uncompared-list").textContent, "请求超时", "key timeout reason missing");
+    assert(env.el("harness-sync-step-preview").hidden, "preview panel visible while uncompared");
+    assert(env.el("harness-sync-step-confirm").hidden, "confirm panel visible while uncompared");
+    assert(env.el("harness-sync-to-confirm").hidden, "confirm entry stayed available for uncompared preview");
+    assert(env.el("harness-sync-diff-body").children.length === 0, "stale diff rendered while source uncompared");
+
+    state.keyMode = "ok";
+    state.previewPath = "/home/ubuntu/.codex/config.toml";
+    env.el("harness-sync-uncompared-retry").click();
+    await env.flush(120);
+    var previewReqs = env.requestsTo("/api/sync/preview");
+    assert(previewReqs.length === 1, "retry did not request preview once: " + previewReqs.length);
+    assert(previewReqs[0].body.targets.join(",") === "dsh,codex,claude", "retry preview targets = " + JSON.stringify(previewReqs[0].body));
+    assert(previewReqs[0].body.contents.join(",") === "models,mcp", "retry preview contents = " + JSON.stringify(previewReqs[0].body));
+    assert(env.el("harness-sync-uncompared").hidden, "uncompared panel stayed visible after successful retry");
+    assert(!env.el("harness-sync-step-preview").hidden, "preview panel hidden after retry");
+    assert(!env.el("harness-sync-to-confirm").hidden, "confirm entry hidden after successful retry");
+    assertContains(env.el("harness-sync-diff-body").textContent, "~/.codex/config.toml", "retry did not render diff from the new snapshot");
+    assertNotContains(env.el("harness-sync-diff-body").textContent, "cordis.patch.yml", "stale diff path remained after retry");
+  });
+
+  scenario("harness sync models 5xx marks uncompared items, blocks confirm, and retries with new snapshot", async function () {
+    var env = harnessSyncEnv();
+    var state = {
+      keyMode: "ok",
+      modelsMode: "5xx",
+      previewCalls: 0,
+      previewPath: "/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml"
+    };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+    assert(env.requestsTo("/api/sync/preview").length === 0, "preview was requested despite models refresh 5xx");
+    assert(!env.el("harness-sync-uncompared").hidden, "uncompared panel stayed hidden after models 5xx");
+    assertContains(env.el("harness-sync-uncompared-list").textContent, "DSH · 模型和网关", "models 5xx uncompared entry missing DSH");
+    assertContains(env.el("harness-sync-uncompared-list").textContent, "models upstream unavailable", "models 5xx reason missing");
+    assert(env.el("harness-sync-step-confirm").hidden, "confirm panel visible while models uncompared");
+    assert(env.el("harness-sync-to-confirm").hidden, "confirm entry stayed available for models uncompared");
+    assert(env.el("harness-sync-diff-body").children.length === 0, "stale diff rendered while models uncompared");
+
+    state.modelsMode = "ok";
+    state.previewPath = "/home/ubuntu/.codex/config.toml";
+    env.el("harness-sync-uncompared-retry").click();
+    await env.flush(120);
+    var previewReqs = env.requestsTo("/api/sync/preview");
+    assert(previewReqs.length === 1, "retry did not request preview once: " + previewReqs.length);
+    assert(env.el("harness-sync-uncompared").hidden, "uncompared panel stayed visible after models retry");
+    assert(!env.el("harness-sync-step-preview").hidden, "preview panel hidden after models retry");
+    assertContains(env.el("harness-sync-diff-body").textContent, "~/.codex/config.toml", "models retry did not render new snapshot diff");
+    assertNotContains(env.el("harness-sync-diff-body").textContent, "cordis.patch.yml", "stale models diff path remained after retry");
+  });
+
+  scenario("harness sync backend source failure 409 marks uncompared and clears old confirmation", async function () {
+    var env = harnessSyncEnv();
+    var state = {
+      keyMode: "ok",
+      modelsMode: "ok",
+      previewCalls: 0,
+      previewPath: "/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml",
+      previewFailure: { error: "Magpie 网关返回了服务端错误。", failure: { class: "服务端错误", reason: "Magpie 网关返回了服务端错误。" } }
+    };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+    assert(env.requestsTo("/api/sync/preview").length === 1, "initial preview not requested");
+    assert(!env.el("harness-sync-uncompared").hidden, "uncompared panel stayed hidden after preview source 409");
+    assertContains(env.el("harness-sync-uncompared-list").textContent, "DSH · 模型和网关", "preview 409 uncompared entry missing");
+    assert(env.el("harness-sync-to-confirm").hidden, "confirm entry stayed available after source 409");
+
+    state.previewFailure = null;
+    state.previewPath = "/home/ubuntu/.codex/config.toml";
+    env.el("harness-sync-uncompared-retry").click();
+    await env.flush(120);
+    assert(env.requestsTo("/api/sync/preview").length === 2, "retry did not re-preview after source 409");
+    assert(env.el("harness-sync-uncompared").hidden, "uncompared panel stayed visible after source retry");
+    assertContains(env.el("harness-sync-diff-body").textContent, "~/.codex/config.toml", "source retry did not show new preview");
+  });
+
   async function main() {
     var failures = 0;
     for (var i = 0; i < scenarios.length; i++) {

@@ -521,3 +521,11 @@ button.lnk{border:0;background:transparent;padding:0;min-height:0;box-shadow:non
 #harness-version-steps li > span:first-child{width:20px;height:20px;border-radius:50%;display:grid;place-items:center;background:var(--srf2);font-size:11px}
 .harness-card .kv{display:flex;flex-direction:column;gap:6px}
 @media(max-width:1180px){.harness-grid{grid-template-columns:minmax(0,1fr)}}
+
+.harness-uncompared-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+.harness-uncompared-list li {
+  margin: 4px 0;
+}

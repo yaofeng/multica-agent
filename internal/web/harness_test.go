@@ -187,6 +187,7 @@ func TestSyncTemplateFormFlowRendersWithoutError(t *testing.T) {
 	for _, want := range []string{
 		`id="harness-sync-root"`, `id="harness-sync-step-preview"`, `id="harness-sync-step-confirm"`,
 		`id="harness-sync-step-result"`, `id="harness-sync-scope-drawer"`, `id="harness-sync-confirm-submit"`,
+		`id="harness-sync-uncompared"`, `id="harness-sync-uncompared-retry"`, "未完成最新信息比对", "重试获取最新信息",
 		`id="harness-sync-claude-warning"`, "本地 → 同步后", "查看未变化的文件",
 		"~/.claude/settings.json", "~/.claude.json", "确认写入", "重新预览",
 	} {

@@ -3688,6 +3688,9 @@
       return;
     }
     function byId(id) { return document.getElementById(id); }
+    var uncompared = byId("harness-sync-uncompared");
+    var uncomparedList = byId("harness-sync-uncompared-list");
+    var uncomparedRetry = byId("harness-sync-uncompared-retry");
     var panels = {
       preview: byId("harness-sync-step-preview"),
       confirm: byId("harness-sync-step-confirm"),
@@ -3767,6 +3770,7 @@
       applying: false,
       confirmedTargets: [],
       models: [],
+      uncompared: [],
       pollTimer: null,
       pollGeneration: 0
     };
@@ -3852,6 +3856,8 @@
     function renderPreview(preview, token, unchanged) {
       state.preview = preview;
       state.token = token || "";
+      state.uncompared = [];
+      setHidden(uncompared, true);
       setHidden(loading, true);
       setStep("preview");
       showRootError("");
@@ -3963,16 +3969,135 @@
       state.token = "";
       harnessRequest("POST", "/api/sync/confirm/cancel", { confirm_token: token }, 10000).catch(function () {});
     }
+    function sourceFailureReason(res, fallback) {
+      var data = (res && res.data) || {};
+      var failure = data.failure || {};
+      if (failure.reason) return String(failure.reason);
+      if (data.error) return String(data.error);
+      if (data.message) return String(data.message);
+      if (res && res.status >= 500) return "管理服务返回服务端错误（HTTP " + res.status + "）。";
+      if (res && res.status) return "请求失败（HTTP " + res.status + "）。";
+      return fallback || "获取最新信息失败。";
+    }
+    function sourceRefreshCall(path, timeoutMs, key, item, fallback) {
+      return harnessRequest("POST", path, {}, timeoutMs).then(function (res) {
+        if (res && res.ok && res.data && res.data.ok !== false) return null;
+        return { key: key, item: item, reason: sourceFailureReason(res, fallback) };
+      }, function (err) {
+        var reason = fallback || "获取最新信息失败。";
+        if (err && err.timeout) reason = "请求超时，未完成比对。";
+        else if (err && err.message) reason = "无法连接管理服务：" + err.message;
+        else reason = "无法连接管理服务，未完成比对。";
+        return { key: key, item: item, reason: reason };
+      });
+    }
     function ensureSource() {
       // Entry into the sync flow always refreshes the key usage and model
-      // catalog first so the diff below is based on the latest gateway data.
-      return harnessRequest("POST", "/api/magpie/key/query", {}, 15000).catch(function () {}).then(function () {
-        return harnessRequest("POST", "/api/magpie/models/refresh", {}, 20000).catch(function () {});
+      // catalog first. Callers must not diff or confirm from stale snapshots
+      // when either refresh fails.
+      var failures = [];
+      return sourceRefreshCall("/api/magpie/key/query", 15000, "key", "任务密钥状态", "密钥查询失败，未完成比对。").then(function (failure) {
+        if (failure) failures.push(failure);
+        return sourceRefreshCall("/api/magpie/models/refresh", 20000, "models", "模型和网关", "模型目录刷新失败，未完成比对。");
+      }).then(function (failure) {
+        if (failure) failures.push(failure);
+        return failures;
+      });
+    }
+    function uncomparedRows(failures, selection) {
+      var rows = [];
+      var targets = (selection && selection.targets) || [];
+      var contents = (selection && selection.contents) || [];
+      var hasModels = contents.indexOf("models") >= 0;
+      if (!targets.length) targets = [""];
+      for (var i = 0; i < (failures || []).length; i++) {
+        var failure = failures[i];
+        if (!failure) continue;
+        if (failure.key === "models" && !hasModels) continue;
+        for (var j = 0; j < targets.length; j++) {
+          rows.push({ tool: targets[j], item: failure.item, reason: failure.reason });
+        }
+      }
+      return rows;
+    }
+    function showUncompared(rows) {
+      rows = rows || [];
+      state.preview = null;
+      state.uncompared = rows;
+      cancelToken();
+      state.token = "";
+      setHidden(loading, true);
+      showRootError("");
+      if (!uncompared) return;
+      uncompared.hidden = false;
+      if (uncomparedList) clear(uncomparedList);
+      for (var i = 0; i < rows.length; i++) {
+        if (!uncomparedList) continue;
+        var li = make("li", "");
+        var label = (rows[i].tool ? toolLabel(rows[i].tool) + " · " : "") + rows[i].item + "：";
+        li.appendChild(make("b", "", label));
+        li.appendChild(make("span", "", rows[i].reason || "未完成比对。"));
+        uncomparedList.appendChild(li);
+      }
+      for (var name in panels) {
+        if (Object.prototype.hasOwnProperty.call(panels, name)) setHidden(panels[name], true);
+      }
+      if (toConfirm) toConfirm.hidden = true;
+      if (confirmFiles) clear(confirmFiles);
+      if (confirmSummary) confirmSummary.textContent = "";
+      if (uncomparedRetry) uncomparedRetry.disabled = false;
+      updateScopeCounts();
+    }
+    function isSourceRefreshFailure(failure) {
+      if (!failure || !failure.class) return false;
+      switch (failure.class) {
+        case "超时":
+        case "网络不可达或证书错误":
+        case "服务端错误":
+        case "模型响应无法解析":
+        case "响应无效":
+        case "响应过大":
+        case "请求受限":
+        case "连接已变化":
+          return true;
+      }
+      return false;
+    }
+    function backendUncomparedRows(selection, reason) {
+      var rows = [];
+      var targets = (selection && selection.targets) || [];
+      var contents = (selection && selection.contents) || [];
+      var item = contents.indexOf("models") >= 0 ? "模型和网关" : "最新来源信息";
+      if (!targets.length) targets = [""];
+      for (var i = 0; i < targets.length; i++) {
+        rows.push({ tool: targets[i], item: item, reason: reason || "最新信息获取失败，未完成比对。" });
+      }
+      return rows;
+    }
+    function refreshAndPreview(selection, token) {
+      state.selection = selection;
+      showRootError("");
+      if (uncomparedRetry) uncomparedRetry.disabled = true;
+      setHidden(uncompared, true);
+      setHidden(loading, false);
+      for (var name in panels) {
+        if (Object.prototype.hasOwnProperty.call(panels, name)) setHidden(panels[name], true);
+      }
+      return ensureSource().then(function (failures) {
+        if (uncomparedRetry) uncomparedRetry.disabled = false;
+        var rows = uncomparedRows(failures, selection);
+        if (rows.length) {
+          showUncompared(rows);
+          return null;
+        }
+        return runPreview(selection, token || "");
       });
     }
     function runPreview(selection, token) {
       state.selection = selection;
       showRootError("");
+      setHidden(uncompared, true);
+      state.uncompared = [];
       setHidden(loading, false);
       if (repreviewBtn) repreviewBtn.disabled = true;
       var body = {
@@ -3995,6 +4120,11 @@
               }
               return again;
             });
+          }
+          if (res.status === 409 && isSourceRefreshFailure(data.failure)) {
+            setHidden(loading, true);
+            showUncompared(backendUncomparedRows(selection, msg));
+            return null;
           }
           setHidden(loading, true);
           showRootError(msg);
@@ -4200,7 +4330,13 @@
       repreviewBtn.addEventListener("click", function () {
         if (state.applying) return;
         var sel = state.preview && state.preview.selection ? state.preview.selection : state.selection;
-        runPreview(sel, state.token);
+        refreshAndPreview(sel, "");
+      });
+    }
+    if (uncomparedRetry) {
+      uncomparedRetry.addEventListener("click", function () {
+        if (uncomparedRetry.disabled || state.applying) return;
+        refreshAndPreview(state.selection, "");
       });
     }
     if (scopeOpen) scopeOpen.addEventListener("click", openScope);
@@ -4230,7 +4366,7 @@
           return;
         }
         closeScope();
-        runPreview(sel, state.token);
+        refreshAndPreview(sel, state.token);
       });
     }
     if (toConfirm) toConfirm.addEventListener("click", showConfirm);
@@ -4238,14 +4374,13 @@
     if (confirmSubmit) confirmSubmit.addEventListener("click", confirmApply);
     if (resultAgain) resultAgain.addEventListener("click", function () {
       var sel = state.preview && state.preview.selection ? state.preview.selection : state.selection;
-      setStep("preview");
-      runPreview(sel, "");
+      refreshAndPreview(sel, "");
     });
     if (resultRetry) {
       resultRetry.addEventListener("click", function () {
         var sel = toSelectionFromTargets(state.failedTools || []);
         if (!sel.targets.length) return;
-        runPreview(sel, "");
+        refreshAndPreview(sel, "");
       });
     }
     var dialogOpen = function () { return scopeDialog && (scopeDialog.open || (scopeDialog.hasAttribute && scopeDialog.hasAttribute("open"))); };
@@ -4287,9 +4422,7 @@
     state.selection = initialSelection();
     writeScope(state.selection);
     loadConfirmedScope();
-    ensureSource().then(function () {
-      return runPreview(state.selection, "");
-    });
+    refreshAndPreview(state.selection, "");
   }
 
   function initHarness() {
