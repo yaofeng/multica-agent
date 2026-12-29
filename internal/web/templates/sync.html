@@ -142,7 +142,7 @@
 <header class="chead"><h2>同步内容</h2></header>
 <div class="choices">
 <label class="choice wrap"><input type="checkbox" id="sync-content-models" name="sync-content" value="models" data-sync-content="models"{{if .View.ScopeContentChecked "models"}} checked{{end}}>
-<b>模型和网关配置</b><span class="sub">按模型 ID 合并，保留自定义条目</span></label>
+<b>模型和网关配置</b><span class="sub">DSH 严格对齐网关，Codex/Claude 保留未识别归属项</span></label>
 <label class="choice wrap"><input type="checkbox" id="sync-content-mcp" name="sync-content" value="mcp" data-sync-content="mcp"{{if .View.ScopeContentChecked "mcp"}} checked{{end}}>
 <b>MCP</b><span class="sub">固定 4 项，只更新地址和鉴权</span><span class="sub">magpie-web-search · magpie-image-gen · magpie-vision · magpie-hub</span></label>
 <div class="choice wrap" id="sync-default-row"{{if not .View.ShowDefaultRow}} hidden{{end}}>
@@ -167,6 +167,11 @@
 <p class="sub" id="sync-preview-summary"></p>
 <p id="sync-preview-error" class="error" role="alert" hidden></p>
 <div id="sync-preview-notice" class="warn" role="status" hidden></div>
+<div id="sync-preview-unmanaged" class="warn" role="status" hidden>
+<strong>存在未识别归属的模型条目</strong>
+<p id="sync-preview-unmanaged-text"></p>
+<label><input type="checkbox" id="sync-overwrite-unmanaged"> 完全覆盖（清理未识别归属的模型）</label>
+</div>
 <div id="sync-preview-cards" class="grid g2 sync-preview"></div>
 <div class="actionbar" id="sync-preview-bar" data-step-bar="preview">
 <span id="sync-preview-bar-text"></span>

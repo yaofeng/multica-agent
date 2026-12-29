@@ -77,16 +77,13 @@ func TestDSHLayoutDecisionSupported(t *testing.T) {
 				if expr, ok := custom.(JsExpr); !ok || string(expr) != "process.env.CUSTOM" {
 					t.Fatalf("provider custom JsExpr header = %#v", custom)
 				}
-				if strings.Count(rendered, "- 'user/quoted-model'") != 1 {
-					t.Errorf("quoted scalar model was not preserved once:\n%s", rendered)
+				if strings.Contains(rendered, "user/quoted-model") || strings.Contains(rendered, "user/keep") {
+					t.Errorf("strict DSH sync kept stale models:\n%s", rendered)
 				}
 				models := valueAt(t, llm, "config.providers.magpie.models").([]any)
-				keep := findModelMap(t, models, "user/keep")
-				if keep == nil {
-					t.Fatalf("custom mapping model dropped:\n%s", rendered)
+				if len(models) != 3 || findModelMap(t, models, testDefault) == nil {
+					t.Fatalf("DSH models do not strictly match gateway list: %#v\n%s", models, rendered)
 				}
-				requireString(t, keep, "customLabel", "keep-label", "existing model custom field")
-				requireNumber(t, keep, "contextWindow", 4096, "existing model contextWindow")
 				for _, comment := range []string{
 					"# provider header comment",
 					"# provider footer comment",
@@ -105,15 +102,13 @@ func TestDSHLayoutDecisionSupported(t *testing.T) {
 				llm := entries["llm-pi-ai"]
 				requireString(t, llm, "config.providers.magpie.baseURL", testServer.URL, "baseURL")
 				requireNumber(t, llm, "config.providers.magpie.retryPolicy.maxRetries", 5, "custom retry policy")
-				if strings.Count(rendered, "- 'user/quoted-flow'") != 1 {
-					t.Errorf("quoted flow scalar model was not preserved once:\n%s", rendered)
+				if strings.Contains(rendered, "user/quoted-flow") || strings.Contains(rendered, "user/keep-flow") {
+					t.Errorf("strict DSH sync kept stale flow models:\n%s", rendered)
 				}
 				models := valueAt(t, llm, "config.providers.magpie.models").([]any)
-				keep := findModelMap(t, models, "user/keep-flow")
-				if keep == nil {
-					t.Fatalf("flow mapping model dropped:\n%s", rendered)
+				if len(models) != 3 || findModelMap(t, models, testDefault) == nil {
+					t.Fatalf("DSH flow models do not strictly match gateway list: %#v\n%s", models, rendered)
 				}
-				requireString(t, keep, "customLabel", "keep-flow", "flow model custom field")
 				for _, comment := range []string{"# flow models header", "# keep models comment"} {
 					if !strings.Contains(rendered, comment) {
 						t.Errorf("models comment %q lost:\n%s", comment, rendered)
@@ -140,15 +135,13 @@ func TestDSHLayoutDecisionSupported(t *testing.T) {
 				if expr, ok := custom.(JsExpr); !ok || string(expr) != "process.env.CUSTOM" {
 					t.Fatalf("provider JsExpr header = %#v", custom)
 				}
-				if strings.Count(rendered, "- 'user/quoted-flow'") != 1 {
-					t.Errorf("quoted scalar model was not preserved once:\n%s", rendered)
+				if strings.Contains(rendered, "user/quoted-flow") || strings.Contains(rendered, "user/keep-flow") {
+					t.Errorf("strict DSH sync kept stale models:\n%s", rendered)
 				}
 				models := valueAt(t, llm, "config.providers.magpie.models").([]any)
-				keep := findModelMap(t, models, "user/keep-flow")
-				if keep == nil {
-					t.Fatalf("existing model dropped:\n%s", rendered)
+				if len(models) != 3 || findModelMap(t, models, testDefault) == nil {
+					t.Fatalf("DSH models do not strictly match gateway list: %#v\n%s", models, rendered)
 				}
-				requireString(t, keep, "customLabel", "keep-flow", "existing model custom field")
 				if !strings.Contains(rendered, "      magpie:") {
 					t.Errorf("flow provider was not rewritten to canonical block style:\n%s", rendered)
 				}

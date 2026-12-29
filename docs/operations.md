@@ -276,7 +276,11 @@ MAGPIE_DEFAULT_MODEL=magpie-home/group/deepseek-v4.1-flash
 指向 `magpie`；其他 provider 的默认项保留原值）、Codex 的
 `model`/`model_provider`，以及 Claude Code 的 `ANTHROPIC_*` 别名；Web 配置同步页
 的默认模型下拉也只接受当前模型清单里的 ID。未设置 `MAGPIE_DEFAULT_MODEL` 时不会
-改写 Claude Code 已有的 `ANTHROPIC_*` 别名。
+改写 Claude Code 已有的 `ANTHROPIC_*` 别名。若 `MAGPIE_DEFAULT_MODEL` 不在网关
+返回的模型列表中，渲染器不再把它注入任何模型目录（DSH `models`、Codex
+`models.json`、Claude `modelPicker.options`），只打印非致命告警（默认选择/别名仍按
+上述规则写入，但不保证网关实际提供该模型）；Web 启动自动配置也不会仅因此把结果
+判为失败。
 
 容器默认以 bridge 网络运行：容器内的 `MAGPIE_BASE_URL=http://127.0.0.1:3425`
 指向容器自身而不是宿主机。要访问宿主机上的 Magpie，请使用容器可达的地址，例如
@@ -290,15 +294,15 @@ MAGPIE_DEFAULT_MODEL=magpie-home/group/deepseek-v4.1-flash
 | --- | --- | --- |
 | DSH | `~/.dsh/profiles/<profile>/cordis.patch.yml` 里 `llm-pi-ai` 的 `magpie` provider；以及 `agent-default-model` | 已有匹配条目在 profile / 全局 `cordis.patch.yml` 原位更新；缺失的四个条目追加到 `~/.dsh/cordis.patch.yml` 的 `insert` |
 | Codex | `~/.codex/config.toml` 的 `[model_providers.magpie]` + `model_catalog_json` 指向的 `models.json` | `[mcp_servers.magpie-web-search]`、`[mcp_servers.magpie-image-gen]`、`[mcp_servers.magpie-vision]`、`[mcp_servers.magpie-hub]` |
-| Claude Code | `~/.claude/settings.json` 的 `modelPicker`（完整 `/v1/models` 清单，`replaceBuiltInOptions: true`）与 `env.ANTHROPIC_*` 别名 | `~/.claude.json` 的 `mcpServers` |
+| Claude Code | `~/.claude/settings.json` 的 `modelPicker`（替换/清理 Magpie 受管选项并保留非 Magpie 自定义选项，`replaceBuiltInOptions: true`）与 `env.ANTHROPIC_*` 别名 | `~/.claude.json` 的 `mcpServers` |
 
 - **只增改 Magpie 自己的条目**：同名 provider / MCP 条目会被更新；用户自己的
   provider、模型、MCP server、其他 settings 字段以及文件里的注释都保留。
-  DSH 中其他 provider 及其默认项保持不变；DSH 已存在的 Magpie MCP 条目（包括
-  profile 的 `cordis.patch.yml` 里的条目）原位更新，四个 MCP 条目中缺失的那些
-  才追加到全局 `~/.dsh/cordis.patch.yml`。局部块解析失败时跳过对应阶段并告警
-  （DSH MCP 任意条目解析失败会中止整个 DSH MCP 阶段，不写全局补充），不会按空
-  对象覆盖。
+  DSH 中其他 provider 及其默认项保持不变，`providers.magpie` 下除 `models` 外的
+  配置（如 `retryPolicy`）也保持不变；DSH 已存在的 Magpie MCP 条目（包括 profile
+  的 `cordis.patch.yml` 里的条目）原位更新，四个 MCP 条目中缺失的那些才追加到
+  全局 `~/.dsh/cordis.patch.yml`。局部块解析失败时跳过对应阶段并告警（DSH MCP
+  任意条目解析失败会中止整个 DSH MCP 阶段，不写全局补充），不会按空对象覆盖。
 #### DSH YAML 布局支持边界
 
 DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在完整 YAML 语法树上按
@@ -325,11 +329,11 @@ DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在�
 | 受管插件名 | `name` 缺失，或分别为 `@deepseek-ai/dsh-llm-pi-ai`、`@deepseek-ai/dsh-agent-default-model`、`@deepseek-ai/dsh-mcp-client` |
 | llm 父层与 provider 字段 | `config`/`providers`/`magpie` 为映射、缺失或独占行的空值、`null`、`{}`（可补或展开，不把字符串、布尔、数值、序列当空对象）；块式 provider、独占行的单行流式 provider，以及块式 provider 下的块式或同一行流式 `models` 支持，内容变化时改写为规范块式；`baseURL`/`api`/`apiKeyEnv` 为字符串或缺失，`apiKey` 为字符串或标量 `!!js` 或缺失 |
 | provider 两处头表 | `headers` 与 `env_http_headers` 为映射或缺失；普通头值（含 `Authorization`）允许字符串或标量 `!!js`；`env_http_headers` 值只收环境变量名字符串 |
-| `models` | 缺失、`[]` 或一维序列；项为字符串或含直接字符串 `id` 的映射且可混排；保留字符串原引号和自定义字段；模型映射的 `contextWindow`/`maxTokens` 为非负整数，`input` 为字符串序列，三者可缺（允许 0 和空列表）；按解码后 ID 把字符串模型与映射 `id` 合并查重 |
+| `models` | 输入兼容缺失、`[]` 或一维序列；项为字符串或含直接字符串 `id` 的映射且可混排；模型映射的 `contextWindow`/`maxTokens` 为非负整数，`input` 为字符串序列，三者可缺（允许 0 和空列表）；兼容旧文件中的字符串原引号和自定义字段（校验仍接受），但渲染时 `providers.magpie.models` 严格重建为最新网关列表，旧模型及旧自定义字段会被移除，被删模型行内注释提升为独立注释保留 |
 | 默认项自身 | 已有默认项的 `config` 为映射，直接 `provider` 为字符串；指向 `magpie` 时 `model` 为字符串或缺失；整个默认项缺失可按需创建 |
 | MCP `config` 与字段 | 按上述归属规则，`config` 为映射，或仅 ID 命中时缺失（`{}` 可补）；`config.url`/`config.transport` 为字符串，`config.failOnStartupError` 为布尔，均可缺；`config.apiKeyEnv` 为环境变量名字符串或缺失 |
 | MCP 头表 | `config.headers` 为映射或缺失；普通头值（含 `Authorization`）允许字符串或标量 `!!js`；未命中且没有 `config` 的普通项保持原样 |
-| 整行边界与无损保留 | 受管字段支持块式、单行流式及混合写法；保留块内注释、自定义字段和请求头、API 未返回模型、字符串模型原引号、标量 `!!js` 标签与表达式；`retryPolicy`、自定义头、超时等清单外可保留扩展不因未列名而拒写 |
+| 整行边界与无损保留 | 受管字段支持块式、单行流式及混合写法；保留块内注释（包括被删除模型项内的注释，提升为独立注释行）、provider 自定义字段和请求头、标量 `!!js` 标签与表达式；`retryPolicy`、自定义头、超时等清单外可保留扩展不因未列名而拒写；`providers.magpie.models` 以外的非受管内容不受严格模型同步影响 |
 
 | 拒写的形式 | 处理方式 |
 | --- | --- |
@@ -349,18 +353,34 @@ DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在�
 | 标签与无法无损保留的扩展 | 未知 YAML 标签、非标量 `!!js`、其他无法无损保留的扩展；告警报告期望形状和实际类型，涉及凭据时不打印值；可保留扩展（`retryPolicy`、自定义头、超时等）不因未列名而拒写 |
 | 统一拒写断言 | 任一受管文件拒绝时首轮即拒写整个 DSH 候选组（provider、默认模型、MCP 与全局补充一并停止，所有 DSH 文件路径、字节和 mtime 保持不变），全局不补不新建，Codex 与 Claude 继续渲染；告警包含文件、使用行、带下标的键路径、原因和改法；在凭据冲突和目标已相同条件下同样先执行上述拒写检查，回读校验不一致也整组拒写 |
 
-- 模型列表来自 `$MAGPIE_BASE_URL/v1/models`，按 id 合并：同名模型更新
-  context window、max tokens、输入模态；新模型追加；**不删除**已有模型，
-  所以用户手工加在 `magpie` provider 下的模型也会保留。
+- 模型列表来自 `$MAGPIE_BASE_URL/v1/models`，是三个工具模型目录的唯一权威来源：
+  - **DSH（strict_magpie）**：`providers.magpie.models` 严格等于最新网关列表（保持
+    网关顺序；若配置了默认模型且它在列表中，则移到首位），upstream 不再返回的旧模型、
+    标量/自定义条目都会被移除；合法空列表会清空 `magpie.models`（可移除该键或写入
+    空列表）。其他 provider、`providers.magpie` 下非 `models` 配置、默认模型条目和
+    注释保持不变。
+  - **Codex（snapshot_and_marker_safe）**：`models.json` 中受管条目 = 上次同步保存的
+    `sync.models_snapshot` ID ∪ `description` 为 `"Magpie gateway model <id>"` 的条目；
+    首次同步没有快照时只认受管标记。受管条目按网关列表更新元数据并持久化该
+    `description` 标记（不破坏 Codex 目录 schema），不再出现在列表中的受管条目被删除；
+    未识别归属的条目默认原样保留，同名冲突条目不会被上游覆盖，也不进入下次同步的
+    快照。用户确认「完全覆盖（清理未识别归属的模型）」后才清理这些条目并按网关列表
+    重建。
+  - **Claude Code（preserve_non_magpie）**：仅替换 `description` 为 `"via Magpie"`
+    或属于上次同步快照的选项，非 Magpie 自定义选项保留；未识别归属的同名选项默认
+    不覆盖；完全覆盖确认后按网关列表重建 `options`。
 - 连续启动结果一致；内容没有变化时不重写文件（mtime 也不变）。
-- `MAGPIE_DEFAULT_MODEL` 不在模型列表里时仍会写入配置（只告警）；Claude 的
-  `modelPicker.options` 只来自 `/v1/models`，不会凭空发明该默认模型；渲染器不会
-  校验网关是否实际提供该模型，**不保证默认模型可用**。
-- 拉取模型列表失败或列表为空时只告警；provider / MCP / Claude 别名仍按 env 渲染，
-  已有的 Claude `modelPicker` 保持不变（不会写入空 `options`），
-  `MAGPIE_DEFAULT_MODEL` 仍会写入但未经校验，同样不保证可用。旧 `render-config`
-  入口保持原样（只告警）；Web 启动自动配置会因此把结果归为「部分完成」（至少一个
-  工具可用，即已配置完成或已写入配置但有内容没有完成时），或失败（没有任何工具可用时）。
+- `MAGPIE_DEFAULT_MODEL` 不在模型列表里时不再注入任何模型目录，只打印非致命告警
+  （见上文）；Claude 的 `modelPicker.options` 只来自 `/v1/models`，不会凭空发明该
+  默认模型；渲染器不会校验网关是否实际提供该模型，**不保证默认模型可用**。
+- 合法空列表（响应是数组、`{"data":[]}` 或 `{"models":[]}` 等受支持的列表结构且
+  为空）视为一次成功的权威拉取，只清理已确认归属的模型（DSH 清空 `magpie.models`；
+  Codex/Claude 删除受管/快照归属项并保留未识别归属项）。网关请求失败、非 JSON、
+  非法响应结构或非空列表中没有有效模型时绝不删除/覆盖已有模型：DSH `models`、
+  Codex 目录和 Claude `modelPicker` 都保持原样，只告警；旧 `render-config` 入口
+  保持原样（只告警），Web 启动自动配置会因此归为「部分完成」（至少一个工具可用时）
+  或失败（没有任何工具可用时）。Web 配置同步页生成包含模型的预览时会重新拉取
+  `/v1/models`，拉取失败或响应非法不会生成模型差异或确认令牌。
 - 所有写文件都先检查路径和类型（拒绝符号链接、目录等非普通文件目标和父目录链接），
   在同目录用独占临时文件写入后原子替换；写入失败与内容未变化分别返回，未变化时
   不重写（mtime 也不变）。DSH 整组写入前预检每个待新建/改写目标的文件与目录可写性
@@ -397,15 +417,18 @@ DSH 的 provider、默认模型和 MCP 校验/合并共用一条路径：先在�
 
 ### Claude Code 与另外两个工具的差异
 
-Claude Code 的完整模型列表通过用户级 `~/.claude/settings.json` 的 `modelPicker`
+Claude Code 的模型列表通过用户级 `~/.claude/settings.json` 的 `modelPicker`
 写入（官方字段，需要 Claude Code ≥ 2.1.242；镜像固定 2.1.358）：每次启动渲染或
-配置同步写入时，把 Magpie `/v1/models` 的完整模型清单按原顺序生成到 `options`，
-`model` 保持网关返回的 ID 原文（保留 `magpie-home/` 等 provider 前缀，不追加
-`[1m]`），`label` 优先取去掉首尾空白的 `display_name`、为空时回退到 ID，
-`description` 固定为 `"via Magpie"`，并设置 `replaceBuiltInOptions: true` 隐藏
-Claude Code 内置选项。这样 `/model` 会显示全部 Magpie 模型（包括
+配置同步写入时，把 Magpie `/v1/models` 的清单按原顺序合并到 `options`。`model`
+保持网关返回的 ID 原文（保留 `magpie-home/` 等 provider 前缀，不追加 `[1m]`），
+`label` 优先取去掉首尾空白的 `display_name`、为空时回退到 ID，`description` 固定
+为 `"via Magpie"`；保留非 Magpie 自定义选项和 `modelPicker` 的其他自定义字段；
+只有 `description` 为 `"via Magpie"` 或属于上次同步快照的旧选项被视为 Magpie
+受管项并替换/删除，未识别归属项默认原样保留（同名冲突不覆盖），在预览中提示并在
+用户勾选完全覆盖后才清理；设置 `replaceBuiltInOptions: true` 隐藏 Claude Code
+内置选项。这样 `/model` 会显示全部 Magpie 模型（包括
 `magpie-home/openrouter/anthropic/claude-sonnet-5.5` 这类带点号的 ID），不会只
-显示 5 个默认别名，也不会残留旧的内置 ID。`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`
+显示 5 个默认别名，也不会残留旧的受管 ID。`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`
 不能代替它：Claude Code 的网关模型发现默认关闭，而且只接受 ID 含 `claude` 或
 `anthropic` 的模型（Magpie 清单中只有少数模型符合）。
 
@@ -415,9 +438,10 @@ Claude Code 内置选项。这样 `/model` 会显示全部 Magpie 模型（包�
 选择。未设置 `MAGPIE_DEFAULT_MODEL` 时不会覆盖用户已有的这些别名。Codex 和 DSH
 则各自维护一份真正的模型目录。
 
-`/v1/models` 拉取失败或返回空列表时，渲染器只告警并保留已有的 `modelPicker`
-原样（不会写入空的 `options`），`env` 与默认别名逻辑照常继续。渲染器不写
-`behavesAs`。
+`/v1/models` 拉取失败或响应非法时，渲染器只告警并保留已有的 `modelPicker`
+原样，`env` 与默认别名逻辑照常继续；合法空列表则只清理 Magpie 受管选项并保留
+非 Magpie 自定义选项（若没有任何受管项和自定义项则保持原样，不会凭空创建空
+`modelPicker`）。渲染器不写 `behavesAs`。
 
 `modelPicker` 只负责列出与选择模型，不会自动告诉 Claude Code 非内置模型的上下文
 窗口。对非内置清单模型，需要大上下文时可在所选模型 ID 后手动追加 `[1m]`（例如

@@ -205,8 +205,9 @@ func TestSyncPreviewZeroWritesAndApplyFlow(t *testing.T) {
 	if strings.Contains(mustJSON(t, payload), syncTestKey) {
 		t.Fatal("preview response leaked the API key")
 	}
-	if len(g.requestSnapshot()) != requestsBefore {
-		t.Fatal("preview contacted the Magpie gateway")
+	requestsAfter := g.requestSnapshot()
+	if len(requestsAfter) != requestsBefore+1 || requestsAfter[len(requestsAfter)-1].Path != "/v1/models" {
+		t.Fatalf("preview gateway requests = %+v, want one /v1/models refetch", requestsAfter)
 	}
 	assertSyncHomeUnchanged(t, before, snapshotSyncHome(t, env.cfg.Home))
 	response := decodeSyncPreview(t, payload)
@@ -703,13 +704,13 @@ func TestSyncEntryBlocksAndValidation(t *testing.T) {
 		if len(g.requestSnapshot()) != 1 {
 			t.Fatalf("mcp-only preview gateway requests = %d, want 1", len(g.requestSnapshot()))
 		}
-		// Models selected without a models snapshot is blocked with a 409 failure.
+		// Selecting models refetches the gateway model list during preview.
 		code, payload = syncPreviewCall(t, srv, session, csrf, syncBody([]string{"dsh"}, []string{"models"}, "demo/base", ""))
-		if code != http.StatusConflict || payload["failure"] == nil {
-			t.Fatalf("missing models preview code=%d payload=%v", code, payload)
+		if code != http.StatusOK || payload["confirm_token"] == nil {
+			t.Fatalf("models preview after refetch code=%d payload=%v", code, payload)
 		}
-		if failure, _ := payload["failure"].(map[string]any); failure == nil || failure["next_step"] != "请稍后重试，系统会自动刷新模型目录。" {
-			t.Fatalf("missing models next_step = %v, want in-page refresh copy", payload["failure"])
+		if got := len(g.requestSnapshot()); got != 2 {
+			t.Fatalf("models preview gateway requests = %d, want 2", got)
 		}
 		// Invalid selections are 400.
 		for _, body := range []map[string]any{

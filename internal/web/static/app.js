@@ -3645,6 +3645,9 @@
     var previewSummary = document.getElementById("sync-preview-summary");
     var previewError = document.getElementById("sync-preview-error");
     var previewNotice = document.getElementById("sync-preview-notice");
+    var previewUnmanaged = document.getElementById("sync-preview-unmanaged");
+    var previewUnmanagedText = document.getElementById("sync-preview-unmanaged-text");
+    var overwriteUnmanagedBox = document.getElementById("sync-overwrite-unmanaged");
     var previewCards = document.getElementById("sync-preview-cards");
     var previewBarText = document.getElementById("sync-preview-bar-text");
     var backScopeButton = document.getElementById("sync-back-scope");
@@ -3748,6 +3751,7 @@
       lastRetryTool: "",
       previewPending: false,
       checkPending: false,
+      overwriteUnmanaged: false,
       applyPending: false,
       applying: false,
       queryPending: false,
@@ -4644,7 +4648,7 @@
       if (hasModels && changeDefaultBox && changeDefaultBox.checked && defaultModelSelect) {
         model = String(defaultModelSelect.value || "").trim();
       }
-      return { targets: selectedTargets(), contents: contents, default_model: model };
+      return { targets: selectedTargets(), contents: contents, default_model: model, overwrite_unmanaged: !!state.overwriteUnmanaged };
     }
 
     function selectionFromPreview(selection) {
@@ -4652,7 +4656,8 @@
       return {
         targets: sel.targets ? sel.targets.slice() : [],
         contents: sel.contents ? sel.contents.slice() : [],
-        default_model: sel.default_model || ""
+        default_model: sel.default_model || "",
+        overwrite_unmanaged: !!sel.overwrite_unmanaged
       };
     }
 
@@ -4716,7 +4721,8 @@
       }
       var root = (source && source.target) || state.target || "";
       var defaultText = sel.default_model ? "默认模型改为 " + sel.default_model : "保留默认模型";
-      return (root ? root + " · " : "") + tools.join("、") + " · " + contents.join("、") + " · " + defaultText;
+      var overwriteText = sel.overwrite_unmanaged ? " · 完全覆盖未识别归属模型" : "";
+      return (root ? root + " · " : "") + tools.join("、") + " · " + contents.join("、") + " · " + defaultText + overwriteText;
     }
 
     function scopeTag(tool, path) {
@@ -4765,6 +4771,43 @@
       }
       previewNotice.textContent = text;
       previewNotice.hidden = false;
+    }
+
+    function renderPreviewUnmanaged(preview) {
+      if (!previewUnmanaged) {
+        return;
+      }
+      var targets = (preview && preview.targets) || [];
+      var parts = [];
+      for (var i = 0; i < targets.length; i++) {
+        var target = targets[i];
+        var models = (target && target.unmanaged_models) || [];
+        if (!models.length) {
+          continue;
+        }
+        parts.push(toolName(target.tool) + "：" + models.join("、"));
+      }
+      var overwrite = !!(preview && preview.selection && preview.selection.overwrite_unmanaged);
+      state.overwriteUnmanaged = overwrite;
+      if (overwriteUnmanagedBox) {
+        overwriteUnmanagedBox.checked = overwrite;
+      }
+      if (!parts.length) {
+        if (previewUnmanagedText) {
+          previewUnmanagedText.textContent = "";
+        }
+        previewUnmanaged.hidden = true;
+        return;
+      }
+      if (previewUnmanagedText) {
+        var joined = parts.join("；");
+        if (overwrite) {
+          previewUnmanagedText.textContent = "已选择完全覆盖，确认后将清理以下未识别归属的模型条目：" + joined + "。";
+        } else {
+          previewUnmanagedText.textContent = "以下模型条目没有受管标记且不在上次同步快照中，默认会保留，不会删除：" + joined + "。勾选下方选项可清理这些条目。";
+        }
+      }
+      previewUnmanaged.hidden = false;
     }
 
     function targetNeedsKeyRecheck(target) {
@@ -4824,6 +4867,9 @@
         } else if (row.kind === "conflict") {
           kindText = "冲突";
           kindClass = "conflict";
+        } else if (row.kind === "del") {
+          kindText = "删除";
+          kindClass = "del";
         }
         var drow = newEl("div", "drow " + kindClass);
         if (row.key) {
@@ -4847,7 +4893,7 @@
         diff.appendChild(more);
       }
       if ((file.unlisted_rows || 0) > 0) {
-        diff.appendChild(newEl("p", "muted sync-diff-note", "差异行只列出前 80 项，另有 " + file.unlisted_rows + " 项未列出；新增、更新的数量是完整的。"));
+        diff.appendChild(newEl("p", "muted sync-diff-note", "差异行只列出前 80 项，另有 " + file.unlisted_rows + " 项未列出；新增、更新、删除的数量是完整的。"));
       }
       container.appendChild(diff);
     }
@@ -4932,7 +4978,10 @@
               if (file.updated > 0) {
                 summary.appendChild(newEl("span", "tag", "更新 " + file.updated));
               }
-              if (!(file.added > 0) && !(file.updated > 0)) {
+              if (file.removed > 0) {
+                summary.appendChild(newEl("span", "tag del", "删除 " + file.removed));
+              }
+              if (!(file.added > 0) && !(file.updated > 0) && !(file.removed > 0)) {
                 summary.appendChild(newEl("span", "tag", "仅格式变化"));
               }
             } else {
@@ -4940,7 +4989,7 @@
             }
             details.appendChild(summary);
             if (changed) {
-              if (!(file.added > 0) && !(file.updated > 0)) {
+              if (!(file.added > 0) && !(file.updated > 0) && !(file.removed > 0)) {
                 details.appendChild(newEl("p", "muted sync-format-note", "条目内容相同，只统一格式和顺序。"));
               } else {
                 appendDiffRows(details, file);
@@ -5035,6 +5084,7 @@
         previewSummary.textContent = selectionSummary(preview.selection, preview.source);
       }
       renderPreviewNotice(preview);
+      renderPreviewUnmanaged(preview);
       renderPreviewCards(preview);
       updatePreviewBar(preview, message || "");
       setActiveStep("preview");
@@ -5111,7 +5161,8 @@
       var body = {
         targets: selection.targets || [],
         contents: selection.contents || [],
-        default_model: selection.default_model || ""
+        default_model: selection.default_model || "",
+        overwrite_unmanaged: !!selection.overwrite_unmanaged
       };
       if (options.confirmToken) {
         body.confirm_token = options.confirmToken;
@@ -5126,6 +5177,7 @@
           if (res.ok && data.preview) {
             state.preview = data.preview;
             state.previewSelection = data.preview.selection || selection;
+            state.overwriteUnmanaged = !!(data.preview.selection && data.preview.selection.overwrite_unmanaged);
             var previousToken = state.token || options.confirmToken || "";
             var nextToken = data.confirm_token || "";
             if (previousToken && nextToken && previousToken !== nextToken) {
@@ -5173,6 +5225,7 @@
         if (res.ok && data.preview) {
           state.preview = data.preview;
           state.previewSelection = data.preview.selection || selection;
+          state.overwriteUnmanaged = !!(data.preview.selection && data.preview.selection.overwrite_unmanaged);
           var previousPreviewToken = state.token || "";
           var nextPreviewToken = data.confirm_token || "";
           if (previousPreviewToken && nextPreviewToken && previousPreviewToken !== nextPreviewToken) {
@@ -5253,6 +5306,16 @@
       state.preview = null;
       state.previewSelection = null;
       state.previewMessage = "";
+      state.overwriteUnmanaged = false;
+      if (overwriteUnmanagedBox) {
+        overwriteUnmanagedBox.checked = false;
+      }
+      if (previewUnmanaged) {
+        previewUnmanaged.hidden = true;
+      }
+      if (previewUnmanagedText) {
+        previewUnmanagedText.textContent = "";
+      }
       showPreviewError("");
       if (previewCards) {
         previewCards.textContent = "";
@@ -5284,6 +5347,10 @@
       if (claudeCheckbox) {
         claudeCheckbox.checked = false;
       }
+      if (overwriteUnmanagedBox) {
+        overwriteUnmanagedBox.checked = false;
+      }
+      state.overwriteUnmanaged = false;
       clearPreviewState();
       updateScopeNote();
       showScopeStep();
@@ -5419,6 +5486,9 @@
           confirmFiles.textContent = "文件已是最新，确认后重新核对 " + targetNames(info.recheckTargets) + " 的任务密钥地址，不改动文件。";
         } else {
           confirmFiles.textContent = "没有需要写入的文件。";
+        }
+        if (preview.selection && preview.selection.overwrite_unmanaged && confirmFiles.textContent) {
+          confirmFiles.textContent += " 将清理未识别归属的模型条目。";
         }
       }
       if (confirmBlocked) {
@@ -6224,6 +6294,24 @@
     }
     for (var ci = 0; ci < contentBoxes.length; ci++) {
       contentBoxes[ci].addEventListener("change", updateScopeState);
+    }
+    if (overwriteUnmanagedBox) {
+      overwriteUnmanagedBox.addEventListener("change", function () {
+        if (state.previewPending || state.checkPending || state.applyPending) {
+          return;
+        }
+        var wantOverwrite = !!overwriteUnmanagedBox.checked;
+        var selection = state.preview && state.preview.selection ? selectionFromPreview(state.preview.selection) : collectSelection();
+        selection.overwrite_unmanaged = wantOverwrite;
+        state.overwriteUnmanaged = wantOverwrite;
+        var oldToken = state.token || "";
+        state.token = "";
+        if (oldToken) {
+          cancelSyncToken(oldToken);
+        }
+        showPreviewError("");
+        runPreviewRequest(selection, {});
+      });
     }
     if (previewButton) {
       previewButton.addEventListener("click", handlePreviewClick);

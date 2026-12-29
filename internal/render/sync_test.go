@@ -848,12 +848,12 @@ func TestComputeDiffRowsReportsUnlistedRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, added, updated, retained, unlisted := computeDiffRows(cfg, "claude", "/home/test/.claude/settings.json", "{}", string(payload))
+	rows, added, updated, removed, retained, unlisted := computeDiffRows(cfg, "claude", "/home/test/.claude/settings.json", "{}", string(payload))
 	if len(rows) != diffRowLimit {
 		t.Fatalf("rows = %d, want %d", len(rows), diffRowLimit)
 	}
-	if added != 100 || updated != 0 || retained != 0 {
-		t.Fatalf("counts = added:%d updated:%d retained:%d", added, updated, retained)
+	if added != 100 || updated != 0 || removed != 0 || retained != 0 {
+		t.Fatalf("counts = added:%d updated:%d removed:%d retained:%d", added, updated, removed, retained)
 	}
 	if unlisted != 20 {
 		t.Fatalf("unlisted = %d, want 20", unlisted)

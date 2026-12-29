@@ -99,13 +99,16 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 		prepared.BadRequest = err.Error()
 		return prepared
 	}
+	previousModels := copyRenderModels(snapshot.Sync.ModelsSnapshot)
 	cfg := c.syncRenderConfig(resolved)
 	input := render.PlanInput{
-		Targets:       append([]string(nil), selection.Targets...),
-		Contents:      append([]string(nil), selection.Contents...),
-		Models:        planModels,
-		DefaultModel:  selection.DefaultModel,
-		ChangeDefault: selection.ChangeDefault,
+		Targets:            append([]string(nil), selection.Targets...),
+		Contents:           append([]string(nil), selection.Contents...),
+		Models:             planModels,
+		PreviousModels:     previousModels,
+		OverwriteUnmanaged: selection.OverwriteUnmanaged,
+		DefaultModel:       selection.DefaultModel,
+		ChangeDefault:      selection.ChangeDefault,
 	}
 	plan, err := render.Plan(cfg, input)
 	if err != nil {
@@ -157,15 +160,16 @@ func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Targets      []string `json:"targets"`
-		Contents     []string `json:"contents"`
-		DefaultModel string   `json:"default_model"`
-		ConfirmToken string   `json:"confirm_token"`
+		Targets            []string `json:"targets"`
+		Contents           []string `json:"contents"`
+		DefaultModel       string   `json:"default_model"`
+		OverwriteUnmanaged bool     `json:"overwrite_unmanaged"`
+		ConfirmToken       string   `json:"confirm_token"`
 	}
 	if !decodeRequestJSON(w, r, &req) {
 		return
 	}
-	selection, err := parseSyncSelection(req.Targets, req.Contents, req.DefaultModel)
+	selection, err := parseSyncSelection(req.Targets, req.Contents, req.DefaultModel, req.OverwriteUnmanaged)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -180,6 +184,14 @@ func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
 	if blocked != nil {
 		writeSyncFailure(w, http.StatusConflict, syncBlockedFailure(blocked))
 		return
+	}
+	if syncSelectionHas(selection.Contents, "models") {
+		// Model previews always refresh /v1/models. A failed or invalid
+		// response blocks confirmation instead of diffing stale models.
+		if _, refreshFailure := s.runtime.magpieRefreshModels(); refreshFailure != nil {
+			writeSyncFailure(w, http.StatusConflict, refreshFailure)
+			return
+		}
 	}
 	snapshot, err := s.runtime.store.Snapshot()
 	if err != nil {
@@ -328,7 +340,7 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 		writeJSONErrorCode(w, http.StatusForbidden, syncCodeConfirmInvalid, "确认已失效，请重新预览。")
 		return
 	}
-	selection, selectionErr := parseSyncSelection(payload.Targets, payload.Contents, payload.DefaultModel)
+	selection, selectionErr := parseSyncSelection(payload.Targets, payload.Contents, payload.DefaultModel, payload.OverwriteUnmanaged)
 	if selectionErr != nil {
 		writeJSONErrorCode(w, http.StatusConflict, syncCodeSyncChanged, "来源或文件有变化，请重新预览。")
 		return
@@ -365,7 +377,7 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 		connection := prepared.Connection
 		state.Sync.Connection = &connection
 		state.Sync.ConfirmedAt = now
-		state.Sync.ModelsSnapshot = copyRenderModels(prepared.Plan.Input.Models)
+		state.Sync.ModelsSnapshot = prepared.Plan.SnapshotModels()
 		if state.Sync.ToolBindings == nil {
 			state.Sync.ToolBindings = make(map[string]ToolBinding)
 		}

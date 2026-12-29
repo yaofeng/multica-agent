@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/yaofeng/multica-agent/internal/render"
@@ -65,8 +66,15 @@ func TestMagpieModelsSnapshotReadsOneConsistentCacheState(t *testing.T) {
 	}
 }
 
-func TestSyncPreparePlanRequiresRenderModelsFromSnapshot(t *testing.T) {
-	g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
+func TestSyncPreviewRefetchesModelsAndBlocksOnFailure(t *testing.T) {
+	var fail atomic.Bool
+	g := newMagpieTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" && fail.Load() {
+			magpieWriteJSON(w, http.StatusInternalServerError, `{"error":"gateway failure"}`)
+			return
+		}
+		magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody)(w, r)
+	})
 	srv, _ := startSyncTestEnv(t, g, nil)
 	session, csrf := newBAPISession(t, srv)
 	syncQueryAndRefresh(t, srv, session, csrf)
@@ -78,13 +86,24 @@ func TestSyncPreparePlanRequiresRenderModelsFromSnapshot(t *testing.T) {
 	if failure != nil {
 		t.Fatalf("resolve binding: %+v", failure)
 	}
+	// Drop the cached render models; preview must refetch them by default.
 	srv.runtime.magpieSetModelsResult(resolved.Binding, &MagpieModelsView{At: "2026-12-24 09:15 UTC+8"}, nil)
 	code, payload := syncPreviewCall(t, srv, session, csrf, syncBody([]string{"dsh"}, []string{"models"}, "demo/base", ""))
+	if code != http.StatusOK || payload["confirm_token"] == nil {
+		t.Fatalf("preview model refetch code=%d payload=%v", code, payload)
+	}
+	// Once the gateway fails, preview must not produce a confirmable diff.
+	fail.Store(true)
+	srv.runtime.magpieSetModelsResultWithRender(resolved.Binding, nil, nil, &FailureInfo{Class: FailureServerError, Reason: "gateway unavailable"})
+	code, payload = syncPreviewCall(t, srv, session, csrf, syncBody([]string{"dsh"}, []string{"models"}, "demo/base", ""))
 	if code != http.StatusConflict {
-		t.Fatalf("preview without render models code=%d payload=%v", code, payload)
+		t.Fatalf("preview on gateway failure code=%d payload=%v", code, payload)
+	}
+	if payload["confirm_token"] != nil || payload["preview"] != nil {
+		t.Fatalf("gateway failure produced a preview/token: %v", payload)
 	}
 	info, _ := payload["failure"].(map[string]any)
-	if info == nil || info["class"] != "尚未刷新模型" {
-		t.Fatalf("preview without render models failure = %v", payload["failure"])
+	if info == nil || info["class"] == nil {
+		t.Fatalf("gateway failure payload = %v", payload["failure"])
 	}
 }

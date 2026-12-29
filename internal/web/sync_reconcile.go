@@ -669,11 +669,12 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 			break
 		}
 		input := render.PlanInput{
-			Targets:       []string{tool},
-			Contents:      append([]string(nil), selection.Contents...),
-			Models:        copyRenderModels(models),
-			DefaultModel:  selection.DefaultModel,
-			ChangeDefault: selection.ChangeDefault,
+			Targets:        []string{tool},
+			Contents:       append([]string(nil), selection.Contents...),
+			Models:         copyRenderModels(models),
+			PreviousModels: copyRenderModels(models),
+			DefaultModel:   selection.DefaultModel,
+			ChangeDefault:  selection.ChangeDefault,
 		}
 		plan, planErr := render.Plan(cfg, input)
 		if planErr != nil {

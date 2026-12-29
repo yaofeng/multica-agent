@@ -208,28 +208,31 @@ func insertLinesAt(lines []string, at int, block []string) []string {
 }
 
 func (r *Renderer) mergeModels(existing any, fetched []Model) []any {
-	var out []any
-	if list, ok := existing.([]any); ok {
-		out = make([]any, 0, len(list))
-		for _, model := range list {
-			out = append(out, deepCopyValue(model))
-		}
-	}
-	index := make(map[string]int)
-	scalarIDs := make(map[string]bool)
-	for position, raw := range out {
-		switch typed := raw.(type) {
-		case *Map:
-			if id, ok := typed.GetString("id"); ok {
-				index[id] = position
+	if !r.modelsFetched {
+		// Discovery failed or returned an invalid payload: leave the existing
+		// magpie.models list untouched rather than deleting anything.
+		if list, ok := existing.([]any); ok {
+			out := make([]any, 0, len(list))
+			for _, model := range list {
+				out = append(out, deepCopyValue(model))
 			}
-		case string:
-			scalarIDs[typed] = true
+			return out
 		}
+		return nil
 	}
-
-	applyMeta := func(entry *Map, meta Model) {
-		entry.Set("id", meta.ID)
+	// Authoritative gateway list: rebuild providers.magpie.models strictly from
+	// the latest response (metadata included). No stale fields or custom model
+	// entries survive; a legal empty list produces no models key.
+	out := make([]any, 0, len(fetched))
+	seen := make(map[string]bool, len(fetched))
+	for _, meta := range fetched {
+		id := strings.TrimSpace(meta.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		entry := NewMap()
+		entry.Set("id", id)
 		if meta.ContextWindow != nil && *meta.ContextWindow != 0 {
 			entry.Set("contextWindow", *meta.ContextWindow)
 		}
@@ -243,51 +246,25 @@ func (r *Renderer) mergeModels(existing any, fetched []Model) []any {
 			}
 			entry.Set("input", input)
 		}
+		out = append(out, entry)
 	}
-
-	for _, meta := range fetched {
-		if scalarIDs[meta.ID] {
-			continue
-		}
-		position, exists := index[meta.ID]
-		if !exists {
-			entry := NewMap()
-			applyMeta(entry, meta)
-			out = append(out, entry)
-			index[meta.ID] = len(out) - 1
-		} else if entry, ok := out[position].(*Map); ok {
-			applyMeta(entry, meta)
-		} else {
-			// A non-mapping entry cannot carry model metadata; leave it alone.
-			continue
-		}
-	}
-	if r.cfg.DefaultModel != "" && !hasKey(index, r.cfg.DefaultModel) && !scalarIDs[r.cfg.DefaultModel] {
-		entry := NewMap()
-		entry.Set("id", r.cfg.DefaultModel)
-		if meta := defaultMeta(fetched, r.cfg.DefaultModel); meta != nil {
-			applyMeta(entry, *meta)
-		}
-		out = append([]any{entry}, out...)
-		// Rebuild index positions after inserting at the front.
-		for id, position := range index {
-			index[id] = position + 1
-		}
-		index[r.cfg.DefaultModel] = 0
-	} else if r.cfg.DefaultModel != "" && hasKey(index, r.cfg.DefaultModel) {
-		position := index[r.cfg.DefaultModel]
-		if position > 0 {
-			moved := out[position]
-			out = append(out[:position], out[position+1:]...)
-			out = append([]any{moved}, out...)
+	if r.cfg.DefaultModel != "" {
+		for position, raw := range out {
+			entry, ok := raw.(*Map)
+			if !ok {
+				continue
+			}
+			if id, _ := entry.GetString("id"); id == r.cfg.DefaultModel {
+				if position > 0 {
+					moved := out[position]
+					copy(out[1:position+1], out[0:position])
+					out[0] = moved
+				}
+				break
+			}
 		}
 	}
 	return out
-}
-
-func hasKey(m map[string]int, key string) bool {
-	_, ok := m[key]
-	return ok
 }
 
 func (r *Renderer) buildProvider(existing *Map) *Map {
@@ -297,16 +274,25 @@ func (r *Renderer) buildProvider(existing *Map) *Map {
 	}
 	provider.Set("baseURL", r.cfg.BaseURL)
 	provider.Set("api", "openai-completions")
-	var existingModels any
-	if existing != nil {
-		existingModels, _ = existing.Get("models")
-	}
-	models := r.mergeModels(existingModels, r.fetched)
-	if len(models) > 0 {
-		provider.Set("models", models)
+	if r.modelsFetched {
+		var existingModels any
+		if existing != nil {
+			existingModels, _ = existing.Get("models")
+		}
+		models := r.mergeModels(existingModels, r.fetched)
+		if len(models) > 0 {
+			provider.Set("models", models)
+		}
+	} else if existing != nil {
+		if raw, ok := existing.Get("models"); ok && raw != nil {
+			provider.Set("models", deepCopyValue(raw))
+		}
 	}
 	if existing != nil {
 		for _, key := range existing.keys {
+			if key == "models" {
+				continue
+			}
 			if !provider.Has(key) {
 				provider.Set(key, deepCopyValue(existing.vals[key]))
 			}

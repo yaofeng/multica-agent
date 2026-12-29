@@ -177,6 +177,7 @@ progress.pbar.err::-moz-progress-bar{background:var(--er)}
 .tag{font-size:11px;padding:1px 7px;border-radius:5px;background:var(--srf2);color:var(--tx2);font-weight:500;white-space:nowrap;display:inline-flex;align-items:center}
 .tag.add{background:var(--ok-bg);color:var(--ok-t)}
 .tag.mod{background:var(--in-bg);color:var(--in-t)}
+.tag.del,.drow.del{background:var(--er-bg);color:var(--er-t)}
 .note{padding:9px 12px;border-radius:9px;font-size:13px;background:var(--srf2);color:var(--tx2);margin:0}
 .note.warn{background:var(--wn-bg);color:var(--wn-t)}
 .notice:where(:not(.dot):not(.led)){background:var(--in-bg);color:var(--in-t);border:1px solid #C7DBFB;border-radius:9px;padding:9px 12px;font-size:13px;margin:0}

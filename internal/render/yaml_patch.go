@@ -612,7 +612,12 @@ func patchProviderBody(body []string, fieldIndent int, provider *Map) ([]string,
 			entryEnd := yamlEntryEnd(body, index, len(body), fieldIndent)
 			var replacement []string
 			if info.comment != "" {
-				replacement = []string{strings.Repeat(" ", fieldIndent) + info.comment}
+				replacement = append(replacement, strings.Repeat(" ", fieldIndent)+info.comment)
+			}
+			// Removing a strict models list must not lose user comments inside
+			// the removed block; keep them as standalone comments.
+			for _, comment := range yamlCommentTokens(strings.Join(body[index+1:entryEnd], "\n")) {
+				replacement = append(replacement, strings.Repeat(" ", fieldIndent)+comment)
 			}
 			body = replaceStringLines(body, index, entryEnd, replacement)
 		}
@@ -739,8 +744,13 @@ func patchYAMLModelsBlock(children []string, defaultItemIndent int, desired []an
 			}
 			if spanIndex, exists := spanByID[id]; exists {
 				span := spans[spanIndex]
-				patched := patchYAMLModelItem(children[span.start:span.end], itemIndent, span.parsed, model)
-				out = append(out, patched...)
+				split := dumpYAMLItems([]any{model}, itemIndent)
+				// Strict rebuild: keep comment tokens from the replaced item as
+				// standalone comments so user annotations are never silently lost.
+				for _, comment := range yamlCommentTokens(strings.Join(children[span.start:span.end], "\n")) {
+					split = append(split, strings.Repeat(" ", itemIndent)+comment)
+				}
+				out = append(out, split...)
 				used[spanIndex] = true
 				continue
 			}
@@ -760,8 +770,13 @@ func patchYAMLModelsBlock(children []string, defaultItemIndent int, desired []an
 		}
 	}
 	for index, span := range spans {
-		if !used[index] {
-			out = append(out, children[span.start:span.end]...)
+		if used[index] {
+			continue
+		}
+		// Removed model entries are dropped from the strict list, but their
+		// comments are retained as standalone lines.
+		for _, comment := range yamlCommentTokens(strings.Join(children[span.start:span.end], "\n")) {
+			out = append(out, strings.Repeat(" ", itemIndent)+comment)
 		}
 	}
 	return out, nil

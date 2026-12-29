@@ -71,6 +71,7 @@ type FilePlan struct {
 	Changed         bool      `json:"changed"`
 	Added           int       `json:"added,omitempty"`
 	Updated         int       `json:"updated,omitempty"`
+	Removed         int       `json:"removed,omitempty"`
 	Retained        int       `json:"retained,omitempty"`
 	Rows            []DiffRow `json:"rows,omitempty"`
 	Blocked         bool      `json:"blocked,omitempty"`
@@ -82,26 +83,29 @@ type FilePlan struct {
 
 // TargetPlan summarizes one selected tool in a sync preview.
 type TargetPlan struct {
-	Tool          string     `json:"tool"`
-	Blocked       bool       `json:"blocked,omitempty"`
-	BlockedClass  string     `json:"blocked_class,omitempty"`
-	BlockedPath   string     `json:"blocked_path,omitempty"`
-	BlockedReason string     `json:"blocked_reason,omitempty"`
-	Files         []FilePlan `json:"files"`
-	ChangedFiles  int        `json:"changed_files"`
-	Refusals      []Refusal  `json:"refusals,omitempty"`
-	KeyStatus     string     `json:"key_status,omitempty"`
+	Tool            string     `json:"tool"`
+	Blocked         bool       `json:"blocked,omitempty"`
+	BlockedClass    string     `json:"blocked_class,omitempty"`
+	BlockedPath     string     `json:"blocked_path,omitempty"`
+	BlockedReason   string     `json:"blocked_reason,omitempty"`
+	Files           []FilePlan `json:"files"`
+	ChangedFiles    int        `json:"changed_files"`
+	Refusals        []Refusal  `json:"refusals,omitempty"`
+	KeyStatus       string     `json:"key_status,omitempty"`
+	UnmanagedModels []string   `json:"unmanaged_models,omitempty"`
 }
 
 // PlanInput is the sync selection and model snapshot used for a preview or
 // apply. Models comes from the Magpie "refresh models" snapshot; Plan never
 // contacts the gateway.
 type PlanInput struct {
-	Targets       []string `json:"targets"`
-	Contents      []string `json:"contents"`
-	Models        []Model  `json:"-"`
-	DefaultModel  string   `json:"default_model,omitempty"`
-	ChangeDefault bool     `json:"change_default_model,omitempty"`
+	Targets            []string `json:"targets"`
+	Contents           []string `json:"contents"`
+	Models             []Model  `json:"-"`
+	PreviousModels     []Model  `json:"-"`
+	OverwriteUnmanaged bool     `json:"overwrite_unmanaged,omitempty"`
+	DefaultModel       string   `json:"default_model,omitempty"`
+	ChangeDefault      bool     `json:"change_default_model,omitempty"`
 }
 
 type toolPlanData struct {
@@ -114,6 +118,7 @@ type toolPlanData struct {
 	desiredOrder        []string
 	refusals            []Refusal
 	deferredCatalogPath string
+	unmanaged           []string
 }
 
 // SyncPlan is one computed plan. Summaries are safe to serialize; desired file
@@ -127,6 +132,7 @@ type SyncPlan struct {
 	data            map[string]*toolPlanData
 	fileFingerprint string
 	cfg             Config
+	snapshotModels  []Model
 }
 
 // FileFingerprint returns a hash over every observed/relevant target file's
@@ -136,6 +142,54 @@ func (p *SyncPlan) FileFingerprint() string {
 		return ""
 	}
 	return p.fileFingerprint
+}
+
+// SnapshotModels returns the managed model snapshot to persist after apply.
+// IDs whose fetched entry collided with a preserved unmanaged entry are
+// excluded so a later sync does not mistake that unmanaged entry for owned.
+func (p *SyncPlan) SnapshotModels() []Model {
+	if p == nil || p.snapshotModels == nil {
+		return nil
+	}
+	out := make([]Model, len(p.snapshotModels))
+	for index, model := range p.snapshotModels {
+		out[index] = copyModel(model)
+	}
+	return out
+}
+
+func copyModel(model Model) Model {
+	out := Model{ID: model.ID}
+	if model.DisplayName != nil {
+		value := *model.DisplayName
+		out.DisplayName = &value
+	}
+	if model.ContextWindow != nil {
+		value := *model.ContextWindow
+		out.ContextWindow = &value
+	}
+	if model.MaxTokens != nil {
+		value := *model.MaxTokens
+		out.MaxTokens = &value
+	}
+	if model.Input != nil {
+		out.Input = append([]string{}, model.Input...)
+	}
+	return out
+}
+
+func snapshotModelsFromInput(input PlanInput, conflicts map[string]bool) []Model {
+	if input.Models == nil {
+		return nil
+	}
+	out := make([]Model, 0, len(input.Models))
+	for _, model := range input.Models {
+		if !input.OverwriteUnmanaged && conflicts[model.ID] {
+			continue
+		}
+		out = append(out, copyModel(model))
+	}
+	return out
 }
 
 type planCollector struct {
@@ -229,7 +283,16 @@ func Plan(cfg Config, input PlanInput) (*SyncPlan, error) {
 	renderer := NewRenderer(cfg)
 	renderer.selection = selection
 	renderer.forceDefaultModel = input.ChangeDefault && input.DefaultModel != ""
-	renderer.fetched = append([]Model(nil), input.Models...)
+	if input.Models != nil {
+		renderer.fetched = append([]Model{}, input.Models...)
+	} else {
+		renderer.fetched = nil
+	}
+	renderer.modelsFetched = true
+	renderer.previousModels = append([]Model(nil), input.PreviousModels...)
+	renderer.overwriteUnmanaged = input.OverwriteUnmanaged
+	renderer.unmanagedConflicts = make(map[string]bool)
+	renderer.warnDefaultModelMissing()
 	collector := &planCollector{plan: plan}
 	renderer.plan = collector
 	targets := canonicalTargets(input.Targets)
@@ -256,6 +319,7 @@ func Plan(cfg Config, input PlanInput) (*SyncPlan, error) {
 		}
 	}
 	plan.Warnings = append([]string(nil), renderer.warnings...)
+	plan.snapshotModels = snapshotModelsFromInput(input, renderer.unmanagedConflicts)
 	plan.finish(targets)
 	plan.computeFingerprint()
 	return plan, nil
@@ -310,12 +374,19 @@ func (p *SyncPlan) finish(targets []string) {
 				}
 			}
 		}
+		if len(data.unmanaged) > 0 {
+			target.UnmanagedModels = append([]string(nil), data.unmanaged...)
+		}
 		p.Targets = append(p.Targets, target)
 	}
 }
 
 func (p *SyncPlan) computeFingerprint() {
 	hash := sha256.New()
+	// The overwrite flag is part of the preview binding even when it happens
+	// not to alter any target content (for example when no unmanaged entries
+	// exist): a token confirmed for one mode cannot be reused for the other.
+	fmt.Fprintf(hash, "overwrite_unmanaged:%t;", p.Input.OverwriteUnmanaged)
 	for _, target := range p.Targets {
 		data := p.data[target.Tool]
 		fmt.Fprintf(hash, "tool:%s;blocked:%t;", target.Tool, target.Blocked)
@@ -668,10 +739,10 @@ func (r *Renderer) capturePlanFileGroup(entries []fileTransactionEntry) (bool, e
 		}
 		data.existed[path] = existed
 		data.oldHashes[path] = oldHash
-		rows, added, updated, retained, unlisted := computeDiffRows(r.cfg, r.tool, path, oldText, entry.text)
+		rows, added, updated, removed, retained, unlisted := computeDiffRows(r.cfg, r.tool, path, oldText, entry.text)
 		data.files[path] = &FilePlan{
 			Path: path, Existed: existed, Changed: true,
-			Added: added, Updated: updated, Retained: retained, Rows: rows, UnlistedRows: unlisted,
+			Added: added, Updated: updated, Removed: removed, Retained: retained, Rows: rows, UnlistedRows: unlisted,
 		}
 		if _, exists := data.desired[path]; !exists {
 			data.desiredOrder = append(data.desiredOrder, path)
@@ -771,7 +842,12 @@ func Apply(cfg Config, plan *SyncPlan, opts ApplyOptions) ApplyResult {
 		entries := make([]fileTransactionEntry, 0, len(data.desiredOrder)+1)
 		if tool == "codex" && data.deferredCatalogPath != "" {
 			generator := NewRenderer(cfg)
-			generator.fetched = append([]Model(nil), plan.Input.Models...)
+			if plan.Input.Models != nil {
+				generator.fetched = append([]Model{}, plan.Input.Models...)
+			}
+			generator.modelsFetched = true
+			generator.previousModels = append([]Model(nil), plan.Input.PreviousModels...)
+			generator.overwriteUnmanaged = plan.Input.OverwriteUnmanaged
 			rendered, err := generator.generateCodexCatalog()
 			if err != nil {
 				item.Status = "unwritten"
@@ -934,6 +1010,7 @@ type diffAcc struct {
 	rows     []DiffRow
 	added    int
 	updated  int
+	removed  int
 	retained int
 	total    int
 	cfg      Config
@@ -943,7 +1020,7 @@ type diffAcc struct {
 
 const diffRowLimit = 80
 
-func computeDiffRows(cfg Config, tool, path, oldText, newText string) ([]DiffRow, int, int, int, int) {
+func computeDiffRows(cfg Config, tool, path, oldText, newText string) ([]DiffRow, int, int, int, int, int) {
 	var oldValue, newValue any
 	switch {
 	case strings.HasSuffix(path, ".toml"):
@@ -962,7 +1039,7 @@ func computeDiffRows(cfg Config, tool, path, oldText, newText string) ([]DiffRow
 	if unlisted < 0 {
 		unlisted = 0
 	}
-	return acc.rows, acc.added, acc.updated, acc.retained, unlisted
+	return acc.rows, acc.added, acc.updated, acc.removed, acc.retained, unlisted
 }
 
 func parseTOMLForDiff(text string) any {
@@ -1039,7 +1116,7 @@ func diffSliceItems(value any) ([]any, bool) {
 
 func diffItemID(item any) string {
 	if _, values, ok := diffMapEntries(item); ok {
-		for _, key := range []string{"id", "slug", "name", "url"} {
+		for _, key := range []string{"id", "slug", "name", "url", "model"} {
 			if raw, exists := values[key]; exists {
 				if text, ok := raw.(string); ok && strings.TrimSpace(text) != "" {
 					return text
@@ -1055,6 +1132,15 @@ func diffKindForNewEntry(path []string, item any) (string, bool) {
 		for _, segment := range path {
 			if segment == "models" {
 				return "模型 " + itemID, true
+			}
+		}
+		for _, segment := range path {
+			if segment == "options" || segment == "modelPicker" {
+				if _, values, ok := diffMapEntries(item); ok {
+					if _, hasModel := values["model"]; hasModel {
+						return "模型 " + itemID, true
+					}
+				}
 			}
 		}
 		for _, segment := range path {
@@ -1297,7 +1383,11 @@ func (acc *diffAcc) modRow(oldItem, newItem any, path []string, prefix, key stri
 			label = key
 		}
 	}
-	row := DiffRow{Key: diffPathKey(path, key), Kind: "mod", Label: label}
+	kind := "mod"
+	if removed {
+		kind = "del"
+	}
+	row := DiffRow{Key: diffPathKey(path, key), Kind: kind, Label: label}
 	envRef, secret := acc.secretMeta(key, oldItem, newItem)
 	if secret {
 		row.Secret = true
@@ -1308,7 +1398,11 @@ func (acc *diffAcc) modRow(oldItem, newItem any, path []string, prefix, key stri
 			row.New = acc.formatValue(key, newItem, nil)
 		}
 	}
-	acc.updated++
+	if removed {
+		acc.removed++
+	} else {
+		acc.updated++
+	}
 	acc.total++
 	if len(acc.rows) < acc.limit {
 		acc.rows = append(acc.rows, row)
@@ -1432,6 +1526,12 @@ func diffScalarsEqual(left, right any) bool {
 func diffLabel(path []string, prefix, key string) string {
 	if prefix != "" && (key == "id" || key == "name" || key == "slug") {
 		return prefix
+	}
+	if prefix != "" && len(path) > 0 {
+		parent := path[len(path)-1]
+		if (parent == "models" || parent == "options") && key != "models" && key != "options" {
+			return prefix
+		}
 	}
 	base := ""
 	switch key {

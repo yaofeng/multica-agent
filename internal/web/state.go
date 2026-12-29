@@ -314,7 +314,7 @@ type SyncState struct {
 	ManagedFields    []string               `json:"managed_fields,omitempty"`
 	Connection       *SyncConnectionBinding `json:"connection,omitempty"`
 	ConfirmedAt      string                 `json:"confirmed_at,omitempty"`
-	ModelsSnapshot   []render.Model         `json:"models_snapshot,omitempty"`
+	ModelsSnapshot   []render.Model         `json:"models_snapshot"`
 	LastReconcile    *SyncReconcileRecord   `json:"last_reconcile,omitempty"`
 	ClaudeMCPSynced  bool                   `json:"claude_mcp_synced,omitempty"`
 	ClaudeMCPBaseURL string                 `json:"claude_mcp_base_url,omitempty"`

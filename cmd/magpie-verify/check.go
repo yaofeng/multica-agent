@@ -527,7 +527,21 @@ func runCheck() int {
 		for _, modelID := range expectedModels {
 			check(containsString(modelIDs, modelID), fmt.Sprintf("dsh model %s rendered", modelID))
 		}
-		check(containsString(modelIDs, "user/magpie-only-model"), "dsh user model under magpie preserved")
+		strictWant := make([]string, 0, len(expectedModels))
+		if defaultModel != "" && containsString(expectedModels, defaultModel) {
+			strictWant = append(strictWant, defaultModel)
+		}
+		for _, modelID := range expectedModels {
+			if modelID != defaultModel {
+				strictWant = append(strictWant, modelID)
+			}
+		}
+		if defaultModel == "" || !containsString(expectedModels, defaultModel) {
+			// No default model reordering: gateway order is authoritative.
+			strictWant = append([]string{}, expectedModels...)
+		}
+		check(reflect.DeepEqual(modelIDs, strictWant), fmt.Sprintf("dsh magpie models strictly match /v1/models: %v", modelIDs))
+		check(!containsString(modelIDs, "user/magpie-only-model"), "dsh unmarked model under magpie removed by strict sync")
 	}
 	defaultEntry := entries["agent-default-model"]
 	expectedDefaultConfig := map[string]any{"provider": "deepseek-official", "model": "deepseek-flash"}

@@ -130,7 +130,103 @@ func asJSONInt(value any) (int64, bool) {
 	}
 }
 
-func mergeCodexCatalog(catalog *Map, fetched []Model, defaultModel string) error {
+const codexManagedDescriptionPrefix = "Magpie gateway model "
+
+func codexEntryManaged(entry *Map, previous map[string]bool) bool {
+	if entry == nil {
+		return false
+	}
+	if slug, _ := entry.GetString("slug"); slug != "" && previous[slug] {
+		return true
+	}
+	description, _ := entry.GetString("description")
+	if strings.HasPrefix(description, codexManagedDescriptionPrefix) {
+		return strings.TrimSpace(strings.TrimPrefix(description, codexManagedDescriptionPrefix)) != ""
+	}
+	return false
+}
+
+func codexUnmanagedLabel(entry *Map) string {
+	if entry == nil {
+		return ""
+	}
+	if slug, _ := entry.GetString("slug"); strings.TrimSpace(slug) != "" {
+		return strings.TrimSpace(slug)
+	}
+	if display, _ := entry.GetString("display_name"); strings.TrimSpace(display) != "" {
+		return strings.TrimSpace(display)
+	}
+	return ""
+}
+
+func codexFetchedModels(fetched []Model) ([]Model, map[string]Model) {
+	ordered := make([]Model, 0, len(fetched))
+	byID := make(map[string]Model, len(fetched))
+	for _, meta := range fetched {
+		id := strings.TrimSpace(meta.ID)
+		if id == "" {
+			continue
+		}
+		if _, exists := byID[id]; exists {
+			continue
+		}
+		meta.ID = id
+		ordered = append(ordered, meta)
+		byID[id] = meta
+	}
+	return ordered, byID
+}
+
+func applyCodexModelMetadata(entry *Map, meta Model) {
+	entry.Set("slug", meta.ID)
+	displayName := ""
+	if meta.DisplayName != nil {
+		displayName = strings.TrimSpace(*meta.DisplayName)
+	}
+	if displayName == "" {
+		if existing, ok := entry.GetString("display_name"); ok && strings.TrimSpace(existing) != "" {
+			displayName = strings.TrimSpace(existing)
+		}
+	}
+	if displayName == "" {
+		displayName = meta.ID
+	}
+	entry.Set("display_name", displayName)
+	entry.Set("description", codexManagedDescriptionPrefix+meta.ID)
+	if meta.ContextWindow != nil && *meta.ContextWindow != 0 {
+		entry.Set("context_window", *meta.ContextWindow)
+		entry.Set("max_context_window", *meta.ContextWindow)
+	} else {
+		entry.Delete("context_window")
+		entry.Delete("max_context_window")
+	}
+	if len(meta.Input) > 0 {
+		input := make([]any, len(meta.Input))
+		for index, item := range meta.Input {
+			input[index] = item
+		}
+		entry.Set("input_modalities", input)
+	} else {
+		entry.Delete("input_modalities")
+	}
+}
+
+func newCodexModelEntry(template *Map, meta Model, priority int64) *Map {
+	var entry *Map
+	if template != nil {
+		entry = template.Clone()
+		entry.Delete("context_window")
+		entry.Delete("max_context_window")
+		entry.Delete("input_modalities")
+	} else {
+		entry = NewMap()
+	}
+	applyCodexModelMetadata(entry, meta)
+	entry.Set("priority", priority)
+	return entry
+}
+
+func (r *Renderer) mergeCodexCatalog(catalog *Map, fetched []Model, generated bool) error {
 	entriesVal, ok := catalog.Get("models")
 	entries, ok2 := entriesVal.([]any)
 	if !ok || !ok2 {
@@ -139,16 +235,6 @@ func mergeCodexCatalog(catalog *Map, fetched []Model, defaultModel string) error
 	for _, raw := range entries {
 		if _, ok := raw.(*Map); !ok {
 			return errors.New("catalog models entries must be JSON objects")
-		}
-	}
-	bySlug := make(map[string]*Map)
-	for _, raw := range entries {
-		entry, ok := raw.(*Map)
-		if !ok {
-			continue
-		}
-		if slug, ok := entry.GetString("slug"); ok {
-			bySlug[slug] = entry
 		}
 	}
 	var template *Map
@@ -178,60 +264,70 @@ func mergeCodexCatalog(catalog *Map, fetched []Model, defaultModel string) error
 		nextPriority = maxPriority + 1
 	}
 
-	models := make([]Model, len(fetched))
-	copy(models, fetched)
-	if defaultModel != "" {
-		found := false
-		for _, model := range models {
-			if model.ID == defaultModel {
-				found = true
-				break
+	var previous map[string]bool
+	if !generated {
+		previous = r.previousModelIDs()
+	}
+	orderedFetched, fetchedByID := codexFetchedModels(fetched)
+
+	type entryInfo struct {
+		entry   *Map
+		slug    string
+		managed bool
+	}
+	infos := make([]entryInfo, 0, len(entries))
+	for _, raw := range entries {
+		entry, _ := raw.(*Map)
+		slug, _ := entry.GetString("slug")
+		slug = strings.TrimSpace(slug)
+		managed := codexEntryManaged(entry, previous)
+		infos = append(infos, entryInfo{entry: entry, slug: slug, managed: managed})
+		if !managed && !generated {
+			if label := codexUnmanagedLabel(entry); label != "" {
+				r.recordUnmanagedModel(label)
+			} else {
+				r.recordUnmanagedModel("")
 			}
-		}
-		if !found {
-			models = append([]Model{{ID: defaultModel}}, models...)
 		}
 	}
 
-	appended := false
-	for _, meta := range models {
-		entry, exists := bySlug[meta.ID]
-		if !exists {
-			if template == nil {
+	out := make([]any, 0, len(infos)+len(orderedFetched))
+	keptSlugs := make(map[string]bool, len(infos)+len(orderedFetched))
+	for _, info := range infos {
+		if info.managed {
+			meta, exists := fetchedByID[info.slug]
+			if !exists {
+				// Stale managed entry: strict sync removes it.
 				continue
 			}
-			entry = template.Clone()
-			entry.Set("slug", meta.ID)
-			displayName := meta.ID
-			if meta.DisplayName != nil && *meta.DisplayName != "" {
-				displayName = *meta.DisplayName
+			applyCodexModelMetadata(info.entry, meta)
+			out = append(out, info.entry)
+			keptSlugs[info.slug] = true
+			continue
+		}
+		if r.overwriteUnmanaged {
+			continue
+		}
+		// Unmanaged entry is preserved by default. A fetched model with the
+		// same slug is skipped and must not become a managed snapshot ID.
+		out = append(out, info.entry)
+		if info.slug != "" {
+			keptSlugs[info.slug] = true
+			if _, collision := fetchedByID[info.slug]; collision {
+				r.recordUnmanagedConflict(info.slug)
 			}
-			entry.Set("display_name", displayName)
-			entry.Set("description", "Magpie gateway model "+meta.ID)
-			entry.Set("priority", nextPriority)
-			nextPriority++
-			entries = append(entries, entry)
-			bySlug[meta.ID] = entry
-			appended = true
-		}
-		if meta.DisplayName != nil && *meta.DisplayName != "" {
-			entry.Set("display_name", *meta.DisplayName)
-		}
-		if meta.ContextWindow != nil && *meta.ContextWindow != 0 {
-			entry.Set("context_window", *meta.ContextWindow)
-			entry.Set("max_context_window", *meta.ContextWindow)
-		}
-		if len(meta.Input) > 0 {
-			input := make([]any, len(meta.Input))
-			for index, item := range meta.Input {
-				input[index] = item
-			}
-			entry.Set("input_modalities", input)
 		}
 	}
-	if appended {
-		catalog.Set("models", entries)
+	for _, meta := range orderedFetched {
+		if keptSlugs[meta.ID] {
+			continue
+		}
+		entry := newCodexModelEntry(template, meta, nextPriority)
+		nextPriority++
+		out = append(out, entry)
+		keptSlugs[meta.ID] = true
 	}
+	catalog.Set("models", out)
 	return nil
 }
 
@@ -294,13 +390,14 @@ func (r *Renderer) validateCodexCatalogCandidate(catalogPath, rendered string) b
 }
 
 // generateCodexCatalog builds a new catalog from the bundled Codex template
-// and merges the fetched models and optional default model into it.
+// and merges the fetched models into it. The configured default model is no
+// longer injected; only a warning is emitted when it is absent from /v1/models.
 func (r *Renderer) generateCodexCatalog() (string, error) {
 	data, err := r.codexBuiltinCatalog()
 	if err != nil {
 		return "", err
 	}
-	if err := mergeCodexCatalog(data, r.fetched, r.cfg.DefaultModel); err != nil {
+	if err := r.mergeCodexCatalog(data, r.fetched, true); err != nil {
 		return "", err
 	}
 	return formatJSON(data, false), nil
@@ -334,7 +431,7 @@ func (r *Renderer) planCodexCatalog(config map[string]any) codexCatalogPlan {
 			r.warnRefusal(RefusalUnsafeEdit, catalogPath, "cannot update the Codex model catalog at %s: catalog is not a JSON object", catalogPath)
 			return codexCatalogPlan{path: catalogPath, stopCodex: true}
 		}
-		if err := mergeCodexCatalog(data, r.fetched, r.cfg.DefaultModel); err != nil {
+		if err := r.mergeCodexCatalog(data, r.fetched, false); err != nil {
 			r.warnRefusal(RefusalUnsafeEdit, catalogPath, "cannot update the Codex model catalog at %s: %v", catalogPath, err)
 			return codexCatalogPlan{path: catalogPath, stopCodex: true}
 		}
@@ -494,7 +591,7 @@ func (r *Renderer) renderCodex() (bool, error) {
 	patcher := newTOMLPatcher(document, config)
 
 	var catalogPlan codexCatalogPlan
-	if r.selection.Models {
+	if r.selection.Models && r.modelsFetched {
 		catalogPlan = r.planCodexCatalog(config)
 		if catalogPlan.stopCodex {
 			return false, nil

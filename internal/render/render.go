@@ -62,7 +62,9 @@ func RunDetailed(cfg Config) (result RunResult) {
 
 	models, fetched := renderer.fetchModels()
 	renderer.fetched = models
+	renderer.modelsFetched = fetched
 	result.ModelsFetched = fetched
+	renderer.warnDefaultModelMissing()
 
 	type step struct {
 		name   string

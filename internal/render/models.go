@@ -183,6 +183,12 @@ func ParseModelsResponse(body []byte) ([]Model, error) {
 	if items == nil {
 		return nil, errModelListNotRecognized
 	}
+	if len(items) == 0 {
+		// A recognized, empty model list is a legal authoritative response.
+		// It must be distinguishable from a fetch/parse failure so callers
+		// can clear managed models while preserving unmanaged entries.
+		return []Model{}, nil
+	}
 
 	var models []Model
 	seen := make(map[string]bool)

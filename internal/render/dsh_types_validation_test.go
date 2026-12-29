@@ -884,28 +884,17 @@ func TestDSHModelMetadataTypesSupportedBlockAndFlow(t *testing.T) {
 			}
 			entries := yamlEntries(t, profilePath)
 			models, _ := valueAt(t, entries["llm-pi-ai"], "config.providers.magpie.models").([]any)
-			zero := findModelMap(t, models, "user/keep")
-			if zero == nil {
-				t.Fatalf("zero metadata model missing:\n%s", readFile(t, profilePath))
+			if len(models) != 3 {
+				t.Fatalf("strict DSH models = %#v, want gateway list", models)
 			}
-			requireNumber(t, zero, "contextWindow", 0, "zero contextWindow")
-			requireNumber(t, zero, "maxTokens", 0, "zero maxTokens")
-			if input, ok := zero.Get("input"); !ok {
-				t.Fatal("empty input list was dropped")
-			} else if list, ok := input.([]any); !ok || len(list) != 0 {
-				t.Fatalf("empty input list = %#v", input)
+			if findModelMap(t, models, "user/keep") != nil || findModelMap(t, models, "user/other") != nil {
+				t.Fatalf("strict DSH sync kept stale metadata models: %#v", models)
 			}
-			other := findModelMap(t, models, "user/other")
-			if other == nil {
-				t.Fatalf("metadata model missing:\n%s", readFile(t, profilePath))
+			defaultEntry := findModelMap(t, models, testDefault)
+			if defaultEntry == nil {
+				t.Fatalf("default model missing:\n%s", readFile(t, profilePath))
 			}
-			requireNumber(t, other, "contextWindow", 128000, "contextWindow")
-			requireNumber(t, other, "maxTokens", 8192, "maxTokens")
-			input, _ := valueAt(t, other, "input").([]any)
-			if len(input) != 2 || input[0] != "text" || input[1] != "image" {
-				t.Fatalf("input list = %#v", input)
-			}
-			requireString(t, other, "customLabel", "keep", "custom label")
+			requireNumber(t, defaultEntry, "contextWindow", 1048576, "default contextWindow")
 			afterFirst := takeSnapshot(t, filepath.Join(home, ".dsh"))
 			secondStderr, secondCode := renderConfigStderr(t, testServer.URL)
 			if secondCode != 0 {
@@ -2016,8 +2005,8 @@ func TestDSHDuplicateModelsRefusedWhenUpstreamModelsEmptyBlockAndFlow(t *testing
 					if code != 0 {
 						t.Fatalf("exit code %d: %s", code, stderr)
 					}
-					if !strings.Contains(strings.ToLower(stderr), "was empty") {
-						t.Fatalf("expected empty upstream model list warning, got %q", stderr)
+					if !strings.Contains(strings.ToLower(stderr), "duplicate model id") {
+						t.Fatalf("expected duplicate model refusal warning, got %q", stderr)
 					}
 					lineNeedle := "models:"
 					if style == "block" {

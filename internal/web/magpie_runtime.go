@@ -367,7 +367,7 @@ func (c *RuntimeController) magpieCachedRenderModels(binding magpieCacheBinding)
 	if c.magpieModelsCache == nil || c.magpieModelsCache.Binding != binding {
 		return nil, nil
 	}
-	return append([]render.Model(nil), c.magpieModelsCache.RenderModels...), c.magpieModelsCache.Failure
+	return copyRenderModelsPreserveEmpty(c.magpieModelsCache.RenderModels), c.magpieModelsCache.Failure
 }
 
 func (c *RuntimeController) magpieModelsSnapshot(binding magpieCacheBinding) magpieModelsSnapshot {
@@ -378,7 +378,7 @@ func (c *RuntimeController) magpieModelsSnapshot(binding magpieCacheBinding) mag
 	}
 	return magpieModelsSnapshot{
 		View:         c.magpieModelsCache.View,
-		RenderModels: append([]render.Model(nil), c.magpieModelsCache.RenderModels...),
+		RenderModels: copyRenderModelsPreserveEmpty(c.magpieModelsCache.RenderModels),
 		Failure:      c.magpieModelsCache.Failure,
 	}
 }
@@ -399,9 +399,18 @@ func (c *RuntimeController) magpieSetModelsResultWithRender(binding magpieCacheB
 	c.magpieModelsCache = &magpieModelsCache{
 		Binding:      binding,
 		View:         view,
-		RenderModels: append([]render.Model(nil), renderModels...),
+		RenderModels: copyRenderModelsPreserveEmpty(renderModels),
 		Failure:      failure,
 	}
+}
+
+func copyRenderModelsPreserveEmpty(models []render.Model) []render.Model {
+	if models == nil {
+		return nil
+	}
+	out := make([]render.Model, len(models))
+	copy(out, models)
+	return out
 }
 
 func normalizeMagpieKey(raw string) (string, error) {
@@ -793,10 +802,11 @@ func (c *RuntimeController) magpieRefreshModels() (*MagpieModelsView, *FailureIn
 					requestFailure = nil
 				}
 			} else if requestFailure == nil {
-				// The display parser accepts an empty data list; the startup
-				// parser treats it as no models. Keep the display result and
-				// cache an empty renderer model list.
-				syncModels = []render.Model{}
+				// The display parser accepted a shape the sync renderer cannot
+				// parse. Treat it as an invalid response so a malformed body can
+				// never be mistaken for a legal empty list that clears models.
+				failure := magpieFailure("模型响应无法解析", "模型列表响应无法解析，无法生成同步预览。", "请稍后重试；如持续出现请检查网关 /v1/models 响应。")
+				requestFailure = &failure
 			}
 		}
 	}

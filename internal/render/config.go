@@ -179,6 +179,21 @@ type Renderer struct {
 	// even when the existing default belongs to another provider. Legacy
 	// startup rendering leaves such defaults untouched.
 	forceDefaultModel bool
+	// modelsFetched records whether r.fetched is an authoritative gateway
+	// model list (including a legal empty list) instead of a failed discovery.
+	modelsFetched bool
+	// previousModels is the last persisted sync models snapshot. It joins
+	// explicit managed markers when deciding Codex/Claude entry ownership.
+	previousModels []Model
+	// overwriteUnmanaged removes Codex/Claude entries whose ownership cannot
+	// be confirmed instead of preserving them.
+	overwriteUnmanaged bool
+	// unmanagedConflicts records fetched model IDs that were skipped because
+	// an unmanaged entry with the same ID was preserved; such IDs must not be
+	// persisted as managed snapshot IDs.
+	unmanagedConflicts map[string]bool
+	// defaultMissingWarned deduplicates the default-model missing warning.
+	defaultMissingWarned bool
 }
 
 func NewRenderer(cfg Config) *Renderer {
@@ -195,6 +210,68 @@ func NewRenderer(cfg Config) *Renderer {
 		cfg.Env = os.Environ()
 	}
 	return &Renderer{cfg: cfg, selection: selectionFlags{Models: true, MCP: true}}
+}
+
+func (r *Renderer) previousModelIDs() map[string]bool {
+	if len(r.previousModels) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(r.previousModels))
+	for _, model := range r.previousModels {
+		if model.ID != "" {
+			out[model.ID] = true
+		}
+	}
+	return out
+}
+
+func (r *Renderer) recordUnmanagedConflict(id string) {
+	if id == "" {
+		return
+	}
+	if r.unmanagedConflicts == nil {
+		r.unmanagedConflicts = make(map[string]bool)
+	}
+	r.unmanagedConflicts[id] = true
+}
+
+func (r *Renderer) recordUnmanagedModel(id string) {
+	if r.plan == nil || r.plan.data == nil {
+		return
+	}
+	if strings.TrimSpace(id) == "" {
+		id = "(未命名条目)"
+	}
+	for _, existing := range r.plan.data.unmanaged {
+		if existing == id {
+			return
+		}
+	}
+	r.plan.data.unmanaged = append(r.plan.data.unmanaged, id)
+}
+
+// Default model absence is a non-fatal warning: the model is not injected into
+// any tool configuration, but existing configuration and startup remain valid.
+const (
+	DefaultModelMissingWarningPrefix = "default model "
+	DefaultModelMissingWarningSuffix = " is not in the gateway model list; it was not added to the model configuration"
+)
+
+// IsDefaultModelMissingWarning reports whether a renderer warning is the
+// non-fatal notice that the configured default model is absent upstream.
+func IsDefaultModelMissingWarning(message string) bool {
+	return strings.HasPrefix(message, DefaultModelMissingWarningPrefix) && strings.HasSuffix(message, DefaultModelMissingWarningSuffix)
+}
+
+func (r *Renderer) warnDefaultModelMissing() {
+	if r.defaultMissingWarned || !r.modelsFetched || r.cfg.DefaultModel == "" {
+		return
+	}
+	if defaultMeta(r.fetched, r.cfg.DefaultModel) != nil {
+		return
+	}
+	r.defaultMissingWarned = true
+	r.warnf("%s%s%s", DefaultModelMissingWarningPrefix, r.cfg.DefaultModel, DefaultModelMissingWarningSuffix)
 }
 
 func (r *Renderer) logf(format string, args ...any) {

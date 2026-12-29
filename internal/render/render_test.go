@@ -229,6 +229,7 @@ func setupTest(t *testing.T) string {
 	defaultEntry := fixedCodexTemplate.Clone()
 	defaultEntry.Set("slug", testDefault)
 	defaultEntry.Set("display_name", "DeepSeek V4.1 Flash")
+	defaultEntry.Set("description", "Magpie gateway model "+testDefault)
 	catalog := NewMap()
 	catalog.Set("models", []any{template, user, defaultEntry})
 	if err := os.WriteFile(catalogPath, []byte(formatJSON(catalog, false)), 0o644); err != nil {
@@ -553,11 +554,12 @@ func TestRendersModelsAndMCPIntoAllTools(t *testing.T) {
 			modelsByID[id] = model
 		}
 	}
-	userModel := modelsByID["user/magpie-only-model"]
-	if userModel == nil {
-		t.Fatal("missing user/magpie-only-model")
+	if modelsByID["user/magpie-only-model"] != nil {
+		t.Fatal("strict DSH sync must remove stale unmarked models")
 	}
-	requireNumber(t, userModel, "contextWindow", 4096, "user model context")
+	if len(modelsByID) != 3 {
+		t.Fatalf("DSH models = %v, want exactly the gateway list", modelsByID)
+	}
 	defaultModel := modelsByID[testDefault]
 	if defaultModel == nil {
 		t.Fatal("missing default model in DSH")
@@ -721,7 +723,7 @@ func TestModelFetchFailureOnlyWarns(t *testing.T) {
 	if !strings.Contains(strings.ToLower(stderr), "warning") {
 		t.Fatalf("expected warning, got %q", stderr)
 	}
-	if !strings.Contains(stderr, "model list is empty") || !strings.Contains(stderr, "modelPicker") {
+	if !strings.Contains(stderr, "model list is unavailable") || !strings.Contains(stderr, "modelPicker") {
 		t.Errorf("expected warning about preserved modelPicker, got %q", stderr)
 	}
 	profilePath := filepath.Join(home, ".dsh", "profiles", "multica", "cordis.patch.yml")
@@ -804,8 +806,8 @@ func TestEmptyModelListPreservesClaudeModelPicker(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("exit code %d: %s", code, stderr)
 		}
-		if !strings.Contains(strings.ToLower(stderr), "warning") || !strings.Contains(stderr, "model list is empty") || !strings.Contains(stderr, "modelPicker") {
-			t.Errorf("expected warning about preserved modelPicker, got %q", stderr)
+		if !strings.Contains(strings.ToLower(stderr), "warning") || !strings.Contains(stderr, "default model") {
+			t.Errorf("expected warning about missing default model, got %q", stderr)
 		}
 		settings = loadJSONFile(t, settingsPath)
 		preservedPickerValue, exists := settings.Get("modelPicker")
@@ -832,8 +834,8 @@ func TestEmptyModelListPreservesClaudeModelPicker(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("exit code %d: %s", code, stderr)
 		}
-		if !strings.Contains(stderr, "model list is empty") || !strings.Contains(stderr, "modelPicker") {
-			t.Errorf("expected warning about empty model list, got %q", stderr)
+		if !strings.Contains(stderr, "default model") {
+			t.Errorf("expected warning about missing default model, got %q", stderr)
 		}
 		settings := loadJSONFile(t, settingsPath)
 		requireMissing(t, settings, "modelPicker", "empty fetched list must not create modelPicker")
@@ -874,7 +876,7 @@ func TestClaudeModelPickerPreservesPrefixedAndDottedModelIDs(t *testing.T) {
 		t.Fatalf("parse custom section: %v", err)
 	}
 	settings.Set("customSection", customValue)
-	stalePickerValue, err := parseJSONOrdered([]byte(`{"options":[{"model":"stale-model","label":"Stale","description":"old"}],"replaceBuiltInOptions":false}`))
+	stalePickerValue, err := parseJSONOrdered([]byte(`{"options":[{"model":"stale-model","label":"Stale","description":"via Magpie"}],"replaceBuiltInOptions":false}`))
 	if err != nil {
 		t.Fatalf("parse stale modelPicker: %v", err)
 	}
@@ -2058,8 +2060,8 @@ func TestDSHPreservesCommentsInsideManagedProvider(t *testing.T) {
 			t.Errorf("DSH provider lost comment %q:\n%s", comment, rendered)
 		}
 	}
-	if !strings.Contains(rendered, "customField: keep-model-custom") {
-		t.Errorf("DSH provider lost custom model field:\n%s", rendered)
+	if strings.Contains(rendered, "customField: keep-model-custom") || strings.Contains(rendered, "user/magpie-only-model") {
+		t.Errorf("strict DSH sync kept stale model data:\n%s", rendered)
 	}
 	entries := yamlEntries(t, profilePath)
 	magpie := valueAt(t, entries["llm-pi-ai"], "config.providers.magpie")
@@ -2067,21 +2069,12 @@ func TestDSHPreservesCommentsInsideManagedProvider(t *testing.T) {
 	requireString(t, magpie, "apiKeyEnv", "MAGPIE_API_KEY", "provider apiKeyEnv")
 	requireNumber(t, magpie, "retryPolicy.maxRetries", 5, "provider custom retryPolicy")
 	modelsList, _ := valueAt(t, magpie, "models").([]any)
-	if len(modelsList) == 0 {
-		t.Fatal("no models rendered")
+	if len(modelsList) != 3 {
+		t.Fatalf("DSH models len = %d, want 3: %#v", len(modelsList), modelsList)
 	}
 	first, _ := modelsList[0].(*Map)
 	requireString(t, first, "id", testDefault, "default model first")
 	requireNumber(t, first, "contextWindow", 1048576, "default model context updated")
-	byID := make(map[string]*Map)
-	for _, raw := range modelsList {
-		if model, ok := raw.(*Map); ok {
-			if id, ok := model.GetString("id"); ok {
-				byID[id] = model
-			}
-		}
-	}
-	requireString(t, byID["user/magpie-only-model"], "customField", "keep-model-custom", "custom model field kept")
 	afterFirst := takeSnapshot(t, home)
 	if _, stderr, code := renderConfig(t, testServer.URL); code != 0 {
 		t.Fatalf("second exit code %d: %s", code, stderr)
@@ -5153,8 +5146,8 @@ func TestDSHModelsLayoutMatrix(t *testing.T) {
 					}
 					rendered := readFile(t, profilePath)
 					for _, scalarLine := range scalarLines {
-						if strings.Count(rendered, scalarLine) != 1 {
-							t.Errorf("scalar entry %q was not preserved verbatim exactly once:\n%s", scalarLine, rendered)
+						if strings.Contains(rendered, scalarLine) {
+							t.Errorf("strict DSH sync kept stale scalar %q:\n%s", scalarLine, rendered)
 						}
 					}
 					entries := yamlEntries(t, profilePath)
@@ -5166,20 +5159,8 @@ func TestDSHModelsLayoutMatrix(t *testing.T) {
 						t.Fatalf("default model mapping missing: %v\n%s", scalars, rendered)
 					}
 					requireNumber(t, mapEntries[testDefault], "contextWindow", 1048576, "default model contextWindow")
-					if style != "scalar" && mapEntries["user/magpie-only-model"] == nil {
-						t.Fatalf("existing mapping model dropped: %#v\n%s", mapEntries, rendered)
-					}
-					if style == "scalar" || style == "mixed" {
-						wantScalars := 2
-						if style == "scalar" {
-							wantScalars = 2
-						}
-						if style == "mixed" {
-							wantScalars = 2
-						}
-						if len(scalars) != wantScalars {
-							t.Errorf("scalar entries count = %d, want %d: %#v\n%s", len(scalars), wantScalars, scalars, rendered)
-						}
+					if len(mapEntries) != 3 || len(scalars) != 0 || mapEntries["user/magpie-only-model"] != nil {
+						t.Fatalf("strict DSH models = maps:%#v scalars:%#v, want gateway list\n%s", mapEntries, scalars, rendered)
 					}
 					other := valueAt(t, llm, "config.providers.other")
 					if other == nil {

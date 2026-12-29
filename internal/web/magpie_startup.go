@@ -236,12 +236,24 @@ func magpieStartupReasonWithDetails(summary string, warnings []string) string {
 // the model list fetched is success; at least one usable tool (configured or
 // written-incomplete) with an incomplete item is partial; anything that
 // configured no usable tool is failed.
+func magpieStartupFatalWarnings(warnings []string) []string {
+	filtered := make([]string, 0, len(warnings))
+	for _, warning := range warnings {
+		if render.IsDefaultModelMissingWarning(warning) {
+			continue
+		}
+		filtered = append(filtered, warning)
+	}
+	return filtered
+}
+
 func magpieRenderOutcome(result render.RunResult) (status string, failure FailureInfo, detail string) {
+	warnings := magpieStartupFatalWarnings(result.Warnings)
 	if !result.Ran {
 		summary := "MAGPIE 地址无效，未修改工具配置。"
 		return magpieStartupStatusFailed, magpieFailure(
 			magpieStartupClassInvalidAddress,
-			magpieStartupReasonWithDetails(summary, result.Warnings),
+			magpieStartupReasonWithDetails(summary, warnings),
 			"请检查 MAGPIE_BASE_URL 是否为有效的 http 或 https 服务根地址后重试。",
 		), magpieStartupFailureDetail
 	}
@@ -286,7 +298,7 @@ func magpieRenderOutcome(result render.RunResult) (status string, failure Failur
 		}
 		return magpieStartupStatusPartial, magpieFailure(
 			class,
-			magpieStartupReasonWithDetails(summary, result.Warnings),
+			magpieStartupReasonWithDetails(summary, warnings),
 			next,
 		), summary
 	}
@@ -300,15 +312,15 @@ func magpieRenderOutcome(result render.RunResult) (status string, failure Failur
 		}
 		return magpieStartupStatusFailed, magpieFailure(
 			class,
-			magpieStartupReasonWithDetails(summary, result.Warnings),
+			magpieStartupReasonWithDetails(summary, warnings),
 			next,
 		), magpieStartupFailureDetail
 	}
-	if len(result.Warnings) > 0 {
+	if len(warnings) > 0 {
 		summary := "启动自动配置未完成。"
 		return magpieStartupStatusFailed, magpieFailure(
 			magpieStartupClassInternal,
-			magpieStartupReasonWithDetails(summary, result.Warnings),
+			magpieStartupReasonWithDetails(summary, warnings),
 			magpieStartupFailedNextStep,
 		), magpieStartupFailureDetail
 	}

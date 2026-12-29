@@ -157,10 +157,11 @@ type SyncPageView struct {
 }
 
 type SyncSelectionView struct {
-	Targets       []string `json:"targets"`
-	Contents      []string `json:"contents"`
-	DefaultModel  string   `json:"default_model,omitempty"`
-	ChangeDefault bool     `json:"change_default_model,omitempty"`
+	Targets            []string `json:"targets"`
+	Contents           []string `json:"contents"`
+	DefaultModel       string   `json:"default_model,omitempty"`
+	ChangeDefault      bool     `json:"change_default_model,omitempty"`
+	OverwriteUnmanaged bool     `json:"overwrite_unmanaged,omitempty"`
 }
 
 type SyncPreviewView struct {
@@ -194,20 +195,22 @@ type SyncOperationResult struct {
 }
 
 type syncSelection struct {
-	Targets       []string
-	Contents      []string
-	DefaultModel  string
-	ChangeDefault bool
+	Targets            []string
+	Contents           []string
+	DefaultModel       string
+	ChangeDefault      bool
+	OverwriteUnmanaged bool
 }
 
 type syncTokenPayload struct {
-	Targets         []string              `json:"targets"`
-	Contents        []string              `json:"contents"`
-	DefaultModel    string                `json:"default_model,omitempty"`
-	ChangeDefault   bool                  `json:"change_default_model,omitempty"`
-	Connection      SyncConnectionBinding `json:"connection"`
-	ModelSnapshot   string                `json:"model_snapshot,omitempty"`
-	FileFingerprint string                `json:"file_fingerprint"`
+	Targets            []string              `json:"targets"`
+	Contents           []string              `json:"contents"`
+	DefaultModel       string                `json:"default_model,omitempty"`
+	ChangeDefault      bool                  `json:"change_default_model,omitempty"`
+	OverwriteUnmanaged bool                  `json:"overwrite_unmanaged,omitempty"`
+	Connection         SyncConnectionBinding `json:"connection"`
+	ModelSnapshot      string                `json:"model_snapshot,omitempty"`
+	FileFingerprint    string                `json:"file_fingerprint"`
 }
 
 func SyncToolDisplayNameTemplate(tool string) string {
@@ -1571,7 +1574,7 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 	return view
 }
 
-func parseSyncSelection(rawTargets, rawContents []string, defaultModel string) (syncSelection, error) {
+func parseSyncSelection(rawTargets, rawContents []string, defaultModel string, overwriteUnmanaged bool) (syncSelection, error) {
 	if len(rawTargets) == 0 {
 		return syncSelection{}, errors.New("请至少选择一个工具。")
 	}
@@ -1602,7 +1605,7 @@ func parseSyncSelection(rawTargets, rawContents []string, defaultModel string) (
 			return syncSelection{}, errors.New("同步内容选择无效。")
 		}
 	}
-	selection := syncSelection{DefaultModel: strings.TrimSpace(defaultModel)}
+	selection := syncSelection{DefaultModel: strings.TrimSpace(defaultModel), OverwriteUnmanaged: overwriteUnmanaged}
 	for _, tool := range []string{"dsh", "codex", "claude"} {
 		if seenTargets[tool] {
 			selection.Targets = append(selection.Targets, tool)
@@ -1624,19 +1627,21 @@ func parseSyncSelection(rawTargets, rawContents []string, defaultModel string) (
 
 func syncSelectionFromPayload(payload syncTokenPayload) syncSelection {
 	return syncSelection{
-		Targets:       append([]string(nil), payload.Targets...),
-		Contents:      append([]string(nil), payload.Contents...),
-		DefaultModel:  payload.DefaultModel,
-		ChangeDefault: payload.ChangeDefault,
+		Targets:            append([]string(nil), payload.Targets...),
+		Contents:           append([]string(nil), payload.Contents...),
+		DefaultModel:       payload.DefaultModel,
+		ChangeDefault:      payload.ChangeDefault,
+		OverwriteUnmanaged: payload.OverwriteUnmanaged,
 	}
 }
 
 func syncSelectionView(selection syncSelection) SyncSelectionView {
 	return SyncSelectionView{
-		Targets:       append([]string(nil), selection.Targets...),
-		Contents:      append([]string(nil), selection.Contents...),
-		DefaultModel:  selection.DefaultModel,
-		ChangeDefault: selection.ChangeDefault,
+		Targets:            append([]string(nil), selection.Targets...),
+		Contents:           append([]string(nil), selection.Contents...),
+		DefaultModel:       selection.DefaultModel,
+		ChangeDefault:      selection.ChangeDefault,
+		OverwriteUnmanaged: selection.OverwriteUnmanaged,
 	}
 }
 
@@ -1681,13 +1686,14 @@ func syncModelSnapshotHash(models []render.Model) string {
 
 func syncTokenPayloadFor(selection syncSelection, connection SyncConnectionBinding, modelHash, fileFingerprint string) syncTokenPayload {
 	return syncTokenPayload{
-		Targets:         append([]string(nil), selection.Targets...),
-		Contents:        append([]string(nil), selection.Contents...),
-		DefaultModel:    selection.DefaultModel,
-		ChangeDefault:   selection.ChangeDefault,
-		Connection:      connection,
-		ModelSnapshot:   modelHash,
-		FileFingerprint: fileFingerprint,
+		Targets:            append([]string(nil), selection.Targets...),
+		Contents:           append([]string(nil), selection.Contents...),
+		DefaultModel:       selection.DefaultModel,
+		ChangeDefault:      selection.ChangeDefault,
+		OverwriteUnmanaged: selection.OverwriteUnmanaged,
+		Connection:         connection,
+		ModelSnapshot:      modelHash,
+		FileFingerprint:    fileFingerprint,
 	}
 }
 
@@ -1711,6 +1717,7 @@ func syncTokenPayloadsEqual(left, right syncTokenPayload) bool {
 	if strings.Join(left.Targets, ",") != strings.Join(right.Targets, ",") ||
 		strings.Join(left.Contents, ",") != strings.Join(right.Contents, ",") ||
 		left.DefaultModel != right.DefaultModel || left.ChangeDefault != right.ChangeDefault ||
+		left.OverwriteUnmanaged != right.OverwriteUnmanaged ||
 		left.ModelSnapshot != right.ModelSnapshot || left.FileFingerprint != right.FileFingerprint ||
 		!syncConnectionBindingsEqual(left.Connection, right.Connection) {
 		return false

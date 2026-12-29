@@ -7,18 +7,50 @@ import (
 
 const claudeModelPickerDescription = "via Magpie"
 
-// claudeModelPicker builds the user-level Claude Code modelPicker from the
-// Magpie /v1/models list. Every ID is kept verbatim (including provider
-// prefixes) and the gateway order is preserved.
-func claudeModelPicker(models []Model) *Map {
+func claudeOptionModel(option *Map) string {
+	if option == nil {
+		return ""
+	}
+	model, _ := option.GetString("model")
+	return strings.TrimSpace(model)
+}
+
+func claudeOptionLabel(option *Map) string {
+	if option == nil {
+		return ""
+	}
+	if label, _ := option.GetString("label"); strings.TrimSpace(label) != "" {
+		return strings.TrimSpace(label)
+	}
+	if model, _ := option.GetString("model"); strings.TrimSpace(model) != "" {
+		return strings.TrimSpace(model)
+	}
+	return ""
+}
+
+func claudeOptionManaged(option *Map, previous map[string]bool) bool {
+	if option == nil {
+		return false
+	}
+	if description, _ := option.GetString("description"); description == claudeModelPickerDescription {
+		return true
+	}
+	model := claudeOptionModel(option)
+	return model != "" && previous[model]
+}
+
+func claudeModelOptions(models []Model) ([]any, map[string]bool) {
 	options := make([]any, 0, len(models))
+	ids := make(map[string]bool, len(models))
 	for _, model := range models {
-		if strings.TrimSpace(model.ID) == "" {
+		id := strings.TrimSpace(model.ID)
+		if id == "" || ids[id] {
 			continue
 		}
+		ids[id] = true
 		option := NewMap()
-		option.Set("model", model.ID)
-		label := model.ID
+		option.Set("model", id)
+		label := id
 		if model.DisplayName != nil {
 			if trimmed := strings.TrimSpace(*model.DisplayName); trimmed != "" {
 				label = trimmed
@@ -28,6 +60,14 @@ func claudeModelPicker(models []Model) *Map {
 		option.Set("description", claudeModelPickerDescription)
 		options = append(options, option)
 	}
+	return options, ids
+}
+
+// claudeModelPicker builds the user-level Claude Code modelPicker from the
+// Magpie /v1/models list. Every ID is kept verbatim (including provider
+// prefixes) and the gateway order is preserved.
+func claudeModelPicker(models []Model) *Map {
+	options, _ := claudeModelOptions(models)
 	if len(options) == 0 {
 		return nil
 	}
@@ -35,6 +75,118 @@ func claudeModelPicker(models []Model) *Map {
 	picker.Set("options", options)
 	picker.Set("replaceBuiltInOptions", true)
 	return picker
+}
+
+// mergeClaudeModelPicker merges the authoritative gateway list into the
+// existing picker while preserving options that are not identified as Magpie
+// owned. It returns the picker to store and whether anything should be written.
+func (r *Renderer) mergeClaudeModelPicker(existing any) (*Map, bool) {
+	if !r.modelsFetched {
+		return nil, false
+	}
+	fresh, freshIDs := claudeModelOptions(r.fetched)
+	previous := r.previousModelIDs()
+
+	var picker *Map
+	existingPicker := false
+	if typed, ok := existing.(*Map); ok && typed != nil {
+		picker = typed.Clone()
+		existingPicker = true
+	} else {
+		picker = NewMap()
+	}
+	if !existingPicker {
+		if len(fresh) == 0 {
+			return nil, false
+		}
+		picker.Set("options", fresh)
+		picker.Set("replaceBuiltInOptions", true)
+		return picker, true
+	}
+
+	var oldOptions []any
+	if raw, ok := picker.Get("options"); ok {
+		oldOptions, _ = raw.([]any)
+	}
+
+	conflicts := make(map[string]bool)
+	hadManaged := false
+	kept := make([]any, 0, len(oldOptions))
+	type oldOptionEntry struct {
+		index   int
+		managed bool
+		value   any
+	}
+	entries := make([]oldOptionEntry, 0, len(oldOptions))
+	for index, raw := range oldOptions {
+		option, ok := raw.(*Map)
+		if ok {
+			if claudeOptionManaged(option, previous) {
+				hadManaged = true
+				entries = append(entries, oldOptionEntry{index: index, managed: true, value: option})
+				continue
+			}
+			if model := claudeOptionModel(option); model != "" {
+				r.recordUnmanagedModel(model)
+			} else if label := claudeOptionLabel(option); label != "" {
+				r.recordUnmanagedModel(label)
+			} else {
+				r.recordUnmanagedModel("")
+			}
+			if model := claudeOptionModel(option); model != "" && freshIDs[model] {
+				if !r.overwriteUnmanaged {
+					conflicts[model] = true
+					r.recordUnmanagedConflict(model)
+				}
+			}
+			entries = append(entries, oldOptionEntry{index: index, managed: false, value: option})
+			continue
+		}
+		if text, ok := raw.(string); ok && strings.TrimSpace(text) != "" {
+			r.recordUnmanagedModel(strings.TrimSpace(text))
+		} else {
+			r.recordUnmanagedModel("")
+		}
+		entries = append(entries, oldOptionEntry{index: index, managed: false, value: raw})
+	}
+
+	if !hadManaged && len(fresh) == 0 && !r.overwriteUnmanaged {
+		// Only unmanaged options and an empty authoritative list: leave the
+		// existing picker (including replaceBuiltInOptions) exactly as is.
+		return picker, false
+	}
+
+	if r.overwriteUnmanaged {
+		picker.Set("options", fresh)
+		picker.Set("replaceBuiltInOptions", true)
+		return picker, true
+	}
+
+	availableFresh := make([]any, 0, len(fresh))
+	for _, raw := range fresh {
+		option, _ := raw.(*Map)
+		if model := claudeOptionModel(option); model != "" && conflicts[model] {
+			continue
+		}
+		availableFresh = append(availableFresh, raw)
+	}
+	inserted := false
+	for _, entry := range entries {
+		if entry.managed {
+			if !inserted {
+				kept = append(kept, availableFresh...)
+				inserted = true
+			}
+			continue
+		}
+		kept = append(kept, deepCopyValue(entry.value))
+	}
+	if !inserted {
+		kept = append(kept, availableFresh...)
+	}
+	picker.Set("options", kept)
+	picker.Set("replaceBuiltInOptions", true)
+	return picker, true
 }
 
 func (r *Renderer) renderClaude() (bool, error) {
@@ -88,10 +240,13 @@ func (r *Renderer) renderClaude() (bool, error) {
 				environment.Set(alias, r.cfg.DefaultModel)
 			}
 		}
-		if picker := claudeModelPicker(r.fetched); picker != nil {
-			settings.Set("modelPicker", picker)
+		if r.modelsFetched {
+			existingPicker, _ := settings.Get("modelPicker")
+			if picker, changed := r.mergeClaudeModelPicker(existingPicker); changed && picker != nil {
+				settings.Set("modelPicker", picker)
+			}
 		} else {
-			r.warnf("model list is empty; leaving existing Claude Code modelPicker in %s unchanged", settingsPath)
+			r.warnf("model list is unavailable; leaving existing Claude Code modelPicker in %s unchanged", settingsPath)
 		}
 	}
 
