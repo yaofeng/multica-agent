@@ -798,6 +798,9 @@ dialog.harness-side-drawer::backdrop { background: rgba(17,24,39,.28); }
 .harness-preview-hint .ico { width: 15px; height: 15px; margin-top: 2px; flex: none; }
 .harness-sync-step { flex: 1; min-height: 0; }
 .harness-sticky-bar { position: sticky; bottom: 0; margin-top: auto; z-index: 5; display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 14px 18px; border-radius: 14px; border: 1px solid #E8EAF0; background: rgba(255,255,255,.96); backdrop-filter: blur(8px); box-shadow: 0 -4px 18px -12px rgba(16,24,40,.18); }
+.harness-sync-error { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.harness-sync-error .btn { flex: none; min-height: 34px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; background: #fff; }
+.harness-sync-error .btn .ico { width: 14px; height: 14px; }
 .harness-sticky-bar .harness-bar-hint { display: flex; align-items: center; gap: 8px; margin-right: auto; color: var(--tx3); font-size: 13px; min-width: 0; }
 .harness-sticky-bar .harness-bar-hint .ico { width: 15px; height: 15px; flex: none; }
 .harness-sticky-bar .btn { min-height: 40px; padding: 0 16px; border-radius: 10px; font-weight: 600; }

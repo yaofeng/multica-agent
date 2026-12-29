@@ -3846,6 +3846,8 @@
     var entryKind = root.getAttribute("data-entry-kind") || page.getAttribute("data-entry-kind");
     var loading = document.getElementById("harness-sync-loading");
     var errorBox = document.getElementById("harness-sync-error");
+    var errorBoxText = document.getElementById("harness-sync-error-text");
+    var errorRetry = document.getElementById("harness-sync-error-retry");
     if (entryKind && entryKind !== "form") {
       if (loading) loading.hidden = true;
       return;
@@ -3922,7 +3924,8 @@
     function shortPath(path) { return shortHarnessPath(path); }
     function showRootError(msg) {
       if (!errorBox) return;
-      errorBox.textContent = msg || "";
+      if (errorBoxText) errorBoxText.textContent = msg || "";
+      else errorBox.textContent = msg || "";
       errorBox.hidden = !msg;
     }
     function setStep(step) {
@@ -3951,6 +3954,8 @@
       confirmedTargets: [],
       confirmedContents: [],
       resultTargets: null,
+      resultContents: null,
+      resultSource: null,
       models: [],
       uncompared: [],
       unchangedFiles: [],
@@ -4098,6 +4103,8 @@
       state.preview = preview;
       state.token = token || "";
       state.resultTargets = null;
+      state.resultContents = null;
+      state.resultSource = null;
       state.uncompared = [];
       setHidden(uncompared, true);
       setHidden(loading, true);
@@ -4411,7 +4418,7 @@
         return runPreview(selection, token || "");
       });
     }
-    function runPreview(selection, token) {
+    function runPreview(selection, token, tokenRetried) {
       state.selection = selection;
       showRootError("");
       setHidden(uncompared, true);
@@ -4430,11 +4437,13 @@
         if (!res.ok) {
           var data = res.data || {};
           var msg = data.error || data.message || (data.failure && (data.failure.reason || data.failure.class)) || "预览失败，请稍后重试。";
-          if (token && res.status === 409 && (data.code === "confirm_expired" || data.code === "sync_changed")) {
-            return runPreview(selection, "").then(function (again) {
+          var confirmInvalid = res.status === 403 && data.code === "confirm_invalid";
+          var tokenStale = res.status === 409 && (data.code === "confirm_expired" || data.code === "sync_changed");
+          if (token && (confirmInvalid || tokenStale) && !tokenRetried) {
+            return runPreview(selection, "", true).then(function (again) {
               if (previewWarning && again) {
                 previewWarning.hidden = false;
-                previewWarning.textContent = "预览已过期，已重新分析差异。请核对后再次确认写入。";
+                previewWarning.textContent = confirmInvalid ? "确认已失效，已重新分析差异。请核对后再次确认写入。" : "预览已过期，已重新分析差异。请核对后再次确认写入。";
               }
               return again;
             });
@@ -4515,12 +4524,46 @@
       function p(n) { return n < 10 ? "0" + n : String(n); }
       return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + " 完成";
     }
+    function resultContents() {
+      if (state.preview && state.preview.selection && state.preview.selection.contents) return state.preview.selection.contents;
+      if (state.resultContents) return state.resultContents;
+      return (state.selection && state.selection.contents) || [];
+    }
+    function resultToolFiles(tool, item) {
+      if (item && item.files && item.files.length) return item.files.slice();
+      var files = [];
+      var targets = (state.preview && state.preview.targets) || [];
+      for (var i = 0; i < targets.length; i++) {
+        if (targets[i].tool !== tool) continue;
+        var list = targets[i].files || [];
+        for (var j = 0; j < list.length; j++) {
+          if (list[j] && list[j].changed && list[j].path) files.push(list[j].path);
+        }
+      }
+      return files;
+    }
     function resultConfigSummary(item) {
       var modelCount = harnessModelCount(state.preview);
-      var contents = (state.preview && state.preview.selection && state.preview.selection.contents) || state.selection.contents || [];
-      var hasMCP = contents.indexOf("mcp") >= 0 || item.tool === "claude";
+      if (!modelCount && state.resultSource && state.resultSource.models_count) modelCount = Number(state.resultSource.models_count) || 0;
+      var contents = resultContents();
+      var hasModels = contents.indexOf("models") >= 0;
+      var hasMCP = contents.indexOf("mcp") >= 0;
+      if (item.tool === "claude") {
+        var toolFiles = resultToolFiles(item.tool, item);
+        var writesModels = false;
+        var writesMCP = false;
+        for (var fi = 0; fi < toolFiles.length; fi++) {
+          var fileKind = harnessFileKind(toolFiles[fi]);
+          if (fileKind === "mcp") writesMCP = true;
+          else if (fileKind === "claude-settings" || fileKind === "claude") writesModels = true;
+        }
+        if (toolFiles.length) {
+          hasModels = hasModels && writesModels;
+          hasMCP = hasMCP && writesMCP;
+        }
+      }
       var parts = [];
-      if (modelCount > 0) parts.push(modelCount + " 个模型");
+      if (hasModels && modelCount > 0) parts.push(modelCount + " 个模型");
       if (hasMCP) parts.push("4 项 MCP");
       var headline = parts.length ? parts.join(" · ") : "配置已同步";
       var detail = "";
@@ -4688,7 +4731,7 @@
           setApplying(false);
           var data = res.data || {};
           var msg = data.error || data.message || (data.failure && (data.failure.reason || data.failure.class)) || "写入失败，请重新预览后重试。";
-          if (res.status === 409 && (data.code === "confirm_expired" || data.code === "sync_changed" || data.code === "operation_conflict")) {
+          if ((res.status === 409 && (data.code === "confirm_expired" || data.code === "sync_changed" || data.code === "operation_conflict")) || (res.status === 403 && data.code === "confirm_invalid")) {
             state.token = "";
             showConfirmError(msg);
             return;
@@ -4750,6 +4793,13 @@
         if (state.applying) return;
         var sel = state.preview && state.preview.selection ? state.preview.selection : state.selection;
         refreshAndPreview(sel, "");
+      });
+    }
+    if (errorRetry) {
+      errorRetry.addEventListener("click", function () {
+        if (state.applying) return;
+        var sel = state.preview && state.preview.selection ? state.preview.selection : state.selection;
+        refreshAndPreview(sel || initialSelection(), "");
       });
     }
     if (uncomparedRetry) {
@@ -4828,6 +4878,8 @@
         if (res.ok && res.data && res.data.last_sync) {
           var ls = res.data.last_sync;
           state.resultTargets = (ls.targets || (res.data.confirmed_scope && res.data.confirmed_scope.targets) || []).slice();
+          state.resultContents = (ls.contents || (res.data.confirmed_scope && res.data.confirmed_scope.contents) || []).slice();
+          state.resultSource = res.data.source || null;
           if (res.data.confirmed_scope && res.data.confirmed_scope.targets) {
             state.confirmedTargets = res.data.confirmed_scope.targets.slice();
             state.confirmedContents = (res.data.confirmed_scope.contents || []).slice();

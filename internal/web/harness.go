@@ -932,7 +932,7 @@ func startupRestoreSummary(at string, item HarnessStartupItem) string {
 		status = item.Status
 	}
 	if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(at)); err == nil {
-		return parsed.Format("15:04") + " · " + status
+		return parsed.In(time.Local).Format("15:04") + " · " + status
 	}
 	return status
 }

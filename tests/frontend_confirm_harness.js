@@ -5691,6 +5691,8 @@
     };
     env.el("harness-sync-loading", "DIV");
     env.el("harness-sync-error", "P").hidden = true;
+    env.el("harness-sync-error-text", "SPAN");
+    env.el("harness-sync-error-retry", "BUTTON").textContent = "重新获取并比对";
     env.el("harness-sync-uncompared", "DIV").hidden = true;
     env.el("harness-sync-uncompared-summary", "SPAN");
     env.el("harness-sync-uncompared-list", "UL");
@@ -6137,6 +6139,7 @@
       keyMode: "ok", modelsMode: "ok", previewCalls: 0,
       preview: {
         selection: { targets: ["dsh", "claude"], contents: ["models", "mcp"], default_model: "", change_default_model: false },
+        source: syncSourceView({ models_count: 3 }),
         targets: [
           { tool: "dsh", changed_files: 1, files: [{ path: "/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", existed: true, changed: true, added: 0, updated: 1, removed: 0, retained: 1 }] },
           { tool: "claude", changed_files: 2, files: [
@@ -6176,11 +6179,143 @@
     var claudeRow = env.el("harness-sync-result-body").children[1];
     assert(claudeRow && claudeRow.getAttribute("data-harness-result-tool") === "claude", "claude result row missing");
     var configText = claudeRow.children[3].textContent;
+    assertContains(configText, "3 个模型 · 4 项 MCP", "claude result should show both model and MCP counts when both are written");
     assertContains(configText, "明文密钥已写入，实际生效情况未验证", "claude result simplification missing");
     assertNotContains(configText, "settings.json", "claude result repeated file paths");
     assertNotContains(configText, "运行新进程", "claude result kept verbose server description");
     assert(env.el("harness-sync-result-next-text").textContent === "下次重建时将自动恢复 DSH；Codex 和 Claude Code 需手动同步。",
       "result next text mismatch: " + env.el("harness-sync-result-next-text").textContent);
+  });
+
+  scenario("harness sync 403 confirm_invalid re-previews once without the old token", async function () {
+    var env = harnessSyncEnv();
+    var base = harnessSyncResponder(env, {
+      keyMode: "ok", modelsMode: "ok", previewCalls: 0, previewPath: "/home/ubuntu/.codex/config.toml"
+    });
+    var previewBodies = [];
+    env.respond = function (req) {
+      if (req.path === "/api/sync/preview" && req.method === "POST") {
+        previewBodies.push(req.body);
+        if (req.body.confirm_token) {
+          return { status: 403, data: { code: "confirm_invalid", error: "确认已失效，请重新预览。" } };
+        }
+        return {
+          status: 200,
+          data: { preview: harnessSyncPreviewFixture("/home/ubuntu/.codex/config.toml"), confirm_token: "fresh-token-" + previewBodies.length }
+        };
+      }
+      return base(req);
+    };
+    env.load();
+    await env.flush(120);
+    assert(previewBodies.length === 1 && !previewBodies[0].confirm_token, "initial preview should not carry a confirm token");
+    env.el("harness-sync-scope-open").click();
+    await env.flush();
+    env.el("harness-sync-scope-apply").click();
+    await env.flush(200);
+    assert(previewBodies.length === 3, "403 confirm_invalid should re-preview once, got " + previewBodies.length + " preview calls");
+    assert(previewBodies[1].confirm_token === "fresh-token-1", "scope re-preview did not carry the active token");
+    assert(!previewBodies[2].confirm_token, "auto retry still carried the invalid token");
+    assert(env.el("harness-sync-error").hidden, "error banner shown after successful confirm_invalid retry");
+    assert(!env.el("harness-sync-step-preview").hidden, "preview panel hidden after successful confirm_invalid retry");
+    assert(!env.el("harness-sync-to-confirm").hidden, "confirm entry hidden after successful confirm_invalid retry");
+    assertContains(env.el("harness-sync-preview-warning").textContent, "确认已失效", "confirm_invalid retry warning missing");
+  });
+
+  scenario("harness sync error state keeps retry entry and limits invalid-token retries", async function () {
+    var env = harnessSyncEnv();
+    var base = harnessSyncResponder(env, {
+      keyMode: "ok", modelsMode: "ok", previewCalls: 0, previewPath: "/home/ubuntu/.codex/config.toml"
+    });
+    var previewBodies = [];
+    var failNoToken = false;
+    env.respond = function (req) {
+      if (req.path === "/api/sync/preview" && req.method === "POST") {
+        previewBodies.push(req.body);
+        if (req.body.confirm_token) {
+          return { status: 403, data: { code: "confirm_invalid", error: "确认已失效，请重新预览。" } };
+        }
+        if (failNoToken) {
+          return { status: 403, data: { code: "confirm_invalid", error: "确认已失效，请重新预览。" } };
+        }
+        return {
+          status: 200,
+          data: { preview: harnessSyncPreviewFixture("/home/ubuntu/.codex/config.toml"), confirm_token: "fresh-token-" + previewBodies.length }
+        };
+      }
+      return base(req);
+    };
+    env.load();
+    await env.flush(120);
+    env.el("harness-sync-scope-open").click();
+    await env.flush();
+    failNoToken = true;
+    env.el("harness-sync-scope-apply").click();
+    await env.flush(200);
+    assert(previewBodies.length === 3, "invalid token should auto retry at most once, got " + previewBodies.length + " preview calls");
+    assert(!env.el("harness-sync-error").hidden, "error banner stayed hidden after failed retry");
+    assertContains(env.el("harness-sync-error-text").textContent, "确认已失效", "error banner message missing");
+    assert(env.el("harness-sync-step-preview").hidden, "preview panel visible in error state");
+    assert(env.el("harness-sync-error-retry").hidden === false, "error banner lost its retry button");
+    assertContains(env.el("harness-sync-error-retry").textContent, "重新获取并比对", "error retry button label mismatch");
+
+    failNoToken = false;
+    env.el("harness-sync-error-retry").click();
+    await env.flush(200);
+    assert(previewBodies.length === 4, "error retry button did not start a new preview");
+    assert(!previewBodies[3].confirm_token, "error retry should drop the old confirm token");
+    assert(env.el("harness-sync-error").hidden, "error banner stayed visible after retry succeeded");
+    assert(!env.el("harness-sync-step-preview").hidden, "preview panel stayed hidden after retry succeeded");
+  });
+
+  scenario("harness sync MCP-only result omits model count and shows MCP summary", async function () {
+    var env = harnessSyncEnv();
+    var preview = {
+      selection: { targets: ["claude"], contents: ["mcp"], default_model: "", change_default_model: false },
+      source: syncSourceView({ models_count: 3 }),
+      targets: [{
+        tool: "claude", changed_files: 1, files: [
+          { path: "/home/ubuntu/.claude/settings.json", existed: true, changed: false, added: 0, updated: 0, removed: 0 },
+          { path: "/home/ubuntu/.claude.json", existed: true, changed: true, added: 0, updated: 1, removed: 0 }
+        ]
+      }],
+      warnings: [], has_changes: true, changes: 1, total_files: 2, blocked: false
+    };
+    var base = harnessSyncResponder(env, { keyMode: "ok", modelsMode: "ok", previewCalls: 0, preview: preview });
+    env.respond = function (req) {
+      if (req.path === "/api/sync/apply" && req.method === "POST") {
+        return { status: 200, data: { operation_id: "op-sync-mcp" } };
+      }
+      if (req.path === "/api/sync/operations/op-sync-mcp" && req.method === "GET") {
+        return {
+          status: 200,
+          data: {
+            id: "op-sync-mcp", status: "done",
+            result: {
+              status: "done",
+              targets: [
+                { tool: "claude", result: "written", key_status: "available", files: ["/home/ubuntu/.claude.json"], description: "已写入明文 Key：~/.claude.json。回读通过 · 生效未验证。运行新进程后才会读取密钥。" }
+              ]
+            }
+          }
+        };
+      }
+      return base(req);
+    };
+    env.load();
+    await env.flush(120);
+    env.el("harness-sync-to-confirm").click();
+    env.el("harness-sync-confirm-submit").click();
+    await env.flush(200);
+    var claudeRow = env.el("harness-sync-result-body").children[0];
+    assert(claudeRow && claudeRow.getAttribute("data-harness-result-tool") === "claude", "claude result row missing");
+    var filesText = claudeRow.children[2].textContent;
+    var configText = claudeRow.children[3].textContent;
+    assertContains(filesText, "~/.claude.json", "MCP result file column missing written file");
+    assertContains(configText, "4 项 MCP", "MCP-only result summary missing MCP count");
+    assertNotContains(configText, "3 个模型", "MCP-only result summary still showed model count");
+    assertNotContains(configText, "个模型", "MCP-only result summary still mentioned models");
+    assertContains(configText, "明文密钥已写入，实际生效情况未验证", "MCP-only Claude description mismatch");
   });
 
   function harnessPageEnv(tool, displayName) {

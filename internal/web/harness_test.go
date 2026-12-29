@@ -244,7 +244,7 @@ func TestHarnessRedirectAndNewSyncFlowMarkup(t *testing.T) {
 		`id="harness-sync-scope-drawer"`, "调整范围", "带回上次范围", "模型和网关配置", "MCP",
 		`id="harness-sync-claude-warning"`, `id="harness-sync-claude-warning-files"`,
 		`id="harness-sync-rebuild-note-text"`, `id="harness-sync-scope-warning-title"`,
-		`id="harness-sync-preview-hint-text"`,
+		`id="harness-sync-preview-hint-text"`, `id="harness-sync-error-retry"`, "重新获取并比对",
 		"下次重建时将自动恢复 DSH 和 Codex；Claude Code 需手动同步。",
 		`id="harness-sync-confirm-submit"`, "确认写入", "刷新", "重新预览", "返回 Harness",
 		`id="harness-sync-diff-table"`, "本地 → 同步后", "查看未变化的文件", "仅重新预览失败项",
@@ -679,5 +679,16 @@ func TestApplyHarnessVersionUpgradeHonorsExplicitVersion(t *testing.T) {
 	res = applyHarnessVersion(context.Background(), cfg, tool, harnessActionUpgrade, "")
 	if !res.OK || res.Version != "2.0.0" {
 		t.Fatalf("latest upgrade = %+v", res)
+	}
+}
+
+func TestStartupRestoreSummaryUsesLocalTimezone(t *testing.T) {
+	previous := time.Local
+	time.Local = time.FixedZone("CST", 8*60*60)
+	defer func() { time.Local = previous }()
+
+	got := startupRestoreSummary("2026-12-29T19:10:00Z", HarnessStartupItem{Status: "skipped"})
+	if got != "03:10 · 启动时跳过" {
+		t.Fatalf("startupRestoreSummary = %q, want local time %q", got, "03:10 · 启动时跳过")
 	}
 }
