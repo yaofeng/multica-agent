@@ -1200,9 +1200,6 @@ func syncItemPresentation(item SyncItemResult) string {
 		}
 		return "内容已是最新，文件没有改动。"
 	case SyncResultSkipped:
-		if item.Tool == "claude" {
-			return "本次未授权明文写入，文件没有改动。"
-		}
 		return "暂不能写入，文件没有改动。"
 	case SyncResultRecovered:
 		desc := "写入中途失败，已改动的原文件已恢复。"
@@ -1667,8 +1664,12 @@ func syncValidateDefaultModel(selection syncSelection, models []render.Model) er
 }
 
 func syncModelSnapshotHash(models []render.Model) string {
+	ordered := append([]render.Model(nil), models...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return ordered[i].ID < ordered[j].ID
+	})
 	hash := sha256.New()
-	for _, model := range models {
+	for _, model := range ordered {
 		fmt.Fprintf(hash, "id:%s;", model.ID)
 		if model.DisplayName != nil {
 			fmt.Fprintf(hash, "name:%s;", *model.DisplayName)

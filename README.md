@@ -21,7 +21,7 @@
 - **配置同步**：按「选择范围 → 预览差异 → 确认写入 → 同步结果」把 Magpie 模型与 MCP 工具写入 DSH、Codex、Claude Code。
 - **重启自动核对**：容器重启后在后台核对已确认的同步范围（仅 Magpie 接管模式，只处理 DSH/Codex）。
 - **Claude MCP 丢失提示**：容器重建导致 `~/.claude.json` 丢失或条目不一致时，在配置同步页提示重新勾选并确认写入。
-- **安全保护**：仅回环监听、会话与 CSRF/同源校验、运行锁、Claude 明文写入需单独授权。
+- **安全保护**：仅回环监听、会话与 CSRF/同源校验、运行锁；Claude 明文写入与其它工具共用配置同步页的一次确认。
 
 ## 3. 快速开始
 
@@ -123,7 +123,7 @@ docker run --rm --log-driver none --user 1000:1000 --entrypoint /bin/cat \
 
 #### 选择范围
 
-选择工具（DSH、Codex、Claude Code）、内容（模型 / MCP）和默认模型。首次进入不预选；选择 Claude Code 会提示将明文写入 Key，后续需单独授权。
+选择工具（DSH、Codex、Claude Code）、内容（模型 / MCP）和默认模型。首次进入不预选；选择 Claude Code 会提示将明文写入 Key，核对写入范围并确认后直接写入。
 
 #### 预览差异
 

@@ -1513,7 +1513,12 @@ func (r *Renderer) renderDSH() (bool, error) {
 		locations[cleanPath] = pickDSHWriteLocation(locations[cleanPath], file.location)
 	}
 	if r.plan != nil {
+		providerPaths := make([]string, 0, len(providerPlans))
 		for cleanPath := range providerPlans {
+			providerPaths = append(providerPaths, cleanPath)
+		}
+		sort.Strings(providerPaths)
+		for _, cleanPath := range providerPaths {
 			r.notePlanPath(cleanPath)
 		}
 		for _, file := range prepared {

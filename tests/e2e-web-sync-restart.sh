@@ -1353,7 +1353,7 @@ KEY = os.environ["FAKE_MAGPIE_KEY"]
 KEY2 = os.environ["FAKE_MAGPIE_KEY2"]
 HOME = api_lib.HOME
 LOST = "容器重建后，Claude Code 的容器内 MCP 配置已丢失，需要重新同步。"
-NEXT = "勾选 Claude Code 的 MCP 并重新预览确认（Claude 每次写入都需单独授权）。"
+NEXT = "勾选 Claude Code 的 MCP 并重新预览确认。"
 
 client = api_lib.login_client()
 previous_at = api_lib.load_json_page("previous-reconcile.json")["at"]

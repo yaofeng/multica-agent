@@ -133,7 +133,7 @@
 <label class="choice wrap"><input type="checkbox" id="sync-target-codex" name="sync-target" value="codex" data-sync-target="codex"{{if .View.ScopeTargetChecked "codex"}} checked{{end}}>
 <b>Codex</b><span class="sub">宿主机共享</span></label>
 <label class="choice wrap"><input type="checkbox" id="sync-target-claude" name="sync-target" value="claude" data-sync-target="claude"{{if .View.ScopeTargetChecked "claude"}} checked{{end}}>
-<b>Claude Code</b><span class="sub">以明文写入 Key，确认时单独授权</span></label>
+<b>Claude Code</b><span class="sub">以明文写入 Key</span></label>
 </div>
 <p class="muted" id="sync-scope-note"{{if not .View.ScopeConfirmed}} hidden{{end}}>取消选择只影响之后的同步，不会删除已经写入的配置。</p>
 </article>
@@ -219,11 +219,6 @@
 <p id="sync-confirm-range"></p>
 <p id="sync-confirm-files"></p>
 <p id="sync-confirm-blocked" class="muted" hidden></p>
-<div id="sync-claude-consent" class="warn" hidden>
-<b>Claude Code · 仅本次授权</b>
-<p id="sync-claude-consent-text"></p>
-<label><input type="checkbox" id="sync-claude-checkbox"> 我同意本次明文写入 Claude Code</label>
-</div>
 <p id="sync-confirm-impact" aria-live="polite"></p>
 <p id="sync-confirm-error" class="error" role="alert" hidden></p>
 </div>

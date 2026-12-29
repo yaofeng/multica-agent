@@ -76,7 +76,7 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 		`id="sync-key-availability"`, `任务密钥可用性`, `data-sync-key-availability`, `data-sync-key-tool="{{.Tool}}"`, `data-sync-key-status="{{.Status}}"`,
 		`服务每次启动会按环境变量重新配置 DSH 和 Codex，在这里对它们的改动会被覆盖，要保留就在 Magpie 页面保存连接。`,
 		`id="sync-targets-card"`, `id="sync-target-dsh"`, `id="sync-target-codex"`, `id="sync-target-claude"`,
-		`没有找到可写入的 profile`, `宿主机共享`, `以明文写入 Key，确认时单独授权`,
+		`没有找到可写入的 profile`, `宿主机共享`, `以明文写入 Key</span>`,
 		`id="sync-scope-note"`, `取消选择只影响之后的同步，不会删除已经写入的配置。`,
 		`id="sync-contents-card"`, `id="sync-content-models"`, `id="sync-content-mcp"`, `id="sync-default-row"`,
 		`模型和网关配置`, `DSH 严格对齐网关，Codex/Claude 保留未识别归属项`, `固定 4 项，只更新地址和鉴权`, `magpie-web-search · magpie-image-gen · magpie-vision · magpie-hub`,
@@ -87,9 +87,7 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 		`id="sync-result-overview"`, `id="sync-result-retry"`, `id="sync-result-refresh"`, `id="sync-result-scope"`,
 		`返回选择范围 →`,
 		`id="sync-confirm-dialog"`, `id="sync-confirm-form"`, `确认写入工具配置？`, `id="sync-confirm-range"`,
-		`id="sync-confirm-files"`, `id="sync-confirm-blocked"`, `id="sync-claude-consent"`, `Claude Code · 仅本次授权`,
-		`id="sync-claude-consent-text"`,
-		`id="sync-claude-checkbox"`, `我同意本次明文写入 Claude Code`, `id="sync-confirm-impact"`,
+		`id="sync-confirm-files"`, `id="sync-confirm-blocked"`, `id="sync-confirm-impact"`,
 		`id="sync-confirm-writing"`, `id="sync-write-steps"`, `id="sync-confirm-back" autofocus`, `id="sync-confirm-submit"`,
 		`<meta name="csrf-token" content="{{.CSRF}}">`,
 	} {
@@ -106,8 +104,10 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 	if strings.Contains(page, "style=") || strings.Contains(page, "onclick=") || strings.Contains(page, "onsubmit=") {
 		t.Error("sync.html must not contain inline styles or handlers")
 	}
-	if strings.Contains(tagFor(t, page, "sync-claude-checkbox"), " checked") {
-		t.Fatal("Claude consent checkbox must start unchecked")
+	for _, absent := range []string{"sync-claude-consent", "sync-claude-checkbox", "我同意本次明文写入 Claude Code", "Claude Code · 仅本次授权"} {
+		if strings.Contains(page, absent) {
+			t.Errorf("sync.html should not contain separate Claude consent markup %q", absent)
+		}
 	}
 
 	js := read(filepath.Join("static", "app.js"))
@@ -133,7 +133,7 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 		"差异行只列出前 80 项，另有 ", "项未列出；新增、更新、删除的数量是完整的。",
 		"删除", "删除 ", "以下模型条目没有受管标记且不在上次同步快照中，默认会保留，不会删除：",
 		"overwrite_unmanaged", "sync-overwrite-unmanaged", "已选择完全覆盖，确认后将清理以下未识别归属的模型条目：",
-		"只选择了 Claude Code，勾选授权后才能写入。", "刷新结果", "结果待核实",
+		"刷新结果", "结果待核实",
 		"暂不能写入，本次不写。",
 	} {
 		if !strings.Contains(js, want) {
@@ -155,7 +155,6 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 		`.sync-result-table th:nth-child(1){width:11em}`,
 		`.sync-result-table th:nth-child(2){width:8.5em}`,
 		`.sync-result-table td:nth-child(2){white-space:nowrap}`,
-		`#sync-claude-consent b{display:block}`,
 		`.page .actionbar{position:sticky;bottom:0}`,
 	} {
 		if !strings.Contains(css, want) {
@@ -578,7 +577,7 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 		}
 	})
 
-	t.Run("takeover overview tile, partial result page and pending sync", func(t *testing.T) {
+	t.Run("takeover overview tile, written result page and pending sync", func(t *testing.T) {
 		g := newMagpieTestGateway(t, magpieDefaultGatewayHandler(magpieTestQueryBody, magpieTestModelsBody))
 		srv, _ := startSyncTestEnv(t, g, func(env *testEnv) {
 			env.cfg.AllowedTargets = []string{g.target, "https://other.example"}
@@ -625,21 +624,21 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 		if err := json.Unmarshal(raw, &overview); err != nil {
 			t.Fatal(err)
 		}
-		if overview.Sync == nil || overview.Sync.Label != "部分完成" || overview.Sync.Tone != "warn" ||
-			overview.Sync.LastStatus != SyncStatusPartial || !overview.Sync.ShowResultLink ||
+		if overview.Sync == nil || overview.Sync.Label != "3 款已写入" || overview.Sync.Tone != "ok" ||
+			overview.Sync.LastStatus != SyncStatusWritten || overview.Sync.ShowResultLink ||
 			!strings.Contains(overview.Sync.Detail, "DSH、Codex、Claude Code") {
-			t.Fatalf("partial overview tile = %+v", overview.Sync)
+			t.Fatalf("written overview tile = %+v", overview.Sync)
 		}
 		if overview.Magpie == nil || overview.Magpie.GoSync || overview.Magpie.NoSyncScopeText != "" {
 			t.Fatalf("overview Magpie after confirm = %+v", overview.Magpie)
 		}
 		overviewPage = syncPageByPath(t, srv, session, "/")
 		for _, want := range []string{
-			`data-sync-tile`, `data-sync-status="partial"`, `class="led warn"`, `<strong>部分完成</strong>`,
-			`DSH、Codex、Claude Code`, `查看结果`, `href="/sync?result=1"`,
+			`data-sync-tile`, `data-sync-status="written"`, `class="led ok"`, `<strong>3 款已写入</strong>`,
+			`DSH、Codex、Claude Code`,
 		} {
 			if !strings.Contains(overviewPage, want) {
-				t.Errorf("overview page after partial sync missing %q", want)
+				t.Errorf("overview page after written sync missing %q", want)
 			}
 		}
 		if strings.Contains(overviewPage, `data-sync-pending="true"`) || strings.Contains(overviewPage, "去同步") {
@@ -656,15 +655,15 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 
 		resultPage := syncPageHTML(t, srv, session, "/sync?result=1")
 		for _, want := range []string{
-			`data-step="result"`, `DSH`, `Codex`, `Claude Code`, `已跳过`,
-			`本次未授权明文写入，文件没有改动。`, `data-sync-result-tool="claude"`,
+			`data-step="result"`, `DSH`, `Codex`, `Claude Code`, `已写入`,
+			`已写入明文 Key`, `data-sync-result-tool="claude"`,
 		} {
 			if !strings.Contains(resultPage, want) {
-				t.Errorf("partial result page missing %q", want)
+				t.Errorf("written result page missing %q", want)
 			}
 		}
 		if !strings.Contains(tagFor(t, resultPage, "sync-result-retry"), "hidden") {
-			t.Error("partial result without recovered tools should hide the retry button")
+			t.Error("written result without recovered tools should hide the retry button")
 		}
 
 		// Same-target key rotation preserves the confirmed scope: no pending
@@ -683,8 +682,8 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 		if err := json.Unmarshal(raw, &overview); err != nil {
 			t.Fatal(err)
 		}
-		if overview.Sync == nil || overview.Sync.Label != "部分完成" || overview.Sync.Tone != "warn" ||
-			overview.Sync.PendingSync || overview.Sync.LastStatus != SyncStatusPartial ||
+		if overview.Sync == nil || overview.Sync.Label != "3 款已写入" || overview.Sync.Tone != "ok" ||
+			overview.Sync.PendingSync || overview.Sync.LastStatus != SyncStatusWritten ||
 			!strings.Contains(overview.Sync.Detail, "DSH、Codex、Claude Code") {
 			t.Fatalf("rotated overview tile = %+v", overview.Sync)
 		}
@@ -715,14 +714,14 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 			t.Fatal(err)
 		}
 		if overview.Sync == nil || overview.Sync.Label != "待同步" || overview.Sync.Tone != "warn" ||
-			!overview.Sync.PendingSync || overview.Sync.LastStatus != SyncStatusPartial ||
+			!overview.Sync.PendingSync || overview.Sync.LastStatus != SyncStatusWritten ||
 			!strings.Contains(overview.Sync.Detail, "DSH、Codex、Claude Code") {
 			t.Fatalf("pending overview tile = %+v", overview.Sync)
 		}
 		overviewPage = syncPageByPath(t, srv, session, "/")
 		for _, want := range []string{
-			`data-sync-pending="true"`, `data-sync-status="partial"`, `class="led warn"`, `<strong>待同步</strong>`,
-			`查看结果`, `DSH、Codex、Claude Code`,
+			`data-sync-pending="true"`, `data-sync-status="written"`, `class="led warn"`, `<strong>待同步</strong>`,
+			`DSH、Codex、Claude Code`,
 		} {
 			if !strings.Contains(overviewPage, want) {
 				t.Errorf("pending overview page missing %q", want)
@@ -731,7 +730,7 @@ func TestSyncScopePageFlowAndResultStates(t *testing.T) {
 		syncPage := syncPageHTML(t, srv, session, "/sync")
 		for _, want := range []string{
 			`data-pending-sync="true"`, `data-sync-pending`, `<strong>待同步</strong>`,
-			`上次同步 `, `部分完成`,
+			`上次同步 `, `3 款已写入`,
 			`data-sync-key-tool="dsh" data-sync-key-status="verification_required"`,
 			`data-sync-key-tool="codex" data-sync-key-status="verification_required"`,
 		} {
@@ -834,7 +833,7 @@ func TestSyncResultTemplateStates(t *testing.T) {
 			`请检查目录权限、磁盘空间或文件占用情况后重试。`,
 			`未写入`, `已恢复原文件`, `写入中途失败，已改动的原文件已恢复。原因：回读不一致。`,
 			`请检查目录权限、磁盘空间或文件占用情况后重试。`,
-			`本次未授权明文写入，文件没有改动。`, `已跳过`,
+			`暂不能写入，文件没有改动。`, `已跳过`,
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("result states missing %q", want)

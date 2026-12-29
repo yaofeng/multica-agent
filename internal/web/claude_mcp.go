@@ -12,7 +12,7 @@ import (
 const (
 	claudeMCPLostMessage       = "容器重建后，Claude Code 的容器内 MCP 配置已丢失，需要重新同步。"
 	nativeClaudeMCPLostMessage = "Claude Code 的 MCP 配置已丢失，需要重新同步。"
-	claudeMCPLostNextStep      = "勾选 Claude Code 的 MCP 并重新预览确认（Claude 每次写入都需单独授权）。"
+	claudeMCPLostNextStep      = "勾选 Claude Code 的 MCP 并重新预览确认。"
 	claudeMCPLostAction        = SyncReconcileActionPreview
 )
 

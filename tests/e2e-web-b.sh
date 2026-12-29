@@ -1585,9 +1585,9 @@ import api_lib
 
 target = os.environ["MAGPIE_TARGET"]
 key = os.environ["FAKE_MAGPIE_KEY"]
-CLAUDE_SKIP = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在配置同步中单独确认。"
+CLAUDE_SKIP = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在配置同步中预览并确认写入。"
 CLAUDE_PREFIX = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在"
-CLAUDE_SUFFIX = "中单独确认。"
+CLAUDE_SUFFIX = "中预览并确认写入。"
 PARTIAL_SUMMARY = "DSH、Codex 已配置；模型列表没有取到，可用模型清单没有更新。"
 PARTIAL_NEXT = "工具已可使用。请检查 Magpie 网关的地址、密钥与模型列表接口后重试，重试不会重复写入。"
 settings_before = open("/tmp/e2e/home/.claude/settings.json", "rb").read()
@@ -1714,7 +1714,7 @@ import api_lib
 target = os.environ["MAGPIE_TARGET"]
 key = os.environ["FAKE_MAGPIE_KEY"]
 NO_SYNC = "已接管 Magpie。目前还没有已确认的同步范围，工具配置不会被改动。"
-CLAUDE_SKIP = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在配置同步中单独确认。"
+CLAUDE_SKIP = "启动时的自动配置没有写入 Claude 的密钥，因为它会以明文保存。需要时请在配置同步中预览并确认写入。"
 before = json.load(open("/tmp/e2e/c2-before.json", encoding="utf-8"))
 client = api_lib.login_client()
 time.sleep(1.0)

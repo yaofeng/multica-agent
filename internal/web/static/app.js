@@ -3697,9 +3697,6 @@
     var confirmRange = document.getElementById("sync-confirm-range");
     var confirmFiles = document.getElementById("sync-confirm-files");
     var confirmBlocked = document.getElementById("sync-confirm-blocked");
-    var claudeConsent = document.getElementById("sync-claude-consent");
-    var claudeConsentText = document.getElementById("sync-claude-consent-text");
-    var claudeCheckbox = document.getElementById("sync-claude-checkbox");
     var confirmImpact = document.getElementById("sync-confirm-impact");
     var confirmError = document.getElementById("sync-confirm-error");
     var confirmWriting = document.getElementById("sync-confirm-writing");
@@ -4114,7 +4111,7 @@
       var message = info.message || (nativeMode
         ? "Claude Code 的 MCP 配置已丢失，需要重新同步。"
         : "容器重建后，Claude Code 的容器内 MCP 配置已丢失，需要重新同步。");
-      var nextStep = info.next_step || "勾选 Claude Code 的 MCP 并重新预览确认（Claude 每次写入都需单独授权）。";
+      var nextStep = info.next_step || "勾选 Claude Code 的 MCP 并重新预览确认。";
       setHidden(claudeWarningTop, !lost);
       setHidden(claudeWarning, !lost);
       if (claudeWarningTopMessage) {
@@ -4842,9 +4839,6 @@
         return { label: "暂不能写入", className: "badge warn" };
       }
       var changed = target.changed_files || 0;
-      if (target.tool === "claude" && changed > 0) {
-        return { label: "待授权", className: "badge warn" };
-      }
       if (changed > 0) {
         return { label: changed + " 个文件有变化", className: "badge ok" };
       }
@@ -5344,9 +5338,6 @@
         state.token = "";
         cancelSyncToken(token);
       }
-      if (claudeCheckbox) {
-        claudeCheckbox.checked = false;
-      }
       if (overwriteUnmanagedBox) {
         overwriteUnmanagedBox.checked = false;
       }
@@ -5378,20 +5369,9 @@
           active.push(target);
         }
       }
-      var claudeTarget = null;
-      for (var j = 0; j < active.length; j++) {
-        if (active[j].tool === "claude") {
-          claudeTarget = active[j];
-          break;
-        }
-      }
-      var consent = !!(claudeTarget && claudeCheckbox && claudeCheckbox.checked);
       var writeTargets = [];
       var files = 0;
       for (var k = 0; k < active.length; k++) {
-        if (active[k].tool === "claude" && !consent) {
-          continue;
-        }
         writeTargets.push(active[k]);
         files += active[k].changed_files || 0;
       }
@@ -5400,8 +5380,6 @@
         active: active,
         blockedTargets: blockedTargets,
         recheckTargets: recheckTargets,
-        claudeTarget: claudeTarget,
-        consent: consent,
         writeTargets: writeTargets,
         files: files
       };
@@ -5431,22 +5409,8 @@
       if (confirmTitle && !state.applying) {
         confirmTitle.textContent = recheckOnly ? "确认并核对任务密钥？" : "确认写入工具配置？";
       }
-      if (claudeConsent) {
-        claudeConsent.hidden = !info.claudeTarget;
-      }
-      if (!info.claudeTarget && claudeCheckbox) {
-        claudeCheckbox.checked = false;
-      }
       if (confirmImpact) {
-        if (info.claudeTarget && !info.consent) {
-          if (info.active.length === 1 && info.targets.length === 1) {
-            confirmImpact.textContent = "只选择了 Claude Code，勾选授权后才能写入。";
-          } else if (info.writeTargets.length > 0) {
-            confirmImpact.textContent = "不写 Claude Code：写入 " + targetNames(info.writeTargets) + " 的 " + info.files + " 个文件。";
-          } else {
-            confirmImpact.textContent = "不写 Claude Code：没有需要写入的文件。";
-          }
-        } else if (recheckOnly) {
+        if (recheckOnly) {
           confirmImpact.textContent = "文件已是最新，本次只重新核对 " + targetNames(info.recheckTargets) + " 的任务密钥地址，不改动文件。";
         } else if (info.writeTargets.length > 0) {
           var impactText = "写入 " + info.writeTargets.length + " 款工具的 " + info.files + " 个文件。";
@@ -5500,9 +5464,6 @@
           confirmBlocked.hidden = true;
         }
       }
-      if (claudeConsentText) {
-        claudeConsentText.textContent = claudeWriteText(info.claudeTarget);
-      }
       updateConfirmImpact();
     }
 
@@ -5532,9 +5493,6 @@
       }
       if (confirmSubmit) {
         confirmSubmit.disabled = false;
-      }
-      if (claudeCheckbox) {
-        claudeCheckbox.checked = false;
       }
     }
 
@@ -5599,9 +5557,6 @@
         return;
       }
       hideConfirmDialog();
-      if (claudeCheckbox) {
-        claudeCheckbox.checked = false;
-      }
       if (state.token) {
         var token = state.token;
         state.token = "";
@@ -5701,11 +5656,7 @@
         updateConfirmImpact();
         return;
       }
-      var consent = !!(info.claudeTarget && claudeCheckbox && claudeCheckbox.checked);
       var token = state.token;
-      if (claudeCheckbox) {
-        claudeCheckbox.checked = false;
-      }
       state.applyPending = true;
       state.applying = true;
       if (confirmError) {
@@ -5732,7 +5683,7 @@
         confirmSubmit.disabled = true;
       }
       renderInitialWriteSteps();
-      syncRequest("POST", "/api/sync/apply", { confirm_token: token, claude_consent: consent }, 20000, false).then(function (res) {
+      syncRequest("POST", "/api/sync/apply", { confirm_token: token }, 20000, false).then(function (res) {
         if (!res || res.redirect) {
           return;
         }
@@ -6255,9 +6206,6 @@
 
     function resultToScope() {
       state.token = "";
-      if (claudeCheckbox) {
-        claudeCheckbox.checked = false;
-      }
       clearPreviewState();
       showResultError("");
       setActiveStep("scope");
@@ -6324,15 +6272,6 @@
     }
     if (sourceRetry) {
       sourceRetry.addEventListener("click", handleSourceRetry);
-    }
-    if (claudeCheckbox) {
-      claudeCheckbox.addEventListener("change", function () {
-        if (confirmError) {
-          confirmError.textContent = "";
-          confirmError.hidden = true;
-        }
-        updateConfirmImpact();
-      });
     }
     if (confirmBack) {
       confirmBack.addEventListener("click", backFromConfirm);
@@ -6404,7 +6343,6 @@
       }
       if (event.key === "Tab") {
         trapDrawerFocus(event, confirmDialog, false, [
-          "sync-claude-checkbox",
           "sync-confirm-back",
           "sync-confirm-submit"
         ]);
@@ -6416,9 +6354,6 @@
       if (state.reconcileRetryPending) {
         state.reconcileRetryPending = false;
         updateReconcileUI(state.reconcile);
-      }
-      if (claudeCheckbox) {
-        claudeCheckbox.checked = false;
       }
       state.applying = false;
       state.applyPending = false;

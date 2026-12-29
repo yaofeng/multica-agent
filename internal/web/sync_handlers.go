@@ -283,7 +283,7 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		ConfirmToken  string `json:"confirm_token"`
-		ClaudeConsent bool   `json:"claude_consent"`
+		ClaudeConsent bool   `json:"claude_consent"` // legacy field; Claude no longer needs separate consent
 	}
 	if !decodeRequestJSON(w, r, &req) {
 		return
@@ -355,14 +355,6 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 		writeJSONErrorCode(w, http.StatusConflict, syncCodeSyncChanged, "来源或文件有变化，请重新预览。")
 		return
 	}
-	skipClaude := true
-	if req.ClaudeConsent {
-		for _, target := range prepared.Plan.Targets {
-			if target.Tool == "claude" && !target.Blocked {
-				skipClaude = false
-			}
-		}
-	}
 	now := s.cfg.Now().UTC().Format(time.RFC3339Nano)
 	pending := syncPendingSummary(now, selection, prepared.Connection)
 	if err := s.runtime.store.Update(func(state *State) error {
@@ -411,7 +403,7 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 	unlockRender := func() { s.runtime.magpieRenderMu.Unlock() }
 	locksOwned = false
 	renderOwned = false
-	go s.runSyncOperation(op.ID, prepared.Plan, cfg, selection, prepared.Connection, skipClaude, release, unlockRender)
+	go s.runSyncOperation(op.ID, prepared.Plan, cfg, selection, prepared.Connection, release, unlockRender)
 	writeJSON(w, http.StatusOK, map[string]any{"operation_id": op.ID, "operation": op})
 }
 
@@ -475,7 +467,7 @@ func syncStepFailure(item SyncItemResult) *FailureInfo {
 	return &FailureInfo{Class: class, Reason: reason, NextStep: SyncResultNextStep(item)}
 }
 
-func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render.Config, selection syncSelection, binding SyncConnectionBinding, skipClaude bool, release, unlockRender func()) {
+func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render.Config, selection syncSelection, binding SyncConnectionBinding, release, unlockRender func()) {
 	defer release()
 	defer unlockRender()
 	defer func() {
@@ -487,7 +479,6 @@ func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render
 		}
 	}()
 	applyResult := render.Apply(cfg, plan, render.ApplyOptions{
-		SkipClaude: skipClaude,
 		Progress: func(event render.ApplyProgress) {
 			s.updateSyncOperationProgress(opID, event)
 		},
