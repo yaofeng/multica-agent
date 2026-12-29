@@ -328,7 +328,8 @@ func TestMulticaOverviewStylesAreResponsive(t *testing.T) {
 		`@media(max-width:1100px)`,
 		`@media(max-width:760px)`,
 		`@media(max-width:520px)`,
-		`.workspace-control .workspace-row .field{min-width:0}`,
+		`.workspace-control .workspace-row .field{min-width:0;flex-basis:100%}`,
+		`.magpie-limits .muted .nowrap{white-space:normal}`,
 		`.multica-overview{grid-template-columns:repeat(2,minmax(0,1fr))}`,
 		`.multica-overview{grid-template-columns:minmax(0,1fr)}`,
 	} {
