@@ -439,3 +439,7 @@ button.lnk{border:0;background:transparent;padding:0;min-height:0;box-shadow:non
   .overview-kv > div{grid-template-columns:minmax(0,1fr);gap:1px}
   .card h3.overview-title{font-size:12px}
 }
+@media(max-width:520px){
+  .workspace-control .workspace-row .field{min-width:0;flex-basis:100%}
+  .magpie-limits .muted .nowrap{white-space:normal}
+}

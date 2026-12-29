@@ -86,15 +86,8 @@ func parsePageTemplate(name string) (*template.Template, error) {
 		"text": func(value string) template.HTML {
 			return template.HTML(template.HTMLEscapeString(value))
 		},
-		// breakCost adds a line-break opportunity after the US$ currency
-		// prefix without changing the cell's text content.
-		"breakCost": func(value string) template.HTML {
-			if rest, ok := strings.CutPrefix(value, "US$"); ok {
-				return template.HTML("US$<wbr>" + template.HTMLEscapeString(rest))
-			}
-			return template.HTML(template.HTMLEscapeString(value))
-		},
 		"magpieTokens":           magpieFormatTokens,
+		"magpieTokensM":          magpieFormatTokensM,
 		"adminTime":              formatAdminTime,
 		"syncTime":               formatSyncTime,
 		"syncResultDescription":  SyncResultRowDescription,

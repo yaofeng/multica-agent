@@ -3121,6 +3121,31 @@
     assert(env.requests.length === 0, "model search triggered network requests");
   });
 
+  scenario("magpie server fragments keep new cost, M-token, and K-unit formats", async function () {
+    var env = createEnv({ magpie: true });
+    var queryHtml = '<div class="magpie-query"><table><tr data-magpie-period="30d"><td>近 30 天</td><td>159.51</td></tr></table><div id="magpie-top-models-content"><span>2318M tokens</span></div></div>';
+    var modelsHtml = '<div class="magpie-models"><table><tr data-magpie-model-row><td>group/deepseek-v4.1-flash</td><td aria-label="上下文 1024K">1024K</td><td aria-label="最大输出 384K">384K</td></tr></table></div>';
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/key/query" && req.method === "POST") {
+        return magpieFragmentResponse(queryHtml, "<p>M</p>", "<p>S</p>");
+      }
+      if (req.path === "/api/magpie/models/refresh" && req.method === "POST") {
+        return magpieFragmentResponse("<p>Q</p>", modelsHtml, "<p>S</p>");
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("magpie-query-button").click();
+    await env.flush();
+    assertContains(env.el("magpie-query-result").innerHTML, "159.51", "formatted cost missing from query fragment");
+    assertNotContains(env.el("magpie-query-result").innerHTML, "US$", "query fragment still showed US$ prefix");
+    assertContains(env.el("magpie-query-result").innerHTML, "2318M tokens", "M-unit top model tokens missing from query fragment");
+    clickMagpieRetry(env, "models");
+    await env.flush();
+    assertContains(env.el("magpie-models-result").innerHTML, "上下文 1024K", "K-unit context missing from models fragment");
+    assertContains(env.el("magpie-models-result").innerHTML, "最大输出 384K", "K-unit max output missing from models fragment");
+  });
+
   scenario("magpie query success updates merged key models fragment and clears stale copy on failure", async function () {
     var env = createEnv({ magpie: true });
     var calls = 0;
@@ -5639,6 +5664,35 @@
     assert(env.el("workspace-overview-empty").textContent === "工作区查询失败，可点击「重新查询」重试。",
       "workspace HTTP failure did not update overview placeholder");
     assert(env.el("overview-workspaces").textContent === "", "overview block unexpectedly rewritten");
+  });
+
+  scenario("multica workspace preview from unset shows 未设置 and confirms change", async function () {
+    var env = createEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/multica/workspaces/preview" && req.method === "POST") {
+        return { status: 200, data: { old: "", new: "ws-ops", changed: true, confirm_token: "ws-ops-token" } };
+      }
+      if (req.path === "/api/multica/confirm/cancel" && req.method === "POST") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      if (req.path === "/api/multica/workspaces/change" && req.method === "POST") {
+        return { status: 200, data: { ok: true } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("workspace-select").value = "ws-ops";
+    env.el("workspace-change").click();
+    await env.flush();
+    assert(env.dialog.open, "workspace preview confirm dialog not open");
+    assertContains(env.el("confirm-body").textContent, "原工作区：未设置", "workspace preview did not label an unset default workspace");
+    assertContains(env.el("confirm-body").textContent, "新工作区：ws-ops", "workspace preview new value missing");
+    env.el("confirm-ok").click();
+    await env.flush();
+    var changes = env.requestsTo("/api/multica/workspaces/change");
+    assert(changes.length === 1 && changes[0].body.workspace === "ws-ops" && changes[0].body.confirm_token === "ws-ops-token",
+      "workspace change did not submit confirmed workspace and token");
+    assert(env.reloads === 1, "workspace change did not reload after success");
   });
 
   async function main() {

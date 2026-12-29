@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -426,23 +427,21 @@ func magpieFormatFloat(value float64) string {
 	return strconv.FormatFloat(value, 'f', -1, 64)
 }
 
+// magpieFormatCost renders a cost with two fixed decimal places and thousands
+// separators, without a currency prefix.
 func magpieFormatCost(text string, present bool) string {
 	if !present {
 		return "未知"
 	}
 	value, err := strconv.ParseFloat(text, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 		return "未知"
 	}
-	formatted := strconv.FormatFloat(value, 'f', 4, 64)
-	if strings.Contains(formatted, ".") {
-		formatted = strings.TrimRight(formatted, "0")
-		formatted = strings.TrimRight(formatted, ".")
+	formatted := strconv.FormatFloat(value, 'f', 2, 64)
+	if formatted == "-0.00" {
+		formatted = "0.00"
 	}
-	if formatted == "-0" || formatted == "" {
-		formatted = "0"
-	}
-	return "US$" + magpieGroupThousands(formatted)
+	return magpieGroupThousands(formatted)
 }
 
 // magpieFormatTokens renders a token count with a dynamic K/M unit while
@@ -477,6 +476,33 @@ func magpieFormatTokens(text string) string {
 	}
 	scaled := magpieRoundDivInt(value, 1000000)
 	return magpieGroupThousands(scaled.String()) + "M"
+}
+
+// magpieFormatTokensM renders large token counts in whole M units without
+// thousands separators (for example 2317635698 -> "2318M"). Counts below one
+// million fall back to the page's dynamic K/M formatting.
+func magpieFormatTokensM(text string) string {
+	if text == "" || text == MagpieUnknownText {
+		return text
+	}
+	digits := strings.ReplaceAll(text, ",", "")
+	if digits == "" {
+		return text
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return magpieFormatTokens(text)
+		}
+	}
+	value, ok := new(big.Int).SetString(digits, 10)
+	if !ok {
+		return text
+	}
+	million := big.NewInt(1000000)
+	if value.Cmp(million) < 0 {
+		return magpieFormatTokens(text)
+	}
+	return magpieRoundDivInt(value, 1000000).String() + "M"
 }
 
 func magpieRoundDivInt(value *big.Int, divisor int64) *big.Int {
@@ -529,6 +555,37 @@ func magpieGroupThousands(text string) string {
 	}
 	builder.WriteString(rest)
 	return builder.String()
+}
+
+// magpieFormatK renders a model context or output limit in whole K units,
+// rounding to the nearest K (for example 1048576 -> "1024K").
+func magpieFormatK(text string) string {
+	if text == "" || text == MagpieUnknownText {
+		return text
+	}
+	cleaned := strings.ReplaceAll(text, ",", "")
+	if cleaned == "" {
+		return text
+	}
+	allDigits := true
+	for _, r := range cleaned {
+		if r < '0' || r > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		value, ok := new(big.Int).SetString(cleaned, 10)
+		if !ok {
+			return text
+		}
+		return magpieRoundDivInt(value, 1024).String() + "K"
+	}
+	value, err := strconv.ParseFloat(cleaned, 64)
+	if err != nil || value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+		return text
+	}
+	return strconv.FormatFloat(math.Round(value/1024), 'f', 0, 64) + "K"
 }
 
 func magpieDisplayCount(text string) string {
@@ -1256,13 +1313,13 @@ func parseMagpieModelsResponse(raw map[string]any, now time.Time) (*MagpieModels
 			f := magpieMalformedFailure()
 			return nil, &f
 		} else if present {
-			entry.Context = magpieDisplayCount(text)
+			entry.Context = magpieFormatK(text)
 		} else if nested, ok := magpieObject(object["top_provider"]); ok {
 			if text, present, valid := magpieNumberField(nested, "context_length", "context_window"); !valid {
 				f := magpieMalformedFailure()
 				return nil, &f
 			} else if present {
-				entry.Context = magpieDisplayCount(text)
+				entry.Context = magpieFormatK(text)
 			}
 		} else if object["top_provider"] != nil {
 			f := magpieMalformedFailure()
@@ -1272,13 +1329,13 @@ func parseMagpieModelsResponse(raw map[string]any, now time.Time) (*MagpieModels
 			f := magpieMalformedFailure()
 			return nil, &f
 		} else if present {
-			entry.MaxOutput = magpieDisplayCount(text)
+			entry.MaxOutput = magpieFormatK(text)
 		} else if nested, ok := magpieObject(object["top_provider"]); ok {
 			if text, present, valid := magpieNumberField(nested, "max_completion_tokens", "max_output_tokens", "max_tokens"); !valid {
 				f := magpieMalformedFailure()
 				return nil, &f
 			} else if present {
-				entry.MaxOutput = magpieDisplayCount(text)
+				entry.MaxOutput = magpieFormatK(text)
 			}
 		}
 		if modalities, ok := parseMagpieModalities(object); !ok {

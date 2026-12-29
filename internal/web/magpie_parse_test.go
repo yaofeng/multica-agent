@@ -98,13 +98,13 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	today, week, month := view.Usage[0], view.Usage[1], view.Usage[2]
 	if today.Label != "今天" || today.Calls != "2" || today.Errors != "1" || today.Input != "10" ||
 		today.Output != "20" || today.CacheRead != "3" || today.CacheWrite != "4" ||
-		today.Total != "37" || today.Cost != "US$0.0012" {
+		today.Total != "37" || today.Cost != "0.00" {
 		t.Fatalf("today = %+v", today)
 	}
-	if week.Label != "近 7 天" || week.Calls != "0" || week.Total != "0" || week.Cost != "US$0" {
+	if week.Label != "近 7 天" || week.Calls != "0" || week.Total != "0" || week.Cost != "0.00" {
 		t.Fatalf("7d = %+v", week)
 	}
-	if month.Label != "近 30 天" || month.Calls != "9" || month.Total != "未知" || month.Cost != "US$1.5" || month.Errors != "未知" {
+	if month.Label != "近 30 天" || month.Calls != "9" || month.Total != "未知" || month.Cost != "1.50" || month.Errors != "未知" {
 		t.Fatalf("30d = %+v", month)
 	}
 	if len(view.Limits) != 3 {
@@ -113,7 +113,7 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	first := view.Limits[0]
 	if first.Period != "今天" || first.Model != "m1" || first.Exhausted != "已耗尽" ||
 		first.ResetAt != "2026-12-24 00:00:00 UTC+8" || first.Tokens != "100" || first.TokenLimit != "1,000" ||
-		first.Cost != "US$0.25" || first.CostLimit != "US$5" || first.AccountUse != "12.5%" || first.UsedPct != "90%" {
+		first.Cost != "0.25" || first.CostLimit != "5.00" || first.AccountUse != "12.5%" || first.UsedPct != "90%" {
 		t.Fatalf("first limit = %+v", first)
 	}
 	if !view.Limits[1].Total || view.Limits[1].Period != "总额" || view.Limits[1].Model != "" ||
@@ -134,7 +134,7 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	html := renderMagpieTestTemplate(t, "magpie-query-result", page)
 	for _, want := range []string{
 		"2026-12-23 14:32 UTC+8 查询成功", "示***", "1.2.3", "只读", "只读密钥只能查看信息和用量，不能用于同步",
-		"今天", "2 次", "37 tokens", "US$<wbr>0.0012", "近 7 天", "近 30 天", "已耗尽",
+		"今天", "2 次", "37 tokens", "0.00", "近 7 天", "近 30 天", "已耗尽",
 		"<div class=\"table-wrap\"><table class=\"tbl\">",
 		"<div class=\"table-wrap\"><table class=\"tbl magpie-usage-breakdown\">",
 		"<thead><tr><th>构成</th><th class=\"num\" data-magpie-period=\"today\">今天</th><th class=\"num\" data-magpie-period=\"7d\">近 7 天</th><th class=\"num\" data-magpie-period=\"30d\">近 30 天</th></tr></thead>",
@@ -347,19 +347,19 @@ func TestParseMagpieModelsResponseAndDisplay(t *testing.T) {
 		t.Fatalf("models view = %+v", view)
 	}
 	if view.Models[0].ID != "example/model" || view.Models[0].Label != "示例模型" ||
-		view.Models[0].Context != "32,768" || view.Models[0].MaxOutput != "4,096" || view.Models[0].Modalities != "文本" {
+		view.Models[0].Context != "32K" || view.Models[0].MaxOutput != "4K" || view.Models[0].Modalities != "文本" {
 		t.Fatalf("model 0 = %+v", view.Models[0])
 	}
-	if view.Models[1].Label != "未知" || view.Models[1].Context != "128,000" || view.Models[1].MaxOutput != "16,384" || view.Models[1].Modalities != "文本、图像" {
+	if view.Models[1].Label != "未知" || view.Models[1].Context != "125K" || view.Models[1].MaxOutput != "16K" || view.Models[1].Modalities != "文本、图像" {
 		t.Fatalf("model 1 = %+v", view.Models[1])
 	}
-	if view.Models[2].Context != "1,048,576" || view.Models[2].MaxOutput != "131,072" || view.Models[2].Modalities != "音频" {
+	if view.Models[2].Context != "1024K" || view.Models[2].MaxOutput != "128K" || view.Models[2].Modalities != "音频" {
 		t.Fatalf("model 2 = %+v", view.Models[2])
 	}
 	html := renderMagpieTestTemplate(t, "magpie-models-result", MagpiePageView{Models: view, KeyConfigured: true})
 	for _, want := range []string{
 		"2026-12-23 14:33 UTC+8 刷新成功", "example/model", "示例模型",
-		"上下文 32,768", "最大输出 4,096", "文本", "文本、图像",
+		"上下文 32K", "最大输出 4K", "文本", "文本、图像",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("models HTML missing %q:\n%s", want, html)
@@ -474,7 +474,7 @@ func TestMagpieUsageLimitAndTopNumbersAreGrouped(t *testing.T) {
 	today := view.Usage[0]
 	if today.Calls != "1,204" || today.Errors != "1,000" || today.Input != "104,857,600" ||
 		today.Output != "5,000" || today.CacheRead != "1,234" || today.CacheWrite != "0" ||
-		today.Total != "104,863,834" || today.Cost != "US$1,234.5678" {
+		today.Total != "104,863,834" || today.Cost != "1,234.57" {
 		t.Fatalf("grouped usage = %+v", today)
 	}
 	if view.Usage[1].Calls != "未知" || view.Usage[1].Cost != "未知" {
@@ -488,16 +488,106 @@ func TestMagpieUsageLimitAndTopNumbersAreGrouped(t *testing.T) {
 	}
 	limit := view.Limits[0]
 	if limit.Tokens != "104,857,600" || limit.TokenLimit != "200,000,000" ||
-		limit.Cost != "US$1,234.5678" || limit.CostLimit != "US$2,000" {
+		limit.Cost != "1,234.57" || limit.CostLimit != "2,000.00" {
 		t.Fatalf("grouped limit = %+v", limit)
 	}
 	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
 	for _, want := range []string{
-		"1,204 次", "105M tokens", "US$<wbr>1,234.5678", "5K", "1K",
-		"10,000 tokens", "tokens 104,857,600 / 200,000,000", "US$1,234.5678 / US$2,000",
+		"1,204 次", "105M tokens", "1,234.57", "5K", "1K",
+		"10K tokens", "tokens 104,857,600 / 200,000,000", "1,234.57 / 2,000.00",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("grouped query HTML missing %q:\n%s", want, html)
+		}
+	}
+}
+
+func TestMagpieNumberFormatters(t *testing.T) {
+	costCases := []struct {
+		text    string
+		present bool
+		want    string
+	}{
+		{"0", true, "0.00"},
+		{"0.0012", true, "0.00"},
+		{"0.4546", true, "0.45"},
+		{"159.5111", true, "159.51"},
+		{"1.5", true, "1.50"},
+		{"1234.5678", true, "1,234.57"},
+		{"-0.001", true, "0.00"},
+		{"", false, "未知"},
+		{"bad", true, "未知"},
+		{"NaN", true, "未知"},
+	}
+	for _, tc := range costCases {
+		if got := magpieFormatCost(tc.text, tc.present); got != tc.want {
+			t.Errorf("magpieFormatCost(%q, %v) = %q, want %q", tc.text, tc.present, got, tc.want)
+		}
+	}
+
+	kCases := map[string]string{
+		"":          "",
+		"未知":        "未知",
+		"0":         "0K",
+		"512":       "1K",
+		"4096":      "4K",
+		"32768":     "32K",
+		"393216":    "384K",
+		"1000000":   "977K",
+		"1048576":   "1024K",
+		"1,048,576": "1024K",
+		"1.0e5":     "98K",
+		"many":      "many",
+		"-5":        "-5",
+	}
+	for input, want := range kCases {
+		if got := magpieFormatK(input); got != want {
+			t.Errorf("magpieFormatK(%q) = %q, want %q", input, got, want)
+		}
+	}
+
+	tokenCases := map[string]string{
+		"":              "",
+		"未知":            "未知",
+		"260":           "260",
+		"10,000":        "10K",
+		"999999":        "1M",
+		"1000000":       "1M",
+		"1303683":       "1M",
+		"6818759":       "7M",
+		"97810334":      "98M",
+		"2317635698":    "2318M",
+		"2,317,635,698": "2318M",
+	}
+	for input, want := range tokenCases {
+		if got := magpieFormatTokensM(input); got != want {
+			t.Errorf("magpieFormatTokensM(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestMagpieTopModelTokensUseWholeMillions(t *testing.T) {
+	raw := decodeMagpieTestJSON(t, `{
+	  "name": "常用网关", "readOnly": false,
+	  "topModels": [
+	    {"model": "deepseek-v4.1-flash-1214", "tokens": 2317635698},
+	    {"model": "deepseek-v4.1-flash-1017", "tokens": 1621649067},
+	    {"model": "small/model", "tokens": 10000}
+	  ]
+	}`)
+	view, failure := parseMagpieQueryResponse(raw, time.Date(2026, 12, 23, 8, 30, 0, 0, time.UTC))
+	if failure != nil {
+		t.Fatalf("parse failure = %+v", failure)
+	}
+	html := renderMagpieTestTemplate(t, "magpie-query-result", MagpiePageView{Query: view, KeyConfigured: true})
+	for _, want := range []string{"2318M tokens", "1622M tokens", "10K tokens"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("top models HTML missing %q:\n%s", want, html)
+		}
+	}
+	for _, unwanted := range []string{"2,317,635,698 tokens", "1,621,649,067 tokens", "10,000 tokens"} {
+		if strings.Contains(html, unwanted) {
+			t.Errorf("top models HTML still contains raw count %q:\n%s", unwanted, html)
 		}
 	}
 }
