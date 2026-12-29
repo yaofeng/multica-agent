@@ -400,7 +400,11 @@ func (p *SyncPlan) computeFingerprint() {
 				fmt.Fprintf(hash, "rf:%s:%s;", refusal.Path, p.refusalFileFingerprint(target.Tool, refusal.Path))
 			}
 		}
-		for _, path := range data.order {
+		// Sort a copy so the fingerprint is independent of the order in which
+		// files were discovered, while the preview keeps its display order.
+		orderedPaths := append([]string(nil), data.order...)
+		sort.Strings(orderedPaths)
+		for _, path := range orderedPaths {
 			existed := data.existed[path]
 			oldHash := data.oldHashes[path]
 			newHash := ""

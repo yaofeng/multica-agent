@@ -1667,8 +1667,12 @@ func syncValidateDefaultModel(selection syncSelection, models []render.Model) er
 }
 
 func syncModelSnapshotHash(models []render.Model) string {
+	ordered := append([]render.Model(nil), models...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return ordered[i].ID < ordered[j].ID
+	})
 	hash := sha256.New()
-	for _, model := range models {
+	for _, model := range ordered {
 		fmt.Fprintf(hash, "id:%s;", model.ID)
 		if model.DisplayName != nil {
 			fmt.Fprintf(hash, "name:%s;", *model.DisplayName)
