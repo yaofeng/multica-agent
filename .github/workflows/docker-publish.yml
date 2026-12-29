@@ -1,8 +1,12 @@
-# Build the Multica runtime image and publish it to Docker Hub.
+# Build release artifacts for a published GitHub Release:
+#   - publish:    build the Multica runtime image and push it to Docker Hub.
+#   - standalone: build the linux/amd64 native systemd --user bundle and upload
+#                 it to the release assets.
 #
 # Triggered when a GitHub Release is published. The release tag must be in the
-# form vX.Y.Z (for example v0.15.0). Draft releases and plain tag pushes do
-# not trigger the workflow.
+# form vX.Y.Z (for example v1.0.5). Draft releases and plain tag pushes do
+# not trigger the workflow. The two jobs run in parallel and do not depend on
+# each other, so a standalone build failure cannot block the Docker image push.
 # scripts/prepare.sh still does all downloading on the runner (network is
 # needed there); the Dockerfile build itself remains offline.
 #
@@ -12,14 +16,14 @@
 # Optional repository variable:
 #   DOCKERHUB_REPO      Docker Hub repository name (default: multica-runtime)
 
-name: Publish Docker image
+name: Publish release assets
 
 on:
   release:
     types: [published]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   publish:
@@ -153,3 +157,107 @@ jobs:
             fi
             echo "- Pull: \`docker pull ${DOCKERHUB_USERNAME}/${DOCKERHUB_REPO}:${VERSION}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  standalone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Validate release tag
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag '${tag}' is not a version tag in vX.Y.Z format"
+            exit 1
+          fi
+          version="${tag#v}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.version.outputs.tag }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vendor Go modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          go version
+          mkdir -p offline
+          go mod vendor -o offline/vendor
+          test -f offline/vendor/modules.txt
+
+      - name: Download bundled Multica CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          . scripts/versions.env
+          mkdir -p offline/bin
+          url="https://github.com/multica-ai/multica/releases/download/v${MULTICA_VERSION}/multica-cli-${MULTICA_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/multica-cli.tar.gz" "$url"
+          tar -xzf "$RUNNER_TEMP/multica-cli.tar.gz" -C offline/bin multica
+          chmod 0755 offline/bin/multica
+          reported="$(./offline/bin/multica --version | awk 'NR == 1 { print $2 }')"
+          if [ "$reported" != "$MULTICA_VERSION" ]; then
+            echo "::error::Downloaded Multica CLI reports '${reported}', expected '${MULTICA_VERSION}'"
+            exit 1
+          fi
+          sha="$(sha256sum offline/bin/multica | awk '{ print $1 }')"
+          printf '%s\n%s\n' "$MULTICA_VERSION" "$sha" > offline/bin/multica.version
+
+      - name: Build standalone bundle
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./scripts/build-standalone.sh \
+            --version "$VERSION" \
+            --arch amd64 \
+            --output-dir dist \
+            --with-multica
+
+      - name: Verify standalone bundle
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          . scripts/versions.env
+          archive="dist/multica-web-standalone-linux-amd64-${VERSION}.tar.gz"
+          test -f "$archive"
+          test -f "${archive}.sha256"
+          (cd dist && sha256sum -c "$(basename "${archive}.sha256")")
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xzf "$archive" -C "$tmp"
+          bundle="$tmp/multica-web-standalone-linux-amd64-${VERSION}"
+          test -x "$bundle/runtime-manager"
+          test -x "$bundle/install-standalone.sh"
+          test "$(tr -d ' \r\n' < "$bundle/VERSION")" = "$VERSION"
+          (cd "$bundle" && sha256sum -c SHA256SUMS)
+          test -x "$bundle/multica"
+          test "$(sed -n '1p' "$bundle/multica.version")" = "$MULTICA_VERSION"
+          test "$(sha256sum "$bundle/multica" | awk '{ print $1 }')" = "$(sed -n '2p' "$bundle/multica.version")"
+
+      - name: Upload standalone assets to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive="dist/multica-web-standalone-linux-amd64-${VERSION}.tar.gz"
+          gh release upload "$RELEASE_TAG" "$archive" "${archive}.sha256" --clobber

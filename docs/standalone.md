@@ -14,6 +14,29 @@
 | Multica CLI | 优先复用宿主 `PATH` 中的 `multica` 或 `MULTICA_CLI_PATH`；可安装到 `~/.local/bin/multica` |
 | 运行工作区 | `~/.multica-runs` |
 
+## 从 GitHub Release 安装（推荐）
+
+发布 `vX.Y.Z` 形式的 GitHub Release 时，`.github/workflows/docker-publish.yml`
+中的 `standalone` job 会自动构建 linux/amd64 安装包，并把以下两个文件上传到该
+Release 的 Assets（与 Docker 镜像发布 job 并行运行、互不阻塞）：
+
+- `multica-web-standalone-linux-amd64-<version>.tar.gz`
+- `multica-web-standalone-linux-amd64-<version>.tar.gz.sha256`
+
+目标服务器无需本地编译，直接下载、校验并安装即可（`--offline` 使用包内由
+`scripts/versions.env` 指定版本的 Multica CLI）：
+
+```bash
+VERSION=1.0.5
+base="https://github.com/yaofeng/multica-agent/releases/download/v${VERSION}"
+curl -fLO "${base}/multica-web-standalone-linux-amd64-${VERSION}.tar.gz"
+curl -fLO "${base}/multica-web-standalone-linux-amd64-${VERSION}.tar.gz.sha256"
+sha256sum -c "multica-web-standalone-linux-amd64-${VERSION}.tar.gz.sha256"
+tar -xzf "multica-web-standalone-linux-amd64-${VERSION}.tar.gz"
+cd "multica-web-standalone-linux-amd64-${VERSION}"
+./install-standalone.sh --version "${VERSION}" --offline
+```
+
 ## 构建离线发布包
 
 构建阶段不联网：先执行 `scripts/prepare.sh` 生成 `offline/vendor` 与 `offline/bin/multica`（含版本戳），再运行：
