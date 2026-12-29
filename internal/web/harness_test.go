@@ -122,10 +122,19 @@ func TestHarnessInitializationLinksAndPageView(t *testing.T) {
 	for _, want := range []string{
 		`id="harness-page"`, "同步配置", "全部刷新", "DSH", "Codex", "Claude Code",
 		"镜像预装", "受管配置", "默认模型", "任务密钥可用", "文件凭据已写入", "配置文件",
-		"管理版本", "其他版本", "详情", "启动记录", `href="/harness/sync"`,
+		"管理版本", "详情", "启动记录", "配置摘要", "升级影响", `href="/harness/sync"`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("harness page missing %q", want)
+		}
+	}
+	rawHarness, err := os.ReadFile(filepath.Join("templates", "harness.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"其他版本", "更多已发布版本", "升级影响", "配置摘要", `data-harness-detail-panel`} {
+		if !strings.Contains(string(rawHarness), want) {
+			t.Errorf("harness template missing %q", want)
 		}
 	}
 	if strings.Contains(page, "宿主机共享") || strings.Contains(page, "同步此工具") {

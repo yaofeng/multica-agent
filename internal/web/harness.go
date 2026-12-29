@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -390,12 +391,111 @@ type HarnessToolView struct {
 	Versions        []HarnessVersionView `json:"versions,omitempty"`
 }
 
+// Template helpers keep presentation labels derived from the same view data
+// without altering the JSON API fields.
+func (v HarnessToolView) Prerelease() bool {
+	return isPrereleaseVersion(v.CurrentVersion) || isPrereleaseVersion(v.LatestVersion) || isPrereleaseVersion(v.InitialVersion)
+}
+
+func (v HarnessToolView) InstallSubtitle() string {
+	if v.InstallSource == "用户安装" {
+		return "用户安装 · npm"
+	}
+	if v.Prerelease() {
+		return v.InstallSource + " · 预发布"
+	}
+	return v.InstallSource
+}
+
+func (v HarnessToolView) SummaryStatus() string {
+	if v.ID == "claude" {
+		if v.Summary.KeyStatus == "文件凭据已写入" {
+			return "需手动同步"
+		}
+		return "未同步"
+	}
+	if v.Summary.KeyStatus == "任务密钥可用" {
+		return "已恢复"
+	}
+	return "未同步"
+}
+
+func (v HarnessToolView) SummaryTone() string {
+	if v.ID == "claude" {
+		if v.Summary.KeyStatus == "文件凭据已写入" {
+			return "warn"
+		}
+		return "muted"
+	}
+	if v.Summary.KeyStatus == "任务密钥可用" {
+		return "ok"
+	}
+	return "muted"
+}
+
+func (v HarnessToolView) KeyLabel() string {
+	if v.ID == "claude" {
+		if v.Summary.KeyStatus == "文件凭据已写入" {
+			return "已写入"
+		}
+		return "未写入"
+	}
+	switch v.Summary.KeyStatus {
+	case "任务密钥可用":
+		return "可用"
+	case "任务密钥不可用":
+		return "不可用"
+	default:
+		return "未知"
+	}
+}
+
+func (v HarnessToolView) KeyTone() string {
+	if v.ID == "claude" {
+		if v.Summary.KeyStatus == "文件凭据已写入" {
+			return "warn"
+		}
+		return "muted"
+	}
+	switch v.Summary.KeyStatus {
+	case "任务密钥可用":
+		return "ok"
+	case "任务密钥不可用":
+		return "warn"
+	default:
+		return "muted"
+	}
+}
+
+func harnessBinaryCheck(name string) string {
+	if _, err := exec.LookPath(name); err == nil {
+		return "可用"
+	}
+	return "未检测到"
+}
+
+func (v HarnessToolView) NodeCheck() string { return harnessBinaryCheck("node") }
+func (v HarnessToolView) PnpmCheck() string { return harnessBinaryCheck("pnpm") }
+
 type HarnessStartupItem struct {
 	Tool   string `json:"tool"`
 	Label  string `json:"label"`
 	Status string `json:"status"`
 	Detail string `json:"detail,omitempty"`
 	Tone   string `json:"tone,omitempty"`
+}
+
+// TaskEntryDisplay renders the wrapper or direct launcher path compactly for
+// the card and detail drawer while the JSON API keeps the canonical path.
+func (v HarnessToolView) TaskEntryDisplay() string {
+	text := v.TaskEntryText
+	for _, suffix := range []string{" · 已就绪", " · 未找到", " · 直接调用"} {
+		text = strings.TrimSuffix(text, suffix)
+	}
+	if text == "" {
+		return v.TaskEntry
+	}
+	return text
 }
 
 type HarnessStartupRecord struct {
@@ -805,12 +905,36 @@ func (v *HarnessPageView) applyStartupRecord(record *HarnessStartupRecord) {
 	}
 	for index := range v.Tools {
 		if item, ok := byTool[v.Tools[index].ID]; ok {
-			v.Tools[index].Summary.LastRestore = item.Label
-			if v.Tools[index].Summary.LastRestore == "" {
-				v.Tools[index].Summary.LastRestore = item.Status
-			}
+			v.Tools[index].Summary.LastRestore = startupRestoreSummary(record.At, item)
 		}
 	}
+}
+
+func startupRestoreSummary(at string, item HarnessStartupItem) string {
+	status := ""
+	switch item.Status {
+	case "restored", "ok", "success":
+		status = "回读通过"
+	case "unchanged":
+		status = "无需变更"
+	case "skipped", "manual":
+		status = "启动时跳过"
+	case "failed":
+		status = "恢复失败"
+	case "partial":
+		status = "部分完成"
+	case "pending", "running":
+		status = "等待恢复"
+	default:
+		status = item.Label
+	}
+	if status == "" {
+		status = item.Status
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(at)); err == nil {
+		return parsed.Format("15:04") + " · " + status
+	}
+	return status
 }
 
 func readHarnessStartupRecord(cfg Config) *HarnessStartupRecord {

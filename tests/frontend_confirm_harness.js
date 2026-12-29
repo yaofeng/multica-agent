@@ -5931,13 +5931,16 @@
     var drawer = new FakeDialog(env, "harness-version-drawer");
     env.elements["harness-version-drawer"] = drawer;
     env.el("harness-version-tool-name", "SPAN");
-    env.el("harness-version-current-line", "P");
+    env.el("harness-version-current-value", "STRONG");
+    env.el("harness-version-current-line", "CODE");
     env.el("harness-version-list", "DIV");
     env.el("harness-version-error", "P").hidden = true;
     env.el("harness-version-search", "INPUT");
     env.el("harness-version-prerelease", "INPUT");
     env.el("harness-version-refresh", "BUTTON");
+    env.el("harness-version-more", "BUTTON").hidden = true;
     env.el("harness-upgrade-impact-text", "P");
+    env.el("harness-upgrade-impact-route", "P");
     env.el("harness-version-steps", "OL").hidden = true;
     env.el("harness-version-progress-detail", "P");
     env.el("harness-version-confirm", "BUTTON").disabled = true;
@@ -5945,7 +5948,13 @@
     env.el("harness-version-rollback", "BUTTON").hidden = true;
     env.el("harness-version-initial", "BUTTON").hidden = true;
     env.el("harness-version-close", "BUTTON");
+    var detailDrawer = new FakeDialog(env, "harness-detail-drawer");
+    env.elements["harness-detail-drawer"] = detailDrawer;
+    env.el("harness-detail-close", "BUTTON");
+    env.el("harness-detail-subtitle", "P");
+    env.el("harness-detail-panel-" + tool, "SECTION").hidden = true;
     env.drawer = drawer;
+    env.detailDrawer = detailDrawer;
     return env;
   }
 
@@ -6020,20 +6029,32 @@
       "drawer title did not use data-tool-name: " + env.el("harness-version-tool-name").textContent);
     assertContains(env.el("harness-version-current-line").textContent, "2.1.0", "current version line missing");
     assertContains(env.el("harness-version-current-line").textContent, "@example/claude", "package line missing");
+    assert(env.el("harness-version-current-value").textContent === "2.1.0", "large current version missing");
     var rows = env.el("harness-version-list").children;
     assert(rows.length === 4, "version list rendered " + rows.length + " rows");
-    assertContains(rows[0].children[0].textContent, "最新", "latest badge missing");
-    assertContains(rows[2].children[0].textContent, "当前", "current badge missing");
-    assert(rows[2].children[1].disabled === true, "current version action should be disabled");
-    var explicitButton = rows[1].children[1];
-    assert(explicitButton.getAttribute("data-select-action") === "switch",
-      "explicit non-latest newer version should use switch action: " + explicitButton.getAttribute("data-select-action"));
-    assertContains(explicitButton.textContent, "升级", "explicit newer version label should read 升级");
+    assert(rows[0].getAttribute("role") === "radio", "version row should be a radio row");
+    assert(rows[0].children[0].className === "harness-version-radio", "version radio circle missing");
+    assertContains(rows[0].children[1].textContent, "latest", "latest tag missing");
+    assertContains(rows[0].children[1].textContent, "最新", "latest accessible tag missing");
+    assertContains(rows[0].children[2].textContent, "在线安装", "latest status missing");
+    assertContains(rows[2].children[1].textContent, "当前版本", "current tag missing");
+    assertContains(rows[2].children[2].textContent, "可重装", "current status missing");
+    assertContains(rows[3].children[1].textContent, "镜像初始版", "initial tag missing");
+    assertContains(rows[3].children[2].textContent, "离线可用", "initial status missing");
+    for (var ri = 0; ri < rows.length; ri++) {
+      for (var ci = 0; ci < rows[ri].children.length; ci++) {
+        assert(rows[ri].children[ci].tagName !== "BUTTON", "version row should not contain per-row action button");
+      }
+    }
 
-    explicitButton.click();
+    rows[1].click();
     await env.flush();
     assert(env.el("harness-version-confirm").disabled === false, "confirm stayed disabled after selecting explicit version");
+    assertContains(rows[1].className, "on", "selected row should be highlighted");
     assertContains(env.el("harness-upgrade-impact-text").textContent, "2.1.5", "impact text did not mention selected version");
+    assertContains(env.el("harness-upgrade-impact-route").textContent, "2.1.0", "impact route missing current version");
+    assertContains(env.el("harness-upgrade-impact-route").textContent, "2.1.5", "impact route missing target version");
+    assertContains(env.el("harness-version-confirm").textContent, "确认切换至 2.1.5", "switch confirm label mismatch");
     env.el("harness-version-confirm").click();
     await env.flush(80);
     var applies = env.requestsTo("/api/harness/version/apply");
@@ -6053,6 +6074,8 @@
     assert(env.el("harness-version-tool-name").textContent === "Claude Code", "upgrade drawer title mismatch");
     assert(env.el("harness-version-confirm").disabled === false, "latest version was not preselected for upgrade");
     assertContains(env.el("harness-upgrade-impact-text").textContent, "2.2.0", "upgrade impact did not mention latest");
+    assertContains(env.el("harness-version-confirm").textContent, "确认升级至 2.2.0", "upgrade confirm label mismatch");
+    assertContains(env.el("harness-upgrade-impact-route").textContent, "2.2.0", "upgrade route missing target");
     env.el("harness-version-confirm").click();
     await env.flush(80);
     var applies = env.requestsTo("/api/harness/version/apply");
@@ -6102,8 +6125,8 @@
     assert(env.el("harness-version-prerelease").checked === true, "prerelease-only tool did not auto-check prerelease toggle");
     var rows = env.el("harness-version-list").children;
     assert(rows.length === 3, "prerelease probe did not render versions: " + rows.length);
-    assertContains(rows[0].children[0].textContent, "0.3.0-rc.6", "latest prerelease missing after probe");
-    assertContains(rows[0].children[0].textContent, "最新", "latest badge missing after probe");
+    assertContains(rows[0].children[1].textContent, "0.3.0-rc.6", "latest prerelease missing after probe");
+    assertContains(rows[0].children[1].textContent, "最新", "latest badge missing after probe");
     assert(env.el("harness-version-confirm").disabled === false, "preselected latest was lost after prerelease probe");
 
     env.el("harness-version-prerelease").checked = false;
@@ -6112,6 +6135,22 @@
     assert(env.el("harness-version-prerelease").checked === false, "unchecking prerelease should not auto-check again");
     assert(harnessVersionRequests(env, "dsh").length === 3, "uncheck should load stable list without probing again");
     assertContains(env.el("harness-version-list").textContent, "含预发布版本", "empty list should hint prerelease versions");
+  });
+
+  scenario("harness detail link opens right-side detail drawer and closes", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    env.el("harness-detail-panel-claude").hidden = true;
+    env.respond = harnessPageResponder(env);
+    env.load();
+    env.el("harness-detail-claude").click();
+    assert(env.detailDrawer.open, "detail drawer did not open from detail link");
+    assert(env.el("harness-detail-panel-claude").hidden === false, "detail panel stayed hidden");
+    assertContains(env.el("harness-detail-subtitle").textContent, "Claude Code", "detail subtitle missing tool name");
+    assert(env.el("harness-detail-claude").getAttribute("aria-expanded") === "true", "detail link aria-expanded not true");
+    env.el("harness-detail-close").click();
+    await env.flush();
+    assert(!env.detailDrawer.open, "detail drawer did not close");
+    assert(env.el("harness-detail-claude").getAttribute("aria-expanded") === "false", "detail link aria-expanded not reset");
   });
 
   scenario("harness switch failure with ok:false keeps drawer open, shows error, and does not reload", async function () {
@@ -6137,7 +6176,7 @@
     env.el("harness-manage-claude").click();
     await env.flush(80);
     var rows = env.el("harness-version-list").children;
-    rows[1].children[1].click();
+    rows[1].click();
     await env.flush();
     env.el("harness-version-confirm").click();
     await env.flush(80);
