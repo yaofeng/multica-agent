@@ -92,22 +92,49 @@ for unit in multica-daemon@.service multica-web.service; do
         bash -c "! grep -Fq '@HARNESS_BIN@' '$UNIT_DIR/$unit' && ! grep -Fq '@BIN_DIR@' '$UNIT_DIR/$unit'"
 done
 
-# 2. Upgrading to v2 must replace the link, not move it into v1's directory.
+# 2. Upgrading to v2 must replace the link, not move it into v1's directory,
+# and must refresh a stale generated daemon.env so direct systemctl restarts
+# do not keep overriding the new unit PATH/Claude path.
+DAEMON_ENV="$TMP/home/.config/multica-web/daemon.env"
+mkdir -p "$HARNESS_BIN"
+printf '#!/usr/bin/env bash\necho "claude 2.1.0"\n' >"$HARNESS_BIN/claude"
+chmod 0755 "$HARNESS_BIN/claude"
+cat >"$DAEMON_ENV" <<'EOF'
+MULTICA_SERVER_URL=https://old.example
+MULTICA_WARM_POOL=0
+PATH=/stale/bin:/usr/bin:/bin
+MULTICA_CLAUDE_PATH=/stale/claude
+EOF
+chmod 0600 "$DAEMON_ENV"
+daemon_env_mode() { stat -c '%a' "$DAEMON_ENV" 2>/dev/null || stat -f '%Lp' "$DAEMON_ENV"; }
+
 check "upgrade install v2 succeeds" run_install "$TMP/bundle-v2" "0.1.0-v2"
 check "current points to v2 after upgrade" \
     [ "$(current_target)" = "0.1.0-v2" ]
 check "v2 binary runs through current" \
     [ "$(current_binary_version)" = "0.1.0-v2" ]
+check "upgrade refreshes daemon.env PATH to harness-first canonical value" \
+    grep -Fqx "PATH=$HARNESS_BIN:$BIN_DIR:/usr/local/bin:/usr/bin:/bin" "$DAEMON_ENV"
+check "upgrade injects managed MULTICA_CLAUDE_PATH into daemon.env" \
+    grep -Fqx "MULTICA_CLAUDE_PATH=$HARNESS_BIN/claude" "$DAEMON_ENV"
+check "upgrade daemon.env preserves unrelated variables and drops stale overrides" \
+    bash -c "grep -Fqx 'MULTICA_SERVER_URL=https://old.example' '$DAEMON_ENV' && grep -Fqx 'MULTICA_WARM_POOL=0' '$DAEMON_ENV' && ! grep -Fq '/stale/' '$DAEMON_ENV'"
+check "refreshed daemon.env remains private" \
+    [ "$(daemon_env_mode)" = "600" ]
 check "no current.tmp link left inside the v1 directory" \
     [ -z "$(find "$LIB_ROOT/0.1.0-v1" -name '*current.tmp*' 2>/dev/null)" ]
 check "no temporary links after v2 upgrade" no_temp_links
 
-# 3. Rolling back by reinstalling v1 switches current back correctly.
+# 3. Rolling back by reinstalling v1 switches current back correctly, and
+# removes MULTICA_CLAUDE_PATH when the managed Claude install is gone.
+rm -f "$HARNESS_BIN/claude"
 check "rollback install v1 succeeds" run_install "$TMP/bundle-v1" "0.1.0-v1"
 check "current points to v1 after rollback" \
     [ "$(current_target)" = "0.1.0-v1" ]
 check "v1 binary runs through current after rollback" \
     [ "$(current_binary_version)" = "0.1.0-v1" ]
+check "rollback removes stale MULTICA_CLAUDE_PATH when managed claude is absent" \
+    bash -c "! grep -Fq 'MULTICA_CLAUDE_PATH=' '$DAEMON_ENV' && grep -Fqx 'PATH=$HARNESS_BIN:$BIN_DIR:/usr/local/bin:/usr/bin:/bin' '$DAEMON_ENV'"
 check "no temporary links after rollback" no_temp_links
 
 echo

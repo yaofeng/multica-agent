@@ -148,6 +148,13 @@ func TestWrapperFindsManagedCodexAndDSHUnderHarnessPATH(t *testing.T) {
 
 func TestHarnessDaemonRuntimeDiscoverySummaryAndMismatch(t *testing.T) {
 	env, _ := setupHarnessTestEnv(t, map[string]string{"dsh": "1.0.0", "codex": "1.0.0", "claude": "1.0.0"})
+	isolatedHome := env.cfg.Home
+	env.cfg.Environ = func() []string {
+		return []string{
+			"HOME=" + isolatedHome,
+			"PATH=/usr/bin:/bin",
+		}
+	}
 	cfg := env.cfg.withDefaults()
 	if _, err := ensureHarnessInitialized(cfg); err != nil {
 		t.Fatal(err)
@@ -220,6 +227,9 @@ func TestHarnessDaemonRuntimeUnmanagedHostClaudeIsNotMismatch(t *testing.T) {
 	cfg := Config{
 		Home:       home,
 		HarnessDir: filepath.Join(home, ".local", "share", "multica-harness"),
+		Environ: func() []string {
+			return []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+		},
 		RunCommand: harnessTestRunCommand,
 	}.withDefaults()
 	oldClaude := filepath.Join(home, ".npm-global", "bin", "claude")
