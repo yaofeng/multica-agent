@@ -149,17 +149,15 @@
 <section class="harness-card-section harness-path-section">
 <h3>运行与配置路径</h3>
 <dl class="harness-path-list">
+{{if not .Direct}}
 <div class="harness-path-item">
-<dt>CLI</dt>
-<dd><code>{{.CLIDisplay}}</code></dd>
-</div>
-<div class="harness-path-item">
-<dt>任务入口 · {{if .Direct}}直接执行{{else}}wrapper{{end}}</dt>
+<dt>任务入口 · wrapper</dt>
 <dd><code>{{.TaskEntryDisplay}}</code></dd>
 </div>
+{{end}}
 {{with .DaemonRuntime}}
 <div class="harness-path-item harness-daemon-runtime" data-harness-daemon-runtime="{{$toolID}}" data-daemon-running="{{if .DaemonRunning}}true{{else}}false{{end}}" data-daemon-checked="{{if .Checked}}true{{else}}false{{end}}" data-daemon-registered="{{if .Registered}}true{{else}}false{{end}}" data-daemon-mismatch="{{if .Mismatch}}true{{else}}false{{end}}" data-daemon-restart="{{if .NeedsRestart}}true{{else}}false{{end}}" data-daemon-not-installed="{{if .NotInstalled}}true{{else}}false{{end}}">
-<dt>任务发现<span class="status-pill {{.StatusTone}}">{{.StatusLabel}}</span></dt>
+<dt>CLI<span class="status-pill {{.StatusTone}}">{{.StatusLabel}}</span></dt>
 <dd>
 {{if .PathDisplay}}<code>{{.PathDisplay}}</code>{{if .Version}}<span class="muted"> · {{.Version}}</span>{{end}}{{else}}<span class="muted">{{if .NotInstalled}}未安装{{else if .DaemonRunning}}未发现可执行文件{{else}}daemon 未运行，无法确认{{end}}</span>{{end}}
 {{if .ShowWarning}}
