@@ -18,29 +18,26 @@ const (
 	webUpgradeRecordFile    = "web-upgrade.json"
 	upgradeRecordSuccess    = "success"
 	upgradeRecordFailed     = "failed"
-	updateInProgressMessage = "升级进行中，服务将短暂重启，请稍后重新登录查看结果。"
 	containerUpgradeMessage = "当前为容器环境，请更新容器"
 )
 
 type webUpgradeRecord struct {
 	Status        string `json:"status"`
 	TargetVersion string `json:"target_version,omitempty"`
+	OldVersion    string `json:"old_version,omitempty"`
 	Message       string `json:"message,omitempty"`
 	At            string `json:"at,omitempty"`
 }
 
 type webVersionView struct {
-	CurrentVersion  string            `json:"current_version"`
-	VersionKnown    bool              `json:"version_known"`
-	VersionLabel    string            `json:"version_label"`
-	LatestVersion   string            `json:"latest_version,omitempty"`
-	UpdateAvailable bool              `json:"update_available"`
-	NativeMode      bool              `json:"native_mode"`
-	UpgradeRunning  bool              `json:"upgrade_running"`
-	UpgradeNote     string            `json:"upgrade_note,omitempty"`
-	UpgradeFailed   bool              `json:"upgrade_failed,omitempty"`
-	CheckedAt       string            `json:"checked_at,omitempty"`
-	LastUpgrade     *webUpgradeRecord `json:"last_upgrade,omitempty"`
+	CurrentVersion  string `json:"current_version"`
+	VersionKnown    bool   `json:"version_known"`
+	VersionLabel    string `json:"version_label"`
+	LatestVersion   string `json:"latest_version,omitempty"`
+	UpdateAvailable bool   `json:"update_available"`
+	NativeMode      bool   `json:"native_mode"`
+	UpgradeRunning  bool   `json:"upgrade_running"`
+	CheckedAt       string `json:"checked_at,omitempty"`
 }
 
 type releaseInfo struct {
@@ -64,11 +61,7 @@ func upgradeRecordPath(cfg Config) string {
 	return filepath.Join(cfg.DataDir, webUpgradeRecordFile)
 }
 
-func readUpgradeRecord(cfg Config) *webUpgradeRecord {
-	raw, err := os.ReadFile(upgradeRecordPath(cfg))
-	if err != nil {
-		return nil
-	}
+func parseUpgradeRecord(raw []byte) *webUpgradeRecord {
 	var record webUpgradeRecord
 	if err := json.Unmarshal(raw, &record); err != nil {
 		return nil
@@ -77,6 +70,14 @@ func readUpgradeRecord(cfg Config) *webUpgradeRecord {
 		return nil
 	}
 	return &record
+}
+
+func readUpgradeRecord(cfg Config) *webUpgradeRecord {
+	raw, err := os.ReadFile(upgradeRecordPath(cfg))
+	if err != nil {
+		return nil
+	}
+	return parseUpgradeRecord(raw)
 }
 
 func writeUpgradeRecord(cfg Config, record webUpgradeRecord) error {
@@ -295,14 +296,36 @@ func (m *webUpdateManager) snapshot() webVersionView {
 		}
 	}
 	view.UpgradeRunning = upgrading
-	if upgrading {
-		view.UpgradeNote = updateInProgressMessage
-	} else if record != nil {
-		view.LastUpgrade = record
-		view.UpgradeNote = record.Message
-		view.UpgradeFailed = record.Status == upgradeRecordFailed
-	}
 	return view
+}
+
+// consumeUpgradeResult atomically moves aside the persisted helper result and
+// returns it once. A second caller sees no result, so the post-login dialog is
+// shown only once even though the record survives restarts on disk.
+func (m *webUpdateManager) consumeUpgradeResult() *webUpgradeRecord {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	path := upgradeRecordPath(m.cfg)
+	tmp := fmt.Sprintf("%s.consume.%d.%d", path, os.Getpid(), time.Now().UnixNano())
+	if err := os.Rename(path, tmp); err != nil {
+		return nil
+	}
+	defer os.Remove(tmp)
+	raw, err := os.ReadFile(tmp)
+	if err != nil {
+		return nil
+	}
+	record := parseUpgradeRecord(raw)
+	if record == nil {
+		return nil
+	}
+	if m.upgrading && !m.launchedAt.IsZero() {
+		if at, err := time.Parse(time.RFC3339Nano, record.At); err == nil && !at.Before(m.launchedAt) {
+			m.upgrading = false
+			m.launchedAt = time.Time{}
+		}
+	}
+	return record
 }
 
 // shellUpdateFields copies the cached version state into the sidebar shell.
@@ -315,8 +338,7 @@ func (m *webUpdateManager) applyShell(shell *ShellView) {
 	shell.LatestVersion = view.LatestVersion
 	shell.UpdateAvailable = view.UpdateAvailable
 	shell.UpgradeRunning = view.UpgradeRunning
-	shell.UpgradeNote = view.UpgradeNote
-	shell.UpgradeFailed = view.UpgradeFailed
+	shell.NativeMode = view.NativeMode
 }
 
 func requireNativeUpgrade(cfg Config) error {

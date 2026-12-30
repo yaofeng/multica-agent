@@ -20,6 +20,9 @@
 <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></symbol>
 <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
 <symbol id="i-out" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></symbol>
+<symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></symbol>
+<symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="8.5 12.5 11 15 15.5 9.5"/></symbol>
+<symbol id="i-alert-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></symbol>
 <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
 <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
 <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></symbol>
@@ -35,7 +38,7 @@
 <a href="/magpie"><svg class="ico"><use href="#i-key"/></svg>Magpie{{if .Shell.MagpieDot}}<i class="dot {{.Shell.MagpieDot}}"></i><span class="sr-only">需处理</span>{{end}}</a>
 <a href="/harness"><svg class="ico"><use href="#i-sync"/></svg>Harness</a>
 </nav>
-<div class="sideinfo"><i class="led {{.Shell.StatusTone}}"></i><div><b>{{.Shell.Hostname}}</b><span>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span><span class="web-version" id="web-version-line">{{.Shell.WebVersion}}</span><button type="button" class="web-upgrade btn ghost sm" id="web-upgrade-btn"{{if not .Shell.UpdateAvailable}} hidden{{end}}>升级至 v{{.Shell.LatestVersion}}</button><span class="web-upgrade-note{{if .Shell.UpgradeFailed}} risk{{end}}" id="web-upgrade-note"{{if not .Shell.UpgradeNote}} hidden{{end}}>{{.Shell.UpgradeNote}}</span></div></div>
+<div class="sideinfo"><div class="sideinfo-main"><b>{{.Shell.Hostname}}</b><span class="sideinfo-status"><i class="led {{.Shell.StatusTone}}"></i>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span><div class="web-version-row"><span class="web-version" id="web-version-line">{{.Shell.WebVersion}}</span><button type="button" class="web-upgrade btn sm" id="web-upgrade-btn" data-native-mode="{{if .Shell.NativeMode}}1{{else}}0{{end}}" data-latest-version="{{.Shell.LatestVersion}}"{{if not .Shell.UpdateAvailable}} hidden{{end}}>升级至 v{{.Shell.LatestVersion}}</button></div></div></div>
 <div class="tools">
 <form method="post" action="/logout" class="logout-form">
 <input type="hidden" name="csrf_token" value="{{.CSRF}}">
@@ -122,6 +125,23 @@
 </section>
 </main>
 </div>
+<dialog id="web-upgrade-dialog" class="modal web-upgrade-dialog" aria-labelledby="web-upgrade-dialog-title">
+<div class="wud">
+<header class="wud-head">
+<span class="wud-icon" id="web-upgrade-dialog-icon" data-tone="info"><svg class="ico" aria-hidden="true"><use id="web-upgrade-dialog-icon-use" href="#i-box"/></svg></span>
+<h3 id="web-upgrade-dialog-title">升级提示</h3>
+<button type="button" class="xbtn" id="web-upgrade-dialog-close" aria-label="关闭"><svg class="ico"><use href="#i-x"/></svg></button>
+</header>
+<div class="wud-body">
+<p id="web-upgrade-dialog-line1"></p>
+<p id="web-upgrade-dialog-line2" hidden></p>
+</div>
+<footer class="wud-foot">
+<button type="button" class="btn" id="web-upgrade-dialog-cancel" hidden>取消</button>
+<button type="button" class="btn primary" id="web-upgrade-dialog-confirm">知道了</button>
+</footer>
+</div>
+</dialog>
 </body>
 </html>
 {{define "overview-magpie-card"}}

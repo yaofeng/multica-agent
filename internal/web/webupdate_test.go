@@ -351,15 +351,34 @@ func TestAllPageTemplatesRenderSidebarVersionSlot(t *testing.T) {
 			t.Fatalf("read template %s: %v", name, err)
 		}
 		text := string(raw)
-		for _, needle := range []string{`id="web-version-line"`, `id="web-upgrade-btn"`, `id="web-upgrade-note"`} {
+		for _, needle := range []string{
+			`class="sideinfo-status"><i class="led {{.Shell.StatusTone}}"></i>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span>`,
+			`class="web-version-row"`,
+			`id="web-version-line"`,
+			`id="web-upgrade-btn"`,
+			`id="web-upgrade-dialog"`,
+			`id="web-upgrade-dialog-title"`,
+			`id="web-upgrade-dialog-confirm"`,
+			`id="web-upgrade-dialog-cancel"`,
+		} {
 			if !strings.Contains(text, needle) {
 				t.Fatalf("template %s missing %s", name, needle)
 			}
 		}
-		if strings.Index(text, `id="web-version-line"`) < strings.Index(text, `{{.Shell.Uptime}}`) {
-			t.Fatalf("template %s version is not below uptime", name)
+		if strings.Contains(text, "web-upgrade-note") {
+			t.Fatalf("template %s still has inline upgrade note", name)
 		}
-		if strings.Index(text, `id="web-upgrade-note"`) > strings.Index(text, "退出管理") {
+		rowIndex := strings.Index(text, `class="web-version-row"`)
+		rowEnd := strings.Index(text[rowIndex:], `</div></div></div>`)
+		versionIndex := strings.Index(text, `id="web-version-line"`)
+		buttonIndex := strings.Index(text, `id="web-upgrade-btn"`)
+		if rowIndex < 0 || rowEnd < 0 || versionIndex < rowIndex || buttonIndex < versionIndex || buttonIndex > rowIndex+rowEnd {
+			t.Fatalf("template %s version and upgrade button are not in the same row", name)
+		}
+		if versionIndex < strings.Index(text, `{{.Shell.Uptime}}`) {
+			t.Fatalf("template %s version row is not below uptime", name)
+		}
+		if rowIndex > strings.Index(text, "退出管理") {
 			t.Fatalf("template %s version block is not above logout", name)
 		}
 	}
@@ -381,10 +400,13 @@ func TestAllPageTemplatesRenderSidebarVersionSlot(t *testing.T) {
 		t.Fatalf("GET / status = %d", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, needle := range []string{"Web v1.0.8", "升级至 v1.0.9", `id="web-upgrade-btn"`} {
+	for _, needle := range []string{"Web v1.0.8", "升级至 v1.0.9", `id="web-upgrade-btn"`, `id="web-upgrade-dialog"`} {
 		if !strings.Contains(body, needle) {
 			t.Fatalf("overview body missing %q", needle)
 		}
+	}
+	if strings.Contains(body, "web-upgrade-note") {
+		t.Fatal("overview body still renders inline upgrade note")
 	}
 }
 
@@ -444,6 +466,89 @@ func TestUpgradeRejectedInContainerMode(t *testing.T) {
 	// Missing CSRF and missing session are rejected before any upgrade work.
 	if rec := performJSONRequest(t, srv, http.MethodPost, "/api/web/upgrade", "{}", "", session); rec.Code != http.StatusForbidden {
 		t.Fatalf("missing CSRF status = %d", rec.Code)
+	}
+}
+
+func TestUpgradeResultIsConsumedOnceAfterRelogin(t *testing.T) {
+	cases := []webUpgradeRecord{
+		{
+			Status:        upgradeRecordSuccess,
+			TargetVersion: "1.0.10",
+			OldVersion:    "1.0.9",
+			Message:       "已升级至 v1.0.10",
+		},
+		{
+			Status:        upgradeRecordFailed,
+			TargetVersion: "1.0.10",
+			OldVersion:    "1.0.9",
+			Message:       "新版本启动校验失败：新版本服务未就绪；已切回 v1.0.9 并重启服务",
+		},
+	}
+	for _, record := range cases {
+		t.Run(record.Status, func(t *testing.T) {
+			env := newTestEnv(t)
+			env.cfg.Version = "1.0.10"
+			env.cfg.NativeMode = true
+			srv, err := New(env.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record.At = env.clock.Now().Format(time.RFC3339Nano)
+			if err := writeUpgradeRecord(env.cfg, record); err != nil {
+				t.Fatal(err)
+			}
+			session, _ := loginSession(t, srv)
+			csrf := overviewCSRF(t, srv, session)
+
+			versionRec := performJSONRequest(t, srv, http.MethodGet, "/api/web/version", "", "", session)
+			if versionRec.Code != http.StatusOK {
+				t.Fatalf("version status = %d body=%s", versionRec.Code, versionRec.Body.String())
+			}
+			for _, forbidden := range []string{"upgrade_note", "upgrade_failed", "last_upgrade"} {
+				if strings.Contains(versionRec.Body.String(), forbidden) {
+					t.Fatalf("version API still exposes %s: %s", forbidden, versionRec.Body.String())
+				}
+			}
+
+			if rec := performJSONRequest(t, srv, http.MethodPost, "/api/web/upgrade-result/consume", "{}", "", session); rec.Code != http.StatusForbidden {
+				t.Fatalf("missing CSRF status = %d body=%s", rec.Code, rec.Body.String())
+			}
+			first := performJSONRequest(t, srv, http.MethodPost, "/api/web/upgrade-result/consume", "{}", csrf, session)
+			if first.Code != http.StatusOK {
+				t.Fatalf("first consume status = %d body=%s", first.Code, first.Body.String())
+			}
+			var firstPayload struct {
+				OK     bool              `json:"ok"`
+				Result *webUpgradeRecord `json:"result"`
+			}
+			if err := json.Unmarshal(first.Body.Bytes(), &firstPayload); err != nil {
+				t.Fatal(err)
+			}
+			if !firstPayload.OK || firstPayload.Result == nil ||
+				firstPayload.Result.Status != record.Status ||
+				firstPayload.Result.TargetVersion != "1.0.10" ||
+				firstPayload.Result.OldVersion != "1.0.9" ||
+				firstPayload.Result.Message != record.Message {
+				t.Fatalf("first consume payload = %+v body=%s", firstPayload, first.Body.String())
+			}
+			if _, err := os.Stat(upgradeRecordPath(env.cfg)); !os.IsNotExist(err) {
+				t.Fatalf("upgrade record still exists after consume: %v", err)
+			}
+			second := performJSONRequest(t, srv, http.MethodPost, "/api/web/upgrade-result/consume", "{}", csrf, session)
+			if second.Code != http.StatusOK {
+				t.Fatalf("second consume status = %d body=%s", second.Code, second.Body.String())
+			}
+			var secondPayload struct {
+				OK     bool              `json:"ok"`
+				Result *webUpgradeRecord `json:"result"`
+			}
+			if err := json.Unmarshal(second.Body.Bytes(), &secondPayload); err != nil {
+				t.Fatal(err)
+			}
+			if !secondPayload.OK || secondPayload.Result != nil {
+				t.Fatalf("second consume payload = %+v body=%s", secondPayload, second.Body.String())
+			}
+		})
 	}
 }
 
@@ -917,7 +1022,7 @@ func TestUpgradeHelperSuccessSwitchesCurrentAndRecordsResult(t *testing.T) {
 	}
 	assertNoTempLinks(t, libDir)
 	stored := readUpgradeRecord(Config{DataDir: dataDir})
-	if stored == nil || stored.Status != upgradeRecordSuccess || stored.TargetVersion != "1.0.10" || stored.At != fixedNow.Format(time.RFC3339Nano) {
+	if stored == nil || stored.Status != upgradeRecordSuccess || stored.TargetVersion != "1.0.10" || stored.OldVersion != "1.0.9" || stored.At != fixedNow.Format(time.RFC3339Nano) {
 		t.Fatalf("stored record = %+v", stored)
 	}
 	oldContent, err := os.ReadFile(filepath.Join(libDir, "1.0.9", "runtime-manager"))
@@ -957,7 +1062,7 @@ func TestUpgradeHelperStartupVerificationFailureRollsBack(t *testing.T) {
 	}
 	assertNoTempLinks(t, libDir)
 	stored := readUpgradeRecord(Config{DataDir: dataDir})
-	if stored == nil || stored.Status != upgradeRecordFailed || stored.TargetVersion != "1.0.10" {
+	if stored == nil || stored.Status != upgradeRecordFailed || stored.TargetVersion != "1.0.10" || stored.OldVersion != "1.0.9" {
 		t.Fatalf("stored record = %+v", stored)
 	}
 	if _, err := os.Stat(filepath.Join(libDir, "1.0.9", "runtime-manager")); err != nil {
@@ -1037,9 +1142,23 @@ func TestUpgradeResponseTimingAndFrontendPrompt(t *testing.T) {
 	if strings.Contains(script, "180000") || !strings.Contains(script, "}, 300000).then") {
 		t.Fatalf("upgrade request timeout is not 300000ms")
 	}
-	const prompt = "升级已提交，服务将短暂重启，请稍后重新登录查看结果。"
-	if !strings.Contains(script, prompt) {
-		t.Fatalf("app.js missing upgrade prompt %q", prompt)
+	for _, want := range []string{
+		"升级已提交，服务将短暂重启，请稍后重新登录查看结果。",
+		"当前为容器环境，请更新容器。",
+		"立即升级",
+		"取消",
+		"升级成功",
+		"升级失败",
+		"已回滚到原版本 Web v",
+		"/api/web/upgrade-result/consume",
+		"web-upgrade-dialog",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+	if strings.Contains(script, "web-upgrade-note") {
+		t.Fatal("app.js still references inline upgrade note")
 	}
 }
 

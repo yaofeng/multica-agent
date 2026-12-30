@@ -354,8 +354,7 @@ type ShellView struct {
 	LatestVersion   string
 	UpdateAvailable bool
 	UpgradeRunning  bool
-	UpgradeNote     string
-	UpgradeFailed   bool
+	NativeMode      bool
 }
 
 func shellStateTone(state string) string {

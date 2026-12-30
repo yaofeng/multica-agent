@@ -31,6 +31,30 @@ func (s *Server) handleWebVersionAPI(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.updates.snapshot())
 }
 
+// handleWebUpgradeResultConsume returns and clears the persisted one-time
+// upgrade result so the client can show the post-login dialog exactly once.
+func (s *Server) handleWebUpgradeResultConsume(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	if !requireSessionCSRF(w, r, session) {
+		return
+	}
+	var request struct{}
+	if !decodeRequestJSON(w, r, &request) {
+		return
+	}
+	if s.updates == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "更新状态不可用")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"result": s.updates.consumeUpgradeResult(),
+	})
+}
+
 // handleWebUpgrade starts the standalone in-place upgrade. Container
 // deployments are rejected server-side with a clear message; standalone
 // requests re-check the release target on the server and never accept client

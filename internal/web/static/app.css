@@ -41,15 +41,17 @@ code{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:.93em
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ln2);flex:none;padding:0;border:0}
 .dot.ok{background:var(--ok)}
 .dot.warn{background:var(--wn)}
-.sideinfo{grid-column:1;grid-row:3;display:flex;align-items:center;gap:10px;margin:0;padding:14px 24px;background:var(--srf);border-right:1px solid var(--ln);border-top:1px solid var(--ln)}
+.sideinfo{grid-column:1;grid-row:3;display:flex;align-items:flex-start;gap:10px;margin:0;padding:16px 16px 14px;background:var(--srf);border-right:1px solid var(--ln);border-top:1px solid var(--ln)}
+.sideinfo-main{flex:1;min-width:0}
 .sideinfo b{display:block;font-size:13px;font-weight:600;line-height:1.4}
 .sideinfo span{font-size:12px;color:var(--tx3)}
-.sideinfo .web-version{display:block;margin-top:4px;font-size:12px;line-height:1.5;color:var(--tx3)}
-.sideinfo .web-upgrade.btn{display:inline-flex;align-items:center;margin-top:3px;min-height:24px;padding:0 7px;border:1px solid #C7D2FE;border-radius:6px;background:var(--ac2);color:var(--ac);font-size:12px;font-weight:600;line-height:1.4;box-shadow:none}
-.sideinfo .web-upgrade.btn:hover{background:#E0E7FF;border-color:#A5B4FC;color:var(--ac)}
+.sideinfo .sideinfo-status{display:flex;align-items:center;gap:6px;margin-top:3px;font-size:12px;line-height:1.5;color:var(--tx3)}
+.sideinfo .sideinfo-status .led{width:8px;height:8px}
+.sideinfo .web-version-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px;min-width:0}
+.sideinfo .web-version{display:block;margin:0;font-size:12px;line-height:1.5;color:var(--tx3);white-space:nowrap}
+.sideinfo .web-upgrade.btn{display:inline-flex;align-items:center;justify-content:center;flex:none;min-height:30px;margin:0;padding:0 10px;border:1px solid #DDE3FF;border-radius:8px;background:var(--ac2);color:var(--ac);font-size:12px;font-weight:600;line-height:1.4;box-shadow:none;white-space:nowrap}
+.sideinfo .web-upgrade.btn:hover{background:#E0E7FF;border-color:#C7D2FE;color:var(--ac)}
 .sideinfo .web-upgrade.btn:disabled{opacity:.55;cursor:default}
-.sideinfo .web-upgrade-note{display:block;margin-top:4px;font-size:11.5px;line-height:1.45;color:var(--tx3)}
-.sideinfo .web-upgrade-note.risk{color:var(--er-t)}
 .tools{grid-column:1;grid-row:4;display:flex;flex-direction:column;align-items:stretch;gap:2px;padding:12px;background:var(--srf);border-right:1px solid var(--ln);border-top:1px solid var(--ln)}
 .tools .btn,.logout-form .btn{justify-content:flex-start}
 .main{grid-column:2;grid-row:1/5;min-height:0;overflow:auto;padding:28px 32px;display:flex;flex-direction:column}
@@ -263,6 +265,19 @@ progress.pbar.err::-moz-progress-bar{background:var(--er)}
 .modal label{font-size:13px;color:var(--tx2)}
 .modal #confirm-check-wrap,#confirm-check-wrap{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--tx2)}
 .modal input[type="checkbox"]{accent-color:var(--ac);width:16px;height:16px;margin:0}
+.web-upgrade-dialog{width:min(460px,calc(100% - 32px));max-width:460px;padding:0;overflow:hidden;border:1px solid var(--ln);border-radius:16px}
+.web-upgrade-dialog::backdrop{background:rgba(17,24,39,.38)}
+.wud-head{display:flex;align-items:center;gap:14px;padding:22px 22px 14px}
+.wud-icon{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;background:var(--ac2);color:var(--ac);flex:none}
+.wud-icon .ico{width:22px;height:22px}
+.wud-icon[data-tone="success"]{background:var(--ok-bg);color:var(--ok)}
+.wud-icon[data-tone="danger"]{background:var(--er-bg);color:var(--er)}
+.web-upgrade-dialog .wud-head h3{flex:1;min-width:0;margin:0;font-size:19px;line-height:1.3;font-weight:650;letter-spacing:-.01em}
+.web-upgrade-dialog #web-upgrade-dialog-close{flex:none;margin:-4px -4px -4px 0;width:34px;height:34px}
+.wud-body{padding:0 22px 20px;display:flex;flex-direction:column;gap:6px}
+.web-upgrade-dialog .wud-body p{margin:0;color:var(--tx2);font-size:13.5px;line-height:1.65;white-space:pre-line}
+.wud-foot{display:flex;justify-content:flex-end;gap:10px;padding:14px 22px;border-top:1px solid var(--ln);background:var(--srf)}
+.wud-foot .btn{min-width:84px;min-height:36px}
 .status-badge{display:inline-flex;align-items:center;font-size:12px;font-weight:600;padding:2px 9px;border-radius:999px;background:var(--in-bg);color:var(--in-t);white-space:nowrap}
 .status-badge.status-running,.status-badge.status-ready{background:var(--ok-bg);color:var(--ok-t)}
 .status-badge.status-disabled,.status-badge.status-stopped{background:var(--srf2);color:var(--tx2)}

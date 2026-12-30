@@ -640,7 +640,7 @@ func fillUpgradeHooks(cfg Config, hooks upgradeHooks) upgradeHooks {
 func runUpgradePlan(ctx context.Context, cfg Config, plan upgradePlan, hooks upgradeHooks) webUpgradeRecord {
 	cfg = cfg.withDefaults()
 	hooks = fillUpgradeHooks(cfg, hooks)
-	record := webUpgradeRecord{TargetVersion: plan.TargetVersion}
+	record := webUpgradeRecord{TargetVersion: plan.TargetVersion, OldVersion: plan.OldTarget}
 	finish := func(status, message string) webUpgradeRecord {
 		record.Status = status
 		record.Message = oneLineMessage(message, 300)
