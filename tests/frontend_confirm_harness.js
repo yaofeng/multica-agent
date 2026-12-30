@@ -5740,8 +5740,9 @@
     assert(env.dialog.open, "device name confirm dialog did not open");
     assertContains(env.el("confirm-body").textContent, "原设备名称：dev-test", "device name old label missing");
     assertContains(env.el("confirm-body").textContent, "新设备名称：new-device", "device name new label missing");
-    assertContains(env.el("confirm-body").textContent, "保存后将重启 daemon", "device name impact missing");
-    assertContains(env.el("confirm-warning").textContent, "重启 daemon", "device restart warning missing");
+    assertNotContains(env.el("confirm-body").textContent, "重启 daemon", "device restart impact duplicated in confirm body");
+    assertContains(env.el("confirm-warning").textContent, "保存后将重启 daemon", "device restart warning missing");
+    assertContains(env.el("confirm-warning").textContent, "正在运行的任务可能中断", "device restart warning detail missing");
 
     env.el("confirm-cancel").click();
     await env.flush(80);
@@ -5803,6 +5804,8 @@
     form.dispatchEvent({ type: "submit" });
     await env.flush(80);
     assert(env.dialog.open, "device name confirm dialog did not open for save");
+    assertContains(env.el("confirm-body").textContent, "下次启动", "stopped daemon impact missing from confirm body");
+    assert(env.el("confirm-warning").hidden, "stopped daemon confirm warning shown unexpectedly");
     env.el("confirm-ok").click();
     await env.flush(120);
     var saves = env.requestsTo("/api/multica/device-name/save");

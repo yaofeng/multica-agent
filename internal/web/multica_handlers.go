@@ -614,6 +614,12 @@ func (s *Server) handleDeviceNamePreview(w http.ResponseWriter, r *http.Request)
 	if !decodeRequestJSON(w, r, &req) {
 		return
 	}
+	release, err := s.runtime.beginWrite()
+	if err != nil {
+		s.writeWriteStartFailure(w, err)
+		return
+	}
+	defer release()
 	ctx, err := s.captureConfirmContext()
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法修改设备名称。")

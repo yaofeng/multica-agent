@@ -322,6 +322,32 @@ exit 0`
 	}
 }
 
+func TestDeviceNamePreviewRejectsReadOnlyState(t *testing.T) {
+	srv, _ := startBEnv(t, func(env *testEnv) {
+		env.cfg.DeviceName = "dev-old"
+		writeFakeMultica(t, env.cfg.MulticaCLI, `if [ "$3" = "daemon" ] && [ "$4" = "status" ]; then
+  printf '{"status":"stopped"}\n'
+fi
+exit 0`)
+	})
+	session, csrf := newBAPISession(t, srv)
+	srv.runtime.lockErr = ErrRuntimeLockBusy
+	code, preview := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/device-name/preview", map[string]any{"name": "dev-new"})
+	if code != http.StatusConflict {
+		t.Fatalf("read-only preview code=%d payload=%v, want 409", code, preview)
+	}
+	if preview["error"] != "另一个入口持有运行锁" {
+		t.Fatalf("read-only preview error = %v", preview["error"])
+	}
+	if _, ok := preview["confirm_token"]; ok {
+		t.Fatalf("read-only preview issued confirm token: %v", preview)
+	}
+	saveCode, saved := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/device-name/save", map[string]any{"name": "dev-new", "confirm_token": "synthetic-token"})
+	if saveCode != code || saved["error"] != preview["error"] {
+		t.Fatalf("preview/save read-only mismatch: preview=(%d %v) save=(%d %v)", code, preview["error"], saveCode, saved["error"])
+	}
+}
+
 func TestDeviceNameSavePersistsWhenDaemonRestartFails(t *testing.T) {
 	nameFile := filepath.Join(t.TempDir(), "name.txt")
 	countFile := filepath.Join(t.TempDir(), "starts.txt")

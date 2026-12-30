@@ -2178,13 +2178,13 @@
         var preview = res.data;
         var token = preview.confirm_token;
         var lines = ["原设备名称：" + (preview.old || "未设置"), "新设备名称：" + (preview.new || value)];
-        if (preview.impact) {
+        if (preview.impact && !preview.restart_required) {
           lines.push(preview.impact);
         }
         return confirmWithToken({
           title: "确认修改设备名称",
           lines: lines,
-          warning: preview.restart_required ? "保存后将重启 daemon，正在运行的任务可能中断。" : ""
+          warning: preview.restart_required ? (preview.impact || "保存后将重启 daemon，正在运行的任务可能中断。") : ""
         }, token, deviceNameError, flow).then(function (choice) {
           if (!confirmFlowActive(flow)) {
             return;
