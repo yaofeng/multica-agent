@@ -359,37 +359,40 @@ type HarnessFileView struct {
 }
 
 type HarnessVersionView struct {
-	Version   string `json:"version"`
-	Latest    bool   `json:"latest,omitempty"`
-	Current   bool   `json:"current,omitempty"`
-	Previous  bool   `json:"previous,omitempty"`
-	Available bool   `json:"available,omitempty"`
-	Initial   bool   `json:"initial,omitempty"`
+	Version           string `json:"version"`
+	Latest            bool   `json:"latest,omitempty"`
+	Current           bool   `json:"current,omitempty"`
+	Previous          bool   `json:"previous,omitempty"`
+	Available         bool   `json:"available,omitempty"`
+	Initial           bool   `json:"initial,omitempty"`
+	Compatible        *bool  `json:"compatible,omitempty"`
+	CompatibilityNote string `json:"compatibility_note,omitempty"`
 }
 
 type HarnessToolView struct {
-	ID              string                   `json:"id"`
-	Name            string                   `json:"name"`
-	Package         string                   `json:"package"`
-	InstallSource   string                   `json:"install_source"`
-	InitialVersion  string                   `json:"initial_version,omitempty"`
-	CurrentVersion  string                   `json:"current_version,omitempty"`
-	LatestVersion   string                   `json:"latest_version,omitempty"`
-	PreviousVersion string                   `json:"previous_version,omitempty"`
-	Executable      bool                     `json:"executable"`
-	ExecutableText  string                   `json:"executable_text"`
-	Direct          bool                     `json:"direct,omitempty"`
-	CLIPath         string                   `json:"cli_path"`
-	CLIDisplay      string                   `json:"cli_display"`
-	TaskEntry       string                   `json:"task_entry"`
-	TaskEntryText   string                   `json:"task_entry_text"`
-	DaemonRuntime   HarnessDaemonRuntimeView `json:"daemon_runtime"`
-	Files           []HarnessFileView        `json:"files"`
-	Summary         HarnessConfigSummary     `json:"summary"`
-	MissingFiles    []string                 `json:"missing_files,omitempty"`
-	LatestKnown     bool                     `json:"latest_known"`
-	RegistryError   string                   `json:"registry_error,omitempty"`
-	Versions        []HarnessVersionView     `json:"versions,omitempty"`
+	ID              string                    `json:"id"`
+	Name            string                    `json:"name"`
+	Package         string                    `json:"package"`
+	InstallSource   string                    `json:"install_source"`
+	InitialVersion  string                    `json:"initial_version,omitempty"`
+	CurrentVersion  string                    `json:"current_version,omitempty"`
+	LatestVersion   string                    `json:"latest_version,omitempty"`
+	PreviousVersion string                    `json:"previous_version,omitempty"`
+	Executable      bool                      `json:"executable"`
+	ExecutableText  string                    `json:"executable_text"`
+	Direct          bool                      `json:"direct,omitempty"`
+	CLIPath         string                    `json:"cli_path"`
+	CLIDisplay      string                    `json:"cli_display"`
+	TaskEntry       string                    `json:"task_entry"`
+	TaskEntryText   string                    `json:"task_entry_text"`
+	Compatibility   *HarnessCompatibilityView `json:"compatibility,omitempty"`
+	DaemonRuntime   HarnessDaemonRuntimeView  `json:"daemon_runtime"`
+	Files           []HarnessFileView         `json:"files"`
+	Summary         HarnessConfigSummary      `json:"summary"`
+	MissingFiles    []string                  `json:"missing_files,omitempty"`
+	LatestKnown     bool                      `json:"latest_known"`
+	RegistryError   string                    `json:"registry_error,omitempty"`
+	Versions        []HarnessVersionView      `json:"versions,omitempty"`
 	nodeCheck       string
 	pnpmCheck       string
 }
@@ -697,6 +700,10 @@ func buildHarnessToolView(cfg Config, selection harnessSelection, tool HarnessTo
 		}
 	} else {
 		view.TaskEntryText = view.CLIDisplay + " · 直接调用"
+	}
+
+	if tool.ID == "dsh" {
+		view.Compatibility = dshCompatibilityFor(cfg, view.CurrentVersion)
 	}
 
 	home := cfg.Home

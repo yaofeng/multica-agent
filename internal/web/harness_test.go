@@ -19,7 +19,11 @@ func writeHarnessScript(t *testing.T, path, version string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	body := "#!/bin/sh\necho " + version + "\n"
+	body := "#!/bin/sh\necho " + version + "\n" +
+		"if [ \"$1\" = \"--profile\" ] && [ \"$2\" = \"multica\" ] && [ \"$3\" = \"--probe\" ]; then\n" +
+		"  echo '{\"v\":1,\"type\":\"probe\",\"runtime\":\"dsh\",\"plugin_version\":\"0.2.1-private.1\",\"protocol_version\":1}'\n" +
+		"  exit 0\n" +
+		"fi\n"
 	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}

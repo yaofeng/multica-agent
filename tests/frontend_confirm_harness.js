@@ -6362,6 +6362,7 @@
     env.el("harness-version-tool-name", "SPAN");
     env.el("harness-version-current-value", "STRONG");
     env.el("harness-version-current-line", "CODE");
+    env.el("harness-version-compat", "P").hidden = true;
     env.el("harness-version-list", "DIV");
     env.el("harness-version-error", "P").hidden = true;
     env.el("harness-version-search", "INPUT");
@@ -6593,6 +6594,66 @@
     assert(env.el("harness-version-prerelease").checked === false, "unchecking prerelease should not auto-check again");
     assert(harnessVersionRequests(env, "dsh").length === 3, "uncheck should load stable list without probing again");
     assertContains(env.el("harness-version-list").textContent, "含预发布版本", "empty list should hint prerelease versions");
+  });
+
+  scenario("harness DSH drawer marks versions incompatible with current Multica plugin", async function () {
+    var env = harnessPageEnv("dsh", "DSH");
+    var card = env.el("harness-card-dsh");
+    card.setAttribute("data-current", "0.3.0-rc.5");
+    card.setAttribute("data-latest", "0.4.1-alpha.1");
+    card.setAttribute("data-previous", "0.3.0-rc.4");
+    card.setAttribute("data-initial", "0.3.0-rc.4");
+    env.respond = function (req) {
+      if (req.path.indexOf("/api/harness/versions?tool=dsh") === 0 && req.method === "GET") {
+        return {
+          status: 200,
+          data: {
+            tool: "dsh",
+            package: "@example/dsh",
+            current_version: "0.3.0-rc.5",
+            latest_version: "0.4.1-alpha.1",
+            previous_version: "0.3.0-rc.4",
+            initial_version: "0.3.0-rc.4",
+            compatibility: {
+              plugin: "@multica-ai/dsh-runtime",
+              plugin_version: "0.2.1-private.1",
+              requirement: ">=0.2.2-rc.1 <0.3.0",
+              current_version: "0.3.0-rc.5",
+              current_compatible: true,
+              message: "@multica-ai/dsh-runtime@0.2.1-private.1 要求 DSH 版本 >=0.2.2-rc.1 <0.3.0，当前版本兼容。"
+            },
+            versions: [
+              { version: "0.4.1-alpha.1", latest: true, compatible: false, compatibility_note: "与当前 Multica DSH 插件不兼容（要求 >=0.2.2-rc.1 <0.3.0）" },
+              { version: "0.3.0-rc.6", compatible: true },
+              { version: "0.3.0-rc.5", current: true, compatible: true }
+            ]
+          }
+        };
+      }
+      return harnessPageResponder(env)(req);
+    };
+    env.load();
+    env.el("harness-upgrade-dsh").click();
+    await env.flush(120);
+
+    var compat = env.el("harness-version-compat");
+    assert(compat.hidden === false, "compatibility note stayed hidden");
+    assertContains(compat.textContent, "@multica-ai/dsh-runtime@0.2.1-private.1", "compat note missing plugin label");
+    assertContains(compat.textContent, ">=0.2.2-rc.1 <0.3.0", "compat note missing requirement");
+    var rows = env.el("harness-version-list").children;
+    assert(rows.length === 3, "DSH version rows = " + rows.length);
+    assert(rows[0].getAttribute("data-version-compatible") === "false", "incompatible row missing flag");
+    assertContains(rows[0].className, "incompatible", "incompatible row missing class");
+    assertContains(rows[0].textContent, "不兼容", "incompatible row missing badge");
+    assertContains(rows[0].textContent, "不兼容当前插件", "incompatible row missing status");
+    assert(rows[1].getAttribute("data-version-compatible") === "true", "compatible row flagged incompatible");
+    assert(env.el("harness-version-confirm").disabled === true, "preselected incompatible version should disable confirm");
+    assertContains(env.el("harness-upgrade-impact-text").textContent, "不兼容", "impact text did not warn incompatibility");
+
+    rows[1].click();
+    await env.flush();
+    assert(env.el("harness-version-confirm").disabled === false, "selecting compatible version kept confirm disabled");
+    assertContains(env.el("harness-version-confirm").textContent, "0.3.0-rc.6", "compatible selection did not update confirm label");
   });
 
   scenario("harness detail link opens right-side detail drawer and closes", async function () {

@@ -683,7 +683,19 @@ dialog.harness-side-drawer::backdrop { background: rgba(17,24,39,.28); }
 .harness-version-tag.latest { background: #E0E7FF; color: #4338CA; }
 .harness-version-tag.current { background: #F3F4F6; color: #374151; }
 .harness-version-tag.initial { background: #F3F4F6; color: #4B5563; }
+.harness-version-tag.incompatible { background: #FEE2E2; color: #B91C1C; }
+.harness-version-row.incompatible { border-color: #FECACA; background: #FEF2F2; }
+.harness-version-row.incompatible:hover { border-color: #FCA5A5; background: #FEE2E2; }
+.harness-version-row.incompatible.on { border-color: #DC2626; background: #FEE2E2; box-shadow: inset 0 0 0 1px rgba(220,38,38,.2); }
+.harness-version-row.incompatible .harness-version-radio { border-color: #FCA5A5; }
 .harness-version-status { margin-left: auto; font-size: 12.5px; color: var(--tx3); white-space: nowrap; flex: none; }
+.harness-version-status.incompatible { color: #B91C1C; font-weight: 600; }
+.harness-version-compat { margin: 0; padding: 8px 10px; border: 1px solid #FDE68A; border-radius: 9px; background: #FFFBEB; color: #92400E; font-size: 12.5px; line-height: 1.5; }
+.harness-version-compat.incompatible { border-color: #FECACA; background: #FEF2F2; color: #B91C1C; }
+.harness-compat-warning { display: flex; align-items: flex-start; gap: 9px; margin: 0 0 12px; padding: 10px 12px; border: 1px solid #FECACA; border-radius: 10px; background: #FEF2F2; color: #991B1B; font-size: 12.5px; line-height: 1.5; }
+.harness-compat-warning .hico { color: #DC2626; flex: none; display: inline-flex; }
+.harness-compat-warning .htext { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.harness-compat-warning .htext strong { font-size: 13px; }
 .harness-more-link { align-self: flex-start; border: 0; background: transparent; color: var(--ac); font-weight: 600; font-size: 13px; padding: 4px 0; display: inline-flex; align-items: center; gap: 4px; }
 .harness-more-link .ico { width: 14px; height: 14px; }
 .harness-upgrade-impact { padding: 14px 0 0; border: 0; border-top: 1px solid #EEF0F5; border-radius: 0; background: transparent; margin-top: 2px; font-size: 13px; }
