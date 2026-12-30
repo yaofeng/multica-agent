@@ -623,6 +623,64 @@ func TestDefaultDSHProfileBundleInstallAutoRepairsMissingPnpm(t *testing.T) {
 	}
 }
 
+func TestDefaultDSHProfileBundleInstallPreservesCorepackHomeForPnpmShim(t *testing.T) {
+	env, _ := setupHarnessTestEnv(t, map[string]string{"dsh": "0.2.2-rc.5", "codex": "1.0.0", "claude": "1.0.0"})
+	home := env.cfg.Home
+	dshHome := filepath.Join(home, ".dsh")
+	bundlePath := filepath.Join(home, "bundles", "dsh-runtime.tgz")
+	writeDSHTestBundle(t, bundlePath, harnessDSHPluginPackage, "0.2.1-private.1", ">=0.2.2-rc.1 <0.3.0")
+	cfg := dshProfileTestConfig(env, dshHome, bundlePath)
+	isolatedCorepack := filepath.Join(env.dir, "dsh-corepack-home")
+	if err := os.MkdirAll(isolatedCorepack, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(isolatedCorepack, "pnpm-12.31.0.sha512"), []byte("cached"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pnpmPath := filepath.Join(home, ".local", "bin", "pnpm")
+	writeHarnessFile(t, pnpmPath, []byte("#!/bin/sh\n"+
+		"if [ \"$1\" != \"--version\" ]; then exit 2; fi\n"+
+		"if [ \"$HOME\" != "+shellSingleQuote(home)+" ]; then echo missing-home >&2; exit 3; fi\n"+
+		"if [ \"$COREPACK_HOME\" != "+shellSingleQuote(isolatedCorepack)+" ]; then echo 'Downloading the pnpm 12.31.0 binary for linux-x64...' >&2; exit 4; fi\n"+
+		"if [ ! -f \"$COREPACK_HOME/pnpm-12.31.0.sha512\" ]; then echo cache-missing >&2; exit 5; fi\n"+
+		"echo 12.31.0\nexit 0\n"))
+	if err := os.Chmod(pnpmPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	emptyBin := filepath.Join(env.dir, "empty-bin")
+	if err := os.MkdirAll(emptyBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Environ = func() []string {
+		return []string{
+			"HOME=" + home,
+			"PATH=" + emptyBin,
+			"DSH_HOME=" + dshHome,
+			"COREPACK_HOME=" + isolatedCorepack,
+			harnessDSHProfileBundleEnv + "=" + bundlePath,
+		}
+	}
+	script := filepath.Join(env.dir, "fake-dsh")
+	body := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"--profile\" ] && [ \"$3\" = \"multica\" ] && [ \"$4\" = \"add\" ]; then\n" +
+		"  pnpm --version >/dev/null || exit 9\n" +
+		"  mkdir -p \"$DSH_HOME/profiles/multica/node_modules/@multica-ai/dsh-runtime\"\n" +
+		"  printf '%s' '{\"name\":\"@multica-ai/dsh-runtime\",\"version\":\"0.2.1-private.1\",\"engines\":{\"dsh\":\">=0.2.2-rc.1 <0.3.0\"}}' > \"$DSH_HOME/profiles/multica/node_modules/@multica-ai/dsh-runtime/package.json\"\n" +
+		"  printf '%s' '{\"name\":\"dsh-profile-multica\",\"dsh\":{\"profile\":{\"bundles\":[\"@multica-ai/dsh-runtime\"]}}}' > \"$DSH_HOME/profiles/multica/package.json\"\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := defaultDSHProfileBundleInstall(context.Background(), cfg, script, bundlePath, nil); err != nil {
+		t.Fatalf("DSH install with isolated COREPACK_HOME failed: %v", err)
+	}
+	if status := inspectDSHProfile(cfg, nil); !status.OK() {
+		t.Fatalf("profile after cached pnpm install = %+v", status)
+	}
+}
+
 func TestDefaultHarnessInstallPackageAutoRepairsAndUsesNPM(t *testing.T) {
 	env, cfg := newDependencyTestConfig(t)
 	prefix := filepath.Join(env.dir, "node-prefix")
@@ -718,6 +776,64 @@ func TestRepairHarnessDependenciesPreservesFallbackGuidanceAfterLongError(t *tes
 	}
 	if !strings.Contains(report.Message, "MULTICA_PNPM_BUNDLE") || !strings.Contains(report.Message, "~/.config/multica-web/env") {
 		t.Fatalf("long-error top-level message lost fallback: %s", report.Message)
+	}
+}
+
+func TestProbeHarnessDependencyPreservesCorepackHomeForCachedShim(t *testing.T) {
+	env, cfg := newDependencyTestConfig(t)
+	isolatedCorepack := filepath.Join(env.dir, "isolated-corepack-home")
+	if err := os.MkdirAll(isolatedCorepack, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(isolatedCorepack, "pnpm-12.31.0.sha512"), []byte("cached"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a corepack pnpm shim: it succeeds only when HOME and the
+	// isolated COREPACK_HOME are preserved so its cached binary can be found.
+	pnpmPath := filepath.Join(harnessBinDir(cfg), "pnpm")
+	if err := os.MkdirAll(filepath.Dir(pnpmPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" != \"--version\" ]; then exit 2; fi\n" +
+		"if [ \"$HOME\" != " + shellSingleQuote(cfg.Home) + " ]; then echo missing-home >&2; exit 3; fi\n" +
+		"if [ \"$COREPACK_HOME\" != " + shellSingleQuote(isolatedCorepack) + " ]; then echo 'Downloading the pnpm 12.31.0 binary for linux-x64...' >&2; exit 4; fi\n" +
+		"if [ ! -f \"$COREPACK_HOME/pnpm-12.31.0.sha512\" ]; then echo cache-missing >&2; exit 5; fi\n" +
+		"echo 12.31.0\nexit 0\n"
+	if err := os.WriteFile(pnpmPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	emptyBin := filepath.Join(env.dir, "empty-bin")
+	baseWithoutCorepack := []string{"HOME=" + cfg.Home, "PATH=" + emptyBin}
+
+	missingCorepack := probeHarnessDependency(cfg, baseWithoutCorepack, "pnpm")
+	if missingCorepack.Available || missingCorepack.State != harnessDepStateUnavailable || !strings.Contains(missingCorepack.Detail, "--version") {
+		t.Fatalf("probe without COREPACK_HOME should fail like an uncached shim: %+v", missingCorepack)
+	}
+	baseWithCorepack := append(append([]string(nil), baseWithoutCorepack...), "COREPACK_HOME="+isolatedCorepack)
+	probed := probeHarnessDependency(cfg, baseWithCorepack, "pnpm")
+	if !probed.Available || probed.State != harnessDepStateOK || probed.Version != "12.31.0" {
+		t.Fatalf("probe with COREPACK_HOME = %+v", probed)
+	}
+
+	// The default page/API path passes nil baseEnv and must read the server
+	// environment (including COREPACK_HOME) when probing shims.
+	home := cfg.Home
+	cfg.Environ = func() []string {
+		return []string{"HOME=" + home, "PATH=" + emptyBin, "COREPACK_HOME=" + isolatedCorepack}
+	}
+	found := false
+	for _, view := range harnessDependencyViews(cfg, nil) {
+		if view.Name != "pnpm" {
+			continue
+		}
+		found = true
+		if !view.Available || view.State != harnessDepStateOK || view.Version != "12.31.0" {
+			t.Fatalf("dependency views pnpm probe = %+v", view)
+		}
+	}
+	if !found {
+		t.Fatal("dependency views did not include pnpm")
 	}
 }
 

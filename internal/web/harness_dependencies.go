@@ -165,23 +165,12 @@ func probeHarnessDependency(cfg Config, baseEnv []string, name string) HarnessDe
 		view.Detail = fmt.Sprintf("未在 Harness PATH 中检测到 %s", name)
 		return view
 	}
-	view.Path = resolved
-	view.Display = harnessDisplayPath(resolved, cfg.Home)
-	ctx, cancel := context.WithTimeout(context.Background(), harnessDependencyProbeTimeout)
-	defer cancel()
-	output, err := cfg.RunCommand(ctx, resolved, "--version")
-	if err != nil {
-		view.State = harnessDepStateUnavailable
-		view.Detail = fmt.Sprintf("检测到 %s，但 --version 执行失败：%s", view.Display, redactHarnessError(err.Error()))
-		return view
-	}
-	view.State = harnessDepStateOK
-	view.Available = true
-	view.Version = extractHarnessVersion(string(output))
-	if view.Version == "" {
-		view.Detail = "--version 未返回可解析的版本号，但命令执行成功"
-	}
-	return view
+	// Run the probe through harnessDependencyEnvironment so shims such as
+	// corepack's pnpm entry still see HOME/COREPACK_HOME and can use their
+	// pre-cached package instead of attempting a network download.
+	probe := probeDependencyPathDirectContext(context.Background(), cfg, baseEnv, name, resolved, harnessDependencyProbeTimeout)
+	probe.Required = view.Required
+	return probe
 }
 
 // probeDependencyPathDirect verifies a specific executable path with the same
