@@ -679,12 +679,15 @@ func (c Config) withDefaults() Config {
 		c.LookPath = exec.LookPath
 	}
 	if c.RunCommand == nil {
+		// Probe with a minimal fixed environment so credentials, proxy settings
+		// or other host variables never reach a CLI version check, while still
+		// using the shared Harness PATH so managed CLIs and their node runtime
+		// resolve exactly as they do for task processes.
+		probePath := harnessPathForDefaults(c, nil)
 		c.RunCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			cmd := exec.CommandContext(ctx, name, args...)
-			// Probe with a minimal fixed environment so credentials, proxy
-			// settings or other host variables never reach a CLI version check.
 			cmd.Env = []string{
-				"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+				"PATH=" + probePath,
 				"LC_ALL=C",
 				"LANG=C",
 			}

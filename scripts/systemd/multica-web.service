@@ -20,7 +20,7 @@ Environment=MULTICA_DAEMON_UNIT=@DAEMON_UNIT@
 Environment=MULTICA_DAEMON_ENV_FILE=@HOME@/.config/multica-web/daemon.env
 Environment=MULTICA_CODEX_WRAPPER_PATH=@BIN_DIR@/multica-codex-wrapper
 Environment=MULTICA_DSH_WRAPPER_PATH=@BIN_DIR@/multica-dsh-wrapper
-Environment=PATH=@BIN_DIR@:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=@HARNESS_BIN@:@BIN_DIR@:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=-@HOME@/.config/multica-web/env
 ExecStart=@BIN_DIR@/runtime-manager serve
 Restart=on-failure

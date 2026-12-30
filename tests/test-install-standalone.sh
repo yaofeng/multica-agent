@@ -39,8 +39,14 @@ fi
 printf '%s\n' "$version"
 EOF
     chmod 0755 "$dir/runtime-manager"
-    printf 'unit %s\n' "$version" >"$dir/systemd/multica-web.service"
-    printf 'unit %s\n' "$version" >"$dir/systemd/multica-daemon@.service"
+    cat >"$dir/systemd/multica-web.service" <<EOF
+unit $version
+Environment=PATH=@HARNESS_BIN@:@BIN_DIR@:/usr/local/bin:/usr/bin:/bin
+EOF
+    cat >"$dir/systemd/multica-daemon@.service" <<EOF
+unit $version
+Environment=PATH=@HARNESS_BIN@:@BIN_DIR@:/usr/local/bin:/usr/bin:/bin
+EOF
     printf '%s\n' "$version" >"$dir/VERSION"
     printf '# standalone %s\n' "$version" >"$dir/README.md"
 }
@@ -75,6 +81,16 @@ check "v1 binary runs through current" \
 check "bin command symlink points at current" \
     [ "$(readlink "$BIN_DIR/runtime-manager")" = "../lib/multica-web/current/runtime-manager" ]
 check "no temporary links after v1 install" no_temp_links
+
+HARNESS_BIN="$TMP/home/.local/share/multica-harness/bin"
+UNIT_DIR="$TMP/home/.config/systemd/user"
+WANT_PATH_LINE="Environment=PATH=$HARNESS_BIN:$BIN_DIR:/usr/local/bin:/usr/bin:/bin"
+for unit in multica-daemon@.service multica-web.service; do
+    check "$unit renders unified Harness PATH" \
+        grep -Fqx "$WANT_PATH_LINE" "$UNIT_DIR/$unit"
+    check "$unit leaves no unresolved placeholders" \
+        bash -c "! grep -Fq '@HARNESS_BIN@' '$UNIT_DIR/$unit' && ! grep -Fq '@BIN_DIR@' '$UNIT_DIR/$unit'"
+done
 
 # 2. Upgrading to v2 must replace the link, not move it into v1's directory.
 check "upgrade install v2 succeeds" run_install "$TMP/bundle-v2" "0.1.0-v2"

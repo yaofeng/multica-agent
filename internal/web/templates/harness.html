@@ -45,7 +45,7 @@
 </form>
 </div>
 </header>
-<main class="main harness-main" id="harness-page" data-magpie-state="{{.View.MagpieState}}" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-startup-trigger="{{with .View.Startup}}{{.Trigger}}{{end}}">
+<main class="main harness-main" id="harness-page" data-magpie-state="{{.View.MagpieState}}" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-readonly="{{if .View.ReadOnly}}true{{else}}false{{end}}" data-startup-trigger="{{with .View.Startup}}{{.Trigger}}{{end}}">
 <section class="page harness-page">
 <header class="phead harness-headline">
 <div class="harness-headline-main">
@@ -75,6 +75,7 @@
 <p class="error" id="harness-refresh-error" role="alert" hidden></p>
 <div class="harness-grid" id="harness-cards">
 {{range .View.Tools}}
+{{$toolID := .ID}}
 <article class="card harness-card" data-harness-tool="{{.ID}}" data-tool-name="{{.Name}}" data-package="{{.Package}}" data-install-source="{{.InstallSource}}" data-current="{{.CurrentVersion}}" data-latest="{{.LatestVersion}}" data-previous="{{.PreviousVersion}}" data-initial="{{.InitialVersion}}" data-cli-path="{{.CLIPath}}" data-task-entry="{{.TaskEntry}}">
 <header class="harness-card-header">
 <span class="harness-tool-icon tool-{{.ID}}"><svg class="ico"><use href="{{if eq .ID "dsh"}}#i-terminal{{else if eq .ID "codex"}}#i-box{{else}}#i-cpu{{end}}"/></svg></span>
@@ -123,6 +124,24 @@
 <dt>任务入口 · {{if .Direct}}直接执行{{else}}wrapper{{end}}</dt>
 <dd><code>{{.TaskEntryDisplay}}</code></dd>
 </div>
+{{with .DaemonRuntime}}
+<div class="harness-path-item harness-daemon-runtime" data-harness-daemon-runtime="{{$toolID}}" data-daemon-running="{{if .DaemonRunning}}true{{else}}false{{end}}" data-daemon-checked="{{if .Checked}}true{{else}}false{{end}}" data-daemon-registered="{{if .Registered}}true{{else}}false{{end}}" data-daemon-mismatch="{{if .Mismatch}}true{{else}}false{{end}}" data-daemon-restart="{{if .NeedsRestart}}true{{else}}false{{end}}">
+<dt>任务发现<span class="status-pill {{.StatusTone}}">{{.StatusLabel}}</span></dt>
+<dd>
+{{if .PathDisplay}}<code>{{.PathDisplay}}</code>{{if .Version}}<span class="muted"> · {{.Version}}</span>{{end}}{{else}}<span class="muted">{{if .DaemonRunning}}未发现可执行文件{{else}}daemon 未运行，无法确认{{end}}</span>{{end}}
+{{if .ShowWarning}}
+<div class="harness-daemon-warning" data-harness-daemon-warning>
+<span>{{.Message}}</span>
+{{if .Hint}}<span class="muted">{{.Hint}}</span>{{end}}
+<button type="button" class="btn sm harness-daemon-restart" data-harness-daemon-restart="{{$toolID}}" {{if $.View.ReadOnly}}disabled title="当前只读，无法重启 daemon"{{end}}>重启 daemon 生效</button>
+{{if $.View.ReadOnly}}<span class="muted harness-daemon-readonly">当前只读，无法重启 daemon。</span>{{end}}
+</div>
+{{else if .Message}}
+<div class="harness-daemon-note"><span class="muted">{{.Message}}</span></div>
+{{end}}
+</dd>
+</div>
+{{end}}
 <div class="harness-path-item harness-files-item">
 <dt>配置文件{{if .MissingFiles}}<span class="tag warn">文件缺失</span>{{end}}</dt>
 <dd class="harness-files">{{range .Files}}<div class="harness-file{{if .Missing}} missing{{end}}"><code>{{.Display}}</code></div>{{end}}</dd>
@@ -190,6 +209,7 @@
 </header>
 <div class="harness-drawer-body harness-side-body">
 {{range .View.Tools}}
+{{$toolID := .ID}}
 <section class="harness-detail-panel" id="harness-detail-panel-{{.ID}}" data-harness-detail-panel="{{.ID}}" hidden>
 <div class="harness-detail-identity">
 <span class="harness-tool-icon tool-{{.ID}}"><svg class="ico"><use href="{{if eq .ID "dsh"}}#i-terminal{{else if eq .ID "codex"}}#i-box{{else}}#i-cpu{{end}}"/></svg></span>
@@ -214,6 +234,26 @@
 <div><dt>Node 检查</dt><dd><span class="harness-check-state {{if eq .NodeCheck "可用"}}ok{{else}}warn{{end}}">{{.NodeCheck}}</span></dd></div>
 <div><dt>pnpm 检查</dt><dd><span class="harness-check-state {{if eq .PnpmCheck "可用"}}ok{{else}}warn{{end}}">{{.PnpmCheck}}</span></dd></div>
 </dl>
+</section>
+<section class="harness-detail-section" data-harness-detail-daemon="{{.ID}}">
+<h4>任务发现状态</h4>
+<dl class="harness-detail-kv">
+{{with .DaemonRuntime}}
+<div><dt>daemon</dt><dd><span class="harness-check-state {{if eq .StatusTone "ok"}}ok{{else}}warn{{end}}">{{.StatusLabel}}</span></dd></div>
+<div><dt>实际发现</dt><dd>{{if .PathDisplay}}<code>{{.PathDisplay}}</code>{{if .Version}} · {{.Version}}{{end}}{{else}}—{{end}}</dd></div>
+<div><dt>受管入口</dt><dd><code>{{.ExpectedDisplay}}</code></dd></div>
+{{if .Message}}<div><dt>说明</dt><dd>{{.Message}}</dd></div>{{end}}
+{{if .Hint}}<div><dt>处理</dt><dd>{{.Hint}}</dd></div>{{end}}
+{{else}}
+<div><dt>daemon</dt><dd>未检测</dd></div>
+{{end}}
+</dl>
+{{with .DaemonRuntime}}{{if .ShowWarning}}
+<div class="harness-daemon-warning" data-harness-daemon-warning>
+<button type="button" class="btn sm harness-daemon-restart" data-harness-daemon-restart="{{$toolID}}" {{if $.View.ReadOnly}}disabled title="当前只读，无法重启 daemon"{{end}}>重启 daemon 生效</button>
+{{if $.View.ReadOnly}}<span class="muted harness-daemon-readonly">当前只读，无法重启 daemon。</span>{{end}}
+</div>
+{{end}}{{end}}
 </section>
 <section class="harness-detail-section">
 <h4>同步范围</h4>
@@ -295,6 +335,19 @@
 <button type="button" class="btn" id="harness-version-cancel">取消</button>
 <button type="button" class="btn primary" id="harness-version-confirm" disabled>确认切换</button>
 </div>
+</footer>
+</form>
+</dialog>
+
+<dialog id="harness-daemon-confirm-dialog" class="modal" aria-labelledby="harness-daemon-confirm-title">
+<form method="dialog" id="harness-daemon-confirm-form">
+<h3 id="harness-daemon-confirm-title">确认重启 daemon</h3>
+<div id="harness-daemon-confirm-body"></div>
+<p class="muted">重启 daemon 会停止当前 daemon 并重新启动；正在运行的任务可能中断。</p>
+<p id="harness-daemon-confirm-error" class="error" role="alert" hidden></p>
+<footer class="dfoot">
+<button type="button" class="btn" id="harness-daemon-confirm-cancel">取消</button>
+<button type="button" class="btn primary" id="harness-daemon-confirm-ok">确认重启</button>
 </footer>
 </form>
 </dialog>

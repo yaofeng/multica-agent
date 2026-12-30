@@ -9,7 +9,7 @@ Environment=HOME=@HOME@
 Environment=MULTICA_NATIVE_MODE=1
 Environment=MULTICA_DEPLOY_MODE=native
 Environment=MULTICA_PROFILE=%i
-Environment=PATH=@BIN_DIR@:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=@HARNESS_BIN@:@BIN_DIR@:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=-@HOME@/.config/multica-web/daemon.env
 ExecStart=@BIN_DIR@/multica --profile %i daemon start --foreground --no-auto-update --workspaces-root @HOME@/.multica-runs --device-name @HOSTNAME@
 KillMode=control-group

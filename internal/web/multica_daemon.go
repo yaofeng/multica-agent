@@ -119,13 +119,14 @@ func daemonEnvironment(cfg Config, mode string, target CredentialTarget) []strin
 	// so disabled/decryption-failure/takeover modes cannot fall back to the
 	// Compose environment or leak it to direct subprocesses.
 	env = filterEnvironment(env, map[string]bool{
-		"MULTICA_DEBUG":      true,
-		"MAGPIE_API_KEY":     true,
-		"MAGPIE_BASE_URL":    true,
-		"MULTICA_CODEX_PATH": true,
-		"MULTICA_DSH_PATH":   true,
-		"MULTICA_WARM_POOL":  true,
-		MagpieKeySocketEnv:   true,
+		"MULTICA_DEBUG":       true,
+		"MAGPIE_API_KEY":      true,
+		"MAGPIE_BASE_URL":     true,
+		"MULTICA_CODEX_PATH":  true,
+		"MULTICA_DSH_PATH":    true,
+		"MULTICA_CLAUDE_PATH": true,
+		"MULTICA_WARM_POOL":   true,
+		MagpieKeySocketEnv:    true,
 	})
 	if mode == ConnectionModeTakeover || mode == ConnectionModeDisabled {
 		env = filterEnvironment(env, map[string]bool{
@@ -144,7 +145,9 @@ func daemonEnvironment(cfg Config, mode string, target CredentialTarget) []strin
 		"MULTICA_DSH_PATH="+dshWrapperPath(cfg),
 		MagpieKeySocketEnv+"="+magpieKeySocketPath(cfg),
 	)
-	return env
+	// Every daemon started by Web, systemd or the child runner gets the same
+	// managed Harness PATH and, when available, the managed Claude launcher.
+	return withHarnessEnvironment(cfg, env)
 }
 
 func (d *DaemonRunner) SetContext(mode string, target CredentialTarget) {
@@ -862,6 +865,52 @@ type sanitizedDaemonStatus struct {
 	Device     string
 	DeviceID   string
 	Workspaces int
+	PID        int
+	Agents     []string
+}
+
+// parseDaemonAgents accepts the string-array form used by daemon status and
+// also object entries that carry a name/provider/id key. Only short,
+// identifier-shaped provider names are retained.
+func parseDaemonAgents(raw json.RawMessage) []string {
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(entries))
+	add := func(value string) {
+		value = strings.ToLower(strings.TrimSpace(value))
+		if value == "" || len(value) > 64 || seen[value] {
+			return
+		}
+		for _, r := range value {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+				continue
+			}
+			return
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	for _, entry := range entries {
+		var name string
+		if json.Unmarshal(entry, &name) == nil {
+			add(name)
+			continue
+		}
+		var object map[string]json.RawMessage
+		if json.Unmarshal(entry, &object) != nil {
+			continue
+		}
+		for _, key := range []string{"name", "provider", "agent", "id", "type"} {
+			if rawValue, ok := object[key]; ok && json.Unmarshal(rawValue, &name) == nil && strings.TrimSpace(name) != "" {
+				add(name)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // sanitizeDeviceID keeps only compact identifier characters from a reported
@@ -967,6 +1016,15 @@ func (d *DaemonRunner) queryStatus(mode string, target CredentialTarget) (saniti
 	}
 	if result.Workspaces < 0 || result.Workspaces > 100000 {
 		result.Workspaces = 0
+	}
+	if raw, ok := fields["pid"]; ok {
+		var pid int
+		if json.Unmarshal(raw, &pid) == nil && pid > 0 && pid <= 1<<30 {
+			result.PID = pid
+		}
+	}
+	if raw, ok := fields["agents"]; ok {
+		result.Agents = parseDaemonAgents(raw)
 	}
 	if exitCode == 1 {
 		if result.Status != "unknown_profile" {

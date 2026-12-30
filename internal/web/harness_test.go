@@ -355,9 +355,17 @@ func TestHarnessRegistryVersionsAPIAndRefresh(t *testing.T) {
 	if err := json.Unmarshal(rawTools, &tools); err != nil {
 		t.Fatal(err)
 	}
-	for _, tool := range tools {
+	rawToolList, _ := apiBody["tools"].([]any)
+	if len(rawToolList) != len(tools) {
+		t.Fatalf("tools payload shape = %T", apiBody["tools"])
+	}
+	for i, tool := range tools {
 		if !tool.LatestKnown || tool.LatestVersion != "2.0.0" {
 			t.Errorf("%s latest = %+v", tool.ID, tool)
+		}
+		toolMap, _ := rawToolList[i].(map[string]any)
+		if _, ok := toolMap["daemon_runtime"]; !ok {
+			t.Errorf("%s /api/harness payload missing daemon_runtime: %v", tool.ID, toolMap)
 		}
 	}
 	if code, _ := apiJSONCall(t, srv, session, "", http.MethodGet, "/api/harness/versions?tool=unknown", nil); code != http.StatusBadRequest {
@@ -400,6 +408,11 @@ func TestApplyHarnessVersionOfflineRestoreSwitchAndRollback(t *testing.T) {
 	res := applyHarnessVersion(context.Background(), cfg, tool, harnessActionSwitch, "2.0.0")
 	if !res.OK || res.Version != "2.0.0" {
 		t.Fatalf("switch result = %+v", res)
+	}
+	for _, want := range []string{"仅新任务生效，已运行任务不受影响", "可重启 daemon"} {
+		if !strings.Contains(res.Steps[3].Detail, want) {
+			t.Errorf("entry step detail missing %q: %q", want, res.Steps[3].Detail)
+		}
 	}
 	if got, _ := probeHarnessVersion(cfg, "dsh", harnessLinkPath(cfg, "dsh")); got != "2.0.0" {
 		t.Fatalf("link version after switch = %q", got)

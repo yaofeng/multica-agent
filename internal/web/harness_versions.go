@@ -629,7 +629,7 @@ func applyHarnessVersion(ctx context.Context, cfg Config, tool HarnessTool, acti
 		if entryErr != nil {
 			return fail("entry", entryErr.Error())
 		}
-		setHarnessStep(result.Steps, "entry", harnessStepOK, "任务入口已指向 "+target)
+		setHarnessStep(result.Steps, "entry", harnessStepOK, harnessTaskEntryReadyDetail(target))
 		result.Source = "local"
 		result.OK = true
 		return result
@@ -771,7 +771,7 @@ func applyHarnessVersion(ctx context.Context, cfg Config, tool HarnessTool, acti
 		setHarnessStep(result.Steps, "switch", harnessStepOK, "已回退到 "+previous)
 		return fail("entry", "核对任务入口失败，已回退："+entryErr.Error())
 	}
-	setHarnessStep(result.Steps, "entry", harnessStepOK, "任务入口已指向 "+target)
+	setHarnessStep(result.Steps, "entry", harnessStepOK, harnessTaskEntryReadyDetail(target))
 	result.OK = true
 	return result
 }
@@ -793,7 +793,39 @@ func cloneHarnessSelection(selection harnessSelection) harnessSelection {
 	return copied
 }
 
+func harnessTaskEntryReadyDetail(version string) string {
+	return "任务入口已指向 " + version + "；仅新任务生效，已运行任务不受影响；daemon 若未立即发现新版本可重启 daemon。"
+}
+
+func verifyHarnessBinLink(cfg Config, toolID, version string) error {
+	link := harnessLinkPath(cfg, toolID)
+	display := harnessDisplayPath(link, cfg.Home)
+	info, err := os.Lstat(link)
+	if err != nil {
+		return fmt.Errorf("受管入口 %s 不可访问：%w", display, err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("受管入口 %s 不是版本软链", display)
+	}
+	target, err := os.Readlink(link)
+	if err != nil {
+		return fmt.Errorf("无法读取受管入口 %s 的软链目标：%w", display, err)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(link), target)
+	}
+	resolved := filepath.Clean(target)
+	expected := filepath.Clean(harnessToolBin(cfg, toolID, version))
+	if resolved != expected {
+		return fmt.Errorf("受管入口 %s 的版本软链指向 %s，未指向目标版本 %s", display, harnessDisplayPath(resolved, cfg.Home), version)
+	}
+	return nil
+}
+
 func verifyHarnessTaskEntry(cfg Config, tool HarnessTool, version string) error {
+	if err := verifyHarnessBinLink(cfg, tool.ID, version); err != nil {
+		return err
+	}
 	got, err := probeHarnessVersion(cfg, tool.ID, harnessLinkPath(cfg, tool.ID))
 	if err != nil {
 		return fmt.Errorf("CLI 入口 %s 不可执行：%w", harnessDisplayPath(harnessLinkPath(cfg, tool.ID), cfg.Home), err)
