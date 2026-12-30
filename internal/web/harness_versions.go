@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -506,8 +507,12 @@ func redactHarnessError(raw string) string {
 	text = regexp.MustCompile(`(?i)((?:token|password|api[_-]?key)\s*[:=]\s*)[^\s"']+`).ReplaceAllString(text, "${1}***")
 	text = strings.ReplaceAll(text, "\r", " ")
 	text = strings.Join(strings.Fields(text), " ")
-	if len(text) > 400 {
-		text = text[:400] + "…"
+	if len(text) > 800 {
+		cut := 800
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut] + "…"
 	}
 	return text
 }

@@ -307,6 +307,185 @@ func TestApplyHarnessVersionDSHInvalidBundleReportsFailure(t *testing.T) {
 	}
 }
 
+func TestDefaultDSHProfileBundleInstallPrechecksPnpmInHarnessPATH(t *testing.T) {
+	env, _ := setupHarnessTestEnv(t, map[string]string{"dsh": "0.2.2-rc.5", "codex": "1.0.0", "claude": "1.0.0"})
+	home := env.cfg.Home
+	dshHome := filepath.Join(home, ".dsh")
+	bundlePath := filepath.Join(home, "bundles", "dsh-runtime.tgz")
+	writeDSHTestBundle(t, bundlePath, harnessDSHPluginPackage, "0.2.1-private.1", ">=0.2.2-rc.1 <0.3.0")
+	cfg := dshProfileTestConfig(env, dshHome, bundlePath)
+	emptyBin := filepath.Join(env.dir, "empty-bin")
+	if err := os.MkdirAll(emptyBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The install environment PATH is empty; the shared Harness PATH adds
+	// ~/.local/bin, which is checked below.
+	cfg.Environ = func() []string {
+		return []string{
+			"HOME=" + home,
+			"PATH=" + emptyBin,
+			"DSH_HOME=" + dshHome,
+			harnessDSHProfileBundleEnv + "=" + bundlePath,
+		}
+	}
+	cfg.LookPath = func(string) (string, error) { return "", os.ErrNotExist }
+	marker := filepath.Join(dshHome, "dsh-plugin-ran")
+	script := filepath.Join(env.dir, "fake-dsh")
+	body := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"plugin\" ]; then\n" +
+		"  mkdir -p \"$DSH_HOME\"\n" +
+		"  printf ran > \"$DSH_HOME/dsh-plugin-ran\"\n" +
+		"  echo \"dsh: initialized profile multica at $DSH_HOME/profiles/multica\"\n" +
+		"  echo \"spawn pnpm ENOENT\" >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// No pnpm anywhere: fail before running dsh, with actionable guidance and no
+	// raw dsh/pnpm output.
+	err := defaultDSHProfileBundleInstall(context.Background(), cfg, script, bundlePath, nil)
+	if err == nil {
+		t.Fatal("expected missing pnpm error")
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("dsh plugin ran despite missing pnpm precheck (stat err=%v)", statErr)
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"pnpm",
+		"npm install -g pnpm",
+		"command -v pnpm",
+		"~/.config/multica-web/env",
+		"PATH=/path/to/bin:/usr/local/bin:/usr/bin:/bin",
+		"systemctl --user restart multica-web.service",
+		"~/.dsh/profiles/multica/.plugin-manager/logs/pnpm.log",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("missing pnpm guidance %q in %q", want, msg)
+		}
+	}
+	for _, forbidden := range []string{"spawn pnpm ENOENT", "initialized profile", "dsh plugin --profile"} {
+		if strings.Contains(msg, forbidden) {
+			t.Fatalf("missing pnpm guidance leaked dsh output %q: %q", forbidden, msg)
+		}
+	}
+	if len(msg) > 400 {
+		t.Fatalf("missing pnpm guidance too long (%d bytes): %q", len(msg), msg)
+	}
+
+	// A pnpm executable under the Harness PATH (~/.local/bin) satisfies the
+	// precheck and lets the fake dsh plugin install the profile.
+	pnpmPath := filepath.Join(home, ".local", "bin", "pnpm")
+	writeHarnessFile(t, pnpmPath, []byte("#!/bin/sh\nexit 0\n"))
+	if err := os.Chmod(pnpmPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scriptBody := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"--profile\" ] && [ \"$3\" = \"multica\" ] && [ \"$4\" = \"add\" ]; then\n" +
+		"  [ -f \"$5\" ] || exit 2\n" +
+		"  mkdir -p \"$DSH_HOME/profiles/multica/node_modules/@multica-ai/dsh-runtime\"\n" +
+		"  printf '%s' '{\"name\":\"@multica-ai/dsh-runtime\",\"version\":\"0.2.1-private.1\",\"engines\":{\"dsh\":\">=0.2.2-rc.1 <0.3.0\"}}' > \"$DSH_HOME/profiles/multica/node_modules/@multica-ai/dsh-runtime/package.json\"\n" +
+		"  printf '%s' '{\"name\":\"dsh-profile-multica\",\"dsh\":{\"profile\":{\"bundles\":[\"@multica-ai/dsh-runtime\"]}}}' > \"$DSH_HOME/profiles/multica/package.json\"\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := defaultDSHProfileBundleInstall(context.Background(), cfg, script, bundlePath, nil); err != nil {
+		t.Fatalf("defaultDSHProfileBundleInstall with Harness PATH pnpm: %v", err)
+	}
+	if status := inspectDSHProfile(cfg, nil); !status.OK() {
+		t.Fatalf("profile after install = %+v", status)
+	}
+
+	// Even if the precheck passed but dsh reports pnpm missing, replace the raw
+	// dsh output with the same guidance.
+	splitBody := "#!/bin/sh\n" +
+		"echo \"dsh: initialized profile multica at $DSH_HOME/profiles/multica\"\n" +
+		"echo \"spawn pnpm ENOENT\" >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(script, []byte(splitBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err = defaultDSHProfileBundleInstall(context.Background(), cfg, script, bundlePath, nil)
+	if err == nil {
+		t.Fatal("expected mapped missing pnpm error")
+	}
+	if !strings.Contains(err.Error(), "npm install -g pnpm") || strings.Contains(err.Error(), "spawn pnpm ENOENT") {
+		t.Fatalf("dsh pnpm failure was not mapped to guidance: %q", err.Error())
+	}
+}
+
+func TestApplyHarnessVersionDSHPnpmMissingReportsFullGuidance(t *testing.T) {
+	env, root := setupHarnessTestEnv(t, map[string]string{"dsh": "0.2.2-rc.5", "codex": "1.0.0", "claude": "1.0.0"})
+	home := env.cfg.Home
+	dshHome := filepath.Join(home, ".dsh")
+	bundlePath := filepath.Join(home, "bundles", "dsh-runtime.tgz")
+	writeDSHTestBundle(t, bundlePath, harnessDSHPluginPackage, "0.2.1-private.1", ">=0.2.2-rc.1 <0.3.0")
+	writeHarnessFile(t, filepath.Join(dshHome, "profiles", "multica", "cordis.patch.yml"), []byte("- id: llm-pi-ai\n"))
+	cfg := dshProfileTestConfig(env, dshHome, bundlePath)
+	if _, err := ensureHarnessInitialized(cfg); err != nil {
+		t.Fatal(err)
+	}
+	dshBin := filepath.Join(root, "versions", "dsh", "0.2.2-rc.5", "bin", "dsh")
+	script := "#!/bin/sh\n" +
+		"echo 0.2.2-rc.5\n" +
+		"if [ \"$1\" = \"plugin\" ]; then\n" +
+		"  printf ran > \"$DSH_HOME/dsh-plugin-ran\"\n" +
+		"  echo \"dsh: initialized profile multica at $DSH_HOME/profiles/multica\"\n" +
+		"  echo \"spawn pnpm ENOENT\" >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(dshBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	emptyBin := filepath.Join(env.dir, "empty-bin")
+	if err := os.MkdirAll(emptyBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Environ = func() []string {
+		return []string{
+			"HOME=" + home,
+			"PATH=" + emptyBin,
+			"DSH_HOME=" + dshHome,
+			harnessDSHProfileBundleEnv + "=" + bundlePath,
+		}
+	}
+	cfg.LookPath = func(string) (string, error) { return "", os.ErrNotExist }
+
+	tool, _ := harnessToolByID("dsh")
+	res := applyHarnessVersion(context.Background(), cfg, tool, harnessActionSwitch, "0.2.2-rc.5")
+	if res.OK || res.Steps[1].Status != harnessStepFailed {
+		t.Fatalf("missing pnpm switch result = %+v", res)
+	}
+	if _, statErr := os.Stat(filepath.Join(dshHome, "dsh-plugin-ran")); !os.IsNotExist(statErr) {
+		t.Fatalf("dsh plugin ran despite missing pnpm precheck (stat err=%v)", statErr)
+	}
+	for _, want := range []string{
+		"pnpm",
+		"npm install -g pnpm",
+		"~/.config/multica-web/env",
+		"PATH=/path/to/bin:/usr/local/bin:/usr/bin:/bin",
+		"systemctl --user restart multica-web.service",
+		"~/.dsh/profiles/multica/.plugin-manager/logs/pnpm.log",
+		"已保留当前版本 0.2.2-rc.5",
+	} {
+		if !strings.Contains(res.Error, want) {
+			t.Fatalf("missing pnpm switch error missing %q: %q", want, res.Error)
+		}
+	}
+	for _, forbidden := range []string{"spawn pnpm ENOENT", "initialized profile", "dsh plugin --profile"} {
+		if strings.Contains(res.Error, forbidden) {
+			t.Fatalf("missing pnpm switch error leaked dsh output %q: %q", forbidden, res.Error)
+		}
+	}
+}
+
 func TestExtractDSHProbeFailureDetailProfileDoesNotExist(t *testing.T) {
 	stderr := "Error: profile \"multica\" does not exist\n" +
 		"    at loadProfile (file:///opt/dsh/lib/index.js:10:2)\n" +
