@@ -78,6 +78,10 @@ func (s *Server) handleWebUpgrade(w http.ResponseWriter, r *http.Request) {
 	if controller := http.NewResponseController(w); controller != nil {
 		_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Minute))
 	}
+	if s.runtime != nil && s.runtime.ops != nil && s.runtime.ops.cliOperationRunning() {
+		writeJSONError(w, http.StatusConflict, "Multica CLI 操作正在进行，请稍后再升级管理服务。")
+		return
+	}
 	outcome := s.updates.StartUpgrade(r.Context())
 	if outcome.OK {
 		writeJSON(w, outcome.Status, map[string]any{

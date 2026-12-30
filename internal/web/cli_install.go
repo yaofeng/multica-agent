@@ -35,17 +35,78 @@ type InstallCLIOptions struct {
 	DownloadBaseURL string
 	Force           bool
 	HTTPClient      *http.Client
+	// TrustedSHA256 overrides Config.CLITrustedSHA256 for online packages.
+	TrustedSHA256 map[string]string
+	// Progress reports step transitions. Step keys are "prepare", "verify",
+	// "switch" and "verify_effective"; status is running/success/failed.
+	Progress func(step, status, detail string)
+	// TestHook is a test seam invoked at named phases ("before_switch",
+	// "after_switch", "after_verify"); production leaves it nil.
+	TestHook func(phase string) error
 }
 
 // InstallCLIResult summarizes a successful install without exposing secrets.
 type InstallCLIResult struct {
-	Version  string `json:"version"`
-	Path     string `json:"path"`
-	Stamp    string `json:"stamp"`
-	SHA256   string `json:"sha256"`
-	Source   string `json:"source"`
-	Backup   string `json:"backup,omitempty"`
-	Executed bool   `json:"executed"`
+	Version         string `json:"version"`
+	Path            string `json:"path"`
+	EffectivePath   string `json:"effective_path,omitempty"`
+	Stamp           string `json:"stamp"`
+	SHA256          string `json:"sha256"`
+	Source          string `json:"source"`
+	PreviousVersion string `json:"previous_version,omitempty"`
+	Backup          string `json:"backup,omitempty"`
+	BackupStamp     string `json:"backup_stamp,omitempty"`
+	Executed        bool   `json:"executed"`
+	Managed         bool   `json:"managed"`
+	RolledBack      bool   `json:"rolled_back,omitempty"`
+	RollbackOK      bool   `json:"rollback_ok,omitempty"`
+	RecoveryRequire bool   `json:"recovery_required,omitempty"`
+}
+
+var (
+	// ErrCLIPathConflict reports that the effective multica path is not the
+	// managed install target. External paths are never overwritten.
+	ErrCLIPathConflict = errors.New("当前调用路径与安装位置不一致")
+	// ErrCLIRollbackFailed reports that a failed switch could not be restored.
+	ErrCLIRollbackFailed = errors.New("切换失败后恢复原版本未完成")
+)
+
+// parseCLITrustedSHA256 parses MULTICA_CLI_TRUSTED_SHA256, a comma separated
+// list of version=sha256 pairs. Invalid entries are ignored.
+func parseCLITrustedSHA256(raw string) map[string]string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	out := map[string]string{}
+	for _, entry := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\n' || r == '\t'
+	}) {
+		parts := strings.SplitN(entry, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		version := strings.TrimSpace(parts[0])
+		digest := strings.ToLower(strings.TrimSpace(parts[1]))
+		if !cliVersionPattern.MatchString(version) || len(digest) != 64 {
+			continue
+		}
+		if _, err := hex.DecodeString(digest); err != nil {
+			continue
+		}
+		out[version] = digest
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func trustedCLIDigest(cfg Config, options InstallCLIOptions, version string) string {
+	if digest := strings.ToLower(strings.TrimSpace(options.TrustedSHA256[version])); len(digest) == 64 {
+		return digest
+	}
+	return strings.ToLower(strings.TrimSpace(cfg.CLITrustedSHA256[version]))
 }
 
 func defaultCLIInstallVersion() string {
@@ -311,11 +372,105 @@ func cliInstallBackupPath(path string, now time.Time) string {
 	}
 }
 
+// CLIPathConflict reports whether the currently effective multica path differs
+// from the managed install target. effective is empty when no multica is found.
+func CLIPathConflict(cfg Config, installDir string) (effective string, conflict bool, detail string) {
+	cfg = cfg.withDefaults()
+	installDir = strings.TrimSpace(installDir)
+	if installDir == "" {
+		installDir = cfg.CLIInstallDir
+	}
+	target := filepath.Clean(filepath.Join(installDir, "multica"))
+	if raw := strings.TrimSpace(cfg.MulticaCLI); raw != "" {
+		effective = filepath.Clean(raw)
+		if effective != target {
+			return effective, true, fmt.Sprintf("MULTICA_CLI_PATH 指向 %s，与安装位置 %s 不一致；外部文件不会被覆盖。", effective, target)
+		}
+		return effective, false, ""
+	}
+	if cfg.LookPath != nil {
+		if resolved, err := cfg.LookPath("multica"); err == nil && strings.TrimSpace(resolved) != "" {
+			effective = filepath.Clean(resolved)
+			if effective != target {
+				return effective, true, fmt.Sprintf("PATH 解析到 %s，优先于安装位置 %s；外部文件不会被覆盖。", effective, target)
+			}
+			return effective, false, ""
+		}
+	}
+	return "", false, ""
+}
+
+// EffectiveCLIPath returns the path a multica invocation would use, falling
+// back to the managed install target when PATH does not resolve one.
+func EffectiveCLIPath(cfg Config, installDir string) string {
+	effective, conflict, _ := CLIPathConflict(cfg, installDir)
+	if effective != "" {
+		return effective
+	}
+	_ = conflict
+	return filepath.Clean(filepath.Join(installDir, "multica"))
+}
+
+func verifyEffectiveCLI(ctx context.Context, cfg Config, targetPath, version string) (string, error) {
+	installDir := filepath.Dir(targetPath)
+	effective, conflict, detail := CLIPathConflict(cfg, installDir)
+	if conflict {
+		return "", fmt.Errorf("%w：%s", ErrCLIPathConflict, detail)
+	}
+	if effective == "" {
+		effective = targetPath
+	}
+	if filepath.Clean(effective) != filepath.Clean(targetPath) {
+		return "", fmt.Errorf("%w：%s", ErrCLIPathConflict, effective)
+	}
+	probed, ok := probeStagedCLIVersion(ctx, cfg, effective)
+	if !ok {
+		return "", errors.New("无法执行已安装的 multica CLI，未能核对生效版本")
+	}
+	if probed != version {
+		return "", fmt.Errorf("已安装 multica CLI 报告版本 %s，与目标版本 %s 不一致", probed, version)
+	}
+	if !isVerifiedMulticaCLIVersion(version) {
+		return "", fmt.Errorf("multica CLI 版本 %s 未通过登录门禁验证", version)
+	}
+	return effective, nil
+}
+
+func reportCLIProgress(options InstallCLIOptions, step, status, detail string) {
+	if options.Progress != nil {
+		options.Progress(step, status, detail)
+	}
+}
+
+func runCLITestHook(options InstallCLIOptions, phase string) error {
+	if options.TestHook != nil {
+		return options.TestHook(phase)
+	}
+	return nil
+}
+
+func restoreCLIFile(path, backup string, existed bool) error {
+	if existed {
+		if backup == "" {
+			return errors.New("缺少备份文件")
+		}
+		if err := os.Rename(backup, path); err != nil {
+			return err
+		}
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 // InstallMulticaCLI installs a whitelisted multica CLI version into
 // InstallDir (~/.local/bin by default). Offline directories supply a verified
-// `multica` binary plus SHA256SUMS; otherwise the signed release tarball is
-// downloaded from the configured base URL. Existing non-managed binaries are
-// moved to a timestamped backup before replacement.
+// `multica` binary plus SHA256SUMS; otherwise the release tarball is downloaded
+// from the configured base URL. The previous binary and version stamp are
+// backed up before the atomic switch and restored if switching or the
+// post-switch effective-path verification fails.
 func InstallMulticaCLI(ctx context.Context, cfg Config, options InstallCLIOptions) (InstallCLIResult, error) {
 	cfg = cfg.withDefaults()
 	if ctx == nil {
@@ -336,23 +491,61 @@ func InstallMulticaCLI(ctx context.Context, cfg Config, options InstallCLIOption
 		installDir = filepath.Join(cfg.Home, ".local", "bin")
 	}
 	installDir = filepath.Clean(installDir)
+
+	reportCLIProgress(options, "prepare", "running", "正在准备安装目录与暂存文件")
+	if _, conflict, detail := CLIPathConflict(cfg, installDir); conflict {
+		err := fmt.Errorf("%w：%s", ErrCLIPathConflict, detail)
+		reportCLIProgress(options, "prepare", "failed", sanitizeStepText(err.Error()))
+		return InstallCLIResult{}, err
+	}
 	if err := os.MkdirAll(installDir, 0o755); err != nil {
-		return InstallCLIResult{}, fmt.Errorf("无法创建安装目录：%v", err)
+		err = fmt.Errorf("无法创建安装目录：%v", err)
+		reportCLIProgress(options, "prepare", "failed", sanitizeStepText(err.Error()))
+		return InstallCLIResult{}, err
 	}
 	info, err := os.Lstat(installDir)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return InstallCLIResult{}, errors.New("安装目录不是安全目录")
+		err = errors.New("安装目录不是安全目录")
+		reportCLIProgress(options, "prepare", "failed", err.Error())
+		return InstallCLIResult{}, err
 	}
 	targetPath := filepath.Join(installDir, "multica")
 	stampPath := filepath.Join(installDir, CLIVersionStampFile)
 
+	var previousVersion string
+	targetExisted := false
+	targetManaged := false
+	if existingInfo, statErr := os.Lstat(targetPath); statErr == nil {
+		targetExisted = true
+		if existingInfo.Mode().IsRegular() {
+			if stampVersion, stampDigest, ok := readCLIStamp(stampPath); ok {
+				previousVersion = stampVersion
+				if existingDigest, hashErr := sha256File(targetPath); hashErr == nil && existingDigest == stampDigest {
+					targetManaged = true
+				}
+			}
+		}
+	} else if !os.IsNotExist(statErr) {
+		err = fmt.Errorf("无法检查已有 multica：%v", statErr)
+		reportCLIProgress(options, "prepare", "failed", sanitizeStepText(err.Error()))
+		return InstallCLIResult{}, err
+	}
+	stampExisted := false
+	if _, statErr := os.Lstat(stampPath); statErr == nil {
+		stampExisted = true
+	}
+
 	stageDir, err := os.MkdirTemp(installDir, ".multica-install-*")
 	if err != nil {
-		return InstallCLIResult{}, fmt.Errorf("无法创建暂存目录：%v", err)
+		err = fmt.Errorf("无法创建暂存目录：%v", err)
+		reportCLIProgress(options, "prepare", "failed", sanitizeStepText(err.Error()))
+		return InstallCLIResult{}, err
 	}
 	defer os.RemoveAll(stageDir)
 	stagedPath := filepath.Join(stageDir, "multica")
+	reportCLIProgress(options, "prepare", "success", "已准备安装目录与暂存文件")
 
+	reportCLIProgress(options, "verify", "running", "正在校验安装包与版本")
 	offlineDir := strings.TrimSpace(options.OfflineDir)
 	if offlineDir == "" {
 		offlineDir = strings.TrimSpace(cfg.CLIOfflineDir)
@@ -364,32 +557,47 @@ func InstallMulticaCLI(ctx context.Context, cfg Config, options InstallCLIOption
 		sumsPath := filepath.Join(offlineDir, "SHA256SUMS")
 		info, err := os.Lstat(candidate)
 		if err != nil || !info.Mode().IsRegular() {
-			return InstallCLIResult{}, fmt.Errorf("离线目录 %s 缺少普通文件 multica", offlineDir)
+			err = fmt.Errorf("离线目录 %s 缺少普通文件 multica", offlineDir)
+			reportCLIProgress(options, "verify", "failed", sanitizeStepText(err.Error()))
+			return InstallCLIResult{}, err
 		}
 		rawSums, err := os.ReadFile(sumsPath)
 		if err != nil {
-			return InstallCLIResult{}, fmt.Errorf("离线目录 %s 缺少 SHA256SUMS", offlineDir)
+			err = fmt.Errorf("离线目录 %s 缺少 SHA256SUMS", offlineDir)
+			reportCLIProgress(options, "verify", "failed", sanitizeStepText(err.Error()))
+			return InstallCLIResult{}, err
 		}
 		expected, ok := checksumFromSUMS(rawSums, "multica")
 		if !ok {
-			return InstallCLIResult{}, errors.New("SHA256SUMS 中未找到 multica 校验值")
+			err = errors.New("SHA256SUMS 中未找到 multica 校验值")
+			reportCLIProgress(options, "verify", "failed", err.Error())
+			return InstallCLIResult{}, err
 		}
 		actual, err := sha256File(candidate)
 		if err != nil {
+			reportCLIProgress(options, "verify", "failed", "无法读取离线 multica 校验值")
 			return InstallCLIResult{}, err
 		}
 		if actual != expected {
-			return InstallCLIResult{}, fmt.Errorf("离线 multica 二进制 SHA-256 校验失败（期望 %s，实际 %s）", expected, actual)
+			err = fmt.Errorf("离线 multica 二进制 SHA-256 校验失败（期望 %s，实际 %s）", expected, actual)
+			reportCLIProgress(options, "verify", "failed", sanitizeStepText(err.Error()))
+			return InstallCLIResult{}, err
 		}
 		if stampVersion, stampDigest, ok := readCLIStamp(filepath.Join(offlineDir, CLIVersionStampFile)); ok {
 			if stampDigest != actual {
-				return InstallCLIResult{}, errors.New("离线 multica.version 的 SHA-256 与二进制不一致")
+				err = errors.New("离线 multica.version 的 SHA-256 与二进制不一致")
+				reportCLIProgress(options, "verify", "failed", err.Error())
+				return InstallCLIResult{}, err
 			}
 			if stampVersion != version {
-				return InstallCLIResult{}, fmt.Errorf("离线 multica.version 版本为 %s，与目标版本 %s 不一致", stampVersion, version)
+				err = fmt.Errorf("离线 multica.version 版本为 %s，与目标版本 %s 不一致", stampVersion, version)
+				reportCLIProgress(options, "verify", "failed", sanitizeStepText(err.Error()))
+				return InstallCLIResult{}, err
 			}
 		}
 		if err := copyFileAtomic(candidate, stagedPath, 0o755); err != nil {
+			err = fmt.Errorf("准备离线安装包失败：%v", err)
+			reportCLIProgress(options, "verify", "failed", sanitizeStepText(err.Error()))
 			return InstallCLIResult{}, err
 		}
 	} else {
@@ -404,13 +612,28 @@ func InstallMulticaCLI(ctx context.Context, cfg Config, options InstallCLIOption
 		url := strings.TrimRight(baseURL, "/") + "/v" + version + "/multica-cli-" + version + "-linux-amd64.tar.gz"
 		archivePath := filepath.Join(stageDir, "multica.tar.gz")
 		if err := downloadCLIArchive(ctx, options.HTTPClient, url, archivePath); err != nil {
+			reportCLIProgress(options, "verify", "failed", sanitizeStepText(err.Error()))
 			return InstallCLIResult{}, err
 		}
 		if err := extractMulticaFromTarGz(archivePath, stagedPath); err != nil {
+			err = fmt.Errorf("解压 multica 安装包失败：%v", err)
+			reportCLIProgress(options, "verify", "failed", sanitizeStepText(err.Error()))
 			return InstallCLIResult{}, err
 		}
 	}
 	if err := os.Chmod(stagedPath, 0o755); err != nil {
+		err = fmt.Errorf("设置 multica 可执行权限失败：%v", err)
+		reportCLIProgress(options, "verify", "failed", sanitizeStepText(err.Error()))
+		return InstallCLIResult{}, err
+	}
+	stagedDigest, err := sha256File(stagedPath)
+	if err != nil {
+		reportCLIProgress(options, "verify", "failed", "无法计算安装包 SHA-256")
+		return InstallCLIResult{}, err
+	}
+	if trusted := trustedCLIDigest(cfg, options, version); trusted != "" && trusted != stagedDigest {
+		err = fmt.Errorf("multica CLI 安装包与可信 SHA-256 不一致（期望 %s，实际 %s）", trusted, stagedDigest)
+		reportCLIProgress(options, "verify", "failed", sanitizeStepText(err.Error()))
 		return InstallCLIResult{}, err
 	}
 	probed, probedOK := probeStagedCLIVersion(ctx, cfg, stagedPath)
@@ -419,45 +642,104 @@ func InstallMulticaCLI(ctx context.Context, cfg Config, options InstallCLIOption
 		// accept them when the accompanying stamp already pins version and hash.
 		if source == "offline" {
 			stampVersion, stampDigest, ok := readCLIStamp(filepath.Join(offlineDir, CLIVersionStampFile))
-			actual, hashErr := sha256File(stagedPath)
-			if !ok || hashErr != nil || stampVersion != version || stampDigest != actual {
-				return InstallCLIResult{}, errors.New("无法验证 multica CLI 版本（--version 探测失败且无匹配版本戳）")
-			}
-		} else {
-			return InstallCLIResult{}, errors.New("下载的 multica CLI 无法执行或无法读取版本，拒绝安装")
-		}
-	} else if probed != version {
-		return InstallCLIResult{}, fmt.Errorf("multica CLI 报告版本 %s，与目标版本 %s 不一致，拒绝安装", probed, version)
-	}
-	digest, err := sha256File(stagedPath)
-	if err != nil {
-		return InstallCLIResult{}, err
-	}
-	if existingInfo, err := os.Lstat(targetPath); err == nil {
-		managed := false
-		if existingInfo.Mode().IsRegular() {
-			if _, stampDigest, ok := readCLIStamp(stampPath); ok {
-				if existingDigest, hashErr := sha256File(targetPath); hashErr == nil && existingDigest == stampDigest {
-					managed = true
-				}
-			}
-		}
-		if !managed && !options.Force {
-			backup := cliInstallBackupPath(targetPath, cfg.Now())
-			if err := os.Rename(targetPath, backup); err != nil {
-				return InstallCLIResult{}, fmt.Errorf("备份已有 multica 失败：%v", err)
-			}
-			if err := installStagedCLI(stagedPath, targetPath, stampPath, version, digest, &stagedPath); err != nil {
-				_ = os.Rename(backup, targetPath)
+			if !ok || stampVersion != version || stampDigest != stagedDigest {
+				err = errors.New("无法验证 multica CLI 版本（--version 探测失败且无匹配版本戳）")
+				reportCLIProgress(options, "verify", "failed", err.Error())
 				return InstallCLIResult{}, err
 			}
-			return InstallCLIResult{Version: version, Path: targetPath, Stamp: stampPath, SHA256: digest, Source: source, Backup: backup, Executed: probedOK}, nil
+		} else {
+			err = errors.New("下载的 multica CLI 无法执行或无法读取版本，拒绝安装")
+			reportCLIProgress(options, "verify", "failed", err.Error())
+			return InstallCLIResult{}, err
 		}
-	}
-	if err := installStagedCLI(stagedPath, targetPath, stampPath, version, digest, &stagedPath); err != nil {
+	} else if probed != version {
+		err = fmt.Errorf("multica CLI 报告版本 %s，与目标版本 %s 不一致，拒绝安装", probed, version)
+		reportCLIProgress(options, "verify", "failed", sanitizeStepText(err.Error()))
 		return InstallCLIResult{}, err
 	}
-	return InstallCLIResult{Version: version, Path: targetPath, Stamp: stampPath, SHA256: digest, Source: source, Executed: probedOK}, nil
+	if err := runCLITestHook(options, "verify"); err != nil {
+		reportCLIProgress(options, "verify", "failed", sanitizeStepText(err.Error()))
+		return InstallCLIResult{}, err
+	}
+	digest := stagedDigest
+	reportCLIProgress(options, "verify", "success", "安装包校验通过，版本与目标一致")
+
+	reportCLIProgress(options, "switch", "running", "正在备份原文件并切换版本")
+	if err := runCLITestHook(options, "before_switch"); err != nil {
+		reportCLIProgress(options, "switch", "failed", sanitizeStepText(err.Error()))
+		return InstallCLIResult{}, err
+	}
+	backupPath := ""
+	backupStampPath := ""
+	targetBackedUp := false
+	stampBackedUp := false
+	rollback := func(cause error) (InstallCLIResult, error) {
+		rollbackErr := error(nil)
+		if targetBackedUp {
+			if err := restoreCLIFile(targetPath, backupPath, targetExisted); err != nil {
+				rollbackErr = err
+			}
+		} else if !targetExisted {
+			if err := restoreCLIFile(targetPath, "", false); err != nil && rollbackErr == nil {
+				rollbackErr = err
+			}
+		}
+		if stampBackedUp {
+			if err := restoreCLIFile(stampPath, backupStampPath, stampExisted); err != nil && rollbackErr == nil {
+				rollbackErr = err
+			}
+		} else if !stampExisted {
+			if err := restoreCLIFile(stampPath, "", false); err != nil && rollbackErr == nil {
+				rollbackErr = err
+			}
+		}
+		reportCLIProgress(options, "switch", "failed", sanitizeStepText(cause.Error()))
+		if rollbackErr != nil {
+			message := fmt.Sprintf("%v；恢复原版本未完成（备份二进制：%s，备份版本记录：%s）。请人工核对：确认 %s 与 %s 的当前内容，必要时将备份文件改名回原位后重新检测。", cause, backupPath, backupStampPath, targetPath, stampPath)
+			reportCLIProgress(options, "verify_effective", "skipped", "未执行")
+			return InstallCLIResult{Version: version, Path: targetPath, Stamp: stampPath, SHA256: digest, Source: source, PreviousVersion: previousVersion, Backup: backupPath, BackupStamp: backupStampPath, Managed: targetManaged, RolledBack: true, RollbackOK: false, RecoveryRequire: true},
+				fmt.Errorf("%w：%s", ErrCLIRollbackFailed, message)
+		}
+		reportCLIProgress(options, "verify_effective", "skipped", "未执行")
+		return InstallCLIResult{Version: version, Path: targetPath, Stamp: stampPath, SHA256: digest, Source: source, PreviousVersion: previousVersion, Backup: backupPath, BackupStamp: backupStampPath, Managed: targetManaged, RolledBack: true, RollbackOK: true},
+			fmt.Errorf("%v；已恢复原版本。", cause)
+	}
+	if targetExisted {
+		backupPath = cliInstallBackupPath(targetPath, cfg.Now())
+		if err := os.Rename(targetPath, backupPath); err != nil {
+			return rollback(fmt.Errorf("备份已有 multica 失败：%v", err))
+		}
+		targetBackedUp = true
+	}
+	if stampExisted {
+		backupStampPath = cliInstallBackupPath(stampPath, cfg.Now())
+		if err := os.Rename(stampPath, backupStampPath); err != nil {
+			return rollback(fmt.Errorf("备份已有版本记录失败：%v", err))
+		}
+		stampBackedUp = true
+	}
+	if err := installStagedCLI(stagedPath, targetPath, stampPath, version, digest, &stagedPath); err != nil {
+		return rollback(err)
+	}
+	if err := runCLITestHook(options, "after_switch"); err != nil {
+		return rollback(err)
+	}
+	reportCLIProgress(options, "switch", "success", "已备份原文件并切换至新版本")
+
+	reportCLIProgress(options, "verify_effective", "running", "正在核对实际调用路径、版本与登录门禁")
+	effectivePath, err := verifyEffectiveCLI(ctx, cfg, targetPath, version)
+	if err == nil {
+		err = runCLITestHook(options, "after_verify")
+	}
+	if err != nil {
+		return rollback(err)
+	}
+	reportCLIProgress(options, "verify_effective", "success", "已核对实际调用路径与版本")
+	return InstallCLIResult{
+		Version: version, Path: targetPath, EffectivePath: effectivePath, Stamp: stampPath,
+		SHA256: digest, Source: source, PreviousVersion: previousVersion,
+		Backup: backupPath, BackupStamp: backupStampPath, Executed: probedOK, Managed: true,
+	}, nil
 }
 
 func installStagedCLI(stagedPath, targetPath, stampPath, version, digest string, stagedPtr *string) error {

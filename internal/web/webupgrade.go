@@ -818,6 +818,12 @@ func (m *webUpdateManager) beginUpgrade() bool {
 	return true
 }
 
+func (m *webUpdateManager) upgradingActive() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.upgrading
+}
+
 func (m *webUpdateManager) cancelUpgrade() {
 	m.mu.Lock()
 	defer m.mu.Unlock()

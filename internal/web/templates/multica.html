@@ -100,15 +100,17 @@
 </div>
 {{end}}
 {{if .View.LoginDisabledReason}}<p class="muted" id="login-disabled-reason">{{.View.LoginDisabledReason}}</p>{{end}}
-{{if and .View.NativeMode (not .View.Status.VersionVerified)}}<div class="row wrap" id="install-cli-row"><button type="button" id="install-cli" class="btn sm">安装已验证版本到 ~/.local/bin</button><span class="muted" id="install-cli-status"></span></div>{{end}}
 
 <section class="multica-overview" id="multica-overview" aria-label="连接信息概览">
 <div class="overview-block" id="overview-cli">
+<div class="overview-head">
 <h3 class="overview-title"><svg class="ico"><use href="#i-terminal"/></svg>CLI 信息</h3>
+<button type="button" id="open-cli-manage" class="btn sm" aria-haspopup="dialog">管理版本</button>
+</div>
 <dl class="overview-kv">
-<div><dt>版本</dt><dd id="overview-cli-version">{{if .View.Version.Version}}<code>{{.View.Version.Version}}</code>{{else}}<span class="muted">—</span>{{end}}</dd></div>
+<div><dt>当前版本</dt><dd id="overview-cli-version">{{if .View.Version.Version}}<code>{{.View.Version.Version}}</code>{{else}}<span class="muted">—</span>{{end}} <span id="overview-cli-verify">{{if .View.Version.Verified}}<span class="badge ok">已验证</span>{{else}}<span class="badge warn"{{if .View.Version.Reason}} title="{{.View.Version.Reason}}"{{end}}>未验证</span>{{end}}</span></dd></div>
 <div><dt>可执行路径</dt><dd id="overview-cli-path">{{if .View.Version.Path}}<code class="overview-path" title="{{.View.Version.Path}}">{{.View.Version.Path}}</code>{{else}}<span class="overview-path muted" title="未找到 Multica CLI 可执行文件">未找到</span>{{end}}</dd></div>
-<div><dt>验证状态</dt><dd id="overview-cli-verify">{{if .View.Version.Verified}}<span class="badge ok">已验证</span>{{else}}<span class="badge warn"{{if .View.Version.Reason}} title="{{.View.Version.Reason}}"{{end}}>未验证</span>{{end}}</dd></div>
+<div><dt>推荐版本</dt><dd id="overview-cli-recommended">{{if .View.CLI.Recommended}}<code>{{.View.CLI.Recommended}}</code>{{else}}<span class="muted">—</span>{{end}} <span id="overview-cli-action" class="badge{{if or (eq .View.CLI.Action "upgrade") (eq .View.CLI.Action "install")}} info{{else if .View.CLI.Container}} m{{end}}"{{with .View.CLI.DisabledReason}} title="{{.}}"{{end}}>{{.View.CLI.ActionLabel}}</span></dd></div>
 </dl>
 </div>
 <div class="overview-block" id="overview-connection">
@@ -285,6 +287,96 @@
 <button type="button" id="confirm-ok" class="btn primary">确认</button>
 </footer>
 </form>
+</dialog>
+<dialog id="cli-drawer" class="modal harness-drawer harness-side-drawer cli-drawer" aria-labelledby="cli-drawer-title">
+<div class="harness-drawer-form">
+<header class="harness-drawer-head harness-side-head">
+<div><h3 id="cli-drawer-title">管理 Multica CLI 版本</h3></div>
+<button type="button" class="harness-icon-btn btn" id="cli-drawer-close" aria-label="关闭"><svg class="ico"><use href="#i-x"/></svg></button>
+</header>
+<div class="harness-drawer-body harness-side-body" id="cli-drawer-body">
+<div class="harness-version-overview cli-overview">
+<div><span class="harness-vlabel">当前 CLI</span><strong class="harness-vcurrent" id="cli-current-version">—</strong><span class="cli-current-badge" id="cli-current-badge"></span></div>
+<div><span class="harness-vlabel">后台服务</span><span class="cli-daemon-state" id="cli-daemon-state"><i class="dot" id="cli-daemon-dot"></i><span id="cli-daemon-version">—</span></span></div>
+</div>
+<dl class="cli-meta-list">
+<div><dt>生效路径</dt><dd><code id="cli-effective-path">—</code></dd></div>
+<div><dt>安装包来源</dt><dd id="cli-source-label">—</dd></div>
+<div><dt>安装位置</dt><dd><code id="cli-install-path">—</code></dd></div>
+<div><dt>管理方式</dt><dd id="cli-management-label">—</dd></div>
+</dl>
+<div class="cli-section-head">
+<h4 id="cli-recommended-heading">推荐版本</h4>
+<button type="button" class="lnk btn" id="cli-recheck"><svg class="ico"><use href="#i-sync"/></svg>重新检测</button>
+</div>
+<div class="cli-version-row" id="cli-version-row">
+<strong id="cli-recommended-version">—</strong>
+<span class="badge ok" id="cli-recommended-badge">已验证</span>
+<span class="cli-version-action" id="cli-action-label">—</span>
+</div>
+<p class="muted cli-note" id="cli-version-note">仅提供通过 Web 登录与后台服务兼容性验证的版本。</p>
+<div class="cli-notice" id="cli-notice" hidden>
+<strong id="cli-notice-title"></strong>
+<span id="cli-notice-body"></span>
+</div>
+<p id="cli-error" class="error" role="alert" hidden></p>
+<section class="cli-progress" id="cli-progress" hidden>
+<div class="cli-section-head">
+<h4>升级进度</h4>
+<span class="muted" id="cli-progress-range"></span>
+</div>
+<ol class="cli-steps" id="cli-steps">
+<li data-cli-step="prepare"><span class="cli-step-dot">1</span><span class="cli-step-name">准备</span><span class="cli-step-state">等待</span><span class="cli-step-detail"></span></li>
+<li data-cli-step="verify"><span class="cli-step-dot">2</span><span class="cli-step-name">校验</span><span class="cli-step-state">等待</span><span class="cli-step-detail"></span></li>
+<li data-cli-step="switch"><span class="cli-step-dot">3</span><span class="cli-step-name">切换</span><span class="cli-step-state">等待</span><span class="cli-step-detail"></span></li>
+<li data-cli-step="verify_effective"><span class="cli-step-dot">4</span><span class="cli-step-name">核对生效</span><span class="cli-step-state">等待</span><span class="cli-step-detail"></span></li>
+</ol>
+<p class="muted" id="cli-progress-detail" aria-live="polite"></p>
+</section>
+<section class="cli-result" id="cli-result" hidden>
+<div class="cli-notice" id="cli-result-box" data-tone="ok">
+<strong id="cli-result-title"></strong>
+<span id="cli-result-body"></span>
+</div>
+<div class="cli-notice" id="cli-result-daemon" data-tone="warn" hidden>
+<strong id="cli-result-daemon-title"></strong>
+<span id="cli-result-daemon-body"></span>
+</div>
+</section>
+<section class="cli-confirm" id="cli-confirm" hidden>
+<div class="cli-section-head"><h4 id="cli-confirm-title">确认变更</h4></div>
+<div class="cli-confirm-grid">
+<div><span>当前 CLI</span><strong id="cli-confirm-current">—</strong></div>
+<div><span>后台服务</span><strong id="cli-confirm-daemon">—</strong></div>
+<div><span>生效路径</span><code id="cli-confirm-effective">—</code></div>
+<div><span>安装包来源</span><span id="cli-confirm-source">—</span></div>
+<div><span>安装位置</span><code id="cli-confirm-install">—</code></div>
+</div>
+<div class="cli-change-box">
+<span>本次变更</span>
+<div class="cli-change-values">
+<div><small>当前版本</small><strong id="cli-confirm-from">—</strong></div>
+<span aria-hidden="true">→</span>
+<div><small>目标版本</small><strong id="cli-confirm-to">—</strong></div>
+</div>
+</div>
+<h4 id="cli-impact-heading">升级影响</h4>
+<ul class="cli-impacts" id="cli-impacts"></ul>
+<div class="cli-warn" id="cli-confirm-warning" hidden></div>
+<label class="cli-consent" id="cli-consent-wrap" hidden><input type="checkbox" id="cli-consent"> <span id="cli-consent-label">我同意先备份再替换此文件</span></label>
+<p class="muted cli-validity"><svg class="ico"><use href="#i-info"/></svg>本次确认 5 分钟内有效，超时后请重新核对。</p>
+</section>
+</div>
+<footer class="harness-drawer-actions cli-drawer-actions">
+<div class="harness-drawer-actions-left">
+<button type="button" class="btn ghost sm" id="cli-restart" hidden>重启服务…</button>
+</div>
+<div class="harness-drawer-actions-right">
+<button type="button" class="btn" id="cli-secondary">关闭</button>
+<button type="button" class="btn primary" id="cli-primary" hidden>安装</button>
+</div>
+</footer>
+</div>
 </dialog>
 <dialog id="web-upgrade-dialog" class="modal web-upgrade-dialog" aria-labelledby="web-upgrade-dialog-title">
 <div class="wud">

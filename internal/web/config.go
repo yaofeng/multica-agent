@@ -108,8 +108,11 @@ type Config struct {
 	CLIInstallDir      string
 	CLIOfflineDir      string
 	CLIDownloadBaseURL string
-	StandaloneLibDir   string
-	WebServiceUnit     string
+	// CLITrustedSHA256 maps a verified CLI version to its trusted binary
+	// SHA-256. When a version has an entry, installs must match it.
+	CLITrustedSHA256 map[string]string
+	StandaloneLibDir string
+	WebServiceUnit   string
 
 	// Version display and GitHub Release update detection. Version overrides
 	// BuildVersion for tests; an empty value falls back to the ldflags-injected
@@ -483,6 +486,7 @@ func LoadConfig() Config {
 		CLIInstallDir:      cliInstallDir,
 		CLIOfflineDir:      envValue("MULTICA_CLI_OFFLINE_DIR"),
 		CLIDownloadBaseURL: downloadBase,
+		CLITrustedSHA256:   parseCLITrustedSHA256(envValue("MULTICA_CLI_TRUSTED_SHA256")),
 		HarnessDir:         harnessDir,
 		HarnessImageDir:    harnessImageDir,
 		HarnessRegistry:    harnessRegistry,
