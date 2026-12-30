@@ -2214,15 +2214,7 @@
         if (!known) { return "运行中 · 待核实"; }
         return "运行中 · " + (version || "");
       }
-      function cliRenderView(view) {
-        cliState.view = view;
-        cliState.phase = "idle";
-        cliState.token = "";
-        cliState.preview = null;
-        cliHidden("cli-confirm", true);
-        cliHidden("cli-progress", true);
-        cliHidden("cli-result", true);
-        cliHidden("cli-restart", true);
+      function cliApplySummary(view) {
         var isContainer = !!view.container;
         var currentText = "—";
         var badgeText = "";
@@ -2261,14 +2253,49 @@
         cliHidden("cli-version-note", isContainer);
         cliText("cli-recommended-version", view.recommended || "—");
         cliText("cli-action-label", view.action_label || "");
+        return isContainer;
+      }
+      function cliViewNeedsRestart(view) {
+        if (!view || !view.daemon_running) { return false; }
+        if (typeof view.daemon_needs_restart === "boolean") { return view.daemon_needs_restart; }
+        if (!view.current_version) { return false; }
+        return !view.daemon_version_known || view.daemon_version !== view.current_version;
+      }
+      function cliPendingRestartBody(view) {
+        var installed = "v" + (view.current_version || "—");
+        var known = !!view.daemon_version_known && !!view.daemon_version;
+        var running = known ? "v" + view.daemon_version : "原版本";
+        if (view.daemon_owned) {
+          if (known) {
+            return "已安装 CLI 为 " + installed + "，后台服务仍运行 " + running + "。请在任务结束后重启，以免中断正在运行的任务。";
+          }
+          return "已安装 CLI 为 " + installed + "，后台服务版本待核实。请在任务结束后重启，使新版本生效。";
+        }
+        if (known) {
+          return "已安装 CLI 为 " + installed + "，外部服务仍运行 " + running + "；请由原入口重启，管理台不会停止或接管它。";
+        }
+        return "已安装 CLI 为 " + installed + "，外部服务版本待核实；请由原入口重启，管理台不会停止或接管它。";
+      }
+      function cliRenderView(view) {
+        cliState.view = view;
+        cliState.phase = "idle";
+        cliState.token = "";
+        cliState.preview = null;
+        cliHidden("cli-confirm", true);
+        cliHidden("cli-progress", true);
+        cliHidden("cli-result", true);
+        cliHidden("cli-restart", true);
+        var isContainer = cliApplySummary(view);
         if (isContainer) {
           cliNotice("info", "容器部署 · CLI 由镜像提供", "请在宿主机准备离线材料，然后重建镜像与容器。");
           cliSetButtons("", false, "关闭", false);
           return;
         }
-        cliText("cli-action-label", view.action_label || "");
+        var needsRestart = cliViewNeedsRestart(view);
         var code = view.disabled_code || "";
-        if (code === "lock" || code === "readonly" || code === "recovery" || code === "busy") {
+        if (needsRestart) {
+          cliNotice("warn", "后台服务待重启生效", cliPendingRestartBody(view));
+        } else if (code === "lock" || code === "readonly" || code === "recovery" || code === "busy") {
           cliNotice("warn", "当前只读 · 操作占用", view.disabled_reason || "请等待其他操作结束，再重新检测。");
         } else if (code === "path_conflict") {
           cliNotice("warn", "当前调用路径与安装位置不一致", "请检查 MULTICA_CLI_PATH 或 PATH 优先级。调整后重新检测，外部文件不会被覆盖。");
@@ -2295,13 +2322,14 @@
           cliLoadOperation(view.operation_id);
           return;
         }
+        var restartVisible = needsRestart && !!view.daemon_owned;
         if (view.allowed && (view.action === "install" || view.action === "upgrade")) {
           var primaryLabel = view.action === "install"
             ? "安装 v" + view.recommended
             : "升级至 v" + view.recommended;
-          cliSetButtons(primaryLabel, true, "取消", false);
+          cliSetButtons(primaryLabel, true, "取消", restartVisible);
         } else {
-          cliSetButtons("", false, "关闭", false);
+          cliSetButtons("", false, "关闭", restartVisible);
         }
       }
       function cliLoadVersions(keepError) {
@@ -2323,6 +2351,14 @@
         }, function () {
           cliError("无法连接管理服务，请重试。");
         });
+      }
+      function cliRefreshSummaryAfterOperation() {
+        getJSON("/api/multica/cli/versions", 30000).then(function (res) {
+          if (!res.ok) { return; }
+          var view = res.data || {};
+          cliApplySummary(view);
+          cliState.view = view;
+        }, function () {});
       }
       function cliImpactList(impacts) {
         var list = cliEl("cli-impacts");
@@ -2555,10 +2591,11 @@
         }
         cliHidden("cli-progress", true);
         cliHidden("cli-result", false);
+        cliRenderResult(op, preview);
         if (op.status === "success") {
           cliState.changed = true;
+          cliRefreshSummaryAfterOperation();
         }
-        cliRenderResult(op, preview);
       }
       function cliPollOperation(opId, preview) {
         cliClearPoll();

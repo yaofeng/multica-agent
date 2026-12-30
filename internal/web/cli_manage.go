@@ -51,6 +51,7 @@ type CLIInfoView struct {
 	DaemonBackend      string   `json:"daemon_backend,omitempty"`
 	DaemonVersion      string   `json:"daemon_version,omitempty"`
 	DaemonVersionKnown bool     `json:"daemon_version_known"`
+	DaemonNeedsRestart bool     `json:"daemon_needs_restart"`
 	OperationID        string   `json:"operation_id,omitempty"`
 }
 
@@ -296,6 +297,11 @@ func (c *RuntimeController) buildCLIInfoView(gate VersionGate, daemon DaemonStat
 		view.CurrentState = "missing"
 	}
 	view.CurrentUnverified = view.CurrentState == "unverified"
+	// Compare the installed CLI version with the running daemon version on
+	// every read so an idle drawer keeps showing the pending-restart state
+	// after an upgrade until the daemon is actually restarted.
+	view.DaemonNeedsRestart = daemon.Running && view.CurrentVersion != "" &&
+		(!view.DaemonVersionKnown || daemon.Version != view.CurrentVersion)
 	effective, conflict, conflictDetail := CLIPathConflict(cfg, installDir)
 	view.EffectivePath = effective
 	if effective == "" && view.CurrentState != "missing" && gate.Path != "" {
@@ -331,9 +337,6 @@ func (c *RuntimeController) buildCLIInfoView(gate VersionGate, daemon DaemonStat
 		view.DisabledCode = "busy"
 		view.DisabledReason = "已有 multica CLI 操作正在进行，请稍后重新检测。"
 		return view
-	}
-	if view.OperationID != "" {
-		view.Allowed = false
 	}
 	if conflict {
 		view.Allowed = false
@@ -374,6 +377,14 @@ func (c *RuntimeController) buildCLIInfoView(gate VersionGate, daemon DaemonStat
 			view.DisabledCode = "probe_failed"
 			view.DisabledReason = "无法确认当前版本，暂不可安装或升级。"
 		}
+	}
+	// An active operation for this session always keeps the action button
+	// disabled, even when the freshly probed state would otherwise be
+	// installable/upgradeable.
+	if view.OperationID != "" {
+		view.Allowed = false
+		view.DisabledCode = "busy"
+		view.DisabledReason = "已有 multica CLI 操作正在进行，请稍后查看进度。"
 	}
 	return view
 }

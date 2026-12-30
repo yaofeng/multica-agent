@@ -724,3 +724,93 @@ func TestCLIInstallLeavesManagedDaemonRunningWithoutRestart(t *testing.T) {
 		t.Fatalf("CLI install invoked daemon lifecycle commands: %q", calls)
 	}
 }
+
+func TestCLIInfoViewRunningOperationKeepsAllowedFalse(t *testing.T) {
+	srv, _, _, _, _ := newCLIManageFixture(t, nil)
+	srv.runtime.ops.mu.Lock()
+	srv.runtime.ops.operations["op-running"] = &Operation{ID: "op-running", SessionID: "sess-1", Status: "running"}
+	srv.runtime.ops.latestCLI["sess-1"] = "op-running"
+	srv.runtime.ops.mu.Unlock()
+	gate := srv.runtime.refreshVersionGate()
+	daemon := srv.runtime.daemon.StatusView()
+	view := srv.runtime.buildCLIInfoView(gate, daemon, "sess-1", false)
+	if view.OperationID != "op-running" {
+		t.Fatalf("operation id = %q, want op-running", view.OperationID)
+	}
+	if view.Allowed {
+		t.Fatalf("allowed must stay false while an operation is running: %+v", view)
+	}
+	if view.DisabledCode != "busy" {
+		t.Fatalf("disabled code = %q, want busy", view.DisabledCode)
+	}
+}
+
+func TestCLIInfoViewDaemonNeedsRestartComparison(t *testing.T) {
+	srv, _, _, _, _ := newCLIManageFixture(t, func(_ *testEnv, _ string, _, target string) {
+		writeManagedCLI(t, target, "0.17.1")
+	})
+	gate := srv.runtime.refreshVersionGate()
+	if !gate.Verified || gate.Version != "0.17.1" {
+		t.Fatalf("gate = %+v", gate)
+	}
+	cases := []struct {
+		name   string
+		daemon DaemonStatusView
+		want   bool
+	}{
+		{
+			name:   "running older daemon",
+			daemon: DaemonStatusView{Running: true, Owned: true, Version: "0.16.0"},
+			want:   true,
+		},
+		{
+			name:   "running same version",
+			daemon: DaemonStatusView{Running: true, Owned: true, Version: "0.17.1"},
+			want:   false,
+		},
+		{
+			name:   "running unknown daemon version",
+			daemon: DaemonStatusView{Running: true, Owned: true},
+			want:   true,
+		},
+		{
+			name:   "stopped daemon",
+			daemon: DaemonStatusView{Running: false, Version: "0.16.0"},
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			view := srv.runtime.buildCLIInfoView(gate, tc.daemon, "", false)
+			if view.DaemonNeedsRestart != tc.want {
+				t.Fatalf("daemon_needs_restart = %v, want %v (view=%+v)", view.DaemonNeedsRestart, tc.want, view)
+			}
+		})
+	}
+}
+
+func TestCLIDrawerBugfixScriptMarkers(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("static", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(raw)
+	for _, want := range []string{
+		"function cliApplySummary(view)",
+		"function cliRefreshSummaryAfterOperation()",
+		"cliRefreshSummaryAfterOperation();",
+		`getJSON("/api/multica/cli/versions"`,
+		"function cliViewNeedsRestart(view)",
+		"后台服务待重启生效",
+		"daemon_needs_restart",
+		"var restartVisible = needsRestart && !!view.daemon_owned;",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing %q", want)
+		}
+	}
+	idx := strings.Index(js, `if (op.status === "success")`)
+	if idx < 0 || !strings.Contains(js[idx:idx+240], "cliRefreshSummaryAfterOperation();") {
+		t.Errorf("successful terminal operation does not refresh the drawer summary")
+	}
+}
