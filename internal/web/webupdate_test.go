@@ -355,6 +355,8 @@ func TestAllPageTemplatesRenderSidebarVersionSlot(t *testing.T) {
 			`class="sideinfo-status"><i class="led {{.Shell.StatusTone}}"></i>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span>`,
 			`class="web-version-row"`,
 			`id="web-version-line"`,
+			`id="web-check-btn"`,
+			`id="web-check-status"`,
 			`id="web-upgrade-btn"`,
 			`id="web-upgrade-dialog"`,
 			`id="web-upgrade-dialog-title"`,
@@ -369,11 +371,12 @@ func TestAllPageTemplatesRenderSidebarVersionSlot(t *testing.T) {
 			t.Fatalf("template %s still has inline upgrade note", name)
 		}
 		rowIndex := strings.Index(text, `class="web-version-row"`)
-		rowEnd := strings.Index(text[rowIndex:], `</div></div></div>`)
+		rowEnd := strings.Index(text[rowIndex:], `</div><span class="web-check-status"`)
 		versionIndex := strings.Index(text, `id="web-version-line"`)
+		checkIndex := strings.Index(text, `id="web-check-btn"`)
 		buttonIndex := strings.Index(text, `id="web-upgrade-btn"`)
-		if rowIndex < 0 || rowEnd < 0 || versionIndex < rowIndex || buttonIndex < versionIndex || buttonIndex > rowIndex+rowEnd {
-			t.Fatalf("template %s version and upgrade button are not in the same row", name)
+		if rowIndex < 0 || rowEnd < 0 || versionIndex < rowIndex || checkIndex < versionIndex || buttonIndex < checkIndex || buttonIndex > rowIndex+rowEnd {
+			t.Fatalf("template %s version, check, and upgrade controls are not in the same row", name)
 		}
 		if versionIndex < strings.Index(text, `{{.Shell.Uptime}}`) {
 			t.Fatalf("template %s version row is not below uptime", name)
@@ -400,7 +403,7 @@ func TestAllPageTemplatesRenderSidebarVersionSlot(t *testing.T) {
 		t.Fatalf("GET / status = %d", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, needle := range []string{"Web v1.0.8", "升级至 v1.0.9", `id="web-upgrade-btn"`, `id="web-upgrade-dialog"`} {
+	for _, needle := range []string{`id="web-version-line">v1.0.8</span>`, "升级至 v1.0.9", `id="web-check-btn"`, `id="web-upgrade-btn"`, `id="web-upgrade-dialog"`} {
 		if !strings.Contains(body, needle) {
 			t.Fatalf("overview body missing %q", needle)
 		}
@@ -429,6 +432,100 @@ func performJSONRequest(t *testing.T, s *Server, method, path, body, csrf string
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
 	return rec
+}
+
+func TestWebVersionCheckAPIRequiresSessionCSRFAndUpdatesSnapshot(t *testing.T) {
+	env := newTestEnv(t)
+	env.cfg.Version = "1.0.9"
+	srv, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	failCheck := false
+	srv.updates.fetchRelease = func(ctx context.Context) (releaseInfo, error) {
+		calls++
+		if failCheck {
+			return releaseInfo{}, errors.New("检查更新超时")
+		}
+		return releaseInfo{Version: "1.0.10"}, nil
+	}
+	session, _ := loginSession(t, srv)
+	csrf := overviewCSRF(t, srv, session)
+	// GET /api/web/version stays cache-only and never reaches GitHub.
+	rec := performRequest(srv, http.MethodGet, "/api/web/version", nil, nil, session)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET cached version status = %d", rec.Code)
+	}
+	if calls != 0 {
+		t.Fatalf("cached version GET triggered %d release checks", calls)
+	}
+	if rec := performJSONRequest(t, srv, http.MethodPost, "/api/web/version/check", "{}", "", session); rec.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF check status = %d want 403", rec.Code)
+	}
+	if rec := performRequest(srv, http.MethodPost, "/api/web/version/check", nil, map[string]string{
+		"Origin": srv.scheme() + "://127.0.0.1:18443", "Content-Type": "application/json",
+	}); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated check status = %d want 401", rec.Code)
+	}
+	if calls != 0 {
+		t.Fatalf("rejected check requests reached GitHub %d times", calls)
+	}
+	rec = performJSONRequest(t, srv, http.MethodPost, "/api/web/version/check", "{}", csrf, session)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("manual check status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		OK    bool           `json:"ok"`
+		Error string         `json:"error"`
+		View  webVersionView `json:"view"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode check response: %v", err)
+	}
+	if !payload.OK || calls != 1 || !payload.View.UpdateAvailable || payload.View.LatestVersion != "1.0.10" {
+		t.Fatalf("manual check payload = %+v calls=%d", payload, calls)
+	}
+	failCheck = true
+	rec = performJSONRequest(t, srv, http.MethodPost, "/api/web/version/check", "{}", csrf, session)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("failed manual check status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	payload.OK = true
+	payload.Error = ""
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode failed check response: %v", err)
+	}
+	if payload.OK || payload.Error != "检查更新超时" || !payload.View.UpdateAvailable || payload.View.LatestVersion != "1.0.10" {
+		t.Fatalf("failed manual check payload = %+v", payload)
+	}
+}
+
+func TestWebVersionCheckNowRejectsConcurrentCheck(t *testing.T) {
+	cfg := Config{Version: "1.0.9", DataDir: t.TempDir(), Home: t.TempDir()}.withDefaults()
+	manager := newWebUpdateManager(cfg)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	manager.fetchRelease = func(ctx context.Context) (releaseInfo, error) {
+		close(started)
+		<-release
+		return releaseInfo{Version: "1.0.10"}, nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- manager.checkNow(context.Background())
+	}()
+	<-started
+	if err := manager.checkNow(context.Background()); !errors.Is(err, errUpdateCheckInProgress) {
+		t.Fatalf("concurrent checkNow error = %v want errUpdateCheckInProgress", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("first checkNow error = %v", err)
+	}
+	if view := manager.snapshot(); !view.UpdateAvailable || view.LatestVersion != "1.0.10" {
+		t.Fatalf("snapshot after manual check = %+v", view)
+	}
 }
 
 func TestUpgradeRejectedInContainerMode(t *testing.T) {
@@ -1193,7 +1290,7 @@ func TestSidebarVersionOnNonOverviewPage(t *testing.T) {
 			t.Fatalf("GET %s status = %d", path, rec.Code)
 		}
 		body := rec.Body.String()
-		if !strings.Contains(body, "Web v1.0.8") || !strings.Contains(body, "升级至 v1.0.10") {
+		if !strings.Contains(body, `id="web-version-line">v1.0.8</span>`) || !strings.Contains(body, "升级至 v1.0.10") {
 			t.Fatalf("GET %s sidebar missing version/update: %.400s", path, body)
 		}
 	}

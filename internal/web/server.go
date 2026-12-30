@@ -316,6 +316,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/harness/deps/repair", s.handleHarnessDepsRepair)
 	mux.HandleFunc("GET /api/harness/startup", s.handleHarnessStartupAPI)
 	mux.HandleFunc("GET /api/web/version", s.handleWebVersionAPI)
+	mux.HandleFunc("POST /api/web/version/check", s.handleWebVersionCheck)
 	mux.HandleFunc("POST /api/web/upgrade", s.handleWebUpgrade)
 	mux.HandleFunc("POST /api/web/upgrade-result/consume", s.handleWebUpgradeResultConsume)
 	staticFS, err := fs.Sub(webAssets, "static")

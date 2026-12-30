@@ -38,7 +38,7 @@
 <a href="/magpie" class="on" aria-current="page"><svg class="ico"><use href="#i-key"/></svg>Magpie{{if .Shell.MagpieDot}}<i class="dot {{.Shell.MagpieDot}}"></i><span class="sr-only">需处理</span>{{end}}</a>
 <a href="/harness"><svg class="ico"><use href="#i-sync"/></svg>Harness</a>
 </nav>
-<div class="sideinfo"><div class="sideinfo-main"><b>{{.Shell.Hostname}}</b><span class="sideinfo-status"><i class="led {{.Shell.StatusTone}}"></i>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span><div class="web-version-row"><span class="web-version" id="web-version-line">{{.Shell.WebVersion}}</span><button type="button" class="web-upgrade btn sm" id="web-upgrade-btn" data-native-mode="{{if .Shell.NativeMode}}1{{else}}0{{end}}" data-latest-version="{{.Shell.LatestVersion}}"{{if not .Shell.UpdateAvailable}} hidden{{end}}>升级至 v{{.Shell.LatestVersion}}</button></div></div></div>
+<div class="sideinfo"><div class="sideinfo-main"><b>{{.Shell.Hostname}}</b><span class="sideinfo-status"><i class="led {{.Shell.StatusTone}}"></i>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span><div class="web-version-row"><span class="web-version" id="web-version-line">{{.Shell.WebVersion}}</span><button type="button" class="btn sm web-check" id="web-check-btn" aria-label="检查更新" title="检查更新"><svg class="ico" aria-hidden="true"><use href="#i-sync"/></svg></button><button type="button" class="web-upgrade btn sm" id="web-upgrade-btn" data-native-mode="{{if .Shell.NativeMode}}1{{else}}0{{end}}" data-latest-version="{{.Shell.LatestVersion}}"{{if not .Shell.UpdateAvailable}} hidden{{end}}>升级至 v{{.Shell.LatestVersion}}</button></div><span class="web-check-status" id="web-check-status" role="status" aria-live="polite" hidden></span></div></div>
 <div class="tools">
 <form method="post" action="/logout" class="logout-form">
 <input type="hidden" name="csrf_token" value="{{.CSRF}}">
@@ -95,7 +95,6 @@
 <label class="search"><svg class="ico"><use href="#i-search"/></svg><input id="magpie-model-search" type="search" placeholder="搜索模型" aria-label="搜索模型" autocomplete="off"></label></header>
 <div id="magpie-models-result" class="models-left">{{template "magpie-models-result" .View}}</div>
 <p class="muted" id="magpie-model-search-empty" hidden>没有匹配的模型。</p>
-<div id="magpie-key-models-wrap">{{template "magpie-key-models" .View}}</div>
 </article>
 </section>
 </main>
@@ -234,7 +233,7 @@
 </div>
 {{else if .Query}}
 <div class="magpie-query" data-magpie-query-state="success">
-<div class="grid g3">
+<div class="grid g2">
 <article class="card magpie-usage">
 <header class="chead"><h2>网关用量</h2><span class="cmute">请求 · tokens · 费用（$）</span></header>
 {{if .Query.ReadOnly}}<p class="muted">只读密钥只能查看信息和用量，不能用于同步</p>{{end}}
@@ -260,11 +259,12 @@
 </table></div>
 </div>
 </article>
-<article class="card magpie-top-models" id="magpie-top-models">
+<article class="card magpie-more" id="magpie-more">
+<section class="magpie-more-block magpie-top-models" id="magpie-top-models">
 <header class="chead"><h2>近 30 天常用</h2></header>
 <div id="magpie-top-models-content">{{template "magpie-top-models" .Query}}</div>
-</article>
-<article class="card magpie-limits">
+</section>
+<section class="magpie-more-block magpie-limits" id="magpie-limits">
 <header class="chead"><h2>额度</h2><span class="cmute">tokens / 费用 / 停止线</span></header>
 {{if .Query.Limits}}
 <div class="bars">
@@ -277,6 +277,7 @@
 {{end}}
 </div>
 {{else}}<p class="muted">未设额度限制</p>{{end}}
+</section>
 </article>
 </div>
 </div>
@@ -284,31 +285,6 @@
 <div class="card"><p class="muted">已配置密钥，尚未查询。页面会自动查询名称、用量与额度。</p></div>
 {{else}}
 <div class="card"><p class="muted">配置密钥后才能查询用量与额度。</p></div>
-{{end}}
-{{end}}
-
-{{define "magpie-key-models"}}
-{{if .KeyConfigured}}
-<section class="magpie-key-models" id="magpie-key-models">
-<header class="chead"><h2>密钥模型与档位</h2>{{if .Query}}<span class="cmute">{{len .Query.Models}} 个模型</span>{{end}}</header>
-{{if .Query}}
-{{if .Query.Models}}
-<ul class="list">
-{{range .Query.Models}}<li><code>{{.ID}}</code>{{if and .Label (ne .Label "未知")}}<small>{{.Label}}</small>{{end}}</li>{{end}}
-</ul>
-{{else}}<p class="muted">这组密钥没有可用模型。</p>{{end}}
-{{if .Query.Tiers}}
-<p class="mini">Claude 档位</p>
-<table class="tbl tiers"><tbody>
-{{range .Query.Tiers}}<tr><th>{{.Tier}}</th><td><code>{{.Model}}</code></td></tr>{{end}}
-</tbody></table>
-{{else}}<p class="muted">网关未返回 Claude 档位配置。</p>{{end}}
-{{else if .QueryFailure}}
-<p class="muted">密钥查询失败，无法显示密钥模型与档位。</p>
-{{else}}
-<p class="muted">尚未查询密钥，无法显示密钥模型与档位。</p>
-{{end}}
-</section>
 {{end}}
 {{end}}
 
@@ -324,10 +300,10 @@
 <p class="muted magpie-query-meta">{{text .Models.At}} {{.Models.Status}}</p>
 {{if .Models.Models}}
 <div class="table-wrap"><table class="tbl models">
-<thead><tr><th>模型</th><th class="num">上下文窗口</th><th class="num">最大输出</th><th>输入类型</th></tr></thead>
+<thead><tr><th>模型ID</th><th>模型名称</th><th class="num">上下文窗口</th><th class="num">最大输出</th><th>输入类型</th></tr></thead>
 <tbody>
 {{range .Models.Models}}
-<tr class="magpie-model-row" data-magpie-model-row><td><code>{{.ID}}</code>{{if and .Label (ne .Label "未知")}} <small class="muted">{{.Label}}</small>{{end}}</td><td class="num" aria-label="上下文 {{.Context}}">{{.Context}}</td><td class="num" aria-label="最大输出 {{.MaxOutput}}">{{.MaxOutput}}</td><td>{{.Modalities}}</td></tr>
+<tr class="magpie-model-row" data-magpie-model-row><td><code>{{.ID}}</code></td><td>{{if and .Label (ne .Label "未知")}}{{.Label}}{{end}}</td><td class="num" aria-label="上下文 {{.Context}}">{{.Context}}</td><td class="num" aria-label="最大输出 {{.MaxOutput}}">{{.MaxOutput}}</td><td>{{.Modalities}}</td></tr>
 {{end}}
 </tbody>
 </table></div>

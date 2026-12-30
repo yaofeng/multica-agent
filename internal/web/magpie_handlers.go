@@ -347,15 +347,14 @@ func (s *Server) writeMagpieResult(w http.ResponseWriter, view MagpiePageView, q
 			view.ModelsFailure = modelsFailure
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":              false,
-			"failure":         failure,
-			"query":           query,
-			"models":          models,
-			"view":            view,
-			"status_html":     s.renderMagpieFragment("magpie-status-body", view),
-			"query_html":      s.renderMagpieFragment("magpie-query-result", view),
-			"models_html":     s.renderMagpieFragment("magpie-models-result", view),
-			"key_models_html": s.renderMagpieFragment("magpie-key-models", view),
+			"ok":          false,
+			"failure":     failure,
+			"query":       query,
+			"models":      models,
+			"view":        view,
+			"status_html": s.renderMagpieFragment("magpie-status-body", view),
+			"query_html":  s.renderMagpieFragment("magpie-query-result", view),
+			"models_html": s.renderMagpieFragment("magpie-models-result", view),
 		})
 		return
 	}
@@ -368,15 +367,14 @@ func (s *Server) writeMagpieResult(w http.ResponseWriter, view MagpiePageView, q
 		view.ModelsFailure = nil
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":              true,
-		"failure":         nil,
-		"query":           query,
-		"models":          models,
-		"view":            view,
-		"status_html":     s.renderMagpieFragment("magpie-status-body", view),
-		"query_html":      s.renderMagpieFragment("magpie-query-result", view),
-		"models_html":     s.renderMagpieFragment("magpie-models-result", view),
-		"key_models_html": s.renderMagpieFragment("magpie-key-models", view),
+		"ok":          true,
+		"failure":     nil,
+		"query":       query,
+		"models":      models,
+		"view":        view,
+		"status_html": s.renderMagpieFragment("magpie-status-body", view),
+		"query_html":  s.renderMagpieFragment("magpie-query-result", view),
+		"models_html": s.renderMagpieFragment("magpie-models-result", view),
 	})
 }
 

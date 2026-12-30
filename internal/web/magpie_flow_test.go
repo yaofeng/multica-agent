@@ -530,7 +530,7 @@ func TestMagpieFrontendStaticChecks(t *testing.T) {
 	}
 	page := string(rawPage)
 	for _, want := range []string{
-		`id="magpie-query-button"`, `id="magpie-query-result"`, `id="magpie-models-result"`, `id="magpie-key-models-wrap"`,
+		`id="magpie-query-button"`, `id="magpie-query-result"`, `id="magpie-models-result"`, `id="magpie-more"`,
 		`id="magpie-confirm-dialog"`, `确认 Magpie 操作`, `id="magpie-confirm-cancel" autofocus`,
 		`id="magpie-page"`, `data-magpie-retry="query"`, `data-magpie-retry="models"`, `data-magpie-retry="startup"`,
 		`/sync`, `只读密钥只能查看信息和用量，不能用于同步`,
