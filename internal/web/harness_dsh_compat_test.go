@@ -539,13 +539,21 @@ func TestHarnessTemplateShowsDSHCompatibilityAndHidesRestartWhenIncompatible(t *
 	page := executeTestPage(t, "harness", harnessPageData{
 		View: HarnessPageView{Tools: []HarnessToolView{tool}}, Now: now,
 	})
+	assertHarnessCardHasNoPathSection(t, harnessCardMarkup(t, page, "dsh"), "dsh")
 	for _, want := range []string{
-		`data-harness-compat-warning="dsh"`, "与当前 Multica DSH 插件不兼容", "DSH 插件兼容性",
-		`data-harness-detail-compat`, "插件不兼容", "daemon 不会注册 DSH 运行时",
-		"切换到兼容版本", `data-harness-daemon-warning`,
+		`data-harness-compat-warning="dsh"`, "与当前 Multica DSH 插件不兼容",
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("harness page missing %q", want)
+		}
+	}
+	detail := harnessDetailPanel(t, page, "dsh")
+	for _, want := range []string{
+		"DSH 插件兼容性", `data-harness-detail-compat`, "插件不兼容",
+		"daemon 不会注册 DSH 运行时", "请先切换到兼容版本",
+	} {
+		if !strings.Contains(detail, want) {
+			t.Errorf("dsh detail drawer missing %q:\n%s", want, detail)
 		}
 	}
 	if strings.Contains(page, `data-harness-daemon-restart="dsh"`) {

@@ -27,6 +27,14 @@
 
   var APP_SOURCE = loadSource();
 
+  function loadHarnessTemplate() {
+    var path = "internal/web/templates/harness.html";
+    if (typeof require === "function") {
+      return require("fs").readFileSync(path, "utf8");
+    }
+    return readFile(path);
+  }
+
   function assert(condition, message) {
     if (!condition) {
       throw new Error(message || "assertion failed");
@@ -6533,24 +6541,33 @@
 
   function harnessPageResponder(env) {
     return function (req) {
-      if (req.path.indexOf("/api/harness/versions?tool=claude") === 0 && req.method === "GET") {
-        return {
-          status: 200,
-          data: {
-            tool: "claude",
-            package: "@example/claude",
-            current_version: "2.1.0",
-            latest_version: "2.2.0",
-            previous_version: "2.0.0",
-            initial_version: "2.0.0",
-            versions: [
-              { version: "2.2.0", latest: true },
-              { version: "2.1.5" },
-              { version: "2.1.0", current: true },
-              { version: "2.0.0", previous: true, initial: true }
-            ]
-          }
-        };
+      if (req.path.indexOf("/api/harness/versions?") === 0 && req.method === "GET") {
+        var match = /[?&]tool=([^&]+)/.exec(req.path);
+        var tool = match ? decodeURIComponent(match[1]) : "";
+        if (tool === "dsh" || tool === "codex" || tool === "claude") {
+          var card = env.elements["harness-card-" + tool];
+          var current = card ? (card.getAttribute("data-current") || "") : "2.1.0";
+          var latest = card ? (card.getAttribute("data-latest") || "") : "2.2.0";
+          var previous = card ? (card.getAttribute("data-previous") || "") : "2.0.0";
+          var initial = card ? (card.getAttribute("data-initial") || "") : "2.0.0";
+          return {
+            status: 200,
+            data: {
+              tool: tool,
+              package: "@example/" + tool,
+              current_version: current,
+              latest_version: latest,
+              previous_version: previous,
+              initial_version: initial,
+              versions: [
+                { version: "2.2.0", latest: latest === "2.2.0" },
+                { version: "2.1.5" },
+                { version: "2.1.0", current: current === "2.1.0" },
+                { version: "2.0.0", previous: previous === "2.0.0", initial: initial === "2.0.0" }
+              ]
+            }
+          };
+        }
       }
       if (req.path === "/api/harness/version/apply" && req.method === "POST") {
         return {
@@ -6813,6 +6830,97 @@
     await env.flush();
     assert(!env.detailDrawer.open, "detail drawer did not close");
     assert(env.el("harness-detail-claude").getAttribute("aria-expanded") === "false", "detail link aria-expanded not reset");
+  });
+
+  scenario("harness template keeps paths and config files in detail drawer only", async function () {
+    var template = loadHarnessTemplate();
+    var forbidden = [
+      "harness-path-section",
+      "运行与配置路径",
+      "<dt>CLI</dt>",
+      "任务入口 · wrapper",
+      "data-harness-daemon-runtime",
+      "data-cli-path",
+      "data-task-entry"
+    ];
+    for (var fi = 0; fi < forbidden.length; fi++) {
+      assertNotContains(template, forbidden[fi], "harness template should not render main-card path content");
+    }
+    var required = [
+      'id="harness-detail-drawer"',
+      "<h4>完整调用链</h4>",
+      "<dt>CLI 入口</dt>",
+      "<dt>任务入口</dt>",
+      "<h4>任务发现状态</h4>",
+      "<h4>配置文件</h4>",
+      'data-harness-detail-daemon="{{.ID}}"',
+      'data-harness-detail-dep="{{.Name}}"',
+      "harness-detail-files",
+      'data-harness-tool="{{.ID}}"',
+      'data-harness-current="{{.ID}}"',
+      'data-harness-manage="{{.ID}}"',
+      'data-harness-upgrade="{{.ID}}"',
+      'data-harness-detail="{{.ID}}"'
+    ];
+    for (var ri = 0; ri < required.length; ri++) {
+      assertContains(template, required[ri], "harness template missing detail or card action");
+    }
+  });
+
+  scenario("harness cards keep detail drawer and version actions for all tools", async function () {
+    var cases = [
+      { id: "dsh", name: "DSH", installed: true },
+      { id: "codex", name: "Codex", installed: true },
+      { id: "claude", name: "Claude Code", installed: false }
+    ];
+    for (var ci = 0; ci < cases.length; ci++) {
+      var item = cases[ci];
+      var env = harnessPageEnv(item.id, item.name);
+      var card = env.el("harness-card-" + item.id);
+      if (!item.installed) {
+        card.setAttribute("data-current", "");
+        card.setAttribute("data-latest", "");
+        card.setAttribute("data-previous", "");
+        card.setAttribute("data-initial", "");
+      }
+      env.respond = harnessPageResponder(env);
+      env.load();
+
+      env.el("harness-detail-" + item.id).click();
+      assert(env.detailDrawer.open, item.id + " detail drawer did not open");
+      assert(env.el("harness-detail-panel-" + item.id).hidden === false, item.id + " detail panel stayed hidden");
+      assert(!env.drawer.open, item.id + " detail click opened version drawer");
+      assertContains(env.el("harness-detail-subtitle").textContent, item.name, item.id + " detail subtitle missing tool name");
+      env.el("harness-detail-close").click();
+      await env.flush();
+      assert(!env.detailDrawer.open, item.id + " detail drawer did not close");
+      assert(env.el("harness-detail-" + item.id).getAttribute("aria-expanded") === "false", item.id + " detail link aria-expanded not reset");
+
+      env.el("harness-manage-" + item.id).click();
+      await env.flush(80);
+      assert(env.drawer.open, item.id + " manage button did not open version drawer");
+      assert(harnessVersionRequests(env, item.id).length === 1, item.id + " manage action did not load versions");
+      assert(env.el("harness-version-tool-name").textContent === item.name, item.id + " drawer title mismatch");
+      assert(env.el("harness-version-current-value").textContent === (item.installed ? "2.1.0" : "未安装"),
+        item.id + " version current value mismatch");
+      assert(env.el("harness-version-list").children.length === 4, item.id + " version list row count mismatch");
+      assert(env.el("harness-version-confirm").disabled === true, item.id + " manage action should not preselect a switch");
+      env.el("harness-version-close").click();
+      await env.flush();
+      assert(!env.drawer.open, item.id + " version drawer did not close");
+
+      env.el("harness-upgrade-" + item.id).click();
+      await env.flush(80);
+      assert(env.drawer.open, item.id + " upgrade button did not open version drawer");
+      assert(harnessVersionRequests(env, item.id).length === 2, item.id + " upgrade action did not load versions");
+      if (item.installed) {
+        assert(env.el("harness-version-confirm").disabled === false, item.id + " upgrade did not preselect latest");
+        assertContains(env.el("harness-version-confirm").textContent, "确认升级至 2.2.0", item.id + " upgrade confirm label mismatch");
+      } else {
+        assert(env.el("harness-version-current-value").textContent === "未安装", item.id + " uninstalled upgrade current mismatch");
+        assert(env.el("harness-version-confirm").disabled === true, item.id + " uninstalled card should not preselect missing latest");
+      }
+    }
   });
 
   scenario("harness switch failure with ok:false keeps drawer open, shows error, and does not reload", async function () {
