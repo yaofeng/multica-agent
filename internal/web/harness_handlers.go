@@ -255,7 +255,9 @@ func (s *Server) harnessPageViewWithProbes(sessionID string, probes bool) Harnes
 	}
 	selection, err := ensureHarnessInitializedLocal(cfg)
 	if err != nil {
-		selection = emptyHarnessSelection()
+		// Keep the selection that was already read. Link refresh failures should
+		// not discard known versions and blank the page; only fill missing maps.
+		selection = ensureHarnessSelectionMaps(selection)
 	}
 	if s.runtime != nil {
 		view.ReadOnly = s.runtime.harnessPageReadOnly()
@@ -277,12 +279,16 @@ func (s *Server) harnessPageViewWithProbes(sessionID string, probes bool) Harnes
 		}()
 		if needed := pendingHarnessImageVersionTools(cfg, selection); len(needed) > 0 {
 			detected := s.cachedHarnessImageVersions(cfg, needed)
-			selection, _ = ensureHarnessInitializedWith(cfg, func(c Config, toolID string) string {
+			refreshed, refreshErr := ensureHarnessInitializedWith(cfg, func(c Config, toolID string) string {
 				if version := detected[toolID]; version != "" {
 					return version
 				}
 				return harnessImageVersionLocal(c, toolID)
 			})
+			if refreshErr != nil {
+				refreshed = ensureHarnessSelectionMaps(refreshed)
+			}
+			selection = refreshed
 		}
 	}
 	cache := readHarnessRegistryCache(cfg)

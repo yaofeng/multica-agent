@@ -6352,7 +6352,7 @@
     }
     if (daemonDialogCancel) daemonDialogCancel.addEventListener("click", dismissDaemonDialog);
     if (daemonDialogOk) daemonDialogOk.addEventListener("click", confirmDaemonRestart);
-    var daemonRestartButtons = page.querySelectorAll ? page.querySelectorAll("[data-harness-daemon-restart]") : [];
+    var daemonRestartButtons = queryAllHarnessLive("[data-harness-daemon-restart]");
     for (var dr = 0; dr < daemonRestartButtons.length; dr++) {
       daemonRestartButtons[dr].addEventListener("click", beginDaemonRestart);
     }
@@ -6365,6 +6365,28 @@
     var liveErrorText = document.getElementById("harness-live-error-text");
     var liveRetry = document.getElementById("harness-live-retry");
     var liveLoading = false;
+
+    // The detail drawer lives outside #harness-page (it is a top-level <dialog>),
+    // so live updates must query both the page and the drawer.
+    function queryAllHarnessLive(selector) {
+      var results = [];
+      var scopes = [page, detailDialog];
+      for (var s = 0; s < scopes.length; s++) {
+        var scope = scopes[s];
+        if (!scope || typeof scope.querySelectorAll !== "function") continue;
+        var found = scope.querySelectorAll(selector) || [];
+        for (var i = 0; i < found.length; i++) {
+          var node = found[i];
+          if (!node) continue;
+          var exists = false;
+          for (var j = 0; j < results.length; j++) {
+            if (results[j] === node) { exists = true; break; }
+          }
+          if (!exists) results.push(node);
+        }
+      }
+      return results;
+    }
 
     function harnessDepStatusText(dep) {
       if (!dep || dep.pending) return "加载中…";
@@ -6456,37 +6478,34 @@
         setOptionalText(item, "[data-harness-dep-hint]", depView ? (depView.repair_hint || "") : "");
       }
 
-      if (page.querySelectorAll) {
-        var rows = page.querySelectorAll("[data-harness-detail-dep]");
-        for (var r = 0; r < rows.length; r++) {
-          var row = rows[r];
-          if (!row || typeof row.querySelector !== "function") continue;
-          var rowName = row.getAttribute("data-harness-detail-dep") || "";
-          var rowDep = findHarnessDep(list, rowName);
-          var stateEl = row.querySelector("[data-harness-detail-dep-status]");
-          if (stateEl) {
-            var tone = rowDep && !rowDep.pending ? (rowDep.available ? "ok" : "warn") : "muted";
-            setCheckState(stateEl, tone, harnessDepStatusText(rowDep));
-          }
-          var depPath = rowDep ? (rowDep.display || rowDep.path || "") : "";
-          var pathEl = row.querySelector("[data-harness-detail-dep-path]");
-          if (pathEl) {
-            pathEl.textContent = depPath;
-            pathEl.hidden = !depPath;
-          }
-          var depDetail = rowDep ? (rowDep.detail || "") : "";
-          var detailEl = row.querySelector("[data-harness-detail-dep-detail]");
-          if (detailEl) {
-            detailEl.textContent = depDetail;
-            detailEl.hidden = !depDetail;
-          }
+      var rows = queryAllHarnessLive("[data-harness-detail-dep]");
+      for (var r = 0; r < rows.length; r++) {
+        var row = rows[r];
+        if (!row || typeof row.querySelector !== "function") continue;
+        var rowName = row.getAttribute("data-harness-detail-dep") || "";
+        var rowDep = findHarnessDep(list, rowName);
+        var stateEl = row.querySelector("[data-harness-detail-dep-status]");
+        if (stateEl) {
+          var tone = rowDep && !rowDep.pending ? (rowDep.available ? "ok" : "warn") : "muted";
+          setCheckState(stateEl, tone, harnessDepStatusText(rowDep));
+        }
+        var depPath = rowDep ? (rowDep.display || rowDep.path || "") : "";
+        var pathEl = row.querySelector("[data-harness-detail-dep-path]");
+        if (pathEl) {
+          pathEl.textContent = depPath;
+          pathEl.hidden = !depPath;
+        }
+        var depDetail = rowDep ? (rowDep.detail || "") : "";
+        var detailEl = row.querySelector("[data-harness-detail-dep-detail]");
+        if (detailEl) {
+          detailEl.textContent = depDetail;
+          detailEl.hidden = !depDetail;
         }
       }
     }
     function applyHarnessDaemonRuntime(tool) {
-      if (!page.querySelectorAll) return;
       var rt = tool.daemon_runtime || {};
-      var sections = page.querySelectorAll("[data-harness-detail-daemon]");
+      var sections = queryAllHarnessLive("[data-harness-detail-daemon]");
       for (var i = 0; i < sections.length; i++) {
         var section = sections[i];
         if (!section || typeof section.querySelector !== "function") continue;
@@ -6610,53 +6629,51 @@
       var repairBtn = document.getElementById("harness-deps-repair");
       if (repairBtn) repairBtn.hidden = true;
       markHarnessVersionPlaceholders("加载中…");
-      if (page.querySelectorAll) {
-        var deps = page.querySelectorAll("[data-harness-dep]");
-        for (var i = 0; i < deps.length; i++) {
-          var item = deps[i];
-          if (!item) continue;
-          item.setAttribute("data-dep-state", "pending");
-          item.setAttribute("data-dep-available", "false");
-          if (typeof item.querySelector === "function") {
-            setStatusPill(item.querySelector("[data-harness-dep-status]"), "muted", "加载中…");
-          }
-          setOptionalText(item, "[data-harness-dep-path]", "");
-          setOptionalText(item, "[data-harness-dep-detail]", "");
-          setOptionalText(item, "[data-harness-dep-hint]", "");
+      var deps = queryAllHarnessLive("[data-harness-dep]");
+      for (var i = 0; i < deps.length; i++) {
+        var item = deps[i];
+        if (!item) continue;
+        item.setAttribute("data-dep-state", "pending");
+        item.setAttribute("data-dep-available", "false");
+        if (typeof item.querySelector === "function") {
+          setStatusPill(item.querySelector("[data-harness-dep-status]"), "muted", "加载中…");
         }
-        var depRows = page.querySelectorAll("[data-harness-detail-dep]");
-        for (var d = 0; d < depRows.length; d++) {
-          var row = depRows[d];
-          if (!row || typeof row.querySelector !== "function") continue;
-          setCheckState(row.querySelector("[data-harness-detail-dep-status]"), "muted", "加载中…");
-          var rowPath = row.querySelector("[data-harness-detail-dep-path]");
-          if (rowPath) { rowPath.textContent = ""; rowPath.hidden = true; }
-          var rowDetail = row.querySelector("[data-harness-detail-dep-detail]");
-          if (rowDetail) { rowDetail.textContent = ""; rowDetail.hidden = true; }
-        }
-        var sections = page.querySelectorAll("[data-harness-detail-daemon]");
-        for (var s = 0; s < sections.length; s++) {
-          var section = sections[s];
-          if (!section || typeof section.querySelector !== "function") continue;
-          section.setAttribute("data-harness-daemon-pending", "true");
-          setCheckState(section.querySelector("[data-harness-daemon-status]"), "muted", "加载中…");
-          var pathEl = section.querySelector("[data-harness-daemon-path]");
-          if (pathEl) { pathEl.textContent = ""; pathEl.hidden = true; }
-          var verEl = section.querySelector("[data-harness-daemon-version]");
-          if (verEl) { verEl.textContent = ""; verEl.hidden = true; }
-          var pendingEl = section.querySelector("[data-harness-daemon-pending]");
-          if (pendingEl) { pendingEl.textContent = "加载中…"; pendingEl.hidden = false; }
-          var emptyEl = section.querySelector("[data-harness-daemon-empty]");
-          if (emptyEl) emptyEl.hidden = true;
-          var msgRow = section.querySelector("[data-harness-daemon-message-row]");
-          var msgEl = section.querySelector("[data-harness-daemon-message]");
-          if (msgEl) msgEl.textContent = "正在检测 daemon 任务发现状态…";
-          if (msgRow) msgRow.hidden = false;
-          var hintRow = section.querySelector("[data-harness-daemon-hint-row]");
-          if (hintRow) hintRow.hidden = true;
-          var warning = section.querySelector("[data-harness-daemon-warning]");
-          if (warning) warning.hidden = true;
-        }
+        setOptionalText(item, "[data-harness-dep-path]", "");
+        setOptionalText(item, "[data-harness-dep-detail]", "");
+        setOptionalText(item, "[data-harness-dep-hint]", "");
+      }
+      var depRows = queryAllHarnessLive("[data-harness-detail-dep]");
+      for (var d = 0; d < depRows.length; d++) {
+        var row = depRows[d];
+        if (!row || typeof row.querySelector !== "function") continue;
+        setCheckState(row.querySelector("[data-harness-detail-dep-status]"), "muted", "加载中…");
+        var rowPath = row.querySelector("[data-harness-detail-dep-path]");
+        if (rowPath) { rowPath.textContent = ""; rowPath.hidden = true; }
+        var rowDetail = row.querySelector("[data-harness-detail-dep-detail]");
+        if (rowDetail) { rowDetail.textContent = ""; rowDetail.hidden = true; }
+      }
+      var sections = queryAllHarnessLive("[data-harness-detail-daemon]");
+      for (var s = 0; s < sections.length; s++) {
+        var section = sections[s];
+        if (!section || typeof section.querySelector !== "function") continue;
+        section.setAttribute("data-harness-daemon-pending", "true");
+        setCheckState(section.querySelector("[data-harness-daemon-status]"), "muted", "加载中…");
+        var pathEl = section.querySelector("[data-harness-daemon-path]");
+        if (pathEl) { pathEl.textContent = ""; pathEl.hidden = true; }
+        var verEl = section.querySelector("[data-harness-daemon-version]");
+        if (verEl) { verEl.textContent = ""; verEl.hidden = true; }
+        var pendingEl = section.querySelector("[data-harness-daemon-pending]");
+        if (pendingEl) { pendingEl.textContent = "加载中…"; pendingEl.hidden = false; }
+        var emptyEl = section.querySelector("[data-harness-daemon-empty]");
+        if (emptyEl) emptyEl.hidden = true;
+        var msgRow = section.querySelector("[data-harness-daemon-message-row]");
+        var msgEl = section.querySelector("[data-harness-daemon-message]");
+        if (msgEl) msgEl.textContent = "正在检测 daemon 任务发现状态…";
+        if (msgRow) msgRow.hidden = false;
+        var hintRow = section.querySelector("[data-harness-daemon-hint-row]");
+        if (hintRow) hintRow.hidden = true;
+        var warning = section.querySelector("[data-harness-daemon-warning]");
+        if (warning) warning.hidden = true;
       }
     }
     function markHarnessLiveFailure() {
@@ -6665,44 +6682,42 @@
       var overall = document.getElementById("harness-deps-overall");
       if (overall) setStatusPill(overall, "warn", "加载失败");
       markHarnessVersionPlaceholders("加载失败");
-      if (page.querySelectorAll) {
-        var deps = page.querySelectorAll("[data-harness-dep]");
-        for (var i = 0; i < deps.length; i++) {
-          var item = deps[i];
-          if (!item) continue;
-          item.setAttribute("data-dep-state", "failed");
-          item.setAttribute("data-dep-available", "false");
-          if (typeof item.querySelector === "function") {
-            setStatusPill(item.querySelector("[data-harness-dep-status]"), "warn", "加载失败");
-          }
+      var deps = queryAllHarnessLive("[data-harness-dep]");
+      for (var i = 0; i < deps.length; i++) {
+        var item = deps[i];
+        if (!item) continue;
+        item.setAttribute("data-dep-state", "failed");
+        item.setAttribute("data-dep-available", "false");
+        if (typeof item.querySelector === "function") {
+          setStatusPill(item.querySelector("[data-harness-dep-status]"), "warn", "加载失败");
         }
-        var rows = page.querySelectorAll("[data-harness-detail-dep]");
-        for (var r = 0; r < rows.length; r++) {
-          if (!rows[r] || typeof rows[r].querySelector !== "function") continue;
-          setCheckState(rows[r].querySelector("[data-harness-detail-dep-status]"), "warn", "加载失败");
-        }
-        var sections = page.querySelectorAll("[data-harness-detail-daemon]");
-        for (var s = 0; s < sections.length; s++) {
-          var section = sections[s];
-          if (!section || typeof section.querySelector !== "function") continue;
-          setCheckState(section.querySelector("[data-harness-daemon-status]"), "warn", "加载失败");
-          var pathEl = section.querySelector("[data-harness-daemon-path]");
-          if (pathEl) { pathEl.textContent = ""; pathEl.hidden = true; }
-          var verEl = section.querySelector("[data-harness-daemon-version]");
-          if (verEl) { verEl.textContent = ""; verEl.hidden = true; }
-          var pendingEl = section.querySelector("[data-harness-daemon-pending]");
-          if (pendingEl) { pendingEl.textContent = "加载失败"; pendingEl.hidden = false; }
-          var emptyEl = section.querySelector("[data-harness-daemon-empty]");
-          if (emptyEl) emptyEl.hidden = true;
-          var msgEl = section.querySelector("[data-harness-daemon-message]");
-          var msgRow = section.querySelector("[data-harness-daemon-message-row]");
-          if (msgEl) msgEl.textContent = "daemon 探测数据加载失败，请重试。";
-          if (msgRow) msgRow.hidden = false;
-          var hintRow = section.querySelector("[data-harness-daemon-hint-row]");
-          if (hintRow) hintRow.hidden = true;
-          var warning = section.querySelector("[data-harness-daemon-warning]");
-          if (warning) warning.hidden = true;
-        }
+      }
+      var rows = queryAllHarnessLive("[data-harness-detail-dep]");
+      for (var r = 0; r < rows.length; r++) {
+        if (!rows[r] || typeof rows[r].querySelector !== "function") continue;
+        setCheckState(rows[r].querySelector("[data-harness-detail-dep-status]"), "warn", "加载失败");
+      }
+      var sections = queryAllHarnessLive("[data-harness-detail-daemon]");
+      for (var s = 0; s < sections.length; s++) {
+        var section = sections[s];
+        if (!section || typeof section.querySelector !== "function") continue;
+        setCheckState(section.querySelector("[data-harness-daemon-status]"), "warn", "加载失败");
+        var pathEl = section.querySelector("[data-harness-daemon-path]");
+        if (pathEl) { pathEl.textContent = ""; pathEl.hidden = true; }
+        var verEl = section.querySelector("[data-harness-daemon-version]");
+        if (verEl) { verEl.textContent = ""; verEl.hidden = true; }
+        var pendingEl = section.querySelector("[data-harness-daemon-pending]");
+        if (pendingEl) { pendingEl.textContent = "加载失败"; pendingEl.hidden = false; }
+        var emptyEl = section.querySelector("[data-harness-daemon-empty]");
+        if (emptyEl) emptyEl.hidden = true;
+        var msgEl = section.querySelector("[data-harness-daemon-message]");
+        var msgRow = section.querySelector("[data-harness-daemon-message-row]");
+        if (msgEl) msgEl.textContent = "daemon 探测数据加载失败，请重试。";
+        if (msgRow) msgRow.hidden = false;
+        var hintRow = section.querySelector("[data-harness-daemon-hint-row]");
+        if (hintRow) hintRow.hidden = true;
+        var warning = section.querySelector("[data-harness-daemon-warning]");
+        if (warning) warning.hidden = true;
       }
     }
     function applyHarnessLiveView(view) {

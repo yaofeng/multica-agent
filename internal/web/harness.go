@@ -57,6 +57,21 @@ func emptyHarnessSelection() harnessSelection {
 	}
 }
 
+// ensureHarnessSelectionMaps keeps any already-read selection data after a
+// non-fatal refresh error and only fills in missing maps.
+func ensureHarnessSelectionMaps(selection harnessSelection) harnessSelection {
+	if selection.Initial == nil {
+		selection.Initial = map[string]string{}
+	}
+	if selection.Current == nil {
+		selection.Current = map[string]string{}
+	}
+	if selection.Previous == nil {
+		selection.Previous = map[string]string{}
+	}
+	return selection
+}
+
 func harnessRoot(cfg Config) string {
 	cfg = cfg.withDefaults()
 	return cfg.HarnessDir
@@ -344,7 +359,16 @@ func ensureHarnessInitializedWith(cfg Config, resolveImageVersion func(Config, s
 	return selection, nil
 }
 
+var harnessBinLinksMu sync.Mutex
+
 func syncHarnessBinLinks(cfg Config, selection harnessSelection) error {
+	// Serialize symlink replacement within the process and use a unique temp
+	// name per call. Concurrent version switches and page/API loads can invoke
+	// this at the same time; a shared ".tmp" name made the rename race and
+	// fail, which used to clear the whole selection fallback.
+	harnessBinLinksMu.Lock()
+	defer harnessBinLinksMu.Unlock()
+
 	if err := os.MkdirAll(harnessBinDir(cfg), 0o755); err != nil {
 		return err
 	}
@@ -367,8 +391,7 @@ func syncHarnessBinLinks(cfg Config, selection harnessSelection) error {
 			}
 		}
 		target := filepath.Join("..", "versions", toolID, version, "bin", toolID)
-		tmp := link + ".tmp"
-		_ = os.Remove(tmp)
+		tmp := fmt.Sprintf("%s.tmp.%d.%d", link, os.Getpid(), time.Now().UnixNano())
 		if err := os.Symlink(target, tmp); err != nil {
 			return err
 		}
