@@ -5376,6 +5376,112 @@
       });
     }
     if (detailClose) detailClose.addEventListener("click", closeDetail);
+
+    var daemonDialog = document.getElementById("harness-daemon-confirm-dialog");
+    var daemonDialogBody = document.getElementById("harness-daemon-confirm-body");
+    var daemonDialogError = document.getElementById("harness-daemon-confirm-error");
+    var daemonDialogOk = document.getElementById("harness-daemon-confirm-ok");
+    var daemonDialogCancel = document.getElementById("harness-daemon-confirm-cancel");
+    var daemonRestart = { token: "", busy: false };
+    function setDaemonDialogError(msg) {
+      if (!daemonDialogError) return;
+      daemonDialogError.textContent = msg || "";
+      daemonDialogError.hidden = !msg;
+    }
+    function closeDaemonDialog() {
+      if (!daemonDialog) return;
+      if (typeof daemonDialog.close === "function") {
+        if (daemonDialog.open) {
+          try { daemonDialog.close(); } catch (e) {}
+        }
+      } else {
+        daemonDialog.removeAttribute("open");
+      }
+    }
+    function cancelDaemonToken() {
+      var token = daemonRestart.token;
+      daemonRestart.token = "";
+      if (!token) return;
+      harnessRequest("POST", "/api/multica/confirm/cancel", { confirm_token: token }, 10000).then(function () {}, function () {});
+    }
+    function dismissDaemonDialog() {
+      if (daemonRestart.busy) return;
+      cancelDaemonToken();
+      closeDaemonDialog();
+    }
+    function beginDaemonRestart() {
+      if (daemonRestart.busy) return;
+      if (page.getAttribute("data-readonly") === "true") {
+        setError("当前只读，无法重启 daemon，请恢复后重试。");
+        return;
+      }
+      daemonRestart.busy = true;
+      setError("");
+      harnessRequest("POST", "/api/multica/daemon/restart/prepare", {}, 10000).then(function (res) {
+        daemonRestart.busy = false;
+        if (!res.ok || !res.data || !res.data.confirm_token) {
+          setError((res.data && res.data.error) || "无法准备 daemon 重启确认。");
+          return;
+        }
+        if (!daemonDialog) {
+          harnessRequest("POST", "/api/multica/confirm/cancel", { confirm_token: res.data.confirm_token }, 10000).then(function () {}, function () {});
+          setError("无法显示确认对话框，未重启 daemon。");
+          return;
+        }
+        daemonRestart.token = res.data.confirm_token;
+        setDaemonDialogError("");
+        if (daemonDialogBody) daemonDialogBody.textContent = res.data.impact || "将重启当前 daemon。";
+        if (daemonDialogOk) daemonDialogOk.disabled = false;
+        if (typeof daemonDialog.showModal === "function") {
+          if (!daemonDialog.open) daemonDialog.showModal();
+        } else {
+          daemonDialog.setAttribute("open", "");
+        }
+      }, function (err) {
+        daemonRestart.busy = false;
+        setError((err && err.message) || "无法准备 daemon 重启确认。");
+      });
+    }
+    function confirmDaemonRestart() {
+      if (!daemonRestart.token || daemonRestart.busy) return;
+      daemonRestart.busy = true;
+      var token = daemonRestart.token;
+      if (daemonDialogOk) daemonDialogOk.disabled = true;
+      setDaemonDialogError("");
+      harnessRequest("POST", "/api/multica/daemon/restart", { confirm_token: token }, 60000).then(function (res) {
+        daemonRestart.busy = false;
+        if (!res.ok || (res.data && res.data.error)) {
+          daemonRestart.token = "";
+          if (daemonDialogOk) daemonDialogOk.disabled = true;
+          var msg = (res.data && (res.data.error || (res.data.failure && res.data.failure.reason))) || "重启 daemon 失败，请稍后重试。";
+          setDaemonDialogError(msg + " 请取消后重新发起。");
+          return;
+        }
+        daemonRestart.token = "";
+        closeDaemonDialog();
+        window.location.reload();
+      }, function (err) {
+        daemonRestart.busy = false;
+        daemonRestart.token = "";
+        if (daemonDialogOk) daemonDialogOk.disabled = true;
+        setDaemonDialogError(((err && err.message) || "重启 daemon 请求失败，请稍后重试。") + " 请取消后重新发起。");
+      });
+    }
+    if (daemonDialog) {
+      daemonDialog.addEventListener("cancel", function (event) {
+        if (event && event.preventDefault) event.preventDefault();
+        dismissDaemonDialog();
+      });
+      daemonDialog.addEventListener("close", function () {
+        if (!daemonRestart.busy) cancelDaemonToken();
+      });
+    }
+    if (daemonDialogCancel) daemonDialogCancel.addEventListener("click", dismissDaemonDialog);
+    if (daemonDialogOk) daemonDialogOk.addEventListener("click", confirmDaemonRestart);
+    var daemonRestartButtons = page.querySelectorAll ? page.querySelectorAll("[data-harness-daemon-restart]") : [];
+    for (var dr = 0; dr < daemonRestartButtons.length; dr++) {
+      daemonRestartButtons[dr].addEventListener("click", beginDaemonRestart);
+    }
     window.addEventListener("pagehide", function () { vstate.applying = false; });
   }
 

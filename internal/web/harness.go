@@ -368,27 +368,30 @@ type HarnessVersionView struct {
 }
 
 type HarnessToolView struct {
-	ID              string               `json:"id"`
-	Name            string               `json:"name"`
-	Package         string               `json:"package"`
-	InstallSource   string               `json:"install_source"`
-	InitialVersion  string               `json:"initial_version,omitempty"`
-	CurrentVersion  string               `json:"current_version,omitempty"`
-	LatestVersion   string               `json:"latest_version,omitempty"`
-	PreviousVersion string               `json:"previous_version,omitempty"`
-	Executable      bool                 `json:"executable"`
-	ExecutableText  string               `json:"executable_text"`
-	Direct          bool                 `json:"direct,omitempty"`
-	CLIPath         string               `json:"cli_path"`
-	CLIDisplay      string               `json:"cli_display"`
-	TaskEntry       string               `json:"task_entry"`
-	TaskEntryText   string               `json:"task_entry_text"`
-	Files           []HarnessFileView    `json:"files"`
-	Summary         HarnessConfigSummary `json:"summary"`
-	MissingFiles    []string             `json:"missing_files,omitempty"`
-	LatestKnown     bool                 `json:"latest_known"`
-	RegistryError   string               `json:"registry_error,omitempty"`
-	Versions        []HarnessVersionView `json:"versions,omitempty"`
+	ID              string                   `json:"id"`
+	Name            string                   `json:"name"`
+	Package         string                   `json:"package"`
+	InstallSource   string                   `json:"install_source"`
+	InitialVersion  string                   `json:"initial_version,omitempty"`
+	CurrentVersion  string                   `json:"current_version,omitempty"`
+	LatestVersion   string                   `json:"latest_version,omitempty"`
+	PreviousVersion string                   `json:"previous_version,omitempty"`
+	Executable      bool                     `json:"executable"`
+	ExecutableText  string                   `json:"executable_text"`
+	Direct          bool                     `json:"direct,omitempty"`
+	CLIPath         string                   `json:"cli_path"`
+	CLIDisplay      string                   `json:"cli_display"`
+	TaskEntry       string                   `json:"task_entry"`
+	TaskEntryText   string                   `json:"task_entry_text"`
+	DaemonRuntime   HarnessDaemonRuntimeView `json:"daemon_runtime"`
+	Files           []HarnessFileView        `json:"files"`
+	Summary         HarnessConfigSummary     `json:"summary"`
+	MissingFiles    []string                 `json:"missing_files,omitempty"`
+	LatestKnown     bool                     `json:"latest_known"`
+	RegistryError   string                   `json:"registry_error,omitempty"`
+	Versions        []HarnessVersionView     `json:"versions,omitempty"`
+	nodeCheck       string
+	pnpmCheck       string
 }
 
 // Template helpers keep presentation labels derived from the same view data
@@ -474,8 +477,35 @@ func harnessBinaryCheck(name string) string {
 	return "未检测到"
 }
 
-func (v HarnessToolView) NodeCheck() string { return harnessBinaryCheck("node") }
-func (v HarnessToolView) PnpmCheck() string { return harnessBinaryCheck("pnpm") }
+func (v HarnessToolView) NodeCheck() string {
+	if v.nodeCheck != "" {
+		return v.nodeCheck
+	}
+	return harnessBinaryCheckWithLookPath(nil, "node")
+}
+
+func (v HarnessToolView) PnpmCheck() string {
+	if v.pnpmCheck != "" {
+		return v.pnpmCheck
+	}
+	return harnessBinaryCheckWithLookPath(nil, "pnpm")
+}
+
+// harnessBinaryCheckWithLookPath checks node/pnpm through the shared Harness
+// PATH when cfg is available, so Web probes match the daemon's tool runtime.
+func harnessBinaryCheckWithLookPath(cfg *Config, name string) string {
+	if cfg == nil {
+		if _, err := exec.LookPath(name); err == nil {
+			return "可用"
+		}
+		return "未检测到"
+	}
+	resolved := harnessLookPath(*cfg, name)
+	if resolved != "" {
+		return "可用"
+	}
+	return "未检测到"
+}
 
 type HarnessStartupItem struct {
 	Tool   string `json:"tool"`
@@ -576,6 +606,7 @@ func (v *HarnessStartupRecord) NeedsAttention() bool {
 
 type HarnessPageView struct {
 	NativeMode   bool                  `json:"-"`
+	ReadOnly     bool                  `json:"read_only,omitempty"`
 	Container    string                `json:"container"`
 	User         string                `json:"user"`
 	MagpieState  string                `json:"magpie_state"`
@@ -633,6 +664,8 @@ func buildHarnessToolView(cfg Config, selection harnessSelection, tool HarnessTo
 		Package:         tool.Package,
 		Direct:          tool.Direct,
 		InstallSource:   "镜像预装",
+		nodeCheck:       harnessBinaryCheckWithLookPath(&cfg, "node"),
+		pnpmCheck:       harnessBinaryCheckWithLookPath(&cfg, "pnpm"),
 		InitialVersion:  selection.Initial[tool.ID],
 		CurrentVersion:  selection.Current[tool.ID],
 		PreviousVersion: selection.Previous[tool.ID],

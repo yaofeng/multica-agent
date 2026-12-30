@@ -120,6 +120,26 @@ func (s *Server) harnessPageView(sessionID string) HarnessPageView {
 	if err != nil {
 		selection = emptyHarnessSelection()
 	}
+	var daemonRunning, daemonChecked bool
+	var daemonStatus sanitizedDaemonStatus
+	var daemonEnv []string
+	if s.runtime != nil {
+		view.ReadOnly = s.runtime.harnessPageReadOnly()
+		if s.runtime.daemon != nil {
+			daemonRunning = s.runtime.daemon.LivenessView().Running
+			if daemonRunning {
+				mode, target := s.runtime.harnessDaemonDiscoveryContext()
+				daemonEnv = daemonEnvironment(cfg, mode, target)
+				if status, ok := s.runtime.daemon.queryStatus(mode, target); ok {
+					daemonStatus = status
+					daemonChecked = true
+					if processEnv, ok := readDaemonProcessDiscoveryEnv(status.PID); ok {
+						daemonEnv = processEnv
+					}
+				}
+			}
+		}
+	}
 	cache := readHarnessRegistryCache(cfg)
 	for _, tool := range HarnessTools {
 		toolView := buildHarnessToolView(cfg, selection, tool)
@@ -168,6 +188,7 @@ func (s *Server) harnessPageView(sessionID string) HarnessPageView {
 				toolView.InitialVersion, toolView.PreviousVersion, toolView.CurrentVersion,
 			)))
 		}
+		toolView.DaemonRuntime = buildHarnessDaemonRuntime(cfg, tool, toolView, selection, daemonStatus, daemonChecked, daemonRunning, daemonEnv)
 		view.Tools = append(view.Tools, toolView)
 	}
 	if s.runtime != nil {

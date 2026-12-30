@@ -6342,12 +6342,20 @@
     var manage = button("harness-manage-" + tool, "[data-harness-tool]");
     var upgrade = button("harness-upgrade-" + tool, "[data-harness-tool]");
     var detail = button("harness-detail-" + tool, "[data-harness-tool]");
+    var daemonRestartButton = env.el("harness-daemon-restart-" + tool, "BUTTON");
     page.querySelectorAll = function (selector) {
       if (selector === "[data-harness-manage]") return [manage];
       if (selector === "[data-harness-upgrade]") return [upgrade];
       if (selector === "[data-harness-detail]") return [detail];
+      if (selector === "[data-harness-daemon-restart]") return [daemonRestartButton];
       return [];
     };
+    env.el("harness-daemon-confirm-body");
+    env.el("harness-daemon-confirm-error").hidden = true;
+    env.el("harness-daemon-confirm-cancel", "BUTTON");
+    env.el("harness-daemon-confirm-ok", "BUTTON");
+    env.daemonDialog = new FakeDialog(env, "harness-daemon-confirm-dialog");
+    env.elements["harness-daemon-confirm-dialog"] = env.daemonDialog;
 
     var drawer = new FakeDialog(env, "harness-version-drawer");
     env.elements["harness-version-drawer"] = drawer;
@@ -6747,6 +6755,106 @@
     assert(env.reloads === 0, "restore_initial failure reloaded the page");
     assert(actions.join(",") === "rollback,restore_initial", "rollback/restore actions = " + actions.join(","));
     assert(rollback.disabled === false && initial.disabled === false, "rollback/restore buttons stayed disabled after failure");
+  });
+
+  scenario("harness daemon restart prepares, confirms with the token, and reloads", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    var base = harnessPageResponder(env);
+    env.respond = function (req) {
+      if (req.path === "/api/multica/daemon/restart/prepare" && req.method === "POST") {
+        return { status: 200, data: { confirm_token: "harness-daemon-token", impact: "将重启 Multica daemon，正在运行的任务可能中断。" } };
+      }
+      if (req.path === "/api/multica/daemon/restart" && req.method === "POST") {
+        return { status: 200, data: { ok: true } };
+      }
+      return base(req);
+    };
+    env.load();
+    env.el("harness-daemon-restart-claude").click();
+    await env.flush(80);
+    var prepares = env.requestsTo("/api/multica/daemon/restart/prepare");
+    assert(prepares.length === 1, "daemon restart did not prepare a confirmation");
+    assert(env.daemonDialog.open, "daemon restart confirmation dialog did not open");
+    assertContains(env.el("harness-daemon-confirm-body").textContent, "将重启 Multica daemon", "daemon restart impact missing");
+    assert(env.el("harness-daemon-confirm-error").hidden, "daemon restart dialog error shown before confirmation");
+
+    env.el("harness-daemon-confirm-ok").click();
+    await env.flush(120);
+    var confirms = env.requestsTo("/api/multica/daemon/restart");
+    assert(confirms.length === 1, "daemon restart did not send the confirmed request");
+    assert(confirms[0].body.confirm_token === "harness-daemon-token", "daemon restart token mismatch: " + JSON.stringify(confirms[0].body));
+    assert(env.reloads === 1, "successful daemon restart did not reload the page");
+    assert(!env.daemonDialog.open, "daemon restart dialog stayed open after success");
+  });
+
+  scenario("harness daemon restart cancel returns the token and leaves the daemon untouched", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    var base = harnessPageResponder(env);
+    var prepareCount = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/multica/daemon/restart/prepare" && req.method === "POST") {
+        prepareCount++;
+        return { status: 200, data: { confirm_token: "cancel-token-" + prepareCount, impact: "将重启当前 daemon。" } };
+      }
+      if (req.path === "/api/multica/confirm/cancel" && req.method === "POST") {
+        return { status: 200, data: { cancelled: true } };
+      }
+      return base(req);
+    };
+    env.load();
+    env.el("harness-daemon-restart-claude").click();
+    await env.flush(80);
+    assert(env.daemonDialog.open, "daemon restart dialog did not open before cancel");
+    env.el("harness-daemon-confirm-cancel").click();
+    await env.flush(80);
+    assert(!env.daemonDialog.open, "daemon restart dialog stayed open after cancel");
+    var cancels = env.requestsTo("/api/multica/confirm/cancel");
+    assert(cancels.length === 1, "daemon restart cancel did not release the token");
+    assert(cancels[0].body.confirm_token === "cancel-token-1", "daemon restart cancel token mismatch");
+    assert(env.requestsTo("/api/multica/daemon/restart").length === 0, "cancelled daemon restart still restarted");
+    assert(env.reloads === 0, "cancelled daemon restart reloaded the page");
+
+    env.el("harness-daemon-restart-claude").click();
+    await env.flush(80);
+    assert(env.daemonDialog.open && prepareCount === 2, "daemon restart could not be prepared again after cancel");
+    env.daemonDialog.pressEscape();
+    await env.flush(80);
+    assert(!env.daemonDialog.open, "Escape did not dismiss the daemon restart dialog");
+    assert(env.requestsTo("/api/multica/confirm/cancel").length === 2, "Escape did not cancel the second token");
+  });
+
+  scenario("harness daemon restart is blocked on a read-only page and surfaces failed confirmation", async function () {
+    var readonly = harnessPageEnv("claude", "Claude Code");
+    readonly.el("harness-page", "MAIN").setAttribute("data-readonly", "true");
+    readonly.respond = harnessPageResponder(readonly);
+    readonly.load();
+    readonly.el("harness-daemon-restart-claude").click();
+    await readonly.flush(80);
+    assert(readonly.requestsTo("/api/multica/daemon/restart/prepare").length === 0, "read-only harness page still requested daemon restart");
+    assert(!readonly.daemonDialog.open, "read-only harness page opened the daemon restart dialog");
+    assertContains(readonly.el("harness-refresh-error").textContent, "当前只读", "read-only daemon restart error missing");
+
+    var failing = harnessPageEnv("claude", "Claude Code");
+    var base = harnessPageResponder(failing);
+    failing.respond = function (req) {
+      if (req.path === "/api/multica/daemon/restart/prepare" && req.method === "POST") {
+        return { status: 200, data: { confirm_token: "fail-token", impact: "将重启当前 daemon。" } };
+      }
+      if (req.path === "/api/multica/daemon/restart" && req.method === "POST") {
+        return { status: 500, data: { error: "daemon restart failed" } };
+      }
+      return base(req);
+    };
+    failing.load();
+    failing.el("harness-daemon-restart-claude").click();
+    await failing.flush(80);
+    failing.el("harness-daemon-confirm-ok").click();
+    await failing.flush(120);
+    assert(failing.reloads === 0, "failed daemon restart reloaded the page");
+    assert(failing.daemonDialog.open, "failed daemon restart closed the dialog without explaining");
+    assertContains(failing.el("harness-daemon-confirm-error").textContent, "daemon restart failed", "daemon restart failure not shown");
+    assertContains(failing.el("harness-daemon-confirm-error").textContent, "请取消后重新发起", "daemon restart failure recovery hint missing");
+    assert(failing.el("harness-daemon-confirm-ok").disabled, "daemon restart confirm stayed enabled after failure");
   });
 
   async function main() {

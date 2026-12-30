@@ -834,6 +834,7 @@ func TestDaemonEnvironmentInjectsWrappersAndStripsRawMagpie(t *testing.T) {
 	home := t.TempDir()
 	cfg := Config{
 		Home:                home,
+		HarnessDir:          filepath.Join(home, ".local", "share", "multica-harness"),
 		CodexWrapperPath:    "/opt/multica/codex-wrapper",
 		DSHWrapperPath:      "/opt/multica/dsh-wrapper",
 		MagpieKeySocketPath: "/run/multica/key.sock",
@@ -877,6 +878,10 @@ func TestDaemonEnvironmentInjectsWrappersAndStripsRawMagpie(t *testing.T) {
 			if !strings.Contains(joined, required) {
 				t.Fatalf("%s daemon env missing %q: %v", mode, required, env)
 			}
+		}
+		harnessBin := filepath.Join(home, ".local", "share", "multica-harness", "bin")
+		if got := environmentValue(env, "PATH"); !strings.HasPrefix(got, harnessBin+string(os.PathListSeparator)) {
+			t.Fatalf("%s daemon env PATH missing harness bin first: %q", mode, got)
 		}
 		switch mode {
 		case ConnectionModeTakeover:
