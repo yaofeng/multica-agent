@@ -313,6 +313,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/harness/versions", s.handleHarnessVersions)
 	mux.HandleFunc("POST /api/harness/version/apply", s.handleHarnessVersionApply)
 	mux.HandleFunc("POST /api/harness/dsh/bundle", s.handleHarnessDSHBundleUpload)
+	mux.HandleFunc("POST /api/harness/deps/repair", s.handleHarnessDepsRepair)
 	mux.HandleFunc("GET /api/harness/startup", s.handleHarnessStartupAPI)
 	mux.HandleFunc("GET /api/web/version", s.handleWebVersionAPI)
 	mux.HandleFunc("POST /api/web/upgrade", s.handleWebUpgrade)

@@ -218,6 +218,14 @@ jobs:
           ./scripts/build-dsh-bundle.sh --output-file offline/dsh-bundle/dsh-runtime.tgz
           test -s offline/dsh-bundle/dsh-runtime.tgz
 
+      - name: Build offline npm/pnpm dependency bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build-dependency-bundles.sh --output-dir offline/deps
+          test -s offline/deps/npm.tgz
+          test -s offline/deps/pnpm.tgz
+
       - name: Download bundled Multica CLI
         shell: bash
         run: |
@@ -247,7 +255,8 @@ jobs:
             --arch amd64 \
             --output-dir dist \
             --with-multica \
-            --with-dsh-bundle
+            --with-dsh-bundle \
+            --with-deps
 
       - name: Verify standalone bundle
         shell: bash
@@ -273,6 +282,10 @@ jobs:
           test "$(sha256sum "$bundle/multica" | awk '{ print $1 }')" = "$(sed -n '2p' "$bundle/multica.version")"
           test -s "$bundle/dsh-bundle/dsh-runtime.tgz"
           grep -Fq 'dsh-bundle/dsh-runtime.tgz' "$bundle/SHA256SUMS"
+          test -s "$bundle/deps/npm.tgz"
+          test -s "$bundle/deps/pnpm.tgz"
+          grep -Fq 'deps/npm.tgz' "$bundle/SHA256SUMS"
+          grep -Fq 'deps/pnpm.tgz' "$bundle/SHA256SUMS"
 
       - name: Upload standalone assets to release
         shell: bash

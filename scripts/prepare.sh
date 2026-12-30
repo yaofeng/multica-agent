@@ -429,11 +429,11 @@ if [ -e "$OFFLINE" ] && [ ! -d "$OFFLINE" ]; then
 fi
 mkdir -p "$OFFLINE" || die "Could not create cache directory ${OFFLINE}"
 assert_cache_path_safe "$OFFLINE"
-for cache_dir in debs bin go gh node npm-global vendor dsh-bundle build-inputs; do
+for cache_dir in debs bin go gh node npm-global vendor dsh-bundle deps build-inputs; do
     assert_cache_path_safe "$OFFLINE/$cache_dir"
 done
 mkdir -p "$OFFLINE/debs" "$OFFLINE/bin" "$OFFLINE/go" "$OFFLINE/gh" "$OFFLINE/node" \
-    "$OFFLINE/dsh-bundle" "$OFFLINE/build-inputs" \
+    "$OFFLINE/dsh-bundle" "$OFFLINE/deps" "$OFFLINE/build-inputs" \
     || die "Could not create cache directories under ${OFFLINE}"
 STAGE_ROOT="$(mktemp -d "$OFFLINE/.prepare-stage.XXXXXX")" \
     || die "Could not create exclusive staging directory under ${OFFLINE}"
@@ -1466,6 +1466,26 @@ if [ ! -f "$BUNDLE_TGZ" ] || [ "$FORCE" = 1 ]; then
     ok "DSH bundle built ($(du -h "$BUNDLE_TGZ" | cut -f1))"
 else
     ok "DSH bundle already present"
+fi
+
+# ---------------------------------------------------------------------------
+# 4c. Offline npm/pnpm dependency bundles for standalone hosts. Web extracts
+#     these into ~/.local/share/multica-harness without root or network when
+#     Node/npm/pnpm confirmation finds a missing or unusable package manager.
+# ---------------------------------------------------------------------------
+DEPS_DIR="$OFFLINE/deps"
+assert_file_target "$DEPS_DIR/npm.tgz"
+assert_file_target "$DEPS_DIR/pnpm.tgz"
+if [ ! -s "$DEPS_DIR/npm.tgz" ] || [ ! -s "$DEPS_DIR/pnpm.tgz" ] || [ "$FORCE" = 1 ]; then
+    info "Packing offline npm/pnpm dependency bundles"
+    if ! "$ROOT/scripts/build-dependency-bundles.sh" --output-dir "$DEPS_DIR"; then
+        die "Could not build offline npm/pnpm dependency bundles; existing cache preserved"
+    fi
+    [ -s "$DEPS_DIR/npm.tgz" ] && [ -s "$DEPS_DIR/pnpm.tgz" ] \
+        || die "Offline dependency bundle build did not produce deps/npm.tgz and deps/pnpm.tgz"
+    ok "Offline dependency bundles ready: $(du -h "$DEPS_DIR/npm.tgz" "$DEPS_DIR/pnpm.tgz" | awk '{print $2 " (" $1 ")"}' | paste -sd', ' -)"
+else
+    ok "Offline dependency bundles already present"
 fi
 
 # ---------------------------------------------------------------------------

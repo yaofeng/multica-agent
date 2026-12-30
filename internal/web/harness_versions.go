@@ -469,9 +469,10 @@ func (cfg Config) HTTPClientForHarness() *http.Client {
 // global prefix with npm. npm verifies dependency integrity as well; the main
 // package integrity was already checked before this call.
 func defaultHarnessInstallPackage(ctx context.Context, cfg Config, tool, version, tarballPath, stageDir string) error {
-	bin, err := exec.LookPath("npm")
+	cfg = cfg.withDefaults()
+	bin, err := ensureHarnessDependency(ctx, cfg, nil, "npm")
 	if err != nil {
-		return errors.New("未找到 npm，无法安装版本")
+		return fmt.Errorf("%s（版本安装需要可用的 npm）", redactHarnessError(err.Error()))
 	}
 	if err := os.MkdirAll(stageDir, 0o755); err != nil {
 		return err
@@ -483,7 +484,7 @@ func defaultHarnessInstallPackage(ctx context.Context, cfg Config, tool, version
 		tarballPath,
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = append(cfg.Environ(),
+	cmd.Env = append(harnessDependencyEnvironment(cfg, nil),
 		"npm_config_registry="+strings.TrimRight(cfg.HarnessRegistry, "/"),
 		"npm_config_update_notifier=false",
 	)

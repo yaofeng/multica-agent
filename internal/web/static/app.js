@@ -5723,6 +5723,41 @@
         uploadDSHBundle(file);
       });
     }
+    var depsRepairBtn = document.getElementById("harness-deps-repair");
+    var depsRepairError = document.getElementById("harness-deps-repair-error");
+    var depsRepairStatus = document.getElementById("harness-deps-repair-status");
+    function setDepsMessage(errorText, statusText) {
+      if (depsRepairError) {
+        depsRepairError.textContent = errorText || "";
+        depsRepairError.hidden = !errorText;
+      }
+      if (depsRepairStatus) {
+        depsRepairStatus.textContent = statusText || "";
+        depsRepairStatus.hidden = !statusText;
+      }
+    }
+    if (depsRepairBtn) {
+      depsRepairBtn.addEventListener("click", function () {
+        if (depsRepairBtn.disabled) return;
+        depsRepairBtn.disabled = true;
+        setDepsMessage("", "正在自动修复 npm / pnpm 依赖…");
+        harnessRequest("POST", "/api/harness/deps/repair", {}, 240000).then(function (res) {
+          if (!res.ok || res.data.ok === false) {
+            depsRepairBtn.disabled = false;
+            setDepsMessage(
+              (res.data && (res.data.message || res.data.error)) || "自动修复失败，请按卡片提示配置 PATH 或离线依赖包。",
+              ""
+            );
+            return;
+          }
+          setDepsMessage("", (res.data && res.data.message) || "依赖已修复，正在刷新页面…");
+          window.setTimeout(function () { window.location.reload(); }, 800);
+        }, function (err) {
+          depsRepairBtn.disabled = false;
+          setDepsMessage((err && err.message) || "自动修复请求超时或网络异常，请稍后重试。", "");
+        });
+      });
+    }
     var dialog = document.getElementById("harness-version-drawer");
     var detailDialog = document.getElementById("harness-detail-drawer");
     var detailClose = document.getElementById("harness-detail-close");

@@ -141,8 +141,11 @@ func (s *Server) harnessPageView(sessionID string) HarnessPageView {
 		}
 	}
 	cache := readHarnessRegistryCache(cfg)
+	dependencies := harnessDependencyViews(cfg, nil)
+	view.Dependencies = dependencies
 	for _, tool := range HarnessTools {
 		toolView := buildHarnessToolView(cfg, selection, tool)
+		toolView.Dependencies = dependencies
 		if cached, ok := cache.Tools[tool.ID]; ok {
 			toolView.LatestVersion = cached.Latest
 			toolView.RegistryError = cached.Error
@@ -589,6 +592,63 @@ func (s *Server) handleHarnessVersionApply(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	writeJSON(w, status, result)
+}
+
+// handleHarnessDepsRepair runs the same automatic npm/pnpm repair used before
+// DSH/package installation. It never installs Node and never escalates
+// privileges; when no repair path is available it returns a report describing
+// the remaining failure and manual fallback instead of changing host state.
+func (s *Server) handleHarnessDepsRepair(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	if !requireSessionCSRF(w, r, session) {
+		return
+	}
+	var req struct {
+		Tools []string `json:"tools"`
+	}
+	if !decodeRequestJSON(w, r, &req) {
+		return
+	}
+	tools := make([]string, 0, len(req.Tools))
+	seen := map[string]bool{}
+	for _, raw := range req.Tools {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		if !harnessDependencyNameValid(name) {
+			writeJSONError(w, http.StatusBadRequest, "仅支持自动修复 npm、pnpm")
+			return
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		tools = append(tools, name)
+	}
+	if s.runtime == nil {
+		writeJSONError(w, http.StatusConflict, "运行状态不可用")
+		return
+	}
+	if blocked := s.runtime.magpieOperationBlocked(); blocked != nil {
+		writeJSONError(w, http.StatusConflict, blocked.Reason)
+		return
+	}
+	release, err := s.runtime.beginWrite()
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, "另一个操作正在进行，请稍后重试。")
+		return
+	}
+	defer release()
+	s.runtime.magpieRenderMu.Lock()
+	defer s.runtime.magpieRenderMu.Unlock()
+	ctx, cancel := context.WithTimeout(r.Context(), harnessDependencyRepairTotalWait)
+	defer cancel()
+	report := repairHarnessDependencies(ctx, s.cfg.withDefaults(), nil, tools)
+	writeJSON(w, http.StatusOK, report)
 }
 
 func (s *Server) handleHarnessStartupAPI(w http.ResponseWriter, r *http.Request) {

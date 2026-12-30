@@ -209,7 +209,8 @@ tests/web-browser-stop.sh
 ## 独立部署（原生模式）构建与测试
 
 - `scripts/build-dsh-bundle.sh`：在联网构建机从 `multica-ai/dsh-multica-runtime` 构建 `@multica-ai/dsh-runtime` 的 `.tgz`，供 standalone 发行包内置。
-- `scripts/build-standalone.sh`：离线交叉编译 `CGO_ENABLED=0` 的 `runtime-manager`，生成含可选离线 `multica`、内置 `dsh-bundle/dsh-runtime.tgz`、`install-standalone.sh`、systemd unit 模板与 `SHA256SUMS` 的 tarball。
-- `scripts/install-standalone.sh`：安装到 `~/.local/lib/multica-web/<ver>`、初始化 secrets（只补缺）、复制内置 DSH bundle 到稳定数据目录并配置 `MULTICA_DSH_PROFILE_BUNDLE`、渲染 systemd user unit。
+- `scripts/build-dependency-bundles.sh`：在联网构建机打包离线 `npm` 与纯 JS `pnpm@10.34.10` 的 `.tgz`（`offline/deps/{npm,pnpm}.tgz`），供 Web 无 root / 离线自动修复 npm/pnpm。
+- `scripts/build-standalone.sh`：离线交叉编译 `CGO_ENABLED=0` 的 `runtime-manager`，生成含可选离线 `multica`、内置 `dsh-bundle/dsh-runtime.tgz`、`deps/{npm,pnpm}.tgz`、`install-standalone.sh`、systemd unit 模板与 `SHA256SUMS` 的 tarball。
+- `scripts/install-standalone.sh`：安装到 `~/.local/lib/multica-web/<ver>`、初始化 secrets（只补缺）、复制内置 DSH bundle 到稳定数据目录并配置 `MULTICA_DSH_PROFILE_BUNDLE`、把内置 `deps/{npm,pnpm}.tgz` 复制到 `~/.local/share/multica-web/deps/`、渲染 systemd user unit。
 - 原生模式 Go 单元测试：`go test ./internal/web -run 'TestDaemonRunnerSystemd|TestNative|TestEnsurePrivateDir|TestInstallMulticaCLI'` 与 `go test ./internal/render -run TestSymlinkRefusalLeavesLinkAndTargetUnchanged`。
 - 完整说明见 [docs/standalone.md](standalone.md)。

@@ -7156,6 +7156,70 @@
     assert(initFail.reloads === 0, "bundle init failure reloaded and hid the error");
   });
 
+  scenario("harness ready DSH profile section is absent without breaking init", async function () {
+    var env = harnessPageEnv("dsh", "DSH");
+    env.load();
+    await env.flush(40);
+    assert(!env.elements["harness-dsh-bundle-input"], "ready DSH page still rendered the profile upload section");
+    assert(!env.elements["harness-dsh-bundle-error"], "ready DSH page still rendered the profile error node");
+    assert(env.reloads === 0, "ready DSH page reloaded unexpectedly");
+  });
+
+  scenario("harness dependency repair posts CSRF and reloads on success", async function () {
+    var env = harnessPageEnv("dsh", "DSH");
+    var button = env.el("harness-deps-repair", "BUTTON");
+    env.el("harness-deps-repair-error", "P").hidden = true;
+    env.el("harness-deps-repair-status", "P").hidden = true;
+    env.respond = function (req) {
+      if (req.path === "/api/harness/deps/repair" && req.method === "POST") {
+        return { status: 200, data: { ok: true, changed: true, message: "已自动修复依赖，可继续安装或切换组件。" } };
+      }
+      return { status: 404, data: { error: "unexpected" } };
+    };
+    env.load();
+    button.click();
+    await env.flush(80);
+    var repairs = env.requestsTo("/api/harness/deps/repair");
+    assert(repairs.length === 1, "dependency repair request count = " + repairs.length);
+    assert(repairs[0].method === "POST", "dependency repair method = " + repairs[0].method);
+    assert(repairs[0].headers["X-CSRF-Token"] === "csrf-test-value", "dependency repair missing CSRF header");
+    assert(button.disabled === true, "dependency repair button stayed enabled while running");
+    assert(env.el("harness-deps-repair-error").hidden, "dependency repair error shown on success");
+    assertContains(env.el("harness-deps-repair-status").textContent, "已自动修复依赖", "dependency repair success message missing");
+    assert(env.reloads === 0, "dependency repair reloaded before status became visible");
+    await env.advance(900);
+    assert(env.reloads === 1, "dependency repair success did not reload the page");
+  });
+
+  scenario("harness dependency repair failure stays visible and re-enables retry", async function () {
+    var env = harnessPageEnv("dsh", "DSH");
+    var button = env.el("harness-deps-repair", "BUTTON");
+    env.el("harness-deps-repair-error", "P").hidden = true;
+    env.el("harness-deps-repair-status", "P").hidden = true;
+    env.respond = function (req) {
+      if (req.path === "/api/harness/deps/repair" && req.method === "POST") {
+        return {
+          status: 200,
+          data: {
+            ok: false,
+            changed: false,
+            message: "自动修复未完成：pnpm 仍不可用；可重试、手动将 bin 目录加入 ~/.config/multica-web/env 的 PATH，或配置 MULTICA_NPM_BUNDLE / MULTICA_PNPM_BUNDLE 指向离线 tgz。"
+          }
+        };
+      }
+      return { status: 404, data: { error: "unexpected" } };
+    };
+    env.load();
+    button.click();
+    await env.flush(80);
+    assert(button.disabled === false, "dependency repair button stuck disabled after failure");
+    assert(env.el("harness-deps-repair-status").hidden, "dependency repair status shown on failure");
+    assertContains(env.el("harness-deps-repair-error").textContent, "pnpm 仍不可用", "dependency repair failure message missing");
+    assertContains(env.el("harness-deps-repair-error").textContent, "MULTICA_PNPM_BUNDLE", "dependency repair fallback hint missing");
+    await env.advance(1000);
+    assert(env.reloads === 0, "failed dependency repair reloaded the page");
+  });
+
   async function main() {
     var failures = 0;
     for (var i = 0; i < scenarios.length; i++) {

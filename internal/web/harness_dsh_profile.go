@@ -43,6 +43,15 @@ type HarnessDSHProfileView struct {
 	BundleDisplay   string `json:"bundle_display,omitempty"`
 }
 
+// NeedsAttention controls whether the Harness DSH card renders the whole
+// "DSH 运行时 profile" section. A ready profile with a local bundle needs no
+// user action, so the section (status, paths, upload button and note) is
+// hidden; missing/invalid/disabled profiles or a missing bundle keep the
+// diagnostic and upload fallback visible.
+func (v HarnessDSHProfileView) NeedsAttention() bool {
+	return !v.OK || !v.BundleAvailable
+}
+
 func (v HarnessDSHProfileView) StateLabel() string {
 	switch v.State {
 	case dshProfileStateOK:
@@ -428,8 +437,13 @@ func defaultDSHProfileBundleInstall(ctx context.Context, cfg Config, binPath, bu
 		return errors.New("DSH 可执行文件不存在，无法安装 profile bundle")
 	}
 	env := harnessProbeEnvironment(cfg, baseEnv)
-	if harnessLookPathForEnv(cfg, baseEnv, "pnpm") == "" {
-		return &dshPnpmMissingError{Detail: dshPnpmMissingGuidance(cfg, baseEnv)}
+	if !probeHarnessDependency(cfg, baseEnv, "pnpm").Available {
+		// Try the same automatic repair exposed on the Harness page before
+		// failing: bundled offline package, corepack, then existing npm.
+		_ = repairHarnessDependencies(ctx, cfg, baseEnv, []string{"pnpm"})
+		if !probeHarnessDependency(cfg, baseEnv, "pnpm").Available {
+			return &dshPnpmMissingError{Detail: dshPnpmMissingGuidance(cfg, baseEnv)}
+		}
 	}
 	env = append(env, "npm_config_update_notifier=false", "npm_config_fund=false", "npm_config_audit=false")
 	cmd := exec.CommandContext(ctx, binPath, "plugin", "--profile", harnessDSHProbeProfile, "add", bundlePath)
