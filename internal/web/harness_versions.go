@@ -499,7 +499,7 @@ func defaultHarnessInstallPackage(ctx context.Context, cfg Config, tool, version
 	return nil
 }
 
-func redactHarnessError(raw string) string {
+func sanitizeHarnessError(raw string) string {
 	text := strings.TrimSpace(raw)
 	text = regexp.MustCompile(`sk-[A-Za-z0-9_-]{6,}`).ReplaceAllString(text, "sk-***")
 	text = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*)(bearer\s+)?[^\s"']+`).ReplaceAllString(text, "${1}***")
@@ -507,7 +507,11 @@ func redactHarnessError(raw string) string {
 	text = regexp.MustCompile(`://([^/@\s]+)@`).ReplaceAllString(text, "://***@")
 	text = regexp.MustCompile(`(?i)((?:token|password|api[_-]?key)\s*[:=]\s*)[^\s"']+`).ReplaceAllString(text, "${1}***")
 	text = strings.ReplaceAll(text, "\r", " ")
-	text = strings.Join(strings.Fields(text), " ")
+	return strings.Join(strings.Fields(text), " ")
+}
+
+func redactHarnessError(raw string) string {
+	text := sanitizeHarnessError(raw)
 	if len(text) > 800 {
 		cut := 800
 		for cut > 0 && !utf8.RuneStart(text[cut]) {

@@ -7220,6 +7220,35 @@
     assert(env.reloads === 0, "failed dependency repair reloaded the page");
   });
 
+  scenario("harness dependency repair waits beyond four minutes for final JSON", async function () {
+    var env = harnessPageEnv("dsh", "DSH");
+    var button = env.el("harness-deps-repair", "BUTTON");
+    env.el("harness-deps-repair-error", "P").hidden = true;
+    env.el("harness-deps-repair-status", "P").hidden = true;
+    var pending = [];
+    env.respond = function (req) {
+      if (req.path === "/api/harness/deps/repair" && req.method === "POST") {
+        pending.push(req);
+        return { defer: true };
+      }
+      return { status: 404, data: { error: "unexpected " + req.method + " " + req.path } };
+    };
+    env.load();
+    button.click();
+    await env.flush(80);
+    assert(pending.length === 1, "dependency repair request missing");
+    await env.advance(250000);
+    assert(button.disabled === true, "dependency repair gave up before the five-minute client window");
+    assert(env.el("harness-deps-repair-error").hidden, "dependency repair showed timeout error while still waiting");
+    pending[0].resolve(200, { ok: true, changed: true, message: "已自动修复依赖，可继续安装或切换组件。" });
+    await env.flush(80);
+    assert(button.disabled === true, "dependency repair button re-enabled before success handling");
+    assertContains(env.el("harness-deps-repair-status").textContent, "已自动修复依赖", "long repair success message missing");
+    assert(env.el("harness-deps-repair-error").hidden, "long repair success showed error");
+    await env.advance(900);
+    assert(env.reloads === 1, "long dependency repair success did not reload the page");
+  });
+
   async function main() {
     var failures = 0;
     for (var i = 0; i < scenarios.length; i++) {

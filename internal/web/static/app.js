@@ -5741,7 +5741,7 @@
         if (depsRepairBtn.disabled) return;
         depsRepairBtn.disabled = true;
         setDepsMessage("", "正在自动修复 npm / pnpm 依赖…");
-        harnessRequest("POST", "/api/harness/deps/repair", {}, 240000).then(function (res) {
+        harnessRequest("POST", "/api/harness/deps/repair", {}, 300000).then(function (res) {
           if (!res.ok || res.data.ok === false) {
             depsRepairBtn.disabled = false;
             setDepsMessage(

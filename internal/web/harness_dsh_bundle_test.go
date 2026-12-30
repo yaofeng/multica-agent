@@ -68,6 +68,81 @@ func TestResolveDSHProfileBundleFallsBackToBundledDataDir(t *testing.T) {
 	if view.BundleAvailable || view.BundleLabel() != "已禁用（环境变量为空）" {
 		t.Fatalf("disabled profile bundle view = %+v", view)
 	}
+	if !view.BundleDisabled || view.BundleSource != harnessDSHProfileBundleSourceEnv {
+		t.Fatalf("disabled profile bundle flags = %+v", view)
+	}
+}
+
+func TestDSHProfileDisabledBundleHidesUploadAndExplainsRecovery(t *testing.T) {
+	env, _ := setupHarnessTestEnv(t, map[string]string{"dsh": "0.3.0-rc.5", "codex": "1.0.0", "claude": "1.0.0"})
+	home := env.cfg.Home
+	cfg := dshProfileTestConfig(env, filepath.Join(home, ".dsh"), "")
+	baseEnv := cfg.Environ
+	cfg.Env = func(string) string { return "" }
+	cfg.Environ = func() []string {
+		return append(baseEnv(), harnessDSHProfileBundleEnv+"=")
+	}
+	if _, err := ensureHarnessInitialized(cfg); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, _ := loginSession(t, srv)
+	page := performRequest(srv, http.MethodGet, "/harness", nil, nil, session)
+	if page.Code != http.StatusOK {
+		t.Fatalf("GET /harness status = %d", page.Code)
+	}
+	body := page.Body.String()
+	for _, want := range []string{
+		`data-harness-dsh-profile`,
+		`data-dsh-bundle-available="false"`,
+		`data-dsh-bundle-disabled="true"`,
+		`data-harness-dsh-bundle-disabled-note`,
+		harnessDSHProfileBundleEnv + "=",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("disabled bundle page missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"harness-dsh-bundle-input", "上传 bundle (.tgz)"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("disabled bundle page still rendered upload control %q", forbidden)
+		}
+	}
+	api := performRequest(srv, http.MethodGet, "/api/harness", nil, nil, session)
+	if api.Code != http.StatusOK {
+		t.Fatalf("GET /api/harness status = %d", api.Code)
+	}
+	apiData := map[string]any{}
+	if err := json.Unmarshal(api.Body.Bytes(), &apiData); err != nil {
+		t.Fatal(err)
+	}
+	tools, _ := apiData["tools"].([]any)
+	found := false
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		if tool["id"] != "dsh" {
+			continue
+		}
+		profile, _ := tool["dsh_profile"].(map[string]any)
+		if profile["bundle_disabled"] == true && profile["bundle_available"] == false && profile["bundle_source"] == harnessDSHProfileBundleSourceEnv {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("API should report disabled DSH bundle: %+v", apiData)
+	}
+	csrf := overviewCSRF(t, srv, session)
+	valid := dshTestBundleBytes(t, harnessDSHPluginPackage, "0.2.1-private.1", ">=0.2.2-rc.1 <0.3.0")
+	rec, data := dshBundleUploadRequest(t, srv, session, csrf, "dsh-runtime.tgz", valid)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("disabled bundle upload status = %d %v", rec.Code, data)
+	}
+	if msg, _ := data["error"].(string); !strings.Contains(msg, harnessDSHProfileBundleEnv) {
+		t.Fatalf("disabled bundle upload error = %q", msg)
+	}
 }
 
 func TestApplyHarnessVersionDSHAutoInstallsBundledDataDirBundle(t *testing.T) {

@@ -36,6 +36,9 @@ const (
 	harnessDependencyCorepackWait    = 90 * time.Second
 	harnessDependencyNpmInstallWait  = 120 * time.Second
 	harnessDependencyRepairTotalWait = 4 * time.Minute
+	// The HTTP handler keeps the connection writable long enough to return the
+	// final JSON report after the 4-minute repair budget expires.
+	harnessDependencyRepairResponseWait = harnessDependencyRepairTotalWait + 30*time.Second
 )
 
 // HarnessDependencyView is the network-free npm/pnpm/node dependency status
@@ -185,7 +188,14 @@ func probeHarnessDependency(cfg Config, baseEnv []string, name string) HarnessDe
 // HOME/PATH environment used by repair commands. It is used after a repair
 // strategy instead of relying on the possibly stale harness lookup.
 func probeDependencyPathDirect(cfg Config, baseEnv []string, name, executable string, timeout time.Duration) HarnessDependencyView {
+	return probeDependencyPathDirectContext(context.Background(), cfg, baseEnv, name, executable, timeout)
+}
+
+func probeDependencyPathDirectContext(parent context.Context, cfg Config, baseEnv []string, name, executable string, timeout time.Duration) HarnessDependencyView {
 	cfg = cfg.withDefaults()
+	if parent == nil {
+		parent = context.Background()
+	}
 	view := HarnessDependencyView{Name: name, Required: name != "corepack"}
 	if strings.TrimSpace(executable) == "" {
 		view.State = harnessDepStateMissing
@@ -194,7 +204,7 @@ func probeDependencyPathDirect(cfg Config, baseEnv []string, name, executable st
 	}
 	view.Path = executable
 	view.Display = harnessDisplayPath(executable, cfg.Home)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, executable, "--version")
 	cmd.Env = harnessDependencyEnvironment(cfg, baseEnv)
@@ -218,6 +228,10 @@ func probeDependencyPathDirect(cfg Config, baseEnv []string, name, executable st
 }
 
 func verifyHarnessDependencyDirect(cfg Config, baseEnv []string, name string, timeout time.Duration) HarnessDependencyView {
+	return verifyHarnessDependencyDirectContext(context.Background(), cfg, baseEnv, name, timeout)
+}
+
+func verifyHarnessDependencyDirectContext(parent context.Context, cfg Config, baseEnv []string, name string, timeout time.Duration) HarnessDependencyView {
 	cfg = cfg.withDefaults()
 	resolved := harnessLookPathForEnv(cfg, baseEnv, name)
 	if resolved == "" {
@@ -225,7 +239,7 @@ func verifyHarnessDependencyDirect(cfg Config, baseEnv []string, name string, ti
 		view.Detail = fmt.Sprintf("未在 Harness PATH 中检测到 %s", name)
 		return view
 	}
-	return probeDependencyPathDirect(cfg, baseEnv, name, resolved, timeout)
+	return probeDependencyPathDirectContext(parent, cfg, baseEnv, name, resolved, timeout)
 }
 
 func harnessDependencyViews(cfg Config, baseEnv []string) []HarnessDependencyView {
@@ -501,32 +515,97 @@ func repairPnpmViaCorepack(ctx context.Context, cfg Config, baseEnv []string, co
 		return fmt.Errorf("corepack enable 失败：%v", err)
 	}
 	shim := filepath.Join(tmpDir, "pnpm")
-	if info, statErr := os.Stat(shim); statErr != nil || info.IsDir() {
+	shimInfo, statErr := os.Lstat(shim)
+	if statErr != nil || (shimInfo.IsDir()) {
 		return errors.New("corepack enable 未生成 pnpm 入口")
 	}
-	if dep := probeDependencyPathDirect(cfg, baseEnv, "pnpm", shim, harnessDependencyRepairProbeWait); !dep.Available {
+	if dep := probeDependencyPathDirectContext(ctx, cfg, baseEnv, "pnpm", shim, harnessDependencyRepairProbeWait); !dep.Available {
 		return fmt.Errorf("corepack pnpm 入口不可用：%s", dep.Detail)
 	}
-	dest := filepath.Join(binDir, "pnpm")
-	tmpDest, err := os.CreateTemp(binDir, ".pnpm.deps-move-*")
+	// corepack enable creates relative symlinks that only resolve while the
+	// shim stays in its install directory. Resolve the real target first and
+	// either link to it from the Harness bin dir or copy a regular shim; never
+	// rename a relative symlink across directory levels (that leaves a
+	// dangling bin/pnpm).
+	resolved, err := filepath.EvalSymlinks(shim)
+	if err != nil {
+		return fmt.Errorf("corepack pnpm 入口无法解析：%v", err)
+	}
+	resolvedAbs, absErr := filepath.Abs(resolved)
+	if absErr != nil {
+		resolvedAbs = resolved
+	}
+	targetInfo, targetErr := os.Stat(resolvedAbs)
+	if targetErr != nil || targetInfo.IsDir() {
+		return errors.New("corepack pnpm 入口目标不是可执行文件")
+	}
+	insideTmp := false
+	if rel, relErr := filepath.Rel(tmpDir, resolvedAbs); relErr == nil &&
+		rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel) {
+		insideTmp = true
+	}
+	tmpDest, err := os.CreateTemp(binDir, ".pnpm.corepack-stage-*")
 	if err != nil {
 		return err
 	}
 	tmpDestName := tmpDest.Name()
 	_ = tmpDest.Close()
 	_ = os.Remove(tmpDestName)
-	if err := os.Rename(shim, tmpDestName); err != nil {
-		if err := copyHarnessExecutable(shim, tmpDestName); err != nil {
+	stageCleaned := false
+	defer func() {
+		if !stageCleaned {
+			_ = os.Remove(tmpDestName)
+		}
+	}()
+	if shimInfo.Mode()&os.ModeSymlink != 0 && !insideTmp {
+		relTarget, relErr := filepath.Rel(binDir, resolvedAbs)
+		if relErr != nil {
+			relTarget = resolvedAbs
+		}
+		if err := os.Symlink(relTarget, tmpDestName); err != nil {
+			return err
+		}
+	} else {
+		if err := copyHarnessExecutable(resolvedAbs, tmpDestName); err != nil {
+			return err
+		}
+		if err := os.Chmod(tmpDestName, 0o755); err != nil {
 			return err
 		}
 	}
+	dest := filepath.Join(binDir, "pnpm")
 	if info, statErr := os.Lstat(dest); statErr == nil && info.IsDir() {
-		_ = os.Remove(tmpDestName)
 		return fmt.Errorf("%s 是目录，无法写入 pnpm 入口", dest)
 	}
+	backupPath := ""
+	if _, statErr := os.Lstat(dest); statErr == nil {
+		backup, backupErr := os.CreateTemp(binDir, ".pnpm.corepack-backup-*")
+		if backupErr != nil {
+			return backupErr
+		}
+		backupPath = backup.Name()
+		_ = backup.Close()
+		_ = os.Remove(backupPath)
+		if err := os.Rename(dest, backupPath); err != nil {
+			return err
+		}
+	}
 	if err := os.Rename(tmpDestName, dest); err != nil {
-		_ = os.Remove(tmpDestName)
+		if backupPath != "" {
+			_ = os.Rename(backupPath, dest)
+		}
 		return err
+	}
+	stageCleaned = true
+	if dep := probeDependencyPathDirectContext(ctx, cfg, baseEnv, "pnpm", dest, harnessDependencyRepairProbeWait); !dep.Available {
+		_ = os.Remove(dest)
+		if backupPath != "" {
+			_ = os.Rename(backupPath, dest)
+		}
+		return fmt.Errorf("corepack pnpm 入口校验失败：%s", dep.Detail)
+	}
+	if backupPath != "" {
+		_ = os.Remove(backupPath)
 	}
 	return nil
 }
@@ -803,7 +882,7 @@ func repairOneHarnessDependency(ctx context.Context, cfg Config, baseEnv []strin
 			addAttempt("离线依赖包（%s=%s）：文件不存在", envName, harnessDisplayPath(bundle.Path, cfg.Home))
 		} else if err := installHarnessDependencyFromBundle(cfg, name, bundle.Path); err != nil {
 			addAttempt("离线依赖包（%s）：%s", harnessDisplayPath(bundle.Path, cfg.Home), redactHarnessError(err.Error()))
-		} else if dep := verifyHarnessDependencyDirect(cfg, baseEnv, name, harnessDependencyRepairProbeWait); dep.Available {
+		} else if dep := verifyHarnessDependencyDirectContext(ctx, cfg, baseEnv, name, harnessDependencyRepairProbeWait); dep.Available {
 			return dep, true, "bundled",
 				fmt.Sprintf("已通过离线依赖包修复 %s（版本 %s，%s）", name, firstNonEmpty(dep.Version, "未知"), harnessDisplayPath(bundle.Path, cfg.Home)),
 				attempts
@@ -820,7 +899,7 @@ func repairOneHarnessDependency(ctx context.Context, cfg Config, baseEnv []strin
 				addAttempt("Node 自带 npm：%v", err)
 			} else if err := linkHarnessNodeScript(cfg, "npm", node.Path, cliPath); err != nil {
 				addAttempt("Node 自带 npm（%s）：%s", harnessDisplayPath(cliPath, cfg.Home), redactHarnessError(err.Error()))
-			} else if dep := verifyHarnessDependencyDirect(cfg, baseEnv, "npm", harnessDependencyRepairProbeWait); dep.Available {
+			} else if dep := verifyHarnessDependencyDirectContext(ctx, cfg, baseEnv, "npm", harnessDependencyRepairProbeWait); dep.Available {
 				return dep, true, "node-npm",
 					fmt.Sprintf("已复用 Node 自带的 npm-cli.js 修复 npm（版本 %s）", firstNonEmpty(dep.Version, "未知")),
 					attempts
@@ -834,7 +913,7 @@ func repairOneHarnessDependency(ctx context.Context, cfg Config, baseEnv []strin
 		if corepack := states["corepack"]; corepack.Available {
 			if err := repairPnpmViaCorepack(ctx, cfg, baseEnv, corepack.Path); err != nil {
 				addAttempt("corepack：%s", redactHarnessError(err.Error()))
-			} else if dep := verifyHarnessDependencyDirect(cfg, baseEnv, "pnpm", harnessDependencyRepairProbeWait); dep.Available {
+			} else if dep := verifyHarnessDependencyDirectContext(ctx, cfg, baseEnv, "pnpm", harnessDependencyRepairProbeWait); dep.Available {
 				return dep, true, "corepack",
 					fmt.Sprintf("已通过 corepack 修复 pnpm（版本 %s）", firstNonEmpty(dep.Version, "未知")),
 					attempts
@@ -845,7 +924,7 @@ func repairOneHarnessDependency(ctx context.Context, cfg Config, baseEnv []strin
 		if npm := states["npm"]; npm.Available {
 			if err := installPnpmViaNpm(ctx, cfg, baseEnv, npm.Path); err != nil {
 				addAttempt("npm 自动安装：%s", redactHarnessError(err.Error()))
-			} else if dep := verifyHarnessDependencyDirect(cfg, baseEnv, "pnpm", harnessDependencyRepairProbeWait); dep.Available {
+			} else if dep := verifyHarnessDependencyDirectContext(ctx, cfg, baseEnv, "pnpm", harnessDependencyRepairProbeWait); dep.Available {
 				return dep, true, "npm",
 					fmt.Sprintf("已通过已有 npm 安装 pnpm（版本 %s）", firstNonEmpty(dep.Version, "未知")),
 					attempts
@@ -855,7 +934,7 @@ func repairOneHarnessDependency(ctx context.Context, cfg Config, baseEnv []strin
 		}
 	}
 
-	dep := verifyHarnessDependencyDirect(cfg, baseEnv, name, harnessDependencyProbeTimeout)
+	dep := verifyHarnessDependencyDirectContext(ctx, cfg, baseEnv, name, harnessDependencyProbeTimeout)
 	if dep.State == "" {
 		dep.State = harnessDepStateMissing
 	}
@@ -865,11 +944,13 @@ func repairOneHarnessDependency(ctx context.Context, cfg Config, baseEnv []strin
 	}
 	attemptText := "未找到可用的自动修复来源"
 	if len(attempts) > 0 {
-		attemptText = strings.Join(attempts, "；")
+		// Keep failing command output bounded, but append the manual fallback
+		// guidance after truncation so it is never cut off by long npm stacks.
+		attemptText = redactHarnessError(strings.Join(attempts, "；"))
 	}
 	detail := fmt.Sprintf("自动修复 %s 失败：%s。可手动将 %s 的 bin 目录加入 ~/.config/multica-web/env 的 PATH，或配置 %s 指向离线 tgz 后重试。",
 		name, attemptText, name, envName)
-	return dep, false, "", redactHarnessError(detail), attempts
+	return dep, false, "", sanitizeHarnessError(detail), attempts
 }
 
 func repairHarnessDependencies(ctx context.Context, cfg Config, baseEnv []string, names []string) HarnessDependencyRepairReport {
@@ -956,7 +1037,7 @@ func repairHarnessDependencies(ctx context.Context, cfg Config, baseEnv []string
 	case report.OK:
 		report.Message = "依赖均已可用，无需修复。"
 	default:
-		report.Message = redactHarnessError(fmt.Sprintf("自动修复未完成：%s 仍不可用；可重试、手动将 bin 目录加入 ~/.config/multica-web/env 的 PATH，或配置 %s / %s 指向离线 tgz。",
+		report.Message = sanitizeHarnessError(fmt.Sprintf("自动修复未完成：%s 仍不可用；可重试、手动将 bin 目录加入 ~/.config/multica-web/env 的 PATH，或配置 %s / %s 指向离线 tgz。",
 			strings.Join(uniqueStrings(failed), "、"), harnessNpmBundleEnv, harnessPnpmBundleEnv))
 	}
 	return report
@@ -999,7 +1080,7 @@ func ensureHarnessDependency(ctx context.Context, cfg Config, baseEnv []string, 
 			break
 		}
 	}
-	return "", fmt.Errorf("无法自动修复 %s 依赖：%s", name, redactHarnessError(detail))
+	return "", fmt.Errorf("无法自动修复 %s 依赖：%s", name, sanitizeHarnessError(detail))
 }
 
 func dependencyByName(views []HarnessDependencyView, name string) (HarnessDependencyView, bool) {

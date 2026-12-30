@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeDependencyTestScript(t *testing.T, path, version string) {
@@ -300,6 +301,93 @@ func TestRepairHarnessDependenciesPnpmViaCorepackThenNPMFallback(t *testing.T) {
 		}
 	})
 
+	t.Run("corepack-relative-symlink", func(t *testing.T) {
+		env, cfg := newDependencyTestConfig(t)
+		prefixBin := filepath.Join(env.dir, "corepack-symlink-prefix", "bin")
+		writeDependencyTestScript(t, filepath.Join(prefixBin, "node"), "24.0.0")
+		setDependencyTestPATH(&cfg, prefixBin)
+		corepackPath := filepath.Join(prefixBin, "corepack")
+		body := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"--version\" ]; then echo 0.37.0; exit 0; fi\n" +
+			"if [ \"$1\" = \"enable\" ]; then\n" +
+			"  dir=\"\"\n" +
+			"  shift\n" +
+			"  while [ $# -gt 0 ]; do\n" +
+			"    if [ \"$1\" = \"--install-directory\" ]; then dir=\"$2\"; shift 2; continue; fi\n" +
+			"    shift\n" +
+			"  done\n" +
+			"  [ -n \"$dir\" ] || exit 2\n" +
+			"  mkdir -p \"$dir/..\"\n" +
+			"  printf '#!/bin/sh\\necho 10.7.0\\nexit 0\\n' > \"$dir/../corepack-pnpm-target\"\n" +
+			"  chmod 0755 \"$dir/../corepack-pnpm-target\"\n" +
+			"  ln -s \"../corepack-pnpm-target\" \"$dir/pnpm\"\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"exit 1\n"
+		if err := os.WriteFile(corepackPath, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		report := repairHarnessDependencies(context.Background(), cfg, nil, []string{"pnpm"})
+		if !report.OK || !report.Changed || len(report.Results) != 1 {
+			t.Fatalf("corepack relative symlink repair report = %+v", report)
+		}
+		result := report.Results[0]
+		if result.Strategy != "corepack" || result.Dependency == nil || result.Dependency.Version != "10.7.0" {
+			t.Fatalf("corepack relative symlink result = %+v", result)
+		}
+		entry := filepath.Join(harnessBinDir(cfg), "pnpm")
+		if info, err := os.Stat(entry); err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			t.Fatalf("corepack repaired entry = %v err=%v", info, err)
+		}
+		if target, err := os.Readlink(entry); err == nil {
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(entry), target)
+			}
+			if _, err := os.Stat(target); err != nil {
+				t.Fatalf("corepack repaired entry is dangling -> %s: %v", target, err)
+			}
+		}
+	})
+
+	t.Run("corepack-dangling-shim-leaves-no-entry", func(t *testing.T) {
+		env, cfg := newDependencyTestConfig(t)
+		prefixBin := filepath.Join(env.dir, "corepack-dangling-prefix", "bin")
+		writeDependencyTestScript(t, filepath.Join(prefixBin, "node"), "24.0.0")
+		setDependencyTestPATH(&cfg, prefixBin)
+		corepackPath := filepath.Join(prefixBin, "corepack")
+		body := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"--version\" ]; then echo 0.37.0; exit 0; fi\n" +
+			"if [ \"$1\" = \"enable\" ]; then\n" +
+			"  dir=\"\"\n" +
+			"  shift\n" +
+			"  while [ $# -gt 0 ]; do\n" +
+			"    if [ \"$1\" = \"--install-directory\" ]; then dir=\"$2\"; shift 2; continue; fi\n" +
+			"    shift\n" +
+			"  done\n" +
+			"  [ -n \"$dir\" ] || exit 2\n" +
+			"  ln -s \"../does-not-exist-target\" \"$dir/pnpm\"\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"exit 1\n"
+		if err := os.WriteFile(corepackPath, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		report := repairHarnessDependencies(context.Background(), cfg, nil, []string{"pnpm"})
+		if report.OK || report.Changed {
+			t.Fatalf("dangling corepack shim report = %+v", report)
+		}
+		entry := filepath.Join(harnessBinDir(cfg), "pnpm")
+		if _, err := os.Lstat(entry); !os.IsNotExist(err) {
+			t.Fatalf("dangling corepack shim left entry %s: %v", entry, err)
+		}
+		entries, _ := os.ReadDir(harnessBinDir(cfg))
+		for _, item := range entries {
+			if strings.Contains(item.Name(), "corepack") || strings.Contains(item.Name(), "pnpm") {
+				t.Fatalf("dangling corepack shim left temporary entry %q", item.Name())
+			}
+		}
+	})
+
 	t.Run("npm-fallback", func(t *testing.T) {
 		env, cfg := newDependencyTestConfig(t)
 		prefixBin := filepath.Join(env.dir, "npm-prefix", "bin")
@@ -577,6 +665,75 @@ func TestDefaultHarnessInstallPackageAutoRepairsAndUsesNPM(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(npmEntry); err != nil || !strings.Contains(string(raw), "npm-cli.js") {
 		t.Fatalf("repaired npm wrapper content = %q err=%v", raw, err)
+	}
+}
+
+func TestRepairHarnessDependenciesPreservesFallbackGuidanceAfterLongError(t *testing.T) {
+	env, cfg := newDependencyTestConfig(t)
+	prefixBin := filepath.Join(env.dir, "long-error-prefix", "bin")
+	writeDependencyTestScript(t, filepath.Join(prefixBin, "node"), "24.0.0")
+	npmPath := filepath.Join(prefixBin, "npm")
+	body := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"--version\" ]; then echo 11.0.0; exit 0; fi\n" +
+		"if [ \"$1\" = \"install\" ]; then\n" +
+		"  i=0\n" +
+		"  while [ $i -lt 40 ]; do\n" +
+		"    echo 'npm error stack frame with a long diagnostic line: package resolution failed while fetching pnpm metadata from the configured registry' >&2\n" +
+		"    i=$((i+1))\n" +
+		"  done\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.MkdirAll(prefixBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(npmPath, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	home := cfg.Home
+	cfg.Env = func(string) string { return "" }
+	cfg.Environ = func() []string {
+		return []string{
+			"HOME=" + home,
+			"PATH=" + prefixBin,
+			"MULTICA_NPM_BUNDLE=",
+			"MULTICA_PNPM_BUNDLE=",
+		}
+	}
+	report := repairHarnessDependencies(context.Background(), cfg, nil, []string{"pnpm"})
+	if report.OK || report.Changed || len(report.Results) != 1 {
+		t.Fatalf("long-error repair report = %+v", report)
+	}
+	result := report.Results[0]
+	if result.OK || result.Changed {
+		t.Fatalf("long-error repair result = %+v", result)
+	}
+	for _, want := range []string{"自动修复 pnpm 失败", "MULTICA_PNPM_BUNDLE", "~/.config/multica-web/env"} {
+		if !strings.Contains(result.Detail, want) {
+			t.Fatalf("long-error detail lost %q: %s", want, result.Detail)
+		}
+	}
+	if len(result.Detail) <= 800 {
+		t.Fatalf("long-error detail was unexpectedly truncated early (len=%d): %s", len(result.Detail), result.Detail)
+	}
+	if !strings.Contains(report.Message, "MULTICA_PNPM_BUNDLE") || !strings.Contains(report.Message, "~/.config/multica-web/env") {
+		t.Fatalf("long-error top-level message lost fallback: %s", report.Message)
+	}
+}
+
+func TestAdminServerTimeoutCoversDependencyRepair(t *testing.T) {
+	httpServer := newAdminHTTPServer(http.NotFoundHandler())
+	if httpServer.WriteTimeout <= harnessDependencyRepairTotalWait {
+		t.Fatalf("admin WriteTimeout %v must exceed repair total wait %v", httpServer.WriteTimeout, harnessDependencyRepairTotalWait)
+	}
+	if httpServer.WriteTimeout < 5*time.Minute {
+		t.Fatalf("admin WriteTimeout %v must cover the 5-minute version apply context", httpServer.WriteTimeout)
+	}
+	if harnessDependencyRepairResponseWait <= harnessDependencyRepairTotalWait {
+		t.Fatalf("repair response wait %v must exceed repair total wait %v", harnessDependencyRepairResponseWait, harnessDependencyRepairTotalWait)
+	}
+	if harnessDependencyRepairResponseWait >= httpServer.WriteTimeout {
+		t.Fatalf("repair response wait %v must stay below admin WriteTimeout %v", harnessDependencyRepairResponseWait, httpServer.WriteTimeout)
 	}
 }
 

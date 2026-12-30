@@ -138,7 +138,7 @@
 </div>
 {{end}}{{end}}
 {{if eq .ID "dsh"}}{{with .DSHProfile}}{{if .NeedsAttention}}
-<section class="harness-card-section harness-dsh-profile-section" data-harness-dsh-profile data-dsh-profile-state="{{.State}}" data-dsh-profile-ok="{{if .OK}}true{{else}}false{{end}}" data-dsh-bundle-available="{{if .BundleAvailable}}true{{else}}false{{end}}" data-dsh-bundle-source="{{.BundleSource}}">
+<section class="harness-card-section harness-dsh-profile-section" data-harness-dsh-profile data-dsh-profile-state="{{.State}}" data-dsh-profile-ok="{{if .OK}}true{{else}}false{{end}}" data-dsh-bundle-available="{{if .BundleAvailable}}true{{else}}false{{end}}" data-dsh-bundle-disabled="{{if .BundleDisabled}}true{{else}}false{{end}}" data-dsh-bundle-source="{{.BundleSource}}">
 <header class="harness-section-head">
 <h3>DSH 运行时 profile</h3>
 <span class="status-pill {{.StateTone}}" data-harness-dsh-profile-state-label>{{.StateLabel}}</span>
@@ -150,6 +150,9 @@
 </div>
 </dl>
 {{if not .OK}}<p class="harness-dsh-profile-detail muted" data-harness-dsh-profile-detail>{{.Detail}}</p>{{end}}
+{{if .BundleDisabled}}
+<p class="muted harness-dsh-bundle-disabled-note" data-harness-dsh-bundle-disabled-note>已通过 MULTICA_DSH_PROFILE_BUNDLE= 显式禁用本地 bundle 上传与自动初始化；如需启用，请移除该空值配置或设置为 .tgz 路径后重启 Web。</p>
+{{else}}
 <div class="harness-dsh-bundle-actions">
 <label class="btn sm harness-upload-btn{{if $.View.ReadOnly}} disabled{{end}}">
 <svg class="ico"><use href="#i-upload"/></svg>上传 bundle (.tgz)
@@ -157,6 +160,7 @@
 </label>
 <span class="muted" data-harness-dsh-bundle-note>选择本地 @multica-ai/dsh-runtime .tgz；保存后会自动尝试初始化 multica profile，无需访问 GitHub。</span>
 </div>
+{{end}}
 <p class="error harness-dsh-bundle-error" id="harness-dsh-bundle-error" role="alert" hidden></p>
 <p class="muted" id="harness-dsh-bundle-status" role="status" hidden></p>
 </section>

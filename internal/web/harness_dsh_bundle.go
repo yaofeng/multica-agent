@@ -21,6 +21,7 @@ func dshProfileViewForConfig(cfg Config) HarnessDSHProfileView {
 		Reason:          profile.Reason,
 		Detail:          dshProfileGuidance(cfg, profile),
 		BundleAvailable: bundle.Path != "",
+		BundleDisabled:  bundle.Configured && strings.TrimSpace(bundle.Path) == "",
 		BundleSource:    bundle.Source,
 		BundlePath:      bundle.Path,
 		BundleDisplay:   harnessDisplayPath(bundle.Path, cfg.Home),
@@ -33,6 +34,9 @@ func dshProfileViewForConfig(cfg Config) HarnessDSHProfileView {
 // existing bundle so a bad upload cannot break a working profile.
 func saveDSHBundleUpload(cfg Config, src io.Reader) (string, error) {
 	cfg = cfg.withDefaults()
+	if bundle, explicit := dshProfileBundleEnvValue(cfg); explicit && strings.TrimSpace(bundle) == "" {
+		return "", fmt.Errorf("%s 已显式置空，已禁用 DSH bundle 上传与自动初始化；请移除该空值配置或设置为 .tgz 路径后重启 Web", harnessDSHProfileBundleEnv)
+	}
 	dest := dshProfileBundleUploadDestination(cfg)
 	if dest == "" {
 		return "", errors.New("无法确定 DSH bundle 保存路径")

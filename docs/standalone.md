@@ -42,17 +42,17 @@ Harness 页顶部「运行依赖」卡片会确认并提示 `node`、`npm`、`pn
 
 1. **随包离线依赖包（首选，无需 root、无需联网）**：`install-standalone.sh` 会把发行包内的 `deps/npm.tgz`、`deps/pnpm.tgz` 安装到稳定数据目录 `~/.local/share/multica-web/deps/`；Web 自动发现并解压到用户可写的 Harness 目录（`~/.local/share/multica-harness/lib/node_modules/` 并生成 `bin/npm`、`bin/pnpm` 入口），不依赖现有 npm/pnpm、不访问 npm registry。`pnpm` 离线包固定为纯 JS 的 `10.34.10`（pnpm 12+ 首次运行会下载原生二进制，不适合离线修复）。
 2. **复用 Node 自带 npm（无需联网）**：缺少 npm 时，若宿主的 Node 安装目录自带 `lib/node_modules/npm/bin/npm-cli.js`，Web 生成 `bin/npm` 包装入口直接复用。
-3. **corepack 修复 pnpm**：存在 `corepack` 时执行 `corepack enable --install-directory <临时目录> pnpm` 并把生成的入口原子移动到 Harness `bin/pnpm`；离线主机需要 corepack 已有 pnpm 缓存。
+3. **corepack 修复 pnpm**：存在 `corepack` 时执行 `corepack enable --install-directory <临时目录> pnpm`，解析生成的 symlink 真实目标后在 Harness `bin/pnpm` 原子创建入口（复制普通脚本或按新目录重写相对链接），失败时恢复原入口且不残留悬空链接；离线主机需要 corepack 已有 pnpm 缓存。
 4. **已有 npm 安装 pnpm**：没有 corepack 或 corepack 失败时，使用可用 npm 安装到用户可写的 Harness prefix（`--prefix ~/.local/share/multica-harness`），不需要 sudo；离线主机需要 npm 缓存或可用 registry。
 
-可在卡片点击「自动修复 npm / pnpm」（`POST /api/harness/deps/repair`），也可等待 DSH/组件安装前自动触发。**失败降级**：系统不会自动安装 Node，也不会提权；若缺少 Node、离线包缺失/校验失败、corepack 无缓存且 npm 无法访问 registry，修复会停止并返回具体尝试与降级指引，不破坏已有依赖。此时仍可手动修复：`npm install -g pnpm` + `command -v pnpm`，把 bin 目录加入 `~/.config/multica-web/env` 的 `PATH`（例如 `PATH=/path/to/bin:/usr/local/bin:/usr/bin:/bin`）并执行 `systemctl --user restart multica-web.service`；离线环境可在 `~/.config/multica-web/env` 配置 `MULTICA_NPM_BUNDLE` / `MULTICA_PNPM_BUNDLE` 指向本地 npm/pnpm `.tgz`（显式空值可禁用内置离线包），或准备已初始化好的 DSH profile 后使用页面兜底上传。详细插件安装日志位于 `~/.dsh/profiles/multica/.plugin-manager/logs/pnpm.log`（可用 `DSH_HOME` 覆盖前缀）。
+可在卡片点击「自动修复 npm / pnpm」（`POST /api/harness/deps/repair`），也可等待 DSH/组件安装前自动触发。接口同步返回最终 JSON 报告：后端修复总超时 4 分钟，Web 为该响应保留 4.5 分钟写期限（HTTP 服务写超时提升至 6 分钟，覆盖版本安装等长操作），前端等待 5 分钟，避免在线 npm/corepack 修复超过 30 秒时被断开而拿不到结果。**失败降级**：系统不会自动安装 Node，也不会提权；若缺少 Node、离线包缺失/校验失败、corepack 无缓存且 npm 无法访问 registry，修复会停止并返回具体尝试与降级指引，不破坏已有依赖。此时仍可手动修复：`npm install -g pnpm` + `command -v pnpm`，把 bin 目录加入 `~/.config/multica-web/env` 的 `PATH`（例如 `PATH=/path/to/bin:/usr/local/bin:/usr/bin:/bin`）并执行 `systemctl --user restart multica-web.service`；离线环境可在 `~/.config/multica-web/env` 配置 `MULTICA_NPM_BUNDLE` / `MULTICA_PNPM_BUNDLE` 指向本地 npm/pnpm `.tgz`（显式空值可禁用内置离线包），或准备已初始化好的 DSH profile 后使用页面兜底上传。详细插件安装日志位于 `~/.dsh/profiles/multica/.plugin-manager/logs/pnpm.log`（可用 `DSH_HOME` 覆盖前缀）。
 
 `@multica-ai/dsh-runtime` 不在公共 npm 上，但独立部署不再要求用户自己去 GitHub 编译或手工准备 `.tgz`：
 
 - **随发行包内置**：`.github/workflows/docker-publish.yml` 的 `standalone` job 在构建安装包前调用 `scripts/build-dsh-bundle.sh`，从与容器镜像相同的源码（`multica-ai/dsh-multica-runtime`）构建 `@multica-ai/dsh-runtime` bundle，并打包到安装包的 `dsh-bundle/dsh-runtime.tgz`（纳入 `SHA256SUMS`）。
 - **安装时自动配置**：`install-standalone.sh` 会把包内 bundle 复制到稳定数据目录 `~/.local/share/multica-web/dsh-bundle/dsh-runtime.tgz`（升级/回滚版本后仍保留），并在 `~/.config/multica-web/env` 未声明 `MULTICA_DSH_PROFILE_BUNDLE` 时追加该路径；已有的显式配置（包括空值禁用）保持不变。
 - **运行时自动初始化**：未显式配置 `MULTICA_DSH_PROFILE_BUNDLE` 时，Web 自动使用数据目录中的内置 bundle。安装或切换 DSH 版本前，verify 阶段会调用 `dsh plugin --profile multica add <bundle>` 并补全 `dsh.profile.bundles`，无需 GitHub 或手动设置环境变量。
-- **页面兜底上传**：旧安装包或使用外部 bundle 时，可在 Harness 页 DSH 卡片的「DSH 运行时 profile」区域查看 profile 与 bundle 状态，并直接上传本地 `@multica-ai/dsh-runtime` 的 `.tgz`。上传接口校验 `package/package.json` 包名后原子保存到本地 bundle 路径（显式配置了 `MULTICA_DSH_PROFILE_BUNDLE` 时保存到该路径，否则保存到数据目录），若已安装 DSH 会立即尝试初始化 profile；整个过程不访问 GitHub。当 profile 已就绪且本地 bundle 可用时，整个「DSH 运行时 profile」区块（含路径、状态、上传按钮与说明）在页面上隐藏；仅缺失、不合法、未初始化、被禁用或 bundle 不可用时显示。
+- **页面兜底上传**：旧安装包或使用外部 bundle 时，可在 Harness 页 DSH 卡片的「DSH 运行时 profile」区域查看 profile 与 bundle 状态，并直接上传本地 `@multica-ai/dsh-runtime` 的 `.tgz`。上传接口校验 `package/package.json` 包名后原子保存到本地 bundle 路径（显式配置了 `MULTICA_DSH_PROFILE_BUNDLE` 时保存到该路径，否则保存到数据目录），若已安装 DSH 会立即尝试初始化 profile；整个过程不访问 GitHub。当 profile 已就绪且本地 bundle 可用时，整个「DSH 运行时 profile」区块（含路径、状态、上传按钮与说明）在页面上隐藏；仅缺失、不合法、未初始化、被禁用或 bundle 不可用时显示。显式设置 `MULTICA_DSH_PROFILE_BUNDLE=` 为空表示禁用自动初始化与上传，此时区块会说明解除方式并隐藏上传控件，避免出现可点击但请求 400 的矛盾交互。
 - **手动方式（可选）**：也可继续在宿主机手工安装或覆盖本地 bundle：
 
 ```bash
