@@ -6436,6 +6436,35 @@
     });
   }
 
+  scenario("harness startup jump opens the record and cards work without a banner", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    var page = env.el("harness-page", "MAIN");
+    var baseQuery = page.querySelectorAll;
+    var jump = env.el("harness-startup-jump", "BUTTON");
+    var record = env.el("harness-startup-record", "DETAILS");
+    record.open = false;
+    var scrolled = 0;
+    record.scrollIntoView = function () { scrolled += 1; };
+    page.querySelectorAll = function (selector) {
+      if (selector === "[data-harness-startup-jump]") return [jump];
+      return baseQuery(selector);
+    };
+    env.respond = harnessPageResponder(env);
+    env.load();
+    jump.click();
+    assert(record.open === true, "startup jump did not open the startup record");
+    assert(scrolled === 1, "startup jump did not scroll to the startup record");
+
+    // No-change startup records hide the banner server-side; card actions must
+    // still initialize when the optional jump element is absent.
+    var noBanner = harnessPageEnv("claude", "Claude Code");
+    noBanner.respond = harnessPageResponder(noBanner);
+    noBanner.load();
+    noBanner.el("harness-manage-claude").click();
+    await noBanner.flush(80);
+    assert(noBanner.drawer.open, "harness cards stopped working without a startup banner");
+  });
+
   scenario("harness version drawer opens, titles from data-tool-name, and lists versions", async function () {
     var env = harnessPageEnv("claude", "Claude Code");
     env.respond = harnessPageResponder(env);

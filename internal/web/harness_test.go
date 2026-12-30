@@ -682,6 +682,288 @@ func TestApplyHarnessVersionUpgradeHonorsExplicitVersion(t *testing.T) {
 	}
 }
 
+func TestHarnessStartupBannerAttentionAndCopy(t *testing.T) {
+	unchangedItems := []HarnessStartupItem{
+		{Tool: "dsh", Label: "DSH", Status: "unchanged", Tone: "ok"},
+		{Tool: "codex", Label: "Codex", Status: "unchanged", Tone: "ok"},
+		harnessStartupClaudeItem(),
+	}
+	cases := []struct {
+		name string
+		rec  *HarnessStartupRecord
+		want bool
+	}{
+		{
+			name: "no record hides banner",
+			rec:  nil,
+			want: false,
+		},
+		{
+			name: "normal restart unchanged hides banner",
+			rec: &HarnessStartupRecord{
+				Trigger: "normal_restart", Mode: ConnectionModeTakeover,
+				Status: SyncReconcileStatusUnchanged, Label: "已完成，无需变更",
+				Summary: "已完成，无需变更", Items: unchangedItems,
+			},
+			want: false,
+		},
+		{
+			name: "normal restart ok hides banner",
+			rec: &HarnessStartupRecord{
+				Trigger: "normal_restart", Mode: ConnectionModeTakeover,
+				Status: SyncReconcileStatusOK, Label: "DSH 已补齐变更，Codex 已是最新",
+				Summary: "已按确认范围自动补齐启动恢复所需的配置。",
+				Items: []HarnessStartupItem{
+					{Tool: "dsh", Label: "DSH", Status: "restored", Tone: "ok"},
+					{Tool: "codex", Label: "Codex", Status: "unchanged", Tone: "ok"},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "normal restart inherited success hides banner",
+			rec: &HarnessStartupRecord{
+				Trigger: "normal_restart", Mode: ConnectionModeInherited,
+				Status: "success", Label: "已按环境变量恢复",
+				Summary: "已按环境变量自动配置工具，Claude 的密钥未写入。",
+				Items: []HarnessStartupItem{
+					{Tool: "dsh", Label: "DSH", Status: "restored", Tone: "ok"},
+					{Tool: "codex", Label: "Codex", Status: "restored", Tone: "ok"},
+					harnessStartupClaudeItem(),
+				},
+			},
+			want: false,
+		},
+		{
+			name: "normal restart disabled mode skip hides banner",
+			rec: &HarnessStartupRecord{
+				Trigger: "normal_restart", Mode: ConnectionModeDisabled,
+				Status: SyncReconcileStatusSkipped, Label: "已停用自动配置",
+				Summary: "当前不会在启动时自动写入工具配置。",
+			},
+			want: false,
+		},
+		{
+			name: "normal restart abnormal takeover skip shows banner",
+			rec: &HarnessStartupRecord{
+				Trigger: "normal_restart", Mode: ConnectionModeTakeover,
+				Status: SyncReconcileStatusSkipped, Label: "已跳过：另一个入口持有运行锁",
+				Summary: "另一个入口持有运行锁，当前不能同步工具配置。请等待另一个入口结束后重启服务。",
+			},
+			want: true,
+		},
+		{
+			name: "normal restart failed shows banner",
+			rec: &HarnessStartupRecord{
+				Trigger: "normal_restart", Mode: ConnectionModeInherited,
+				Status: "failed", Label: "恢复失败", Summary: "启动自动配置失败。",
+			},
+			want: true,
+		},
+		{
+			name: "normal restart partial shows banner",
+			rec: &HarnessStartupRecord{
+				Trigger: "normal_restart", Mode: ConnectionModeTakeover,
+				Status: SyncReconcileStatusPartial, Label: "未完成：DSH 写入失败",
+				Summary: "DSH 写入失败。请检查目录权限后重试。",
+			},
+			want: true,
+		},
+		{
+			name: "container first start unchanged with manual sync skip shows banner",
+			rec: &HarnessStartupRecord{
+				Trigger: "container_first_start", Mode: ConnectionModeTakeover,
+				Status: SyncReconcileStatusUnchanged, Label: "已完成，无需变更",
+				Summary: "已完成，无需变更", Items: unchangedItems,
+			},
+			want: true,
+		},
+		{
+			name: "container first start restored shows banner",
+			rec: &HarnessStartupRecord{
+				Trigger: "container_first_start", Mode: ConnectionModeTakeover,
+				Status: SyncReconcileStatusOK, Label: "DSH 已补齐变更",
+				Summary: "已按确认范围自动补齐启动恢复所需的配置。",
+				Items: []HarnessStartupItem{
+					{Tool: "dsh", Label: "DSH", Status: "restored", Tone: "ok"},
+					harnessStartupClaudeItem(),
+				},
+			},
+			want: true,
+		},
+		{
+			name: "container first start partial shows banner",
+			rec: &HarnessStartupRecord{
+				Trigger: "container_first_start", Mode: ConnectionModeTakeover,
+				Status: SyncReconcileStatusPartial, Label: "未完成：Codex 无法写入",
+				Summary: "Codex 无法写入。请到配置同步页重新预览确认。",
+			},
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.rec.NeedsAttention(); got != tc.want {
+				t.Fatalf("NeedsAttention() = %v, want %v for %+v", got, tc.want, tc.rec)
+			}
+			view := HarnessPageView{Startup: tc.rec}
+			if got := view.ShowStartupBanner(); got != tc.want {
+				t.Fatalf("ShowStartupBanner() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	rec := &HarnessStartupRecord{Label: "已完成，无需变更", Summary: " 已完成，无需变更 "}
+	if got := rec.BannerTitle(); got != "已完成，无需变更" {
+		t.Fatalf("BannerTitle = %q", got)
+	}
+	if got := rec.BannerSummary(); got != "" {
+		t.Fatalf("BannerSummary repeated title: %q", got)
+	}
+	rec.Summary = "已核对已确认范围内的配置，没有需要写入的变更。"
+	if got := rec.BannerSummary(); got != rec.Summary {
+		t.Fatalf("BannerSummary = %q, want meaningful summary", got)
+	}
+}
+
+func TestHarnessStartupBannerTemplateVisibility(t *testing.T) {
+	now := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+	render := func(record *HarnessStartupRecord) string {
+		return executeTestPage(t, "harness", harnessPageData{
+			Now: now,
+			View: HarnessPageView{
+				Container:   "容器 · ubuntu 可管理",
+				MagpieState: ConnectionModeTakeover,
+				MagpieLabel: "使用接管",
+				Startup:     record,
+			},
+			CSRF: "csrf-test",
+		})
+	}
+	assertBannerHidden := func(t *testing.T, html string) {
+		t.Helper()
+		for _, unwanted := range []string{`id="harness-startup-banner"`, `id="harness-startup-jump"`, `data-startup-record`} {
+			if strings.Contains(html, unwanted) {
+				t.Errorf("startup banner should be hidden but page contains %q", unwanted)
+			}
+		}
+		for _, want := range []string{`id="harness-cards"`, `id="harness-startup-record"`, "启动记录"} {
+			if !strings.Contains(html, want) {
+				t.Errorf("page missing %q while banner hidden", want)
+			}
+		}
+	}
+
+	t.Run("normal restart unchanged hides entire banner", func(t *testing.T) {
+		html := render(&HarnessStartupRecord{
+			Trigger: "normal_restart", TriggerText: "普通重启", Mode: ConnectionModeTakeover,
+			Status: SyncReconcileStatusUnchanged, Label: "已完成，无需变更", Summary: "已完成，无需变更",
+			Items: []HarnessStartupItem{
+				{Tool: "dsh", Label: "DSH", Status: "unchanged", Tone: "ok"},
+				{Tool: "codex", Label: "Codex", Status: "unchanged", Tone: "ok"},
+				harnessStartupClaudeItem(),
+			},
+		})
+		assertBannerHidden(t, html)
+		if strings.Contains(html, `<span>已完成，无需变更</span>`) || strings.Contains(html, `<p class="muted">已完成，无需变更</p>`) {
+			t.Error("startup record repeated the duplicate summary copy")
+		}
+	})
+
+	t.Run("no startup record hides banner", func(t *testing.T) {
+		assertBannerHidden(t, render(nil))
+	})
+
+	t.Run("container first start manual sync shows banner without duplicate copy", func(t *testing.T) {
+		html := render(&HarnessStartupRecord{
+			Trigger: "container_first_start", TriggerText: "容器首次启动", Mode: ConnectionModeTakeover,
+			Status: SyncReconcileStatusUnchanged, Label: "已完成，无需变更", Summary: "已完成，无需变更",
+			Items: []HarnessStartupItem{
+				{Tool: "dsh", Label: "DSH", Status: "unchanged", Tone: "ok"},
+				{Tool: "codex", Label: "Codex", Status: "unchanged", Tone: "ok"},
+				harnessStartupClaudeItem(),
+			},
+		})
+		for _, want := range []string{`id="harness-startup-banner"`, `id="harness-startup-jump"`, "容器首次启动", "<strong>已完成，无需变更</strong>"} {
+			if !strings.Contains(html, want) {
+				t.Errorf("startup banner missing %q", want)
+			}
+		}
+		if strings.Contains(html, `<span>已完成，无需变更</span>`) || strings.Contains(html, `<p class="muted">已完成，无需变更</p>`) {
+			t.Error("startup banner rendered the same title and subtitle twice")
+		}
+	})
+
+	t.Run("normal restart failed shows banner", func(t *testing.T) {
+		html := render(&HarnessStartupRecord{
+			Trigger: "normal_restart", TriggerText: "普通重启", Mode: ConnectionModeInherited,
+			Status: "failed", Tone: "err", Label: "恢复失败", Summary: "启动自动配置失败。",
+		})
+		for _, want := range []string{`id="harness-startup-banner"`, `id="harness-startup-jump"`, "恢复失败", "启动自动配置失败。"} {
+			if !strings.Contains(html, want) {
+				t.Errorf("failed startup banner missing %q", want)
+			}
+		}
+	})
+}
+
+func TestHarnessPageStartupBannerFromRecordFile(t *testing.T) {
+	env, _ := setupHarnessTestEnv(t, map[string]string{"dsh": "1.0.0", "codex": "1.0.0", "claude": "1.0.0"})
+	srv, err := New(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := mustLogin(t, srv)
+	cfg := env.cfg.withDefaults()
+
+	writeHarnessStartupRecord(cfg, HarnessStartupRecord{
+		Trigger: "normal_restart", TriggerText: "普通重启", Mode: ConnectionModeTakeover,
+		Status: SyncReconcileStatusUnchanged, Label: "已完成，无需变更", Summary: "已完成，无需变更",
+		Items: []HarnessStartupItem{
+			{Tool: "dsh", Label: "DSH", Status: "unchanged", Tone: "ok"},
+			{Tool: "codex", Label: "Codex", Status: "unchanged", Tone: "ok"},
+			harnessStartupClaudeItem(),
+		},
+	})
+	rec := performRequest(srv, http.MethodGet, "/harness", nil, nil, session)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /harness = %d", rec.Code)
+	}
+	page := rec.Body.String()
+	if strings.Contains(page, `id="harness-startup-banner"`) || strings.Contains(page, `id="harness-startup-jump"`) {
+		t.Fatal("normal restart with no changes rendered the startup banner")
+	}
+	if got := strings.Count(page, `<article class="card harness-card"`); got != 3 {
+		t.Fatalf("harness cards rendered = %d, want 3", got)
+	}
+	if !strings.Contains(page, `id="harness-startup-record"`) || !strings.Contains(page, "已完成，无需变更") {
+		t.Fatal("collapsed startup record missing when banner is hidden")
+	}
+
+	writeHarnessStartupRecord(cfg, HarnessStartupRecord{
+		Trigger: "container_first_start", TriggerText: "容器首次启动", Mode: ConnectionModeTakeover,
+		Status: SyncReconcileStatusOK, Tone: "warn", Label: "DSH 已补齐变更", Summary: "DSH 已补齐变更",
+		Items: []HarnessStartupItem{
+			{Tool: "dsh", Label: "DSH", Status: "restored", Tone: "ok"},
+			{Tool: "codex", Label: "Codex", Status: "unchanged", Tone: "ok"},
+			harnessStartupClaudeItem(),
+		},
+	})
+	rec = performRequest(srv, http.MethodGet, "/harness", nil, nil, session)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /harness = %d", rec.Code)
+	}
+	page = rec.Body.String()
+	for _, want := range []string{`id="harness-startup-banner"`, `id="harness-startup-jump"`, "容器首次启动", "<strong>DSH 已补齐变更</strong>"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("first-start banner missing %q", want)
+		}
+	}
+	if strings.Contains(page, `<span>DSH 已补齐变更</span>`) || strings.Contains(page, `<p class="muted">DSH 已补齐变更</p>`) {
+		t.Error("first-start banner repeated its title as subtitle")
+	}
+}
+
 func TestStartupRestoreSummaryUsesLocalTimezone(t *testing.T) {
 	previous := time.Local
 	time.Local = time.FixedZone("CST", 8*60*60)

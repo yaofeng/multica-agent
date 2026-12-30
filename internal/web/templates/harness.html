@@ -62,21 +62,16 @@
 <a class="btn primary" id="harness-sync-entry" href="/harness/sync"><svg class="ico"><use href="#i-sync"/></svg>同步配置</a>
 </div>
 </header>
-{{with .View.Startup}}
+{{if .View.ShowStartupBanner}}{{with .View.Startup}}
 <div class="harness-startup-banner tone-{{.Tone}}" id="harness-startup-banner" data-startup-record data-startup-status="{{.Status}}" data-startup-trigger="{{.Trigger}}">
 <span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
 <div class="htext">
-<strong>{{if .Label}}{{.Label}}{{else}}{{.TriggerText}}{{end}}</strong>
-<span>{{.Summary}}</span>
+<strong>{{.BannerTitle}}</strong>
+{{if .BannerSummary}}<span>{{.BannerSummary}}</span>{{end}}
 </div>
 <button type="button" class="harness-startup-jump" id="harness-startup-jump" data-harness-startup-jump><svg class="ico"><use href="#i-clock"/></svg>启动记录</button>
 </div>
-{{else}}
-<div class="harness-startup-banner harness-startup-empty" id="harness-startup-banner" data-startup-record>
-<span class="hico"><svg class="ico"><use href="#i-clock"/></svg></span>
-<div class="htext"><strong>启动记录</strong><span>暂无启动恢复记录。</span></div>
-</div>
-{{end}}
+{{end}}{{end}}
 <p class="error" id="harness-refresh-error" role="alert" hidden></p>
 <div class="harness-grid" id="harness-cards">
 {{range .View.Tools}}
@@ -152,7 +147,7 @@
 <summary class="harness-startup-summary">
 <span class="harness-startup-summary-title"><svg class="ico"><use href="#i-clock"/></svg>启动记录</span>
 {{with .View.Startup}}
-<span class="muted harness-startup-summary-text">{{.Label}}{{if .At}}{{$sat := adminTime .At $.Now}} · <time title="{{$sat.Title}}" datetime="{{$sat.Datetime}}">{{$sat.Display}}</time>{{end}}</span>
+<span class="muted harness-startup-summary-text">{{.BannerTitle}}{{if .At}}{{$sat := adminTime .At $.Now}} · <time title="{{$sat.Title}}" datetime="{{$sat.Datetime}}">{{$sat.Display}}</time>{{end}}</span>
 {{else}}
 <span class="muted harness-startup-summary-text">暂无启动恢复记录</span>
 {{end}}
@@ -161,7 +156,7 @@
 <div class="harness-startup-body">
 {{with .View.Startup}}
 <div class="harness-startup-record-head">
-<div><strong>{{.TriggerText}} · {{.Label}}</strong>{{if .Summary}}<p class="muted">{{.Summary}}</p>{{end}}</div>
+<div><strong>{{.TriggerText}} · {{.BannerTitle}}</strong>{{if .BannerSummary}}<p class="muted">{{.BannerSummary}}</p>{{end}}</div>
 {{if .At}}{{$sat := adminTime .At $.Now}}<span class="muted"><time title="{{$sat.Title}}" datetime="{{$sat.Datetime}}">{{$sat.Display}}</time></span>{{end}}
 </div>
 <div class="harness-startup-items">

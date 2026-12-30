@@ -257,6 +257,10 @@ func (c *RuntimeController) buildHarnessStartupRecord(trigger string) HarnessSta
 				if reconcile.NextStep != "" {
 					record.Summary += " " + reconcile.NextStep
 				}
+			} else if record.Status == SyncReconcileStatusUnchanged {
+				record.Summary = "已核对已确认范围内的配置，没有需要写入的变更。"
+			} else if record.Status == SyncReconcileStatusOK {
+				record.Summary = "已按确认范围自动补齐启动恢复所需的配置。"
 			}
 			if reconcile.At != "" {
 				record.At = reconcile.At
