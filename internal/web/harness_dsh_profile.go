@@ -393,17 +393,52 @@ func ensureDSHProfileBundleManifest(status dshProfileStatus) error {
 	return writeFileAtomic(status.ManifestPath, append(raw, '\n'), 0o644)
 }
 
+type dshPnpmMissingError struct {
+	Detail string
+}
+
+func (e *dshPnpmMissingError) Error() string {
+	return e.Detail
+}
+
+func dshPnpmMissingGuidance(cfg Config, baseEnv []string) string {
+	cfg = cfg.withDefaults()
+	envPath := "~/.config/multica-web/env"
+	if strings.TrimSpace(cfg.Home) != "" {
+		envPath = harnessDisplayPath(filepath.Join(cfg.Home, ".config", "multica-web", "env"), cfg.Home)
+	}
+	logPath := "~/.dsh/profiles/multica/.plugin-manager/logs/pnpm.log"
+	if dir := dshProfileDirFor(cfg, baseEnv); strings.TrimSpace(dir) != "" {
+		logPath = harnessDisplayPath(filepath.Join(dir, ".plugin-manager", "logs", "pnpm.log"), cfg.Home)
+	}
+	return fmt.Sprintf("自动安装 DSH profile 需要 pnpm，但 Harness PATH 中未找到。请运行 `npm install -g pnpm` 并用 `command -v pnpm` 取得 bin 目录，在 %s 的 PATH 加入该目录（如 PATH=/path/to/bin:/usr/local/bin:/usr/bin:/bin），然后 `systemctl --user restart multica-web.service` 后重试。日志：%s", envPath, logPath)
+}
+
+func dshOutputIndicatesMissingPnpm(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, "spawn pnpm enoent") ||
+		strings.Contains(lower, "pnpm was not found") ||
+		strings.Contains(lower, "pnpm: not found") ||
+		strings.Contains(lower, "pnpm: command not found")
+}
+
 func defaultDSHProfileBundleInstall(ctx context.Context, cfg Config, binPath, bundlePath string, baseEnv []string) error {
 	cfg = cfg.withDefaults()
 	if strings.TrimSpace(binPath) == "" {
 		return errors.New("DSH 可执行文件不存在，无法安装 profile bundle")
 	}
 	env := harnessProbeEnvironment(cfg, baseEnv)
+	if harnessLookPathForEnv(cfg, baseEnv, "pnpm") == "" {
+		return &dshPnpmMissingError{Detail: dshPnpmMissingGuidance(cfg, baseEnv)}
+	}
 	env = append(env, "npm_config_update_notifier=false", "npm_config_fund=false", "npm_config_audit=false")
 	cmd := exec.CommandContext(ctx, binPath, "plugin", "--profile", harnessDSHProbeProfile, "add", bundlePath)
 	cmd.Env = env
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		if dshOutputIndicatesMissingPnpm(string(output)) {
+			return &dshPnpmMissingError{Detail: dshPnpmMissingGuidance(cfg, baseEnv)}
+		}
 		detail := redactHarnessError(strings.TrimSpace(string(output)))
 		if detail == "" {
 			detail = err.Error()
@@ -459,6 +494,10 @@ func ensureDSHProfileReady(ctx context.Context, cfg Config, binPath string, base
 		installCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), harnessDSHProfileInstallWait)
 		defer cancel()
 		if err := installDSHProfileBundle(installCtx, cfg, binPath, bundle.Path, baseEnv); err != nil {
+			var pnpmErr *dshPnpmMissingError
+			if errors.As(err, &pnpmErr) {
+				return false, pnpmErr
+			}
 			return false, fmt.Errorf("%s；自动安装 DSH profile bundle 失败：%s", dshProfileGuidance(cfg, status), redactHarnessError(err.Error()))
 		}
 		status = inspectDSHProfile(cfg, baseEnv)

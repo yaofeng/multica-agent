@@ -86,8 +86,15 @@ func harnessPathForConfig(cfg Config, env []string) string {
 // harnessLookPath resolves a helper binary (node/pnpm) with the shared Harness
 // PATH first and falls back to the configured LookPath for test seams.
 func harnessLookPath(cfg Config, name string) string {
+	return harnessLookPathForEnv(cfg, nil, name)
+}
+
+// harnessLookPathForEnv is harnessLookPath for an explicit child environment.
+// Profile bundle installation builds its PATH from baseEnv, so its pnpm
+// precheck must resolve against that same PATH.
+func harnessLookPathForEnv(cfg Config, baseEnv []string, name string) string {
 	cfg = cfg.withDefaults()
-	env := []string{"PATH=" + harnessPathForDefaults(cfg, nil)}
+	env := []string{"PATH=" + harnessPathForDefaults(cfg, baseEnv)}
 	if resolved, err := findRealTool(name, env, cfg.LookPath, ""); err == nil {
 		return resolved
 	}
