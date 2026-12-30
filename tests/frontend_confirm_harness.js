@@ -436,6 +436,15 @@
     env.el("workspace-overview-empty");
     env.el("overview-workspaces", "DIV");
     env.el("daemon-error");
+    env.el("device-name-view", "SPAN");
+    env.el("device-name-edit", "BUTTON");
+    var deviceNameForm = env.el("device-name-form", "FORM");
+    deviceNameForm.hidden = true;
+    deviceNameForm.setAttribute("data-current", "dev-test");
+    env.el("device-name-input", "INPUT").value = "dev-test";
+    env.el("device-name-save", "BUTTON");
+    env.el("device-name-cancel", "BUTTON");
+    env.el("device-name-error").hidden = true;
     env.el("daemon-start", "BUTTON");
     env.el("daemon-stop", "BUTTON");
     env.el("daemon-restart", "BUTTON");
@@ -5669,6 +5678,136 @@
     assert(changes.length === 1 && changes[0].body.workspace === "ws-ops" && changes[0].body.confirm_token === "ws-ops-token",
       "workspace change did not submit confirmed workspace and token");
     assert(env.reloads === 1, "workspace change did not reload after success");
+  });
+
+  scenario("multica device name edit validates, previews, cancels, and surfaces saved restart failure", async function () {
+    var env = createEnv();
+    var previewCount = 0;
+    var saveCount = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/multica/device-name/preview" && req.method === "POST") {
+        previewCount++;
+        return {
+          status: 200,
+          data: {
+            old: "dev-test",
+            new: req.body.name,
+            changed: true,
+            restart_required: true,
+            confirm_token: "device-token-" + previewCount,
+            impact: "保存后将重启 daemon 以应用新的设备名称，正在运行的任务可能中断。"
+          }
+        };
+      }
+      if (req.path === "/api/multica/device-name/save" && req.method === "POST") {
+        saveCount++;
+        return {
+          status: 409,
+          data: {
+            error: "设备名称已保存，但 daemon 重启失败：合成重启失败",
+            failure: { class: "systemd 失败", reason: "合成重启失败", next_step: "稍后重试" },
+            saved: true
+          }
+        };
+      }
+      if (req.path === "/api/multica/confirm/cancel" && req.method === "POST") {
+        return { status: 200, data: { status: "cancelled", cancelled: true } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var view = env.el("device-name-view");
+    var form = env.el("device-name-form");
+    var input = env.el("device-name-input");
+    assert(form.hidden && !view.hidden, "device name edit form started open");
+    env.el("device-name-edit").click();
+    assert(view.hidden && !form.hidden, "edit icon did not open device name form");
+    assert(env.focusedId === "device-name-input", "device name form did not focus input");
+    assert(input.value === "dev-test", "device name input did not load current name");
+
+    input.value = "   ";
+    form.dispatchEvent({ type: "submit" });
+    await env.flush();
+    assertContains(env.el("device-name-error").textContent, "请输入设备名称", "empty device name was not rejected inline");
+    assert(previewCount === 0, "empty device name requested preview");
+
+    input.value = "new-device";
+    form.dispatchEvent({ type: "submit" });
+    await env.flush(80);
+    assert(previewCount === 1, "device name preview request missing");
+    var previews = env.requestsTo("/api/multica/device-name/preview");
+    assert(previews[0].body.name === "new-device", "device name preview payload wrong");
+    assert(env.dialog.open, "device name confirm dialog did not open");
+    assertContains(env.el("confirm-body").textContent, "原设备名称：dev-test", "device name old label missing");
+    assertContains(env.el("confirm-body").textContent, "新设备名称：new-device", "device name new label missing");
+    assertContains(env.el("confirm-body").textContent, "保存后将重启 daemon", "device name impact missing");
+    assertContains(env.el("confirm-warning").textContent, "重启 daemon", "device restart warning missing");
+
+    env.el("confirm-cancel").click();
+    await env.flush(80);
+    assert(saveCount === 0 && env.reloads === 0, "cancelled device name change saved");
+    assert(env.requestsTo("/api/multica/confirm/cancel").length === 1, "device name cancel did not release token");
+
+    form.dispatchEvent({ type: "submit" });
+    await env.flush(80);
+    assert(previewCount === 2, "device name preview after cancel missing");
+    env.el("confirm-ok").click();
+    await env.flush(120);
+    var saves = env.requestsTo("/api/multica/device-name/save");
+    assert(saves.length === 1, "device name save request missing");
+    assert(saves[0].body.name === "new-device" && saves[0].body.confirm_token === "device-token-2", "device name save payload wrong");
+    assertContains(env.el("device-name-error").textContent, "设备名称已保存", "saved restart failure message missing");
+    assert(env.reloads === 0, "saved restart failure reloaded immediately");
+    await env.advance(1200);
+    assert(env.reloads === 1, "saved restart failure did not reload after delay");
+  });
+
+  scenario("multica device name edit Escape resets and confirmed save reloads", async function () {
+    var env = createEnv();
+    var previewCount = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/multica/device-name/preview" && req.method === "POST") {
+        previewCount++;
+        if (previewCount === 1) {
+          return { status: 400, data: { error: "设备名称未变化。" } };
+        }
+        return {
+          status: 200,
+          data: { old: "dev-test", new: req.body.name, changed: true, restart_required: false, confirm_token: "device-save-token", impact: "保存后将在下次启动 daemon 时使用新的设备名称。" }
+        };
+      }
+      if (req.path === "/api/multica/device-name/save" && req.method === "POST") {
+        return { status: 200, data: { ok: true } };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    var view = env.el("device-name-view");
+    var form = env.el("device-name-form");
+    var input = env.el("device-name-input");
+    env.el("device-name-edit").click();
+    input.value = "discarded";
+    input.dispatchEvent({ type: "keydown", key: "Escape" });
+    assert(form.hidden && !view.hidden, "Escape did not close device name form");
+    assert(input.value === "dev-test", "Escape did not reset device name draft");
+    assert(env.focusedId === "device-name-edit", "Escape did not return focus to edit button");
+
+    env.el("device-name-edit").click();
+    input.value = "dev-test";
+    form.dispatchEvent({ type: "submit" });
+    await env.flush(80);
+    assertContains(env.el("device-name-error").textContent, "设备名称未变化", "device name preview error missing");
+    assert(!env.dialog.open && !form.hidden && env.reloads === 0, "failed preview closed form or reloaded");
+
+    input.value = "renamed-device";
+    form.dispatchEvent({ type: "submit" });
+    await env.flush(80);
+    assert(env.dialog.open, "device name confirm dialog did not open for save");
+    env.el("confirm-ok").click();
+    await env.flush(120);
+    var saves = env.requestsTo("/api/multica/device-name/save");
+    assert(saves.length === 1 && saves[0].body.name === "renamed-device" && saves[0].body.confirm_token === "device-save-token", "device name save payload wrong");
+    assert(env.reloads === 1, "successful device name save did not reload");
   });
 
   function harnessSyncEnv() {

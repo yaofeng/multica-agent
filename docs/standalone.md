@@ -149,6 +149,7 @@ runtime-manager install-cli --version 0.17.1 --offline-dir DIR  # 离线目录�
 - Web 的 `DaemonRunner` 在原生模式使用 `systemctl --user show/start/stop`，以 unit 的 `MainPID` 作为受管 daemon 身份；Magpie Key Broker 校验 wrapper 调用者是否为该 `MainPID` 的后代。
 - 停止/重启 Web 服务不会 stop daemon unit；升级 Web 不中断任务。
 - 若 `multica daemon status` 显示有外部 daemon 在运行（unit 未激活），页面标记“运行中（外部）”，停止/重启按钮不会误停外部进程；需先在原终端停止外部 daemon 再由本页托管启动。
+- 设备名称默认取启动配置 `MULTICA_DAEMON_DEVICE_NAME`（旧版 unit 为 `--device-name`），Web 页面保存的修改写入 `state.json`：systemd 后端写入 `daemon.env` 的 `MULTICA_DAEMON_DEVICE_NAME`（遇到旧版带 `--device-name` 的 unit 会同时改写该参数并 `daemon-reload`），child 后端通过启动参数 `--device-name` 传入。
 
 ## Harness 配置与权限
 

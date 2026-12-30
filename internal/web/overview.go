@@ -329,7 +329,11 @@ func (s *Server) collectOverview(full bool) Overview {
 		overview = CollectOverviewShellWithState(s.cfg, s.stateErr)
 	}
 	if s.runtime != nil {
-		applyRuntimeOverview(&overview, s.runtime.buildPageViewWithOptions(false, false))
+		view := s.runtime.buildPageViewWithOptions(false, false)
+		if view.DeviceName != "" {
+			overview.Device = view.DeviceName
+		}
+		applyRuntimeOverview(&overview, view)
 		applyMagpieOverview(&overview, s.runtime.magpiePageView())
 		applySyncOverview(&overview, s.runtime.syncPageView(""), s.cfg.Now())
 	}

@@ -600,6 +600,104 @@ func (s *Server) handleWorkspaceChange(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.runtime.pageView())
 }
 
+func (s *Server) handleDeviceNamePreview(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	if !requireSessionCSRF(w, r, session) {
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if !decodeRequestJSON(w, r, &req) {
+		return
+	}
+	ctx, err := s.captureConfirmContext()
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, "状态存储只读，无法修改设备名称。")
+		return
+	}
+	preview, err := s.runtime.previewDeviceNameChange(ctx.Snapshot, req.Name)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	restartRequired := ctx.DaemonRunning && s.runtime.daemon.NeedsStop()
+	preview.RestartRequired = restartRequired
+	impact := "保存后将在下次启动 daemon 时使用新的设备名称。"
+	if restartRequired {
+		impact = "保存后将重启 daemon 以应用新的设备名称，正在运行的任务可能中断。"
+	}
+	token, err := s.confirm.Issue(ctx.binding(session, "device_name_change", deviceNameConfirmPayload(preview.New)))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		DeviceNamePreview
+		ConfirmToken string `json:"confirm_token"`
+		Impact       string `json:"impact"`
+	}{DeviceNamePreview: preview, ConfirmToken: token, Impact: impact})
+}
+
+func (s *Server) handleDeviceNameSave(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	if !requireSessionCSRF(w, r, session) {
+		return
+	}
+	var req struct {
+		Name         string `json:"name"`
+		ConfirmToken string `json:"confirm_token"`
+	}
+	if !decodeRequestJSON(w, r, &req) {
+		return
+	}
+	release, err := s.runtime.beginWrite()
+	if err != nil {
+		s.writeWriteStartFailure(w, err)
+		return
+	}
+	defer release()
+	ctx, err := s.captureConfirmContext()
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, "状态存储只读，无法修改设备名称。")
+		return
+	}
+	preview, err := s.runtime.previewDeviceNameChange(ctx.Snapshot, req.Name)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	binding := ctx.binding(session, "device_name_change", deviceNameConfirmPayload(preview.New))
+	if result := s.confirm.Consume(req.ConfirmToken, binding); result != ConfirmOK {
+		writeConfirmFailure(w, result)
+		return
+	}
+	if err := s.runtime.persistDeviceName(ctx.Snapshot, preview.New); err != nil {
+		if errors.Is(err, ErrRevisionChanged) {
+			writeJSONError(w, http.StatusConflict, "连接或 daemon 状态已变化，请重新确认。")
+			return
+		}
+		s.writeRuntimeMutationError(w, err)
+		return
+	}
+	if err := s.runtime.applyDeviceName(preview.New); err != nil {
+		info := s.daemonFailureFrom(err)
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":   "设备名称已保存，但 daemon 重启失败：" + info.Reason,
+			"failure": info,
+			"saved":   true,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.runtime.pageView())
+}
+
 func (s *Server) daemonFailureFrom(err error) FailureInfo {
 	if last := s.runtime.daemon.StatusView().Failure; last != nil {
 		return *last

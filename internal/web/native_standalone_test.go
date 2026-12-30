@@ -35,7 +35,7 @@ for arg in "$@"; do
   case "$arg" in
     --user|--no-pager) ;;
     --property=*) ;;
-    show|start|stop|restart|is-active) cmd="$arg" ;;
+    show|start|stop|restart|is-active|daemon-reload) cmd="$arg" ;;
     *) unit="$arg" ;;
   esac
 done
@@ -64,6 +64,9 @@ case "$cmd" in
     ;;
   restart)
     printf 'restart %s\n' "$unit" >> "$log"
+    ;;
+  daemon-reload)
+    printf 'daemon-reload\n' >> "$log"
     ;;
 esac
 `
@@ -169,6 +172,9 @@ func TestDaemonRunnerSystemdBackendLifecycleAndShutdown(t *testing.T) {
 	}
 	if !strings.Contains(envText, "MULTICA_SERVER_URL=https://central.example.com") {
 		t.Fatalf("daemon env file missing takeover target: %s", envText)
+	}
+	if !strings.Contains(envText, "MULTICA_DAEMON_DEVICE_NAME=native-host") {
+		t.Fatalf("daemon env file missing device name: %s", envText)
 	}
 	harnessBin := filepath.Join(cfg.Home, ".local", "share", "multica-harness", "bin")
 	if !strings.Contains(envText, "PATH="+harnessBin+string(os.PathListSeparator)) {

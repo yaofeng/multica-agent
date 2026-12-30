@@ -277,6 +277,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/multica/workspaces/query", s.handleWorkspacesQuery)
 	mux.HandleFunc("POST /api/multica/workspaces/preview", s.handleWorkspacePreview)
 	mux.HandleFunc("POST /api/multica/workspaces/change", s.handleWorkspaceChange)
+	mux.HandleFunc("POST /api/multica/device-name/preview", s.handleDeviceNamePreview)
+	mux.HandleFunc("POST /api/multica/device-name/save", s.handleDeviceNameSave)
 	mux.HandleFunc("POST /api/multica/daemon/start", s.handleDaemonStart)
 	mux.HandleFunc("POST /api/multica/daemon/stop/prepare", s.handleDaemonStopPrepare)
 	mux.HandleFunc("POST /api/multica/daemon/stop", s.handleDaemonStop)
