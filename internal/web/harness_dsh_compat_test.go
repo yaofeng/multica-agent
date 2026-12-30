@@ -27,6 +27,19 @@ func writeDSHPluginManifest(t *testing.T, home, version, rangeExpr string) {
 		t.Fatal(err)
 	}
 	writeHarnessFile(t, path, payload)
+	profileManifest := filepath.Join(home, ".dsh", "profiles", "multica", "package.json")
+	profilePayload, err := json.Marshal(map[string]any{
+		"name":         "dsh-profile-multica",
+		"private":      true,
+		"dependencies": map[string]any{harnessDSHPluginPackage: version},
+		"dsh": map[string]any{
+			"profile": map[string]any{"bundles": []string{harnessDSHPluginPackage}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeHarnessFile(t, profileManifest, profilePayload)
 }
 
 func TestSatisfiesHarnessSemverRange(t *testing.T) {

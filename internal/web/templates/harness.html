@@ -86,7 +86,7 @@
 <h2>{{.Name}}</h2>
 <span class="harness-card-subtitle">{{.InstallSubtitle}}</span>
 </div>
-<span class="harness-exec-status {{if .Executable}}ok{{else}}warn{{end}}" data-harness-exec="{{.ID}}"><i class="dot {{if .Executable}}ok{{else}}warn{{end}}"></i>{{if .Executable}}可执行{{else}}不可执行{{end}}</span>
+<span class="harness-exec-status {{.ExecutableTone}}" data-harness-exec="{{.ID}}"><i class="dot {{.ExecutableTone}}"></i>{{if .Executable}}可执行{{else}}{{.ExecutableText}}{{end}}</span>
 </header>
 <div class="harness-version-panel">
 <div class="harness-version-stat">
@@ -134,10 +134,10 @@
 <dd><code>{{.TaskEntryDisplay}}</code></dd>
 </div>
 {{with .DaemonRuntime}}
-<div class="harness-path-item harness-daemon-runtime" data-harness-daemon-runtime="{{$toolID}}" data-daemon-running="{{if .DaemonRunning}}true{{else}}false{{end}}" data-daemon-checked="{{if .Checked}}true{{else}}false{{end}}" data-daemon-registered="{{if .Registered}}true{{else}}false{{end}}" data-daemon-mismatch="{{if .Mismatch}}true{{else}}false{{end}}" data-daemon-restart="{{if .NeedsRestart}}true{{else}}false{{end}}">
+<div class="harness-path-item harness-daemon-runtime" data-harness-daemon-runtime="{{$toolID}}" data-daemon-running="{{if .DaemonRunning}}true{{else}}false{{end}}" data-daemon-checked="{{if .Checked}}true{{else}}false{{end}}" data-daemon-registered="{{if .Registered}}true{{else}}false{{end}}" data-daemon-mismatch="{{if .Mismatch}}true{{else}}false{{end}}" data-daemon-restart="{{if .NeedsRestart}}true{{else}}false{{end}}" data-daemon-not-installed="{{if .NotInstalled}}true{{else}}false{{end}}">
 <dt>任务发现<span class="status-pill {{.StatusTone}}">{{.StatusLabel}}</span></dt>
 <dd>
-{{if .PathDisplay}}<code>{{.PathDisplay}}</code>{{if .Version}}<span class="muted"> · {{.Version}}</span>{{end}}{{else}}<span class="muted">{{if .DaemonRunning}}未发现可执行文件{{else}}daemon 未运行，无法确认{{end}}</span>{{end}}
+{{if .PathDisplay}}<code>{{.PathDisplay}}</code>{{if .Version}}<span class="muted"> · {{.Version}}</span>{{end}}{{else}}<span class="muted">{{if .NotInstalled}}未安装{{else if .DaemonRunning}}未发现可执行文件{{else}}daemon 未运行，无法确认{{end}}</span>{{end}}
 {{if .ShowWarning}}
 <div class="harness-daemon-warning" data-harness-daemon-warning>
 <span>{{.Message}}</span>

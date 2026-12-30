@@ -251,20 +251,21 @@
       var status = row.querySelector(".cli-status");
       var retry = row.querySelector(".cli-retry");
       var available = !!(info && info.available);
-      row.setAttribute("data-cli-state", available ? "ready" : "failed");
+      var missing = !!(info && info.status === "未安装");
+      row.setAttribute("data-cli-state", available ? "ready" : (missing ? "missing" : "failed"));
       row.setAttribute("aria-busy", "false");
       if (version) {
-        version.textContent = info && info.version ? info.version : "未知";
+        version.textContent = info && info.version ? info.version : (missing ? "未安装" : "未知");
       }
       if (path) {
         path.textContent = info && info.path ? info.path : "—";
       }
       if (status) {
         status.textContent = info && info.status ? info.status : "检测失败";
-        status.className = "cli-status end " + (available ? "ok" : "risk");
+        status.className = "cli-status end " + (available ? "ok" : (missing ? "muted" : "risk"));
       }
       if (retry) {
-        retry.hidden = available;
+        retry.hidden = available || missing;
       }
     }
 
@@ -311,6 +312,10 @@
         retry.addEventListener("click", function () {
           loadRow(row);
         });
+      }
+      if (row.getAttribute("data-cli-state") === "missing") {
+        showResult(row, { available: false, version: "未安装", path: "", status: "未安装" });
+        return;
       }
       loadRow(row);
     });

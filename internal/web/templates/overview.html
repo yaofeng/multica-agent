@@ -104,10 +104,10 @@
 <table class="tbl cmdtbl">
 <thead><tr><th>工具</th><th>版本</th><th>状态</th></tr></thead>
 <tbody>
-{{range .Overview.CLIs}}{{if ne .Name "multica"}}<tr class="cli-row" data-cli-name="{{.Name}}" data-cli-state="loading">
+{{range .Overview.CLIs}}{{if ne .Name "multica"}}<tr class="cli-row" data-cli-name="{{.Name}}" data-cli-state="{{if eq .Status "未安装"}}missing{{else}}loading{{end}}">
 <td><b>{{if eq .Name "claude"}}Claude Code{{else if eq .Name "codex"}}Codex{{else}}DSH{{end}}</b></td>
 <td><span class="cli-version" aria-live="polite">{{if .Version}}{{.Version}}{{else}}检测中…{{end}}</span></td>
-<td><span class="cli-status end {{if .Available}}ok{{else if eq .Status "检测中"}}muted{{else}}risk{{end}}">{{if .Status}}{{.Status}}{{else}}检测中{{end}}</span> <button type="button" class="cli-retry lnk" hidden>重试</button></td>
+<td><span class="cli-status end {{if .Available}}ok{{else if or (eq .Status "检测中") (eq .Status "未安装")}}muted{{else}}risk{{end}}">{{if .Status}}{{.Status}}{{else}}检测中{{end}}</span> <button type="button" class="cli-retry lnk" hidden>重试</button></td>
 </tr>{{end}}{{end}}
 </tbody>
 </table>

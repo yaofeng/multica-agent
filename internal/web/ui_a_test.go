@@ -23,7 +23,7 @@ func TestPlanAConsoleTemplatesAndStaticAssets(t *testing.T) {
 	for _, want := range []string{
 		`class="shell"`, `class="nav"`, `class="tiles"`, `class="grid g2 ov"`,
 		`id="overview-multica-card"`, `id="magpie-card"`, `id="refresh"`,
-		`class="cli-row"`, `data-cli-name=`, `data-cli-state="loading"`, `id="state-store"`,
+		`class="cli-row"`, `data-cli-name=`, `data-cli-state=`, `id="state-store"`,
 	} {
 		if !strings.Contains(overview, want) {
 			t.Errorf("overview.html missing Plan A marker %q", want)
