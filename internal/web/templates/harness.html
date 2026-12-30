@@ -100,6 +100,12 @@
 {{if .RegistryError}}<span class="harness-stat-note">查询失败</span>{{end}}
 </div>
 </div>
+{{with .Compatibility}}{{if .CurrentIncompatible}}
+<div class="harness-compat-warning" data-harness-compat-warning="{{$toolID}}">
+<span class="hico"><svg class="ico"><use href="#i-alert"/></svg></span>
+<div class="htext"><strong>与当前 Multica DSH 插件不兼容</strong><span>{{.Message}}</span></div>
+</div>
+{{end}}{{end}}
 <section class="harness-card-section harness-summary-section">
 <header class="harness-section-head">
 <h3>配置摘要</h3>
@@ -133,7 +139,7 @@
 <div class="harness-daemon-warning" data-harness-daemon-warning>
 <span>{{.Message}}</span>
 {{if .Hint}}<span class="muted">{{.Hint}}</span>{{end}}
-<button type="button" class="btn sm harness-daemon-restart" data-harness-daemon-restart="{{$toolID}}" {{if $.View.ReadOnly}}disabled title="当前只读，无法重启 daemon"{{end}}>重启 daemon 生效</button>
+{{if .NeedsRestart}}<button type="button" class="btn sm harness-daemon-restart" data-harness-daemon-restart="{{$toolID}}" {{if $.View.ReadOnly}}disabled title="当前只读，无法重启 daemon"{{end}}>重启 daemon 生效</button>{{end}}
 {{if $.View.ReadOnly}}<span class="muted harness-daemon-readonly">当前只读，无法重启 daemon。</span>{{end}}
 </div>
 {{else if .Message}}
@@ -235,6 +241,16 @@
 <div><dt>pnpm 检查</dt><dd><span class="harness-check-state {{if eq .PnpmCheck "可用"}}ok{{else}}warn{{end}}">{{.PnpmCheck}}</span></dd></div>
 </dl>
 </section>
+{{with .Compatibility}}<section class="harness-detail-section" data-harness-detail-compat>
+<h4>DSH 插件兼容性</h4>
+<dl class="harness-detail-kv">
+<div><dt>插件</dt><dd>{{.PluginLabel}}</dd></div>
+<div><dt>版本要求</dt><dd><code>{{if .Requirement}}{{.Requirement}}{{else}}—{{end}}</code></dd></div>
+<div><dt>当前判定</dt><dd><span class="harness-check-state {{if .CurrentCompatible}}ok{{else}}warn{{end}}">{{if .CurrentCompatible}}兼容{{else}}不兼容{{end}}</span></dd></div>
+{{if .Source}}<div><dt>来源</dt><dd><code>{{.Source}}</code></dd></div>{{end}}
+{{if .Message}}<div><dt>说明</dt><dd>{{.Message}}</dd></div>{{end}}
+</dl>
+</section>{{end}}
 <section class="harness-detail-section" data-harness-detail-daemon="{{.ID}}">
 <h4>任务发现状态</h4>
 <dl class="harness-detail-kv">
@@ -248,7 +264,7 @@
 <div><dt>daemon</dt><dd>未检测</dd></div>
 {{end}}
 </dl>
-{{with .DaemonRuntime}}{{if .ShowWarning}}
+{{with .DaemonRuntime}}{{if .NeedsRestart}}
 <div class="harness-daemon-warning" data-harness-daemon-warning>
 <button type="button" class="btn sm harness-daemon-restart" data-harness-daemon-restart="{{$toolID}}" {{if $.View.ReadOnly}}disabled title="当前只读，无法重启 daemon"{{end}}>重启 daemon 生效</button>
 {{if $.View.ReadOnly}}<span class="muted harness-daemon-readonly">当前只读，无法重启 daemon。</span>{{end}}
@@ -305,6 +321,7 @@
 <code id="harness-version-current-line"></code>
 <button type="button" class="lnk" id="harness-version-refresh">刷新版本</button>
 </div>
+<p id="harness-version-compat" class="harness-version-compat" hidden></p>
 <label class="harness-search harness-version-search"><svg class="ico"><use href="#i-search"/></svg><input type="search" id="harness-version-search" placeholder="搜索已发布的版本号"></label>
 <p id="harness-version-error" class="error" role="alert" hidden></p>
 <div class="harness-vlist-head">

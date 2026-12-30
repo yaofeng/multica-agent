@@ -172,7 +172,7 @@ func (s *Server) harnessPageView(sessionID string) HarnessPageView {
 				}
 			}
 			known = sortHarnessVersionsDesc(known)
-			toolView.Versions = harnessVersionOptions(selection, tool.ID, known)
+			toolView.Versions = harnessVersionOptions(selection, tool.ID, known, toolView.Compatibility)
 			if toolView.LatestVersion == "" {
 				for _, version := range known {
 					if !isPrereleaseVersion(version) {
@@ -186,7 +186,7 @@ func (s *Server) harnessPageView(sessionID string) HarnessPageView {
 			// Local-only known versions before the first registry refresh.
 			toolView.Versions = harnessVersionOptions(selection, tool.ID, sortHarnessVersionsDesc(compactStrings(
 				toolView.InitialVersion, toolView.PreviousVersion, toolView.CurrentVersion,
-			)))
+			)), toolView.Compatibility)
 		}
 		toolView.DaemonRuntime = buildHarnessDaemonRuntime(cfg, tool, toolView, selection, daemonStatus, daemonChecked, daemonRunning, daemonEnv)
 		view.Tools = append(view.Tools, toolView)

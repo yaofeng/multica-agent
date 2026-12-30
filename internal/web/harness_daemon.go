@@ -13,23 +13,33 @@ import (
 // path/version it resolves from its own environment, and whether that differs
 // from the Web-managed CLI entry.
 type HarnessDaemonRuntimeView struct {
-	DaemonRunning   bool   `json:"daemon_running"`
-	Checked         bool   `json:"checked"`
-	Registered      bool   `json:"registered"`
-	Path            string `json:"path,omitempty"`
-	PathDisplay     string `json:"path_display,omitempty"`
-	Version         string `json:"version,omitempty"`
-	ExpectedPath    string `json:"expected_path,omitempty"`
-	ExpectedDisplay string `json:"expected_display,omitempty"`
-	Mismatch        bool   `json:"mismatch"`
-	NeedsRestart    bool   `json:"needs_restart"`
-	Message         string `json:"message,omitempty"`
-	Hint            string `json:"hint,omitempty"`
+	DaemonRunning       bool   `json:"daemon_running"`
+	Checked             bool   `json:"checked"`
+	Registered          bool   `json:"registered"`
+	Path                string `json:"path,omitempty"`
+	PathDisplay         string `json:"path_display,omitempty"`
+	Version             string `json:"version,omitempty"`
+	ExpectedPath        string `json:"expected_path,omitempty"`
+	ExpectedDisplay     string `json:"expected_display,omitempty"`
+	Mismatch            bool   `json:"mismatch"`
+	NeedsRestart        bool   `json:"needs_restart"`
+	CompatIncompatible  bool   `json:"compat_incompatible,omitempty"`
+	ProfileProbeChecked bool   `json:"profile_probe_checked,omitempty"`
+	ProfileProbeOK      bool   `json:"profile_probe_ok,omitempty"`
+	ProfileProbeDetail  string `json:"profile_probe_detail,omitempty"`
+	Message             string `json:"message,omitempty"`
+	Hint                string `json:"hint,omitempty"`
 }
 
 func (v HarnessDaemonRuntimeView) StatusLabel() string {
 	if !v.DaemonRunning {
 		return "daemon 未运行"
+	}
+	if v.CompatIncompatible {
+		return "插件不兼容"
+	}
+	if v.ProfileProbeChecked && !v.ProfileProbeOK {
+		return "profile 探测失败"
 	}
 	if v.Mismatch {
 		if v.Path == "" {
@@ -50,14 +60,17 @@ func (v HarnessDaemonRuntimeView) StatusTone() string {
 	if !v.DaemonRunning {
 		return "muted"
 	}
-	if v.Mismatch || (v.Checked && !v.Registered) || !v.Checked {
+	if v.CompatIncompatible || (v.ProfileProbeChecked && !v.ProfileProbeOK) || v.Mismatch || (v.Checked && !v.Registered) || !v.Checked {
 		return "warn"
 	}
 	return "ok"
 }
 
 func (v HarnessDaemonRuntimeView) ShowWarning() bool {
-	return v.NeedsRestart && (v.Message != "" || v.Hint != "")
+	if v.Message == "" && v.Hint == "" {
+		return false
+	}
+	return v.NeedsRestart || v.CompatIncompatible || (v.ProfileProbeChecked && !v.ProfileProbeOK)
 }
 
 // sameExecutablePath compares paths after resolving symlinks so a managed bin
@@ -197,13 +210,84 @@ func buildHarnessDaemonRuntime(cfg Config, tool HarnessTool, view HarnessToolVie
 	}
 	expectedExists := view.Executable || harnessExecutableFile(view.CLIPath)
 	out.Mismatch = expectedExists && !sameExecutablePath(actual, view.CLIPath)
+
+	compat := view.Compatibility
+	versionForCompat := out.Version
+	if versionForCompat == "" {
+		versionForCompat = view.CurrentVersion
+	}
+	compatIncompatible := false
+	probeFailed := false
+	probeDetail := ""
+	if tool.ID == "dsh" {
+		if compat == nil && versionForCompat != "" {
+			compat = dshCompatibilityFor(cfg, versionForCompat)
+		}
+		if compat != nil && strings.TrimSpace(compat.Requirement) != "" && versionForCompat != "" &&
+			!satisfiesHarnessSemverRange(versionForCompat, compat.Requirement) {
+			compatIncompatible = true
+			probeFailed = true
+		}
+		if !compatIncompatible && out.Registered && actual != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), harnessDSHProbeTimeout)
+			result := runHarnessProfileProbe(ctx, cfg, actual, daemonEnv)
+			cancel()
+			out.ProfileProbeChecked = true
+			out.ProfileProbeOK = result.OK
+			if !result.OK {
+				probeFailed = true
+				probeDetail = strings.TrimSpace(result.Detail)
+				if probeDetail == "" {
+					probeDetail = "未返回 probe 结果"
+				}
+				out.ProfileProbeDetail = probeDetail
+			}
+		}
+		if compatIncompatible {
+			out.ProfileProbeChecked = true
+			out.ProfileProbeOK = false
+			out.CompatIncompatible = true
+		}
+		if probeFailed {
+			out.Registered = false
+		}
+	}
+
 	if checked && !out.Registered && expectedExists {
 		out.NeedsRestart = true
 	}
 	if out.Mismatch {
 		out.NeedsRestart = true
 	}
+	if compatIncompatible {
+		out.NeedsRestart = false
+	}
+	if probeFailed && !compatIncompatible && !out.NeedsRestart {
+		out.NeedsRestart = true
+	}
 	switch {
+	case compatIncompatible:
+		plugin := "Multica DSH 插件"
+		if compat != nil && compat.PluginLabel() != "" {
+			plugin = "Multica DSH 插件 " + compat.PluginLabel()
+		}
+		versionText := versionForCompat
+		if versionText == "" {
+			versionText = "当前版本"
+		}
+		requirement := ""
+		if compat != nil {
+			requirement = compat.Requirement
+		}
+		out.Message = "当前 DSH " + versionText + " 与 " + plugin + " 不兼容（插件要求 DSH 版本 " + requirement + "），daemon 不会注册 DSH 运行时。"
+		out.Hint = "请先切换到兼容版本（" + requirement + "）；切换后重启 daemon 生效。"
+		out.ProfileProbeDetail = out.Message
+	case probeFailed:
+		if probeDetail == "" {
+			probeDetail = "未返回 probe 结果"
+		}
+		out.Message = "DSH profile 探测失败：" + probeDetail + "；daemon 未注册 DSH 运行时。"
+		out.Hint = "请检查 DSH profile 与 Multica 插件安装，修复后重启 daemon。"
 	case out.Mismatch && actual == "":
 		out.Message = "daemon 尚未发现该工具的可执行文件，受管任务入口为 " + out.ExpectedDisplay + "。"
 	case out.Mismatch:
@@ -217,7 +301,7 @@ func buildHarnessDaemonRuntime(cfg Config, tool HarnessTool, view HarnessToolVie
 	case actual != "" && !sameExecutablePath(actual, view.CLIPath):
 		out.Message = "当前由 daemon 使用宿主路径 " + out.PathDisplay + "。"
 	}
-	if out.NeedsRestart {
+	if out.NeedsRestart && out.Hint == "" {
 		out.Hint = "重启 daemon 后重新探测任务入口；正在运行的任务可能中断。"
 	}
 	if !checked && actual == "" && out.Message == "" {
