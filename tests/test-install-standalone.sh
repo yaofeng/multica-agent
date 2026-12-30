@@ -49,8 +49,10 @@ Environment=PATH=@HARNESS_BIN@:@BIN_DIR@:/usr/local/bin:/usr/bin:/bin
 EOF
     printf '%s\n' "$version" >"$dir/VERSION"
     printf '# standalone %s\n' "$version" >"$dir/README.md"
-    mkdir -p "$dir/dsh-bundle"
+    mkdir -p "$dir/dsh-bundle" "$dir/deps"
     printf 'dsh-bundle-%s\n' "$version" >"$dir/dsh-bundle/dsh-runtime.tgz"
+    printf 'npm-bundle-%s\n' "$version" >"$dir/deps/npm.tgz"
+    printf 'pnpm-bundle-%s\n' "$version" >"$dir/deps/pnpm.tgz"
 }
 
 run_install() {
@@ -80,6 +82,7 @@ current_binary_version() { "$BIN_DIR/runtime-manager"; }
 CONFIG_DIR="$TMP/home/.config/multica-web"
 DATA_DIR="$TMP/home/.local/share/multica-web"
 DSH_BUNDLE_DEST="$DATA_DIR/dsh-bundle/dsh-runtime.tgz"
+DEPS_BUNDLE_DIR="$DATA_DIR/deps"
 ENV_FILE="$CONFIG_DIR/env"
 mkdir -p "$CONFIG_DIR"
 cat >"$CONFIG_DIR/daemon.env" <<'EOF'
@@ -101,6 +104,12 @@ check "v1 install configures MULTICA_DSH_PROFILE_BUNDLE in Web env file" \
     grep -Fqx "MULTICA_DSH_PROFILE_BUNDLE=$DSH_BUNDLE_DEST" "$ENV_FILE"
 check "v1 install injects MULTICA_DSH_PROFILE_BUNDLE into existing daemon.env" \
     grep -Fqx "MULTICA_DSH_PROFILE_BUNDLE=$DSH_BUNDLE_DEST" "$CONFIG_DIR/daemon.env"
+check "v1 install copies bundled npm dependency bundle to stable data dir" \
+    [ "$(cat "$DEPS_BUNDLE_DIR/npm.tgz" 2>/dev/null)" = "npm-bundle-0.1.0-v1" ]
+check "v1 install copies bundled pnpm dependency bundle to stable data dir" \
+    [ "$(cat "$DEPS_BUNDLE_DIR/pnpm.tgz" 2>/dev/null)" = "pnpm-bundle-0.1.0-v1" ]
+check "bundled dependency directory is private" \
+    [ "$(stat -c '%a' "$DEPS_BUNDLE_DIR" 2>/dev/null || stat -f '%Lp' "$DEPS_BUNDLE_DIR")" = "700" ]
 check "bundle env file is private" \
     [ "$(stat -c '%a' "$ENV_FILE" 2>/dev/null || stat -f '%Lp' "$ENV_FILE")" = "600" ]
 
@@ -150,6 +159,10 @@ check "v2 upgrade refreshes stable DSH runtime bundle" \
     [ "$(cat "$DSH_BUNDLE_DEST" 2>/dev/null)" = "dsh-bundle-0.1.0-v2" ]
 check "v2 upgrade keeps the single bundled env entry" \
     [ "$(grep -Fc "MULTICA_DSH_PROFILE_BUNDLE=" "$ENV_FILE")" = "1" ]
+check "v2 upgrade refreshes bundled offline npm dependency bundle" \
+    [ "$(cat "$DEPS_BUNDLE_DIR/npm.tgz" 2>/dev/null)" = "npm-bundle-0.1.0-v2" ]
+check "v2 upgrade refreshes bundled offline pnpm dependency bundle" \
+    [ "$(cat "$DEPS_BUNDLE_DIR/pnpm.tgz" 2>/dev/null)" = "pnpm-bundle-0.1.0-v2" ]
 
 # 3. Rolling back by reinstalling v1 switches current back correctly, and
 # removes MULTICA_CLAUDE_PATH when the managed Claude install is gone.
@@ -185,6 +198,8 @@ check "custom env file keeps operator notes and no duplicate bundle entry" \
     bash -c "grep -Fqx '# operator note' '$CUSTOM_CONFIG/env' && [ \"\$(grep -Fc 'MULTICA_DSH_PROFILE_BUNDLE=' '$CUSTOM_CONFIG/env')\" = '1' ]"
 check "bundled tgz is still staged for custom-env install" \
     [ "$(cat "$CUSTOM_DATA/dsh-bundle/dsh-runtime.tgz" 2>/dev/null)" = "dsh-bundle-0.1.0-v2" ]
+check "bundled offline dependency bundles are staged for custom-env install" \
+    bash -c "[ \"\$(cat '$CUSTOM_DATA/deps/npm.tgz' 2>/dev/null)\" = 'npm-bundle-0.1.0-v2' ] && [ \"\$(cat '$CUSTOM_DATA/deps/pnpm.tgz' 2>/dev/null)\" = 'pnpm-bundle-0.1.0-v2' ]"
 
 echo
 if [ "$FAILURES" -eq 0 ]; then

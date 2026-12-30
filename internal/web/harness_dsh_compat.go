@@ -548,6 +548,17 @@ func harnessProbeEnvironment(cfg Config, baseEnv []string) []string {
 		"PATH=" + pathValue,
 		"LC_ALL=C",
 		"LANG=C",
+		"COREPACK_ENABLE_DOWNLOAD_PROMPT=0",
+	}
+	corepackHome := strings.TrimSpace(environmentValue(baseEnv, "COREPACK_HOME"))
+	if corepackHome == "" {
+		corepackHome = strings.TrimSpace(cfg.Env("COREPACK_HOME"))
+	}
+	if corepackHome == "" {
+		corepackHome = strings.TrimSpace(environmentValue(cfg.Environ(), "COREPACK_HOME"))
+	}
+	if corepackHome != "" {
+		out = append(out, "COREPACK_HOME="+corepackHome)
 	}
 	dshHome := strings.TrimSpace(environmentValue(baseEnv, "DSH_HOME"))
 	if dshHome == "" {

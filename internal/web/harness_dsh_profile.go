@@ -38,9 +38,19 @@ type HarnessDSHProfileView struct {
 	Reason          string `json:"reason,omitempty"`
 	Detail          string `json:"detail,omitempty"`
 	BundleAvailable bool   `json:"bundle_available"`
+	BundleDisabled  bool   `json:"bundle_disabled,omitempty"`
 	BundleSource    string `json:"bundle_source,omitempty"`
 	BundlePath      string `json:"bundle_path,omitempty"`
 	BundleDisplay   string `json:"bundle_display,omitempty"`
+}
+
+// NeedsAttention controls whether the Harness DSH card renders the whole
+// "DSH 运行时 profile" section. A ready profile with a local bundle needs no
+// user action, so the section (status, paths, upload button and note) is
+// hidden; missing/invalid/disabled profiles or a missing bundle keep the
+// diagnostic and upload fallback visible.
+func (v HarnessDSHProfileView) NeedsAttention() bool {
+	return !v.OK || !v.BundleAvailable
 }
 
 func (v HarnessDSHProfileView) StateLabel() string {
@@ -241,9 +251,16 @@ func dshProfileGuidance(cfg Config, status dshProfileStatus) string {
 	manifest := harnessDisplayPath(status.ManifestPath, cfg.Home)
 	dir := harnessDisplayPath(status.Dir, cfg.Home)
 	bundle := resolveDSHProfileBundle(cfg)
+	bundleDisabled := bundle.Configured && strings.TrimSpace(bundle.Path) == ""
 	bundleHint := fmt.Sprintf("请在 Harness 页 DSH 卡片上传 %s 的 .tgz，或设置 %s=<tgz> 后重试自动安装。", harnessDSHPluginPackage, harnessDSHProfileBundleEnv)
-	if bundle.Path != "" {
+	if bundleDisabled {
+		bundleHint = fmt.Sprintf("当前已通过 %s= 显式禁用本地 bundle 与上传；如需自动初始化，请移除该空值配置或设置为 .tgz 路径后重启 Web。", harnessDSHProfileBundleEnv)
+	} else if bundle.Path != "" {
 		bundleHint = fmt.Sprintf("已找到本地 bundle（%s）；可在 Harness 页重试 DSH 安装/切换自动初始化，或上传新的 bundle .tgz。", harnessDisplayPath(bundle.Path, cfg.Home))
+	}
+	legacyUploadHint := "可在 Harness 页上传该 bundle .tgz。"
+	if bundleDisabled {
+		legacyUploadHint = fmt.Sprintf("当前已通过 %s= 显式禁用本地 bundle 与上传；如需上传或自动初始化，请先移除该空值配置或设置为 .tgz 路径后重启 Web。", harnessDSHProfileBundleEnv)
 	}
 	switch status.State {
 	case dshProfileStateMissing:
@@ -252,8 +269,8 @@ func dshProfileGuidance(cfg Config, status dshProfileStatus) string {
 		return fmt.Sprintf("DSH profile 不合法（%s）：%s。请确保 %s/dsh.profile.bundles 包含 %s，且该 bundle 已安装到 profile；仅写 dependencies 不会加载运行时。%s",
 			dir, status.Reason, filepath.Join(dir, "package.json"), harnessDSHPluginPackage, bundleHint)
 	case dshProfileStateLegacy:
-		return fmt.Sprintf("DSH profile 需要手动迁移（%s）：%s。请备份 profile，安装兼容的 %s bundle 并将 dsh.profile.bundles 改为加载 %s（仅写 dependencies 不会加载运行时）；可在 Harness 页上传该 bundle .tgz。",
-			dir, status.Reason, harnessDSHPluginPackage, harnessDSHPluginPackage)
+		return fmt.Sprintf("DSH profile 需要手动迁移（%s）：%s。请备份 profile，安装兼容的 %s bundle 并将 dsh.profile.bundles 改为加载 %s（仅写 dependencies 不会加载运行时）；%s",
+			dir, status.Reason, harnessDSHPluginPackage, harnessDSHPluginPackage, legacyUploadHint)
 	case dshProfileStateRuntimeMissing:
 		return fmt.Sprintf("DSH profile 缺少运行时（%s）：%s。%s", dir, status.Reason, bundleHint)
 	}
@@ -428,8 +445,13 @@ func defaultDSHProfileBundleInstall(ctx context.Context, cfg Config, binPath, bu
 		return errors.New("DSH 可执行文件不存在，无法安装 profile bundle")
 	}
 	env := harnessProbeEnvironment(cfg, baseEnv)
-	if harnessLookPathForEnv(cfg, baseEnv, "pnpm") == "" {
-		return &dshPnpmMissingError{Detail: dshPnpmMissingGuidance(cfg, baseEnv)}
+	if !probeHarnessDependency(cfg, baseEnv, "pnpm").Available {
+		// Try the same automatic repair exposed on the Harness page before
+		// failing: bundled offline package, corepack, then existing npm.
+		_ = repairHarnessDependencies(ctx, cfg, baseEnv, []string{"pnpm"})
+		if !probeHarnessDependency(cfg, baseEnv, "pnpm").Available {
+			return &dshPnpmMissingError{Detail: dshPnpmMissingGuidance(cfg, baseEnv)}
+		}
 	}
 	env = append(env, "npm_config_update_notifier=false", "npm_config_fund=false", "npm_config_audit=false")
 	cmd := exec.CommandContext(ctx, binPath, "plugin", "--profile", harnessDSHProbeProfile, "add", bundlePath)

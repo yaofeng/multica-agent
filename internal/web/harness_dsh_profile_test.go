@@ -47,6 +47,15 @@ func writeDSHTestBundle(t *testing.T, path, name, version, rangeExpr string) {
 	}
 }
 
+func writeTestPnpmInHarnessPATH(t *testing.T, home string) {
+	t.Helper()
+	path := filepath.Join(home, ".local", "bin", "pnpm")
+	writeHarnessFile(t, path, []byte("#!/bin/sh\necho 10.0.0\nexit 0\n"))
+	if err := os.Chmod(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func dshProfileTestConfig(env *testEnv, dshHome, bundle string) Config {
 	cfg := env.cfg
 	home := env.cfg.Home
@@ -201,6 +210,12 @@ func TestDefaultDSHProfileBundleInstallGeneratesBundleManifest(t *testing.T) {
 	bundlePath := filepath.Join(home, "bundles", "dsh-runtime.tgz")
 	writeDSHTestBundle(t, bundlePath, harnessDSHPluginPackage, "0.2.1-private.1", ">=0.2.2-rc.1 <0.3.0")
 	cfg := dshProfileTestConfig(env, dshHome, bundlePath)
+	// The probe requires a working pnpm --version, not merely a LookPath hit.
+	pnpmPath := filepath.Join(home, ".local", "bin", "pnpm")
+	writeHarnessFile(t, pnpmPath, []byte("#!/bin/sh\necho 10.0.0\nexit 0\n"))
+	if err := os.Chmod(pnpmPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	// Fake dsh: `plugin --profile multica add` installs the runtime and writes a
 	// package.json with only a dependencies entry (no dsh.profile.bundles).
@@ -244,6 +259,7 @@ func TestApplyHarnessVersionDSHAutoInstallsConfiguredBundle(t *testing.T) {
 	bundlePath := filepath.Join(home, "bundles", "dsh-runtime.tgz")
 	writeDSHTestBundle(t, bundlePath, harnessDSHPluginPackage, "0.2.1-private.1", ">=0.2.2-rc.1 <0.3.0")
 	cfg := dshProfileTestConfig(env, dshHome, bundlePath)
+	writeTestPnpmInHarnessPATH(t, home)
 	// Only cordis.patch.yml exists before the switch.
 	writeHarnessFile(t, filepath.Join(dshHome, "profiles", "multica", "cordis.patch.yml"), []byte("- id: llm-pi-ai\n"))
 	// Make the installed DSH binary handle both --probe and plugin add.
@@ -319,12 +335,14 @@ func TestDefaultDSHProfileBundleInstallPrechecksPnpmInHarnessPATH(t *testing.T) 
 		t.Fatal(err)
 	}
 	// The install environment PATH is empty; the shared Harness PATH adds
-	// ~/.local/bin, which is checked below.
+	// ~/.local/bin, which is checked below. Keep npm offline so automatic
+	// repair cannot fetch pnpm from a registry on a networked test host.
 	cfg.Environ = func() []string {
 		return []string{
 			"HOME=" + home,
 			"PATH=" + emptyBin,
 			"DSH_HOME=" + dshHome,
+			"NPM_CONFIG_OFFLINE=true",
 			harnessDSHProfileBundleEnv + "=" + bundlePath,
 		}
 	}
@@ -379,7 +397,7 @@ func TestDefaultDSHProfileBundleInstallPrechecksPnpmInHarnessPATH(t *testing.T) 
 	// A pnpm executable under the Harness PATH (~/.local/bin) satisfies the
 	// precheck and lets the fake dsh plugin install the profile.
 	pnpmPath := filepath.Join(home, ".local", "bin", "pnpm")
-	writeHarnessFile(t, pnpmPath, []byte("#!/bin/sh\nexit 0\n"))
+	writeHarnessFile(t, pnpmPath, []byte("#!/bin/sh\necho 10.0.0\nexit 0\n"))
 	if err := os.Chmod(pnpmPath, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -448,11 +466,14 @@ func TestApplyHarnessVersionDSHPnpmMissingReportsFullGuidance(t *testing.T) {
 	if err := os.MkdirAll(emptyBin, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// Keep npm offline so automatic repair cannot fetch pnpm from a registry
+	// on a networked test host.
 	cfg.Environ = func() []string {
 		return []string{
 			"HOME=" + home,
 			"PATH=" + emptyBin,
 			"DSH_HOME=" + dshHome,
+			"NPM_CONFIG_OFFLINE=true",
 			harnessDSHProfileBundleEnv + "=" + bundlePath,
 		}
 	}

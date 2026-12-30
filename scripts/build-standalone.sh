@@ -15,6 +15,7 @@ OUTPUT_DIR="$ROOT/dist"
 OFFLINE_DIR="$ROOT/offline"
 WITH_MULTICA="auto"
 WITH_DSH_BUNDLE="auto"
+WITH_DEPS="auto"
 while [ $# -gt 0 ]; do
     case "$1" in
         --version) [ $# -ge 2 ] || die "--version requires a value"; VERSION="$2"; shift 2 ;;
@@ -29,8 +30,10 @@ while [ $# -gt 0 ]; do
         --no-multica) WITH_MULTICA=0; shift ;;
         --with-dsh-bundle) WITH_DSH_BUNDLE=1; shift ;;
         --no-dsh-bundle) WITH_DSH_BUNDLE=0; shift ;;
+        --with-deps) WITH_DEPS=1; shift ;;
+        --no-deps) WITH_DEPS=0; shift ;;
         -h|--help)
-            echo "usage: build-standalone.sh [--version VERSION] [--arch amd64|arm64] [--output-dir DIR] [--offline-dir DIR] [--with-multica|--no-multica] [--with-dsh-bundle|--no-dsh-bundle]"
+            echo "usage: build-standalone.sh [--version VERSION] [--arch amd64|arm64] [--output-dir DIR] [--offline-dir DIR] [--with-multica|--no-multica] [--with-dsh-bundle|--no-dsh-bundle] [--with-deps|--no-deps]"
             exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
@@ -118,6 +121,30 @@ else
     info "no offline/dsh-bundle/dsh-runtime.tgz found; standalone package will not include the DSH runtime bundle"
 fi
 
+if [ "$WITH_DEPS" = "0" ]; then
+    :
+else
+    MISSING_DEPS=0
+    for dep_file in npm.tgz pnpm.tgz; do
+        src="$OFFLINE_DIR/deps/$dep_file"
+        if [ -f "$src" ]; then
+            mkdir -p "$STAGE/deps"
+            cp "$src" "$STAGE/deps/$dep_file"
+            chmod 0644 "$STAGE/deps/$dep_file"
+        else
+            MISSING_DEPS=1
+        fi
+    done
+    if [ "$MISSING_DEPS" = "1" ]; then
+        if [ "$WITH_DEPS" = "1" ]; then
+            die "--with-deps requested but $OFFLINE_DIR/deps/npm.tgz and pnpm.tgz are required (run scripts/prepare.sh or scripts/build-dependency-bundles.sh first)"
+        fi
+        info "no complete offline/deps bundle found; standalone package will not include offline npm/pnpm repair bundles"
+    else
+        info "bundling offline npm/pnpm dependency bundles from $OFFLINE_DIR/deps"
+    fi
+fi
+
 sha256_file() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | awk '{print $1}'
@@ -130,7 +157,7 @@ sha256_file() {
 (
     cd "$STAGE"
     : > SHA256SUMS
-    for file in runtime-manager install-standalone.sh VERSION systemd/multica-web.service systemd/multica-daemon@.service dsh-bundle/dsh-runtime.tgz; do
+    for file in runtime-manager install-standalone.sh VERSION systemd/multica-web.service systemd/multica-daemon@.service dsh-bundle/dsh-runtime.tgz deps/npm.tgz deps/pnpm.tgz; do
         [ -f "$file" ] || continue
         printf '%s  %s\n' "$(sha256_file "$file")" "$file" >> SHA256SUMS
     done

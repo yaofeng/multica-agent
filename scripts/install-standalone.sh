@@ -53,7 +53,9 @@ Installs runtime-manager into ~/.local/lib/multica-web/<version>, switches the
 current symlink, creates ~/.local/bin command symlinks, runs web-init (only
 fills missing secrets), installs any bundled @multica-ai/dsh-runtime bundle
 into the stable data directory and configures MULTICA_DSH_PROFILE_BUNDLE when
-unset, installs systemd --user unit files and enables multica-web.service.
+unset, stages bundled offline npm/pnpm dependency tarballs into the stable
+data directory for automatic repair, installs systemd --user unit files and
+enables multica-web.service.
 --offline also installs the bundled verified multica CLI without network
 access. --skip-cli keeps the host CLI untouched.
 USAGE
@@ -182,6 +184,23 @@ if [ -f "$DSH_BUNDLE_SRC" ]; then
         info "installed bundled DSH runtime bundle at $DSH_BUNDLE_DEST"
     fi
 fi
+
+# Stage release-bundled offline npm/pnpm tarballs in the stable data directory.
+# Web uses them automatically for root-free dependency repair when no explicit
+# MULTICA_NPM_BUNDLE / MULTICA_PNPM_BUNDLE override is configured.
+DEPS_BUNDLE_DIR="$DATA_DIR/deps"
+for dep_name in npm pnpm; do
+    dep_src="$SOURCE_DIR/deps/$dep_name.tgz"
+    [ -f "$dep_src" ] || continue
+    mkdir -p "$DEPS_BUNDLE_DIR"
+    chmod 0700 "$DEPS_BUNDLE_DIR" 2>/dev/null || true
+    dep_tmp="$DEPS_BUNDLE_DIR/.$dep_name.tgz.tmp.$$"
+    cp "$dep_src" "$dep_tmp" || { rm -f "$dep_tmp"; die "failed to stage offline $dep_name dependency bundle"; }
+    chmod 0644 "$dep_tmp" || { rm -f "$dep_tmp"; die "failed to set offline $dep_name bundle permissions"; }
+    move_replace "$dep_tmp" "$DEPS_BUNDLE_DIR/$dep_name.tgz" \
+        || { rm -f "$dep_tmp"; die "failed to install offline $dep_name dependency bundle at $DEPS_BUNDLE_DIR/$dep_name.tgz"; }
+    info "installed bundled offline $dep_name dependency bundle at $DEPS_BUNDLE_DIR/$dep_name.tgz"
+done
 
 # Optionally install the bundled verified multica CLI into ~/.local/bin.
 if [ "$SKIP_CLI" = "0" ]; then

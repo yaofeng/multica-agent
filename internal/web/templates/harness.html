@@ -76,6 +76,34 @@
 </div>
 {{end}}{{end}}
 <p class="error" id="harness-refresh-error" role="alert" hidden></p>
+<section class="card harness-deps-card" id="harness-deps-card" data-harness-deps data-deps-needs-repair="{{if .View.DependenciesNeedRepair}}true{{else}}false{{end}}">
+<header class="harness-deps-head">
+<div class="harness-deps-title">
+<h2>运行依赖</h2>
+<p class="muted">安装或切换 DSH 等组件前会确认 Node、npm、pnpm；缺失或不可用时可在此自动修复，无需 root。</p>
+</div>
+<span class="status-pill {{.View.DependenciesTone}}" data-harness-deps-overall>{{.View.DependenciesLabel}}</span>
+</header>
+<div class="harness-deps-list">
+{{range .View.Dependencies}}
+<div class="harness-deps-item" data-harness-dep="{{.Name}}" data-dep-state="{{.State}}" data-dep-available="{{if .Available}}true{{else}}false{{end}}">
+<div class="harness-deps-item-head">
+<strong>{{.Label}}</strong>
+<span class="status-pill {{.Tone}}" data-harness-dep-status>{{.StatusText}}</span>
+</div>
+{{if .Path}}<code class="harness-deps-path" data-harness-dep-path>{{.Display}}</code>{{end}}
+{{if .Detail}}<p class="harness-deps-detail" data-harness-dep-detail>{{.Detail}}</p>{{end}}
+{{if .RepairHint}}<p class="harness-deps-hint" data-harness-dep-hint>{{.RepairHint}}</p>{{end}}
+</div>
+{{end}}
+</div>
+<div class="harness-deps-actions">
+<button type="button" class="btn primary" id="harness-deps-repair" data-harness-deps-repair{{if not .View.DependenciesCanRepair}} hidden{{end}}{{if .View.ReadOnly}} disabled{{end}}><svg class="ico"><use href="#i-sync"/></svg>自动修复 npm / pnpm</button>
+<span class="muted" data-harness-deps-note>自动修复优先使用本地离线依赖包，其次复用 Node 自带 npm、corepack 或已有 npm；不需要 root，也不会自动安装 Node。离线或失败时按提示配置 PATH 或 MULTICA_NPM_BUNDLE / MULTICA_PNPM_BUNDLE。</span>
+</div>
+<p class="harness-deps-error" id="harness-deps-repair-error" role="alert" hidden></p>
+<p class="muted" id="harness-deps-repair-status" role="status" hidden></p>
+</section>
 <div class="harness-grid" id="harness-cards">
 {{range .View.Tools}}
 {{$toolID := .ID}}
@@ -109,8 +137,8 @@
 <div class="htext"><strong>与当前 Multica DSH 插件不兼容</strong><span>{{.Message}}</span></div>
 </div>
 {{end}}{{end}}
-{{if eq .ID "dsh"}}{{with .DSHProfile}}
-<section class="harness-card-section harness-dsh-profile-section" data-harness-dsh-profile data-dsh-profile-state="{{.State}}" data-dsh-profile-ok="{{if .OK}}true{{else}}false{{end}}" data-dsh-bundle-available="{{if .BundleAvailable}}true{{else}}false{{end}}" data-dsh-bundle-source="{{.BundleSource}}">
+{{if eq .ID "dsh"}}{{with .DSHProfile}}{{if .NeedsAttention}}
+<section class="harness-card-section harness-dsh-profile-section" data-harness-dsh-profile data-dsh-profile-state="{{.State}}" data-dsh-profile-ok="{{if .OK}}true{{else}}false{{end}}" data-dsh-bundle-available="{{if .BundleAvailable}}true{{else}}false{{end}}" data-dsh-bundle-disabled="{{if .BundleDisabled}}true{{else}}false{{end}}" data-dsh-bundle-source="{{.BundleSource}}">
 <header class="harness-section-head">
 <h3>DSH 运行时 profile</h3>
 <span class="status-pill {{.StateTone}}" data-harness-dsh-profile-state-label>{{.StateLabel}}</span>
@@ -122,6 +150,9 @@
 </div>
 </dl>
 {{if not .OK}}<p class="harness-dsh-profile-detail muted" data-harness-dsh-profile-detail>{{.Detail}}</p>{{end}}
+{{if .BundleDisabled}}
+<p class="muted harness-dsh-bundle-disabled-note" data-harness-dsh-bundle-disabled-note>已通过 MULTICA_DSH_PROFILE_BUNDLE= 显式禁用本地 bundle 上传与自动初始化；如需启用，请移除该空值配置或设置为 .tgz 路径后重启 Web。</p>
+{{else}}
 <div class="harness-dsh-bundle-actions">
 <label class="btn sm harness-upload-btn{{if $.View.ReadOnly}} disabled{{end}}">
 <svg class="ico"><use href="#i-upload"/></svg>上传 bundle (.tgz)
@@ -129,10 +160,11 @@
 </label>
 <span class="muted" data-harness-dsh-bundle-note>选择本地 @multica-ai/dsh-runtime .tgz；保存后会自动尝试初始化 multica profile，无需访问 GitHub。</span>
 </div>
+{{end}}
 <p class="error harness-dsh-bundle-error" id="harness-dsh-bundle-error" role="alert" hidden></p>
 <p class="muted" id="harness-dsh-bundle-status" role="status" hidden></p>
 </section>
-{{end}}{{end}}
+{{end}}{{end}}{{end}}
 <section class="harness-card-section harness-summary-section">
 <header class="harness-section-head">
 <h3>配置摘要</h3>
@@ -262,8 +294,9 @@
 <dl class="harness-detail-kv">
 <div><dt>CLI 入口</dt><dd><code>{{.CLIDisplay}}</code></dd></div>
 <div><dt>任务入口</dt><dd><code>{{.TaskEntryDisplay}}</code><span class="harness-inline-note">{{if .Direct}}直接执行{{else}}wrapper{{end}}</span></dd></div>
-<div><dt>Node 检查</dt><dd><span class="harness-check-state {{if eq .NodeCheck "可用"}}ok{{else}}warn{{end}}">{{.NodeCheck}}</span></dd></div>
-<div><dt>pnpm 检查</dt><dd><span class="harness-check-state {{if eq .PnpmCheck "可用"}}ok{{else}}warn{{end}}">{{.PnpmCheck}}</span></dd></div>
+{{range .Dependencies}}
+<div data-harness-detail-dep="{{.Name}}"><dt>{{.Name}} 检查</dt><dd><span class="harness-check-state {{.Tone}}">{{.StatusText}}</span>{{if .Path}} <code>{{.Display}}</code>{{end}}{{if .Detail}}<span class="harness-inline-note">{{.Detail}}</span>{{end}}</dd></div>
+{{end}}
 </dl>
 </section>
 {{with .Compatibility}}<section class="harness-detail-section" data-harness-detail-compat>

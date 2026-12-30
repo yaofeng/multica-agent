@@ -592,6 +592,26 @@ button.lnk{border:0;background:transparent;padding:0;min-height:0;box-shadow:non
 .harness-startup-jump:hover { background: #F8F5EC; color: var(--tx); }
 .harness-startup-jump .ico { width: 15px; height: 15px; }
 
+.harness-deps-card { padding: 16px 20px; border-radius: 16px; border-color: #E8EAF0; gap: 12px; box-shadow: 0 1px 2px rgba(16,24,40,.04), 0 10px 28px -22px rgba(16,24,40,.22); }
+.harness-deps-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.harness-deps-title { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.harness-deps-title h2 { font-size: 16px; line-height: 1.3; font-weight: 700; letter-spacing: -.01em; margin: 0; }
+.harness-deps-title p { font-size: 12.5px; line-height: 1.5; margin: 0; }
+.harness-deps-list { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.harness-deps-item { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 12px; border: 1px solid #E8EAF0; border-radius: 11px; background: #FAFBFC; }
+.harness-deps-item[data-dep-available="false"] { border-color: #F5D99B; background: #FFFCF4; }
+.harness-deps-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.harness-deps-item-head strong { font-size: 13px; font-weight: 700; color: var(--tx); white-space: nowrap; }
+.harness-deps-path { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 11.5px; color: var(--tx2); overflow-wrap: anywhere; }
+.harness-deps-detail, .harness-deps-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--tx3); overflow-wrap: anywhere; }
+.harness-deps-hint { color: #92400E; }
+.harness-deps-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.harness-deps-actions .btn { min-height: 36px; padding: 0 14px; border-radius: 9px; font-weight: 600; font-size: 13px; }
+.harness-deps-actions .muted { font-size: 12px; line-height: 1.45; flex: 1 1 280px; }
+.harness-deps-error { margin: 0; font-size: 12.5px; color: var(--er-t); }
+@media (max-width: 980px) { .harness-deps-list { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 620px) { .harness-deps-list { grid-template-columns: minmax(0, 1fr); } }
+
 .harness-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; align-items: stretch; }
 .harness-card { padding: 22px; border-radius: 16px; border-color: #E8EAF0; gap: 16px; box-shadow: 0 1px 2px rgba(16,24,40,.04), 0 10px 28px -22px rgba(16,24,40,.22); }
 .harness-card-header { display: flex; align-items: center; gap: 12px; min-width: 0; }

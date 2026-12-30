@@ -11,6 +11,7 @@
 | 配置与机密 | `~/.config/multica-web/`、`secrets/`（0700 / 0600）、`admin-password.txt`、`env` |
 | 状态目录 | `~/.local/share/multica-web/state.json` 与锁文件（0700） |
 | DSH runtime bundle | `~/.local/share/multica-web/dsh-bundle/dsh-runtime.tgz`（随独立部署发行包安装，版本切换后保留） |
+| 离线依赖包 | `~/.local/share/multica-web/deps/npm.tgz`、`pnpm.tgz`（随独立部署发行包安装，用于无 root / 无网络自动修复 npm、pnpm） |
 | systemd unit | `~/.config/systemd/user/multica-web.service`、`multica-daemon@.service` |
 | Multica CLI | 优先复用宿主 `PATH` 中的 `multica` 或 `MULTICA_CLI_PATH`；可安装到 `~/.local/bin/multica` |
 | 运行工作区 | `~/.multica-runs` |
@@ -33,14 +34,25 @@
 - 只有配置同步生成的 `cordis.patch.yml`、或只在 `dependencies` 里写 `@multica-ai/dsh-runtime` 都不算有效 profile：DSH 不会从 `dependencies` 加载运行时，安装/切换版本前的 `dsh --profile multica --probe` 校验会报 `profile "multica" does not exist`。
 - 旧版 `dsh-profile-multica` bundle 不会自动迁移，需要手动备份并改到 `@multica-ai/dsh-runtime`。
 
-使用 DSH 的插件安装（`dsh plugin --profile multica add <bundle>`）还需要宿主 `PATH` 中有 `pnpm`：DSH 的插件管理由 pnpm 执行，缺少 pnpm 时会在创建 profile 后以 `spawn pnpm ENOENT` / `pnpm was not found` 失败。请先安装 pnpm（例如 `npm install -g pnpm`），并用 `command -v pnpm` 确认路径；若 pnpm 不在 Web 服务读取的 `PATH` 中，将其 bin 目录追加到 `~/.config/multica-web/env` 的 `PATH`（例如 `PATH=/path/to/pnpm-bin:/usr/local/bin:/usr/bin:/bin`），然后执行 `systemctl --user restart multica-web.service`。Web 在自动初始化 profile 前会按 Harness `PATH` 预检 pnpm，缺失时直接返回安装与 PATH 配置指引，不再只展示被截断的 DSH 底层输出；详细插件安装日志位于 `~/.dsh/profiles/multica/.plugin-manager/logs/pnpm.log`（可用 `DSH_HOME` 覆盖前缀）。
+使用 DSH 的插件安装（`dsh plugin --profile multica add <bundle>`）还需要宿主 `PATH` 中有 `pnpm`（Node 自带的 `npm` 也用于版本安装）：DSH 的插件管理由 pnpm 执行，缺少 pnpm 时会在创建 profile 后以 `spawn pnpm ENOENT` / `pnpm was not found` 失败。
+
+### 运行依赖检测与自动修复（npm / pnpm）
+
+Harness 页顶部「运行依赖」卡片会确认并提示 `node`、`npm`、`pnpm`、`corepack（可选）` 的状态：未检测到、不可用（存在但 `--version` 失败）、可用版本与路径都会显示；存在缺失或不可用时显示「需要处理」和修复建议。安装/切换 DSH 或安装组件版本前，系统也会先做同样的确认并自动尝试修复，无需手工执行命令：
+
+1. **随包离线依赖包（首选，无需 root、无需联网）**：`install-standalone.sh` 会把发行包内的 `deps/npm.tgz`、`deps/pnpm.tgz` 安装到稳定数据目录 `~/.local/share/multica-web/deps/`；Web 自动发现并解压到用户可写的 Harness 目录（`~/.local/share/multica-harness/lib/node_modules/` 并生成 `bin/npm`、`bin/pnpm` 入口），不依赖现有 npm/pnpm、不访问 npm registry。`pnpm` 离线包固定为纯 JS 的 `10.34.10`（pnpm 12+ 首次运行会下载原生二进制，不适合离线修复）。
+2. **复用 Node 自带 npm（无需联网）**：缺少 npm 时，若宿主的 Node 安装目录自带 `lib/node_modules/npm/bin/npm-cli.js`，Web 生成 `bin/npm` 包装入口直接复用。
+3. **corepack 修复 pnpm**：存在 `corepack` 时执行 `corepack enable --install-directory <临时目录> pnpm`，解析生成的 symlink 真实目标后在 Harness `bin/pnpm` 原子创建入口（复制普通脚本或按新目录重写相对链接），失败时恢复原入口且不残留悬空链接；离线主机需要 corepack 已有 pnpm 缓存。
+4. **已有 npm 安装 pnpm**：没有 corepack 或 corepack 失败时，使用可用 npm 安装到用户可写的 Harness prefix（`--prefix ~/.local/share/multica-harness`），不需要 sudo；离线主机需要 npm 缓存或可用 registry。
+
+可在卡片点击「自动修复 npm / pnpm」（`POST /api/harness/deps/repair`），也可等待 DSH/组件安装前自动触发。接口同步返回最终 JSON 报告：后端修复总超时 4 分钟，Web 为该响应保留 4.5 分钟写期限（HTTP 服务写超时提升至 6 分钟，覆盖版本安装等长操作），前端等待 5 分钟，避免在线 npm/corepack 修复超过 30 秒时被断开而拿不到结果。**失败降级**：系统不会自动安装 Node，也不会提权；若缺少 Node、离线包缺失/校验失败、corepack 无缓存且 npm 无法访问 registry，修复会停止并返回具体尝试与降级指引，不破坏已有依赖。此时仍可手动修复：`npm install -g pnpm` + `command -v pnpm`，把 bin 目录加入 `~/.config/multica-web/env` 的 `PATH`（例如 `PATH=/path/to/bin:/usr/local/bin:/usr/bin:/bin`）并执行 `systemctl --user restart multica-web.service`；离线环境可在 `~/.config/multica-web/env` 配置 `MULTICA_NPM_BUNDLE` / `MULTICA_PNPM_BUNDLE` 指向本地 npm/pnpm `.tgz`（显式空值可禁用内置离线包），或准备已初始化好的 DSH profile 后使用页面兜底上传。详细插件安装日志位于 `~/.dsh/profiles/multica/.plugin-manager/logs/pnpm.log`（可用 `DSH_HOME` 覆盖前缀）。
 
 `@multica-ai/dsh-runtime` 不在公共 npm 上，但独立部署不再要求用户自己去 GitHub 编译或手工准备 `.tgz`：
 
 - **随发行包内置**：`.github/workflows/docker-publish.yml` 的 `standalone` job 在构建安装包前调用 `scripts/build-dsh-bundle.sh`，从与容器镜像相同的源码（`multica-ai/dsh-multica-runtime`）构建 `@multica-ai/dsh-runtime` bundle，并打包到安装包的 `dsh-bundle/dsh-runtime.tgz`（纳入 `SHA256SUMS`）。
 - **安装时自动配置**：`install-standalone.sh` 会把包内 bundle 复制到稳定数据目录 `~/.local/share/multica-web/dsh-bundle/dsh-runtime.tgz`（升级/回滚版本后仍保留），并在 `~/.config/multica-web/env` 未声明 `MULTICA_DSH_PROFILE_BUNDLE` 时追加该路径；已有的显式配置（包括空值禁用）保持不变。
 - **运行时自动初始化**：未显式配置 `MULTICA_DSH_PROFILE_BUNDLE` 时，Web 自动使用数据目录中的内置 bundle。安装或切换 DSH 版本前，verify 阶段会调用 `dsh plugin --profile multica add <bundle>` 并补全 `dsh.profile.bundles`，无需 GitHub 或手动设置环境变量。
-- **页面兜底上传**：旧安装包或使用外部 bundle 时，可在 Harness 页 DSH 卡片的「DSH 运行时 profile」区域查看 profile 与 bundle 状态，并直接上传本地 `@multica-ai/dsh-runtime` 的 `.tgz`。上传接口校验 `package/package.json` 包名后原子保存到本地 bundle 路径（显式配置了 `MULTICA_DSH_PROFILE_BUNDLE` 时保存到该路径，否则保存到数据目录），若已安装 DSH 会立即尝试初始化 profile；整个过程不访问 GitHub。
+- **页面兜底上传**：旧安装包或使用外部 bundle 时，可在 Harness 页 DSH 卡片的「DSH 运行时 profile」区域查看 profile 与 bundle 状态，并直接上传本地 `@multica-ai/dsh-runtime` 的 `.tgz`。上传接口校验 `package/package.json` 包名后原子保存到本地 bundle 路径（显式配置了 `MULTICA_DSH_PROFILE_BUNDLE` 时保存到该路径，否则保存到数据目录），若已安装 DSH 会立即尝试初始化 profile；整个过程不访问 GitHub。当 profile 已就绪且本地 bundle 可用时，整个「DSH 运行时 profile」区块（含路径、状态、上传按钮与说明）在页面上隐藏；仅缺失、不合法、未初始化、被禁用或 bundle 不可用时显示。显式设置 `MULTICA_DSH_PROFILE_BUNDLE=` 为空表示禁用自动初始化与上传，此时区块会说明解除方式并隐藏上传控件，避免出现可点击但请求 400 的矛盾交互。
 - **手动方式（可选）**：也可继续在宿主机手工安装或覆盖本地 bundle：
 
 ```bash
@@ -53,7 +65,7 @@ echo 'MULTICA_DSH_PROFILE_BUNDLE=/path/to/multica-ai-dsh-runtime-<version>.tgz' 
 systemctl --user restart multica-web.service
 ```
 
-- 自动初始化使用本地 `.tgz`，不访问 GitHub；但 `dsh plugin` 由宿主 pnpm 执行，需按上文确保 Web 服务 `PATH` 中可找到 `pnpm`，且若需解析 pnpm peer 依赖，可能访问 npm registry 或需要本机已有的 pnpm store。完全离线的主机请先准备 pnpm 与 pnpm store（或已初始化好的 profile），再安装/切换 DSH；bundle 本身已随发行包离线提供。
+- 自动初始化使用本地 `.tgz`，不访问 GitHub；但 `dsh plugin` 由宿主 pnpm 执行，Web 会优先用随包离线 pnpm 自动修复缺失/不可用的 pnpm 后再执行；若需解析 pnpm peer 依赖，可能访问 npm registry 或需要本机已有的 pnpm store。完全离线的主机可通过内置 `deps/pnpm.tgz` 获得可执行的 pnpm，但 `dsh plugin` 解析 peer 依赖仍可能需要本地 pnpm store 或已初始化好的 profile；bundle 本身已随发行包离线提供。
 - 未找到任何本地 bundle（例如旧安装包且未上传）且 profile 缺失或不合法时，安装/切换会在 verify 阶段失败，清理暂存目录并保留当前版本软链与选择，页面给出上传入口与修复指引；npm 下载/安装失败会单独显示为安装失败，与 profile 问题区分。
 - 将 `MULTICA_DSH_PROFILE_BUNDLE` 显式设为空值可禁用独立部署的内置 bundle 自动初始化；`~/.config/multica-web/env` 会提供给 Web 服务进程；daemon 侧只读取宿主 profile，不需要重复设置。
 - 需要自行构建 bundle 时（例如内部镜像/离线环境），在可联网构建机执行 `scripts/build-dsh-bundle.sh --output-file offline/dsh-bundle/dsh-runtime.tgz`，或直接使用 `scripts/prepare.sh` 生成的 `offline/dsh-bundle/dsh-runtime.tgz`。
@@ -83,10 +95,10 @@ cd "multica-web-standalone-linux-amd64-${VERSION}"
 
 ## 构建离线发布包
 
-构建阶段不联网：先执行 `scripts/prepare.sh` 生成 `offline/vendor`、`offline/bin/multica`（含版本戳）与 `offline/dsh-bundle/dsh-runtime.tgz`；仅构建 standalone 时也可单独运行 `scripts/build-dsh-bundle.sh` 生成同一 bundle。然后运行：
+构建阶段不联网：先执行 `scripts/prepare.sh` 生成 `offline/vendor`、`offline/bin/multica`（含版本戳）、`offline/dsh-bundle/dsh-runtime.tgz` 与 `offline/deps/{npm,pnpm}.tgz`；仅构建 standalone 时也可单独运行 `scripts/build-dsh-bundle.sh` 生成 bundle，并运行 `scripts/build-dependency-bundles.sh --output-dir offline/deps` 生成离线 npm/pnpm 依赖包。然后运行：
 
 ```bash
-scripts/build-standalone.sh --version 0.1.0 --arch amd64 --with-dsh-bundle
+scripts/build-standalone.sh --version 0.1.0 --arch amd64 --with-dsh-bundle --with-deps
 ```
 
 产物：`dist/multica-web-standalone-linux-amd64-0.1.0.tar.gz` 与 `.sha256`。包内包含：
@@ -94,11 +106,12 @@ scripts/build-standalone.sh --version 0.1.0 --arch amd64 --with-dsh-bundle
 - `runtime-manager`（`CGO_ENABLED=0` 静态交叉编译）
 - 可选离线 `multica`（来自 `offline/bin/multica`，含 `multica.version`）
 - `dsh-bundle/dsh-runtime.tgz`（若 `offline/dsh-bundle/dsh-runtime.tgz` 存在；`--with-dsh-bundle` 要求必须存在）
+- `deps/npm.tgz`、`deps/pnpm.tgz`（来自 `offline/deps/`；`--with-deps` 要求必须存在）
 - `install-standalone.sh`
 - `systemd/multica-web.service`、`systemd/multica-daemon@.service` 模板
 - `SHA256SUMS`、`VERSION`、`README.md`
 
-`--arch arm64` 可构建其他架构；`--no-multica`/`--with-multica` 控制是否附带 CLI；`--no-dsh-bundle` 可在明确不需要 DSH 时省略内置 bundle。
+`--arch arm64` 可构建其他架构；`--no-multica`/`--with-multica` 控制是否附带 CLI；`--no-dsh-bundle` 可在明确不需要 DSH 时省略内置 bundle；`--no-deps` 可省略离线 npm/pnpm 依赖包。
 
 ## 安装、升级与回滚
 
@@ -114,8 +127,9 @@ cd multica-web-standalone-linux-amd64-0.1.0
 2. 创建 `~/.local/bin` 下四个命令软链（`argv[0]` 分发保持兼容）；
 3. 调用 `web-init` 初始化管理员口令、摘要、主密钥与 TLS 素材（**只补缺，不覆盖**已有机密）；
 4. 若包内附带 `dsh-bundle/dsh-runtime.tgz`，复制到 `~/.local/share/multica-web/dsh-bundle/dsh-runtime.tgz`，并在 `~/.config/multica-web/env` 未设置 `MULTICA_DSH_PROFILE_BUNDLE` 时写入该路径（不覆盖已有显式配置）；
-5. 若包内附带 `multica`，调用 `runtime-manager install-cli --offline-dir` 校验 SHA-256 后安装到 `~/.local/bin/multica`（已有非托管二进制会先备份为 `multica.bak.<时间戳>`）；
-6. 渲染 systemd user unit（并在已有 `daemon.env` 时补入内置 bundle 路径）并尝试 `systemctl --user enable --now multica-web.service`。
+5. 若包内附带 `deps/npm.tgz`、`deps/pnpm.tgz`，原子复制到稳定数据目录 `~/.local/share/multica-web/deps/`，供 Web 自动修复 npm/pnpm 使用（升级/回滚后仍保留）；
+6. 若包内附带 `multica`，调用 `runtime-manager install-cli --offline-dir` 校验 SHA-256 后安装到 `~/.local/bin/multica`（已有非托管二进制会先备份为 `multica.bak.<时间戳>`）；
+7. 渲染 systemd user unit（并在已有 `daemon.env` 时补入内置 bundle 路径）并尝试 `systemctl --user enable --now multica-web.service`。
 
 常用参数：`--offline`（纯离线，要求包内附 CLI）、`--skip-cli`（不动宿主 CLI）、`--no-start`（只安装不启动）、`--profile <p>`（默认 `main`）、`--source-dir <dir>`。
 
@@ -175,6 +189,8 @@ rm -f ~/.local/bin/runtime-manager ~/.local/bin/render-config ~/.local/bin/multi
 | `MULTICA_CLI_DOWNLOAD_BASE_URL` | 在线下载基础 URL | GitHub release 地址 |
 | `MULTICA_CODEX_WRAPPER_PATH` / `MULTICA_DSH_WRAPPER_PATH` | wrapper 路径 | `~/.local/bin/...` |
 | `MULTICA_DSH_PROFILE_BUNDLE` | 本地 `@multica-ai/dsh-runtime` bundle `.tgz` 路径；显式设置优先（设为空值禁用自动初始化）；未设置时自动使用随包安装的 `~/.local/share/multica-web/dsh-bundle/dsh-runtime.tgz`，在 DSH 安装/切换前初始化 `multica` profile | 安装包内置 bundle（由 `install-standalone.sh` 写入 `env`） |
+| `MULTICA_NPM_BUNDLE` | 本地离线 npm 包 `.tgz` 路径，用于自动修复缺失/不可用的 npm；显式设置优先（设为空值禁用内置离线包）；未设置时自动使用 `~/.local/share/multica-web/deps/npm.tgz` | 安装包内置离线包（稳定数据目录） |
+| `MULTICA_PNPM_BUNDLE` | 本地离线 pnpm 纯 JS 包 `.tgz` 路径，用于自动修复缺失/不可用的 pnpm；显式设置优先（设为空值禁用内置离线包）；未设置时自动使用 `~/.local/share/multica-web/deps/pnpm.tgz` | 安装包内置离线包（稳定数据目录） |
 
 `~/.config/multica-web/env` 会被 `multica-web.service` 作为 `EnvironmentFile` 读取，可用于追加 `PATH`、`CODEX_HOME`、`DSH_HOME` 等宿主工具路径配置。
 

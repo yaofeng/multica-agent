@@ -313,6 +313,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/harness/versions", s.handleHarnessVersions)
 	mux.HandleFunc("POST /api/harness/version/apply", s.handleHarnessVersionApply)
 	mux.HandleFunc("POST /api/harness/dsh/bundle", s.handleHarnessDSHBundleUpload)
+	mux.HandleFunc("POST /api/harness/deps/repair", s.handleHarnessDepsRepair)
 	mux.HandleFunc("GET /api/harness/startup", s.handleHarnessStartupAPI)
 	mux.HandleFunc("GET /api/web/version", s.handleWebVersionAPI)
 	mux.HandleFunc("POST /api/web/upgrade", s.handleWebUpgrade)
@@ -752,19 +753,33 @@ func (s *Server) ServeContext(ctx context.Context) error {
 	return s.serveContext(ctx, nil)
 }
 
+const (
+	adminServerReadHeaderTimeout = 5 * time.Second
+	adminServerReadTimeout       = 10 * time.Second
+	// Longest admin operation is a version apply (5-minute context); keep the
+	// response write window wide enough to always deliver the final JSON status
+	// instead of cutting long npm/corepack repairs off at 30 seconds.
+	adminServerWriteTimeout = 6 * time.Minute
+	adminServerIdleTimeout  = 60 * time.Second
+)
+
+func newAdminHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: adminServerReadHeaderTimeout,
+		ReadTimeout:       adminServerReadTimeout,
+		WriteTimeout:      adminServerWriteTimeout,
+		IdleTimeout:       adminServerIdleTimeout,
+	}
+}
+
 func (s *Server) serveContext(ctx context.Context, onReady func()) error {
 	listener, err := net.Listen("tcp", s.cfg.ListenAddr)
 	if err != nil {
 		return err
 	}
 	scheme := s.scheme()
-	server := &http.Server{
-		Handler:           s.handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
+	server := newAdminHTTPServer(s.handler)
 	if scheme == SchemeHTTPS {
 		server.TLSConfig = &tls.Config{Certificates: []tls.Certificate{s.cert}, MinVersion: tls.VersionTLS12}
 	}

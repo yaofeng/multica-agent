@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -394,8 +393,7 @@ type HarnessToolView struct {
 	LatestKnown     bool                      `json:"latest_known"`
 	RegistryError   string                    `json:"registry_error,omitempty"`
 	Versions        []HarnessVersionView      `json:"versions,omitempty"`
-	nodeCheck       string
-	pnpmCheck       string
+	Dependencies    []HarnessDependencyView   `json:"dependencies,omitempty"`
 }
 
 // Template helpers keep presentation labels derived from the same view data
@@ -482,43 +480,6 @@ func (v HarnessToolView) KeyTone() string {
 	default:
 		return "muted"
 	}
-}
-
-func harnessBinaryCheck(name string) string {
-	if _, err := exec.LookPath(name); err == nil {
-		return "可用"
-	}
-	return "未检测到"
-}
-
-func (v HarnessToolView) NodeCheck() string {
-	if v.nodeCheck != "" {
-		return v.nodeCheck
-	}
-	return harnessBinaryCheckWithLookPath(nil, "node")
-}
-
-func (v HarnessToolView) PnpmCheck() string {
-	if v.pnpmCheck != "" {
-		return v.pnpmCheck
-	}
-	return harnessBinaryCheckWithLookPath(nil, "pnpm")
-}
-
-// harnessBinaryCheckWithLookPath checks node/pnpm through the shared Harness
-// PATH when cfg is available, so Web probes match the daemon's tool runtime.
-func harnessBinaryCheckWithLookPath(cfg *Config, name string) string {
-	if cfg == nil {
-		if _, err := exec.LookPath(name); err == nil {
-			return "可用"
-		}
-		return "未检测到"
-	}
-	resolved := harnessLookPath(*cfg, name)
-	if resolved != "" {
-		return "可用"
-	}
-	return "未检测到"
 }
 
 type HarnessStartupItem struct {
@@ -619,23 +580,68 @@ func (v *HarnessStartupRecord) NeedsAttention() bool {
 }
 
 type HarnessPageView struct {
-	NativeMode   bool                  `json:"-"`
-	ReadOnly     bool                  `json:"read_only,omitempty"`
-	Container    string                `json:"container"`
-	User         string                `json:"user"`
-	MagpieState  string                `json:"magpie_state"`
-	MagpieLabel  string                `json:"magpie_label"`
-	MagpieTarget string                `json:"magpie_target,omitempty"`
-	GeneratedAt  string                `json:"generated_at"`
-	Tools        []HarnessToolView     `json:"tools"`
-	Startup      *HarnessStartupRecord `json:"startup_record,omitempty"`
-	LastSync     *SyncResultView       `json:"last_sync,omitempty"`
+	NativeMode   bool                    `json:"-"`
+	ReadOnly     bool                    `json:"read_only,omitempty"`
+	Container    string                  `json:"container"`
+	User         string                  `json:"user"`
+	MagpieState  string                  `json:"magpie_state"`
+	MagpieLabel  string                  `json:"magpie_label"`
+	MagpieTarget string                  `json:"magpie_target,omitempty"`
+	GeneratedAt  string                  `json:"generated_at"`
+	Tools        []HarnessToolView       `json:"tools"`
+	Dependencies []HarnessDependencyView `json:"dependencies,omitempty"`
+	Startup      *HarnessStartupRecord   `json:"startup_record,omitempty"`
+	LastSync     *SyncResultView         `json:"last_sync,omitempty"`
 }
 
 // ShowStartupBanner controls whether the attention banner is rendered above
 // the Harness cards. The detailed startup record below is always available.
 func (v HarnessPageView) ShowStartupBanner() bool {
 	return v.Startup != nil && v.Startup.NeedsAttention()
+}
+
+// DependenciesNeedRepair reports whether any required runtime dependency
+// (Node/npm/pnpm) is missing or unusable. Corepack is optional and never blocks.
+func (v HarnessPageView) DependenciesNeedRepair() bool {
+	for _, dep := range v.Dependencies {
+		if dep.Required && !dep.Available {
+			return true
+		}
+	}
+	return false
+}
+
+// DependenciesCanRepair reports whether the Web auto-repair action has a
+// meaningful path to try: Node must be usable (repair never installs Node) and
+// at least one of npm/pnpm must be missing or unavailable.
+func (v HarnessPageView) DependenciesCanRepair() bool {
+	nodeAvailable := false
+	targetMissing := false
+	for _, dep := range v.Dependencies {
+		switch dep.Name {
+		case "node":
+			nodeAvailable = dep.Available
+		case "npm", "pnpm":
+			if !dep.Available {
+				targetMissing = true
+			}
+		}
+	}
+	return nodeAvailable && targetMissing
+}
+
+func (v HarnessPageView) DependenciesTone() string {
+	if v.DependenciesNeedRepair() {
+		return "warn"
+	}
+	return "ok"
+}
+
+func (v HarnessPageView) DependenciesLabel() string {
+	if v.DependenciesNeedRepair() {
+		return "需要处理"
+	}
+	return "依赖就绪"
 }
 
 func harnessDisplayPath(path, home string) string {
@@ -678,8 +684,6 @@ func buildHarnessToolView(cfg Config, selection harnessSelection, tool HarnessTo
 		Package:         tool.Package,
 		Direct:          tool.Direct,
 		InstallSource:   "镜像预装",
-		nodeCheck:       harnessBinaryCheckWithLookPath(&cfg, "node"),
-		pnpmCheck:       harnessBinaryCheckWithLookPath(&cfg, "pnpm"),
 		InitialVersion:  selection.Initial[tool.ID],
 		CurrentVersion:  selection.Current[tool.ID],
 		PreviousVersion: selection.Previous[tool.ID],

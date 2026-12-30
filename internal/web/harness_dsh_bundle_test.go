@@ -68,6 +68,81 @@ func TestResolveDSHProfileBundleFallsBackToBundledDataDir(t *testing.T) {
 	if view.BundleAvailable || view.BundleLabel() != "已禁用（环境变量为空）" {
 		t.Fatalf("disabled profile bundle view = %+v", view)
 	}
+	if !view.BundleDisabled || view.BundleSource != harnessDSHProfileBundleSourceEnv {
+		t.Fatalf("disabled profile bundle flags = %+v", view)
+	}
+}
+
+func TestDSHProfileDisabledBundleHidesUploadAndExplainsRecovery(t *testing.T) {
+	env, _ := setupHarnessTestEnv(t, map[string]string{"dsh": "0.3.0-rc.5", "codex": "1.0.0", "claude": "1.0.0"})
+	home := env.cfg.Home
+	cfg := dshProfileTestConfig(env, filepath.Join(home, ".dsh"), "")
+	baseEnv := cfg.Environ
+	cfg.Env = func(string) string { return "" }
+	cfg.Environ = func() []string {
+		return append(baseEnv(), harnessDSHProfileBundleEnv+"=")
+	}
+	if _, err := ensureHarnessInitialized(cfg); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, _ := loginSession(t, srv)
+	page := performRequest(srv, http.MethodGet, "/harness", nil, nil, session)
+	if page.Code != http.StatusOK {
+		t.Fatalf("GET /harness status = %d", page.Code)
+	}
+	body := page.Body.String()
+	for _, want := range []string{
+		`data-harness-dsh-profile`,
+		`data-dsh-bundle-available="false"`,
+		`data-dsh-bundle-disabled="true"`,
+		`data-harness-dsh-bundle-disabled-note`,
+		harnessDSHProfileBundleEnv + "=",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("disabled bundle page missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"harness-dsh-bundle-input", "上传 bundle (.tgz)"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("disabled bundle page still rendered upload control %q", forbidden)
+		}
+	}
+	api := performRequest(srv, http.MethodGet, "/api/harness", nil, nil, session)
+	if api.Code != http.StatusOK {
+		t.Fatalf("GET /api/harness status = %d", api.Code)
+	}
+	apiData := map[string]any{}
+	if err := json.Unmarshal(api.Body.Bytes(), &apiData); err != nil {
+		t.Fatal(err)
+	}
+	tools, _ := apiData["tools"].([]any)
+	found := false
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		if tool["id"] != "dsh" {
+			continue
+		}
+		profile, _ := tool["dsh_profile"].(map[string]any)
+		if profile["bundle_disabled"] == true && profile["bundle_available"] == false && profile["bundle_source"] == harnessDSHProfileBundleSourceEnv {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("API should report disabled DSH bundle: %+v", apiData)
+	}
+	csrf := overviewCSRF(t, srv, session)
+	valid := dshTestBundleBytes(t, harnessDSHPluginPackage, "0.2.1-private.1", ">=0.2.2-rc.1 <0.3.0")
+	rec, data := dshBundleUploadRequest(t, srv, session, csrf, "dsh-runtime.tgz", valid)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("disabled bundle upload status = %d %v", rec.Code, data)
+	}
+	if msg, _ := data["error"].(string); !strings.Contains(msg, harnessDSHProfileBundleEnv) {
+		t.Fatalf("disabled bundle upload error = %q", msg)
+	}
 }
 
 func TestApplyHarnessVersionDSHAutoInstallsBundledDataDirBundle(t *testing.T) {
@@ -75,6 +150,7 @@ func TestApplyHarnessVersionDSHAutoInstallsBundledDataDirBundle(t *testing.T) {
 	home := env.cfg.Home
 	dshHome := filepath.Join(home, ".dsh")
 	cfg := dshProfileTestConfig(env, dshHome, "")
+	writeTestPnpmInHarnessPATH(t, home)
 	bundled := filepath.Join(cfg.DataDir, harnessDSHProfileBundleDirName, harnessDSHProfileBundleFileName)
 	writeDSHTestBundle(t, bundled, harnessDSHPluginPackage, "0.2.1-private.1", ">=0.2.2-rc.1 <0.3.0")
 	writeHarnessFile(t, filepath.Join(dshHome, "profiles", "multica", "cordis.patch.yml"), []byte("- id: llm-pi-ai\n"))
@@ -185,6 +261,14 @@ func TestHarnessDSHBundleUploadEndpointInstallsProfile(t *testing.T) {
 	valid := dshTestBundleBytes(t, harnessDSHPluginPackage, "0.2.1-private.1", ">=0.2.2-rc.1 <0.3.0")
 	dest := filepath.Join(cfg.DataDir, harnessDSHProfileBundleDirName, harnessDSHProfileBundleFileName)
 
+	// Before the profile is initialized the section and upload fallback are
+	// visible so the user can act on the missing profile.
+	before := performRequest(srv, http.MethodGet, "/harness", nil, nil, session)
+	if before.Code != http.StatusOK || !strings.Contains(before.Body.String(), "data-harness-dsh-profile") ||
+		!strings.Contains(before.Body.String(), "harness-dsh-bundle-input") {
+		t.Fatalf("harness page should show DSH profile section when missing (status=%d)", before.Code)
+	}
+
 	if rec, _ := dshBundleUploadRequest(t, srv, nil, "", "dsh-runtime.tgz", valid); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated upload status = %d, want 401", rec.Code)
 	}
@@ -237,12 +321,62 @@ func TestHarnessDSHBundleUploadEndpointInstallsProfile(t *testing.T) {
 	if page.Code != http.StatusOK {
 		t.Fatalf("GET /harness status = %d", page.Code)
 	}
-	for _, want := range []string{
-		`data-harness-dsh-profile`, `data-dsh-profile-state="ok"`, `data-dsh-bundle-available="true"`,
-		`data-harness-dsh-bundle-input`, "上传 bundle (.tgz)", "DSH 运行时 profile",
-	} {
+	// Once the profile is ready and the bundle is available the entire section
+	// is hidden; the API still exposes the full profile state.
+	if strings.Contains(page.Body.String(), "data-harness-dsh-profile") ||
+		strings.Contains(page.Body.String(), "harness-dsh-bundle-input") ||
+		strings.Contains(page.Body.String(), "DSH 运行时 profile") {
+		t.Fatalf("ready DSH profile section should be hidden from the Harness page")
+	}
+	api := performRequest(srv, http.MethodGet, "/api/harness", nil, nil, session)
+	if api.Code != http.StatusOK {
+		t.Fatalf("GET /api/harness status = %d", api.Code)
+	}
+	apiData := map[string]any{}
+	if err := json.Unmarshal(api.Body.Bytes(), &apiData); err != nil {
+		t.Fatal(err)
+	}
+	tools, _ := apiData["tools"].([]any)
+	foundProfile := false
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		if tool["id"] != "dsh" {
+			continue
+		}
+		profile, _ := tool["dsh_profile"].(map[string]any)
+		if profile["ok"] == true && profile["bundle_available"] == true {
+			foundProfile = true
+		}
+	}
+	if !foundProfile {
+		t.Fatalf("API should still report ready DSH profile: %+v", apiData)
+	}
+}
+
+func TestDSHProfileSectionStaysVisibleWhenReadyButBundleUnavailable(t *testing.T) {
+	env, _ := setupHarnessTestEnv(t, map[string]string{"dsh": "0.3.0-rc.5", "codex": "1.0.0", "claude": "1.0.0"})
+	home := env.cfg.Home
+	dshHome := filepath.Join(home, ".dsh")
+	// Valid multica profile, but no bundle configured/bundled: the section must
+	// stay visible so the user can upload/recover the local bundle fallback.
+	writeDSHPluginManifest(t, home, "0.2.1-private.1", ">=0.2.2-rc.1 <0.3.0")
+	cfg := dshProfileTestConfig(env, dshHome, "")
+	writeTestPnpmInHarnessPATH(t, home)
+	if _, err := ensureHarnessInitialized(cfg); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, _ := loginSession(t, srv)
+	page := performRequest(srv, http.MethodGet, "/harness", nil, nil, session)
+	if page.Code != http.StatusOK {
+		t.Fatalf("GET /harness status = %d", page.Code)
+	}
+	for _, want := range []string{`data-harness-dsh-profile`, `data-dsh-profile-state="ok"`, `data-dsh-bundle-available="false"`, "harness-dsh-bundle-input"} {
 		if !strings.Contains(page.Body.String(), want) {
-			t.Fatalf("harness page missing %q", want)
+			t.Fatalf("ready profile with missing bundle should show section, missing %q", want)
 		}
 	}
 }
