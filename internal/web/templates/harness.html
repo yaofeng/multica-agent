@@ -107,7 +107,7 @@
 <div class="harness-grid" id="harness-cards">
 {{range .View.Tools}}
 {{$toolID := .ID}}
-<article class="card harness-card" data-harness-tool="{{.ID}}" data-tool-name="{{.Name}}" data-package="{{.Package}}" data-install-source="{{.InstallSource}}" data-current="{{.CurrentVersion}}" data-latest="{{.LatestVersion}}" data-previous="{{.PreviousVersion}}" data-initial="{{.InitialVersion}}" data-cli-path="{{.CLIPath}}" data-task-entry="{{.TaskEntry}}">
+<article class="card harness-card" data-harness-tool="{{.ID}}" data-tool-name="{{.Name}}" data-package="{{.Package}}" data-install-source="{{.InstallSource}}" data-current="{{.CurrentVersion}}" data-latest="{{.LatestVersion}}" data-previous="{{.PreviousVersion}}" data-initial="{{.InitialVersion}}">
 <header class="harness-card-header">
 <span class="harness-tool-icon tool-{{.ID}}"><svg class="ico"><use href="{{if eq .ID "dsh"}}#i-terminal{{else if eq .ID "codex"}}#i-box{{else}}#i-cpu{{end}}"/></svg></span>
 <div class="harness-card-title">
@@ -176,39 +176,6 @@
 <div><dt>网关</dt><dd class="harness-gateway">{{if ne .Summary.Gateway "未配置"}}<span title="{{.Summary.Gateway}}">{{.Summary.Gateway}}</span>{{else}}未配置{{end}}</dd></div>
 <div><dt>{{if eq .ID "claude"}}文件凭据{{else}}任务密钥{{end}}</dt><dd class="harness-key-value {{.KeyTone}}"><span class="sr-only">{{.Summary.KeyStatus}}</span>{{.KeyLabel}}</dd></div>
 <div><dt>最近恢复</dt><dd>{{if .Summary.LastRestore}}{{.Summary.LastRestore}}{{else}}暂无记录{{end}}</dd></div>
-</dl>
-</section>
-<section class="harness-card-section harness-path-section">
-<h3>运行与配置路径</h3>
-<dl class="harness-path-list">
-{{if not .Direct}}
-<div class="harness-path-item">
-<dt>任务入口 · wrapper</dt>
-<dd><code>{{.TaskEntryDisplay}}</code></dd>
-</div>
-{{end}}
-{{with .DaemonRuntime}}
-<div class="harness-path-item harness-daemon-runtime" data-harness-daemon-runtime="{{$toolID}}" data-daemon-running="{{if .DaemonRunning}}true{{else}}false{{end}}" data-daemon-checked="{{if .Checked}}true{{else}}false{{end}}" data-daemon-registered="{{if .Registered}}true{{else}}false{{end}}" data-daemon-mismatch="{{if .Mismatch}}true{{else}}false{{end}}" data-daemon-restart="{{if .NeedsRestart}}true{{else}}false{{end}}" data-daemon-not-installed="{{if .NotInstalled}}true{{else}}false{{end}}">
-<dt>CLI<span class="status-pill {{.StatusTone}}">{{.StatusLabel}}</span></dt>
-<dd>
-{{if .PathDisplay}}<code>{{.PathDisplay}}</code>{{if .Version}}<span class="muted"> · {{.Version}}</span>{{end}}{{else}}<span class="muted">{{if .NotInstalled}}未安装{{else if .DaemonRunning}}未发现可执行文件{{else}}daemon 未运行，无法确认{{end}}</span>{{end}}
-{{if .ShowWarning}}
-<div class="harness-daemon-warning" data-harness-daemon-warning>
-<span>{{.Message}}</span>
-{{if .Hint}}<span class="muted">{{.Hint}}</span>{{end}}
-{{if .NeedsRestart}}<button type="button" class="btn sm harness-daemon-restart" data-harness-daemon-restart="{{$toolID}}" {{if $.View.ReadOnly}}disabled title="当前只读，无法重启 daemon"{{end}}>重启 daemon 生效</button>{{end}}
-{{if $.View.ReadOnly}}<span class="muted harness-daemon-readonly">当前只读，无法重启 daemon。</span>{{end}}
-</div>
-{{else if .Message}}
-<div class="harness-daemon-note"><span class="muted">{{.Message}}</span></div>
-{{end}}
-</dd>
-</div>
-{{end}}
-<div class="harness-path-item harness-files-item">
-<dt>配置文件{{if .MissingFiles}}<span class="tag warn">文件缺失</span>{{end}}</dt>
-<dd class="harness-files">{{range .Files}}<div class="harness-file{{if .Missing}} missing{{end}}"><code>{{.Display}}</code></div>{{end}}</dd>
-</div>
 </dl>
 </section>
 <footer class="harness-card-actions">

@@ -655,8 +655,6 @@ button.lnk{border:0;background:transparent;padding:0;min-height:0;box-shadow:non
 .harness-key-value.ok { color: var(--ok-t); }
 .harness-key-value.warn { color: #D97706; background: transparent; border: 0; border-radius: 0; padding: 0; margin: 0; font-size: inherit; }
 .harness-key-value.muted { color: var(--tx3); }
-.harness-path-section { padding-top: 16px; border-top: 1px solid #EEF0F5; gap: 10px; }
-.harness-path-section h3 { font-size: 14.5px; font-weight: 700; color: var(--tx); letter-spacing: 0; }
 .harness-path-list { display: flex; flex-direction: column; gap: 10px; }
 .harness-path-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .harness-path-item dt { font-size: 12px; color: var(--tx3); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
