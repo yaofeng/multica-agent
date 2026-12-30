@@ -18,7 +18,7 @@ const (
 	webUpgradeRecordFile    = "web-upgrade.json"
 	upgradeRecordSuccess    = "success"
 	upgradeRecordFailed     = "failed"
-	updateInProgressMessage = "升级进行中，服务将短暂中断，请稍后重新登录查看结果。"
+	updateInProgressMessage = "升级进行中，服务将短暂重启，请稍后重新登录查看结果。"
 	containerUpgradeMessage = "当前为容器环境，请更新容器"
 )
 

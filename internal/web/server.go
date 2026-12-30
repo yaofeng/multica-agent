@@ -740,7 +740,8 @@ func (s *Server) handleSyncPage(w http.ResponseWriter, r *http.Request) {
 // ServeContext runs the configured HTTP or HTTPS listener until ctx is
 // cancelled. Missing or invalid admin material is handled by RunServe (listener
 // closed); callers here always have a validated certificate (HTTPS only) and
-// digest.
+// digest. It does not start the update scheduler or runtime startup; only
+// RunServe wires those through serveContext's onReady callback.
 func (s *Server) ServeContext(ctx context.Context) error {
 	return s.serveContext(ctx, nil)
 }

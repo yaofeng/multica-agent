@@ -639,6 +639,9 @@ func TestStandaloneUpgradeSuccessAndDuplicateClick(t *testing.T) {
 	if payload["target_version"] != "1.0.10" || payload["ok"] != true {
 		t.Fatalf("upgrade response = %+v", payload)
 	}
+	if payload["message"] != "升级已提交，服务将短暂重启，请稍后重新登录查看结果。" {
+		t.Fatalf("upgrade message = %v", payload["message"])
+	}
 	if fixture.launchCount != 1 {
 		t.Fatalf("launch count = %d want 1", fixture.launchCount)
 	}
@@ -1019,6 +1022,24 @@ func TestUpgradeHelperRejectsTargetBinaryVersionMismatchBeforeSwitching(t *testi
 	}
 	if stored := readUpgradeRecord(Config{DataDir: dataDir}); stored == nil || stored.Status != upgradeRecordFailed {
 		t.Fatalf("stored record = %+v", stored)
+	}
+}
+
+func TestUpgradeResponseTimingAndFrontendPrompt(t *testing.T) {
+	if upgradeHelperStartDelay < time.Second || upgradeHelperStartDelay > 2*time.Second {
+		t.Fatalf("upgradeHelperStartDelay = %v want between 1s and 2s", upgradeHelperStartDelay)
+	}
+	rawJS, err := os.ReadFile(filepath.Join("static", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(rawJS)
+	if strings.Contains(script, "180000") || !strings.Contains(script, "}, 300000).then") {
+		t.Fatalf("upgrade request timeout is not 300000ms")
+	}
+	const prompt = "升级已提交，服务将短暂重启，请稍后重新登录查看结果。"
+	if !strings.Contains(script, prompt) {
+		t.Fatalf("app.js missing upgrade prompt %q", prompt)
 	}
 }
 

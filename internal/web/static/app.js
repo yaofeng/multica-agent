@@ -8315,7 +8315,9 @@
             "X-CSRF-Token": csrf
           },
           body: "{}"
-        }, 180000).then(function (result) {
+        // Not shorter than the server's 4-minute preparation timeout so slow
+        // downloads do not make the page report failure before the server.
+        }, 300000).then(function (result) {
           submitting = false;
           if (result.status === 401) {
             window.location.assign("/");
@@ -8324,7 +8326,7 @@
           if (result.ok) {
             submitted = true;
             button.disabled = true;
-            setNote(result.data.message || "已开始升级，服务将短暂中断，请稍后重新登录查看升级结果。", false);
+            setNote(result.data.message || "升级已提交，服务将短暂重启，请稍后重新登录查看结果。", false);
             return;
           }
           button.disabled = false;

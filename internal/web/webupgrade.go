@@ -741,6 +741,11 @@ func defaultLaunchUpgrade(ctx context.Context, cfg Config, helperPath string, pl
 	return nil
 }
 
+// upgradeHelperStartDelay leaves time for the HTTP 202 upgrade response to
+// reach the browser before the helper switches current and restarts the web
+// service, avoiding the response being cut off by the restart.
+const upgradeHelperStartDelay = 1500 * time.Millisecond
+
 // RunUpgradeHelper is the `runtime-manager web-upgrade-helper` entry point used
 // by the detached systemd --user upgrade task.
 func RunUpgradeHelper(cfg Config, args []string) int {
@@ -789,6 +794,10 @@ func RunUpgradeHelper(cfg Config, args []string) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	if err := defaultUpdateSleep(ctx, upgradeHelperStartDelay); err != nil {
+		fmt.Fprintln(cfg.Stderr, "web-upgrade-helper: "+err.Error())
+		return 1
+	}
 	record := runUpgradePlan(ctx, cfg, plan, upgradeHooks{})
 	if record.Status == upgradeRecordSuccess {
 		fmt.Fprintln(cfg.Stdout, "web-upgrade-helper: "+record.Message)
@@ -898,6 +907,6 @@ func (m *webUpdateManager) StartUpgrade(ctx context.Context) upgradeStartOutcome
 		OK:            true,
 		Status:        http.StatusAccepted,
 		TargetVersion: release.Version,
-		Message:       "已开始升级至 v" + release.Version + "，服务将短暂中断，请稍后重新登录查看升级结果。",
+		Message:       "升级已提交，服务将短暂重启，请稍后重新登录查看结果。",
 	}
 }
