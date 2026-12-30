@@ -614,9 +614,17 @@ run_frontend_harness() {
     docker exec -i -u ubuntu "$NAME" sh -c 'cat > /tmp/e2e/frontend_app.js' \
         < "$ROOT/internal/web/static/app.js" \
         || fail "copy frontend app.js into $NAME"
+    docker exec -u ubuntu "$NAME" mkdir -p /tmp/e2e/internal/web/templates \
+        || fail "create frontend templates directory in $NAME"
+    local template name
+    for template in "$ROOT"/internal/web/templates/*.html; do
+        name="$(basename "$template")"
+        docker exec -i -u ubuntu "$NAME" sh -c 'cat > "$1"' sh "/tmp/e2e/internal/web/templates/$name" \
+            < "$template" || fail "copy frontend template $name into $NAME"
+    done
     docker exec -u ubuntu "$NAME" sh -c '
         command -v node >/dev/null 2>&1 || { echo "node is required for frontend harness" >&2; exit 127; }
-        node /tmp/e2e/frontend_confirm_harness.js /tmp/e2e/frontend_app.js
+        cd /tmp/e2e && node /tmp/e2e/frontend_confirm_harness.js /tmp/e2e/frontend_app.js
     ' || fail "frontend confirmation harness failed"
     pass "frontend confirmation harness scenarios"
 }
@@ -859,11 +867,25 @@ PY
 start_web
 wait_inherited_startup
 
+MAGPIE_TOTAL_RESET_PREFIX="$(python3 - "$ROOT/tests/fixtures/magpie-me-exhausted.json" <<'PY'
+import json
+import sys
+
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+total = next(item for item in data.get("limits", []) if item.get("isTotal") or item.get("period") == "total")
+reset = total.get("resetAt") or ""
+date_part, sep, rest = reset.partition("T")
+if not sep or len(rest) < 8:
+    raise SystemExit("fixture total resetAt missing ISO time: %r" % reset)
+print("重置时间 %s %s" % (date_part, rest[:8]))
+PY
+)" || fail "read total reset timestamp from Magpie fixture"
 if ! docker exec -i -u ubuntu "$NAME" env \
     WEB_PORT="$WEB_PORT" \
     MAGPIE_TARGET="$MAGPIE_TARGET" \
     FAKE_MAGPIE_KEY="$FAKE_MAGPIE_KEY" \
     FAKE_MAGPIE_KEY2="$FAKE_MAGPIE_KEY2" \
+    MAGPIE_TOTAL_RESET_PREFIX="$MAGPIE_TOTAL_RESET_PREFIX" \
     python3 - "magpie-c1" <<'PY'
 import json
 import os
@@ -1098,7 +1120,9 @@ for needle in [
     "<b>总额</b> · 未耗尽",
 ]:
     assert needle in result["query_html"], (needle, result["query_html"])
-assert "2026-12-31" not in result["query_html"], result["query_html"]
+total_reset_prefix = os.environ["MAGPIE_TOTAL_RESET_PREFIX"]
+assert total_reset_prefix not in result["query_html"], result["query_html"]
+assert result["query_html"].count("重置时间") == 1, result["query_html"]
 assert "总额 · 未知" not in result["query_html"], result["query_html"]
 
 empty = target + "/empty"

@@ -136,7 +136,3 @@ func VersionLabel(version string) string {
 	}
 	return fmt.Sprintf("v%s", version)
 }
-
-func versionDisplay(version string) string {
-	return "Web " + VersionLabel(version)
-}
