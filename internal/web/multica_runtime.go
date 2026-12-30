@@ -101,6 +101,7 @@ type MulticaPageView struct {
 	DefaultWorkspace  string               `json:"default_workspace,omitempty"`
 	Workspaces        WorkspaceView        `json:"workspaces"`
 	Version           VersionGate          `json:"version"`
+	CLI               CLIInfoView          `json:"cli"`
 	AllowedTargets    []string             `json:"allowed_targets"`
 	AllowedTargetsSet bool                 `json:"allowed_targets_set"`
 	StateError        string               `json:"state_error,omitempty"`
@@ -132,6 +133,9 @@ type RuntimeController struct {
 	ops       *OperationManager
 	version   VersionGate
 	versionAt time.Time
+	// cliRecoveryErr blocks all runtime writes after a CLI switch rollback
+	// failed, until an operator restores the backups and restarts the service.
+	cliRecoveryErr error
 
 	workspaceMu  sync.Mutex
 	workspaces   workspaceState
@@ -1408,6 +1412,7 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 			view.DaemonImpact = "停止操作只会结束 Web 自己启动的 daemon 子进程。"
 		}
 	}
+	view.CLI = c.buildCLIInfoView(view.Version, view.Daemon, "", false)
 	return view
 }
 
@@ -1904,6 +1909,18 @@ func (c *RuntimeController) refreshVersionGate() VersionGate {
 	c.versionAt = time.Time{}
 	c.mu.Unlock()
 	return c.versionGate()
+}
+
+func (c *RuntimeController) setCLIRecovery(err error) {
+	c.mu.Lock()
+	c.cliRecoveryErr = err
+	c.mu.Unlock()
+}
+
+func (c *RuntimeController) cliRecovery() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cliRecoveryErr
 }
 
 func (c *RuntimeController) rootContext() context.Context {

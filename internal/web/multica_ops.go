@@ -231,6 +231,7 @@ type Operation struct {
 	Status    string               `json:"status"`
 	Steps     []OperationStep      `json:"steps"`
 	Result    *SyncOperationResult `json:"result,omitempty"`
+	CLI       *CLIOperationResult  `json:"cli,omitempty"`
 	Message   string               `json:"message,omitempty"`
 	CreatedAt string               `json:"created_at"`
 	UpdatedAt string               `json:"updated_at"`
@@ -243,8 +244,10 @@ type OperationManager struct {
 	controller   *RuntimeController
 	operations   map[string]*Operation
 	loginRunning bool
+	cliRunning   bool
 	latestLogin  string
 	latestSync   map[string]string
+	latestCLI    map[string]string
 }
 
 func NewOperationManager(controller *RuntimeController) *OperationManager {
@@ -253,6 +256,7 @@ func NewOperationManager(controller *RuntimeController) *OperationManager {
 		controller: controller,
 		operations: make(map[string]*Operation),
 		latestSync: make(map[string]string),
+		latestCLI:  make(map[string]string),
 	}
 }
 
@@ -276,6 +280,10 @@ func (m *OperationManager) snapshotOperation(id, sessionID string) (Operation, b
 	copied.Steps = cloneOperationSteps(op.Steps)
 	if op.Result != nil {
 		copied.Result = cloneSyncOperationResult(op.Result)
+	}
+	if op.CLI != nil {
+		cliCopy := *op.CLI
+		copied.CLI = &cliCopy
 	}
 	return copied, true
 }
@@ -351,6 +359,9 @@ func (m *OperationManager) newOperationLocked(kind, sessionID string) (*Operatio
 // write mutex is held so online occurrences can switch to manual recovery.
 func (c *RuntimeController) writeBlockedError() error {
 	if err := c.canOperate(); err != nil {
+		return err
+	}
+	if err := c.cliRecovery(); err != nil {
 		return err
 	}
 	if c.shutting.Load() {

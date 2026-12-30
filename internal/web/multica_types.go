@@ -38,13 +38,16 @@ type VersionGate struct {
 	Path     string `json:"path,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 	Note     string `json:"note,omitempty"`
+	// Status classifies the probe result: missing, timeout, unreadable,
+	// unrecognized, unverified or verified.
+	Status string `json:"status,omitempty"`
 }
 
 // probeMulticaVersion runs only `multica --version` through the configured
 // probe command. It never returns raw command output.
 func probeMulticaVersion(cfg Config) VersionGate {
 	cfg = cfg.withDefaults()
-	gate := VersionGate{Note: VerifiedMulticaCLIVersionsNote}
+	gate := VersionGate{Note: VerifiedMulticaCLIVersionsNote, Status: "missing"}
 	name := strings.TrimSpace(cfg.MulticaCLI)
 	if name == "" {
 		path, err := cfg.LookPath("multica")
@@ -79,24 +82,29 @@ func probeMulticaVersion(cfg Config) VersionGate {
 		output, runErr = cfg.RunCommand(ctx, name, "--version")
 	}()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		gate.Status = "timeout"
 		gate.Reason = "CLI 版本检查超时。"
 		return gate
 	}
 	if runErr != nil {
+		gate.Status = "unreadable"
 		gate.Reason = "CLI 缺失或无法执行。"
 		return gate
 	}
 	version := parseVersion("multica", string(output))
 	if version == "" {
+		gate.Status = "unrecognized"
 		gate.Reason = "CLI 版本无法识别。"
 		return gate
 	}
 	gate.Version = version
 	if !isVerifiedMulticaCLIVersion(version) {
+		gate.Status = "unverified"
 		gate.Reason = "CLI 版本未验证，Web 不提供代登录；旧入口不受影响。可在宿主执行 runtime-manager install-cli --version " + defaultCLIInstallVersion() + " 安装已验证版本到 ~/.local/bin。"
 		return gate
 	}
 	gate.Verified = true
+	gate.Status = "verified"
 	return gate
 }
 

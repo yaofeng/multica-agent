@@ -1609,38 +1609,6 @@
         startLoginConfirm(false);
       });
     }
-    var installCLI = document.getElementById("install-cli");
-    var installCLIStatus = document.getElementById("install-cli-status");
-    if (installCLI) {
-      installCLI.addEventListener("click", function () {
-        showBox(actionError, "");
-        installCLI.disabled = true;
-        if (installCLIStatus) {
-          installCLIStatus.textContent = "正在安装…";
-        }
-        postJSON("/api/multica/cli/install", {}).then(function (res) {
-          if (!res.ok || !res.data || res.data.ok !== true) {
-            installCLI.disabled = false;
-            if (installCLIStatus) {
-              installCLIStatus.textContent = "";
-            }
-            showBox(actionError, (res.data && res.data.error) || "安装 multica CLI 失败。");
-            return;
-          }
-          if (installCLIStatus) {
-            installCLIStatus.textContent = "安装完成，正在刷新…";
-          }
-          window.setTimeout(function () { window.location.reload(); }, 500);
-        }).catch(function (err) {
-          installCLI.disabled = false;
-          if (installCLIStatus) {
-            installCLIStatus.textContent = "";
-          }
-          showBox(actionError, requestFailureMessage(err));
-        });
-      });
-    }
-
     if (loginEditConnection) {
       loginEditConnection.addEventListener("click", function () {
         openConnDrawer();
@@ -2336,6 +2304,606 @@
         closeConfirmDialog();
       }
     });
+
+    var cliDrawer = document.getElementById("cli-drawer");
+    var openCLIManage = document.getElementById("open-cli-manage");
+    if (cliDrawer && openCLIManage) {
+      var cliState = {
+        view: null, phase: "idle", token: "", preview: null, busy: false,
+        pollTimer: 0, pollOp: "", changed: false, op: null, pendingError: ""
+      };
+      function cliEl(id) { return document.getElementById(id); }
+      function cliText(id, text) {
+        var node = cliEl(id);
+        if (node) { node.textContent = text || ""; }
+      }
+      function cliHidden(id, hidden) {
+        var node = cliEl(id);
+        if (!node) { return; }
+        node.hidden = !!hidden;
+        if (hidden && node.setAttribute) { node.setAttribute("hidden", ""); }
+        else if (!hidden && node.removeAttribute) { node.removeAttribute("hidden"); }
+      }
+      function cliError(msg) {
+        var node = cliEl("cli-error");
+        if (!node) { return; }
+        node.textContent = msg || "";
+        node.hidden = !msg;
+      }
+      function cliClearPoll() {
+        if (cliState.pollTimer) {
+          window.clearTimeout(cliState.pollTimer);
+          cliState.pollTimer = 0;
+        }
+      }
+      function cliStopTimer() { cliClearPoll(); }
+      function cliNotice(tone, title, body) {
+        var box = cliEl("cli-notice");
+        if (!box) { return; }
+        box.className = "cli-notice " + (tone || "");
+        cliText("cli-notice-title", title);
+        cliText("cli-notice-body", body);
+        box.hidden = false;
+      }
+      function cliSetButtons(primaryLabel, primaryEnabled, secondaryLabel, restartVisible) {
+        var primary = cliEl("cli-primary");
+        var secondary = cliEl("cli-secondary");
+        var restart = cliEl("cli-restart");
+        if (primary) {
+          if (primaryLabel) {
+            primary.hidden = false;
+            primary.textContent = primaryLabel;
+            primary.disabled = !primaryEnabled;
+          } else {
+            primary.hidden = true;
+            primary.disabled = true;
+          }
+        }
+        if (secondary) {
+          secondary.hidden = !secondaryLabel;
+          secondary.textContent = secondaryLabel || "关闭";
+        }
+        if (restart) {
+          restart.hidden = !restartVisible;
+          restart.disabled = !restartVisible;
+        }
+      }
+      function cliDaemonText(running, version, known) {
+        if (!running) { return "未运行"; }
+        if (!known) { return "运行中 · 待核实"; }
+        return "运行中 · " + (version || "");
+      }
+      function cliApplySummary(view) {
+        var isContainer = !!view.container;
+        var currentText = "—";
+        var badgeText = "";
+        if (isContainer) {
+          currentText = view.current_version || "—";
+          badgeText = "由镜像提供";
+        } else if (view.current_state === "missing") {
+          currentText = "未安装";
+        } else if (view.current_state === "verified") {
+          currentText = view.current_version || "—";
+          badgeText = "已验证";
+        } else if (view.current_state === "unverified") {
+          currentText = view.current_version || "—";
+          badgeText = "未验证";
+        } else if (view.current_version) {
+          currentText = view.current_version;
+          badgeText = "待核实";
+        } else {
+          currentText = "待核实";
+        }
+        cliText("cli-current-version", currentText);
+        cliText("cli-current-badge", badgeText);
+        var daemonDot = cliEl("cli-daemon-dot");
+        if (daemonDot) { daemonDot.className = "dot " + (view.daemon_running ? "ok" : "warn"); }
+        cliText("cli-daemon-version", cliDaemonText(!!view.daemon_running, view.daemon_version, !!view.daemon_version_known));
+        cliText("cli-effective-path", isContainer ? (view.effective_path || "—") : (view.effective_path || (view.current_state === "missing" ? "未找到" : "—")));
+        cliText("cli-source-label", view.source_label || "—");
+        cliText("cli-install-path", view.install_path || "—");
+        cliText("cli-management-label", view.management_label || "—");
+        var installRow = cliEl("cli-install-path");
+        if (installRow && installRow.parentElement) { installRow.parentElement.hidden = isContainer; }
+        var manageRow = cliEl("cli-management-label");
+        if (manageRow && manageRow.parentElement) { manageRow.parentElement.hidden = !isContainer; }
+        cliText("cli-recommended-heading", isContainer ? "部署方式" : "推荐版本");
+        cliHidden("cli-version-row", isContainer);
+        cliHidden("cli-version-note", isContainer);
+        cliText("cli-recommended-version", view.recommended || "—");
+        cliText("cli-action-label", view.action_label || "");
+        return isContainer;
+      }
+      function cliViewNeedsRestart(view) {
+        if (!view || !view.daemon_running) { return false; }
+        if (typeof view.daemon_needs_restart === "boolean") { return view.daemon_needs_restart; }
+        if (!view.current_version) { return false; }
+        return !view.daemon_version_known || view.daemon_version !== view.current_version;
+      }
+      function cliPendingRestartBody(view) {
+        var installed = "v" + (view.current_version || "—");
+        var known = !!view.daemon_version_known && !!view.daemon_version;
+        var running = known ? "v" + view.daemon_version : "原版本";
+        if (view.daemon_owned) {
+          if (known) {
+            return "已安装 CLI 为 " + installed + "，后台服务仍运行 " + running + "。请在任务结束后重启，以免中断正在运行的任务。";
+          }
+          return "已安装 CLI 为 " + installed + "，后台服务版本待核实。请在任务结束后重启，使新版本生效。";
+        }
+        if (known) {
+          return "已安装 CLI 为 " + installed + "，外部服务仍运行 " + running + "；请由原入口重启，管理台不会停止或接管它。";
+        }
+        return "已安装 CLI 为 " + installed + "，外部服务版本待核实；请由原入口重启，管理台不会停止或接管它。";
+      }
+      function cliRenderView(view) {
+        cliState.view = view;
+        cliState.phase = "idle";
+        cliState.token = "";
+        cliState.preview = null;
+        cliHidden("cli-confirm", true);
+        cliHidden("cli-progress", true);
+        cliHidden("cli-result", true);
+        cliHidden("cli-restart", true);
+        var isContainer = cliApplySummary(view);
+        if (isContainer) {
+          cliNotice("info", "容器部署 · CLI 由镜像提供", "请在宿主机准备离线材料，然后重建镜像与容器。");
+          cliSetButtons("", false, "关闭", false);
+          return;
+        }
+        var needsRestart = cliViewNeedsRestart(view);
+        var code = view.disabled_code || "";
+        if (needsRestart) {
+          cliNotice("warn", "后台服务待重启生效", cliPendingRestartBody(view));
+        } else if (code === "lock" || code === "readonly" || code === "recovery" || code === "busy") {
+          cliNotice("warn", "当前只读 · 操作占用", view.disabled_reason || "请等待其他操作结束，再重新检测。");
+        } else if (code === "path_conflict") {
+          cliNotice("warn", "当前调用路径与安装位置不一致", "请检查 MULTICA_CLI_PATH 或 PATH 优先级。调整后重新检测，外部文件不会被覆盖。");
+        } else if (code === "probe_failed") {
+          cliNotice("warn", "无法确认当前版本", view.disabled_reason || "请核查文件与执行权限后重新检测。");
+        } else if (view.current_state === "missing") {
+          var missingBody = view.source === "offline"
+            ? "将使用已配置的离线安装包，校验失败时不会联网。安装不需要 PAT，也不会自动登录。"
+            : "将从 GitHub Releases 下载并校验安装包。安装不需要 PAT，也不会自动登录。";
+          cliNotice("info", "尚未安装 Multica CLI", missingBody);
+        } else if (view.action === "upgrade") {
+          var upgradeBody = "下一步可查看备份方式和对后台服务的影响。确认升级后才会写入文件。";
+          if (view.current_unverified) { upgradeBody = "当前版本未验证，升级后将切换到已验证版本。" + upgradeBody; }
+          cliNotice("info", "有可用的已验证版本", upgradeBody);
+        } else if (code === "up_to_date") {
+          cliNotice("ok", "当前版本已通过验证", "无需升级。可通过「重新检测」核对本机版本。");
+        } else if (code === "no_downgrade") {
+          cliNotice("warn", "当前版本高于已验证清单", "不自动降级。待兼容清单更新后，选择「重新检测」。");
+        } else {
+          cliNotice("warn", "暂不可执行", view.disabled_reason || "请重新检测本机状态。");
+        }
+        if (view.operation_id) {
+          cliHidden("cli-notice", true);
+          cliLoadOperation(view.operation_id);
+          return;
+        }
+        var restartVisible = needsRestart && !!view.daemon_owned;
+        if (view.allowed && (view.action === "install" || view.action === "upgrade")) {
+          var primaryLabel = view.action === "install"
+            ? "安装 v" + view.recommended
+            : "升级至 v" + view.recommended;
+          cliSetButtons(primaryLabel, true, "取消", restartVisible);
+        } else {
+          cliSetButtons("", false, "关闭", restartVisible);
+        }
+      }
+      function cliLoadVersions(keepError) {
+        if (!keepError) {
+          cliState.pendingError = "";
+          cliError("");
+        }
+        cliClearPoll();
+        getJSON("/api/multica/cli/versions", 30000).then(function (res) {
+          if (!res.ok) {
+            cliError((res.data && res.data.error) || "无法读取 CLI 状态，请稍后重试。");
+            return;
+          }
+          cliRenderView(res.data || {});
+          if (keepError && cliState.pendingError) {
+            cliError(cliState.pendingError);
+            cliState.pendingError = "";
+          }
+        }, function () {
+          cliError("无法连接管理服务，请重试。");
+        });
+      }
+      function cliRefreshSummaryAfterOperation() {
+        getJSON("/api/multica/cli/versions", 30000).then(function (res) {
+          if (!res.ok) { return; }
+          var view = res.data || {};
+          cliApplySummary(view);
+          cliState.view = view;
+        }, function () {});
+      }
+      function cliImpactList(impacts) {
+        var list = cliEl("cli-impacts");
+        if (!list) { return; }
+        list.textContent = "";
+        (impacts || []).forEach(function (text) {
+          var li = document.createElement("li");
+          li.textContent = text;
+          list.appendChild(li);
+        });
+      }
+      function cliRenderConfirm(preview, token) {
+        cliState.phase = "confirm";
+        cliState.preview = preview;
+        cliState.token = token || "";
+        cliClearPoll();
+        cliError("");
+        cliHidden("cli-notice", true);
+        cliHidden("cli-progress", true);
+        cliHidden("cli-result", true);
+        cliHidden("cli-restart", true);
+        cliHidden("cli-confirm", false);
+        var install = preview.action === "install";
+        cliText("cli-confirm-title", install ? "确认安装 Multica CLI" : "确认升级 Multica CLI");
+        cliText("cli-confirm-current", preview.current_version || "未安装");
+        cliText("cli-confirm-daemon", cliDaemonText(!!preview.daemon_running, preview.daemon_version, !!preview.daemon_version_known));
+        cliText("cli-confirm-effective", preview.effective_path || "未找到");
+        cliText("cli-confirm-source", preview.source_label || "—");
+        cliText("cli-confirm-install", preview.install_path || "—");
+        cliText("cli-confirm-from", preview.current_version || "未安装");
+        cliText("cli-confirm-to", preview.version || "—");
+        cliText("cli-impact-heading", install ? "安装影响" : "升级影响");
+        cliImpactList(preview.impacts);
+        var warn = cliEl("cli-confirm-warning");
+        if (warn) {
+          warn.textContent = preview.warning || "";
+          warn.hidden = !preview.warning;
+          warn.className = "cli-warn" + (install ? " info" : "");
+        }
+        var consentWrap = cliEl("cli-consent-wrap");
+        var consent = cliEl("cli-consent");
+        if (consentWrap && consent) {
+          consentWrap.hidden = !preview.backup_required;
+          consent.checked = !!preview.backup_consent;
+          consent.disabled = false;
+        }
+        var canConfirm = !!token && (!preview.backup_required || !!preview.backup_consent);
+        cliSetButtons(install ? "确认安装至 v" + preview.version : "确认升级至 v" + preview.version, canConfirm, "返回", false);
+      }
+      function cliStartPrepare(consent) {
+        if (cliState.busy || !cliState.view) { return; }
+        cliState.busy = true;
+        cliError("");
+        var primary = cliEl("cli-primary");
+        if (primary) { primary.disabled = true; }
+        var action = cliState.view.action;
+        var version = cliState.view.recommended;
+        postJSON("/api/multica/cli/prepare", {
+          action: action,
+          version: version,
+          backup_consent: !!consent
+        }, 60000).then(function (res) {
+          cliState.busy = false;
+          if (!res.ok) {
+            var prepareMsg = (res.data && res.data.error) || "无法准备版本变更，请重新检测。";
+            cliState.pendingError = prepareMsg;
+            cliError(prepareMsg);
+            if (res.status === 409) {
+              cliLoadVersions(true);
+            } else if (cliState.view) {
+              cliRenderView(cliState.view);
+              cliError(prepareMsg);
+            }
+            return;
+          }
+          var preview = res.data.preview || {};
+          var token = res.data.confirm_token || "";
+          cliRenderConfirm(preview, token);
+          if (preview.backup_required && !preview.backup_consent) {
+            cliSetButtons(preview.action === "install" ? "确认安装至 v" + preview.version : "确认升级至 v" + preview.version, false, "返回", false);
+          }
+        }, function (err) {
+          cliState.busy = false;
+          var prepareMsg = err && err.requestTimedOut ? "准备变更超时，请重新检测后再试。" : "无法连接管理服务，请重试。";
+          cliError(prepareMsg);
+          if (cliState.view) { cliRenderView(cliState.view); }
+          cliError(prepareMsg);
+        });
+      }
+      function cliSubmitInstall() {
+        if (cliState.busy || !cliState.token) { return; }
+        cliState.busy = true;
+        cliError("");
+        var primary = cliEl("cli-primary");
+        if (primary) { primary.disabled = true; }
+        var token = cliState.token;
+        var preview = cliState.preview || {};
+        postJSON("/api/multica/cli/install", { confirm_token: token }, 30000).then(function (res) {
+          cliState.busy = false;
+          if (res.ok && res.data && res.data.operation_id) {
+            cliState.token = "";
+            cliRenderOperation(res.data.operation || { id: res.data.operation_id, status: "running", steps: [] }, preview);
+            cliPollOperation(res.data.operation_id, preview);
+            return;
+          }
+          cliState.token = "";
+          var submitMsg = (res.data && res.data.error) || "提交失败，请重新检测后重试。";
+          cliState.pendingError = submitMsg;
+          cliError(submitMsg);
+          if (cliState.view) {
+            cliRenderView(cliState.view);
+            cliError(submitMsg);
+          }
+          cliLoadVersions(true);
+        }, function () {
+          cliState.busy = false;
+          cliState.token = "";
+          var submitMsg = "无法确认操作结果；操作可能已执行。正在重新检测状态，请勿重复提交。";
+          cliState.pendingError = submitMsg;
+          cliError(submitMsg);
+          cliLoadVersions(true);
+        });
+      }
+      function cliStepStateLabel(status) {
+        switch (status) {
+          case "running": return "进行中";
+          case "success": return "已完成";
+          case "failed": return "失败";
+          case "skipped": return "未执行";
+          default: return "等待";
+        }
+      }
+      function cliRenderResult(op, preview) {
+        var res = op.cli || {};
+        var ok = op.status === "success" && res.ok !== false;
+        var box = cliEl("cli-result-box");
+        if (box) { box.className = "cli-notice " + (ok ? "ok" : "err"); }
+        var action = res.action || (preview && preview.action) || "";
+        if (ok) {
+          cliText("cli-result-title", action === "install" ? "CLI 已安装至 v" + (res.version || "") : "CLI 已升级至 v" + (res.version || ""));
+          var body = "已核对实际调用路径，版本验证通过。";
+          if (res.backup) { body += " 原文件已备份。"; }
+          cliText("cli-result-body", body);
+        } else {
+          cliText("cli-result-title", res.recovery_required ? "恢复未完成，已阻止写入" : (res.rolled_back && res.rollback_ok ? "升级失败 · 已恢复原版本" : "升级失败"));
+          var detail = res.error || op.message || "操作未完成，请重新检测后再试。";
+          if (res.backup) { detail += " 备份位置：" + res.backup; }
+          if (res.recovery_required) { detail += " 请按备份位置人工恢复文件，然后重启管理服务。"; }
+          cliText("cli-result-body", detail);
+        }
+        var daemonBox = cliEl("cli-result-daemon");
+        var daemonTitle = "";
+        var daemonBody = "";
+        var daemonTone = "warn";
+        if (ok) {
+          if (res.daemon_running && res.daemon_needs_restart) {
+            daemonTitle = "后台服务待重启生效";
+            if (res.daemon_owned) {
+              daemonBody = "服务仍在运行原版本。重启可能中断任务，请在任务结束后重启。";
+            } else {
+              daemonBody = "外部服务未自动重启；请由原入口重启，管理台不会停止或接管它。";
+            }
+          } else if (!res.daemon_running) {
+            daemonTone = "info";
+            daemonTitle = "后台服务保持停止";
+            daemonBody = "验证通过后，可按原流程登录并启动服务。";
+          }
+        }
+        if (daemonBox) {
+          if (daemonTitle) {
+            daemonBox.className = "cli-notice " + daemonTone;
+            cliText("cli-result-daemon-title", daemonTitle);
+            cliText("cli-result-daemon-body", daemonBody);
+            daemonBox.hidden = false;
+          } else {
+            daemonBox.hidden = true;
+          }
+        }
+        var showRestart = ok && res.daemon_running && res.daemon_needs_restart && res.daemon_owned;
+        cliSetButtons("重新检测", true, ok ? "稍后" : "关闭", showRestart);
+      }
+      function cliRenderOperation(op, preview) {
+        cliState.op = op;
+        cliState.phase = "progress";
+        cliClearPoll();
+        cliError("");
+        cliHidden("cli-notice", true);
+        cliHidden("cli-confirm", true);
+        cliHidden("cli-result", true);
+        cliHidden("cli-progress", false);
+        var cli = op.cli || {};
+        var from = cli.previous_version || (preview && preview.current_version) || "";
+        var to = cli.version || (preview && preview.version) || "";
+        if (from || to) {
+          cliText("cli-progress-range", (from || "未安装") + " → " + (to || "—"));
+        } else {
+          cliText("cli-progress-range", "");
+        }
+        var steps = op.steps || [];
+        var keys = ["prepare", "verify", "switch", "verify_effective"];
+        var list = cliEl("cli-steps");
+        if (list) {
+          var items = list.querySelectorAll("li");
+          for (var i = 0; i < items.length; i++) {
+            var key = keys[i];
+            var item = items[i];
+            var step = null;
+            for (var j = 0; j < steps.length; j++) {
+              if (steps[j] && steps[j].step === i + 1) { step = steps[j]; break; }
+            }
+            var status = step ? step.status : "pending";
+            item.className = status === "running" ? "is-running" : (status === "success" ? "is-success" : (status === "failed" ? "is-failed" : ""));
+            var stateNode = item.querySelector(".cli-step-state");
+            if (stateNode) { stateNode.textContent = cliStepStateLabel(status); }
+            var detailNode = item.querySelector(".cli-step-detail");
+            if (detailNode) {
+              var text = step && step.detail ? step.detail : "";
+              if (step && step.failure && step.failure.next_step && status === "failed") {
+                text = text + " " + step.failure.next_step;
+              }
+              detailNode.textContent = text;
+            }
+          }
+        }
+        cliText("cli-progress-detail", op.message || "");
+        var terminal = op.status === "success" || op.status === "failed" || op.status === "conflict";
+        if (!terminal) {
+          cliSetButtons("", false, "关闭", false);
+          return;
+        }
+        cliHidden("cli-progress", true);
+        cliHidden("cli-result", false);
+        cliRenderResult(op, preview);
+        if (op.status === "success") {
+          cliState.changed = true;
+          cliRefreshSummaryAfterOperation();
+        }
+      }
+      function cliPollOperation(opId, preview) {
+        cliClearPoll();
+        var attempts = 0;
+        function tick() {
+          attempts++;
+          getJSON("/api/multica/operations/" + encodeURIComponent(opId), 15000).then(function (res) {
+            if (!cliDrawer.open) { return; }
+            if (res.status === 404) {
+              cliError("操作记录已失效，请重新检测。");
+              return;
+            }
+            if (!res.ok) {
+              if (attempts < 120) { cliState.pollTimer = window.setTimeout(tick, 1000); }
+              else { cliError("无法获取操作结果，请稍后重新检测。"); }
+              return;
+            }
+            var op = res.data || {};
+            cliRenderOperation(op, preview);
+            if (op.status === "running" && attempts < 1200) {
+              cliState.pollTimer = window.setTimeout(tick, 500);
+            }
+          }, function () {
+            if (!cliDrawer.open) { return; }
+            if (attempts < 120) { cliState.pollTimer = window.setTimeout(tick, 1000); }
+            else { cliError("连接错误：无法获取操作结果，请稍后重新检测。"); }
+          });
+        }
+        tick();
+      }
+      function cliLoadOperation(opId) {
+        cliState.phase = "progress";
+        cliHidden("cli-notice", true);
+        cliHidden("cli-confirm", true);
+        cliHidden("cli-result", true);
+        cliHidden("cli-progress", false);
+        cliSetButtons("", false, "关闭", false);
+        getJSON("/api/multica/operations/" + encodeURIComponent(opId), 15000).then(function (res) {
+          if (res.status === 404) {
+            cliError("操作记录已失效，请重新检测。");
+            cliLoadVersions();
+            return;
+          }
+          if (!res.ok) {
+            cliError("无法获取操作结果，请稍后重新检测。");
+            return;
+          }
+          var op = res.data || {};
+          cliRenderOperation(op, null);
+          if (op.status === "running") {
+            cliPollOperation(opId, null);
+          }
+        }, function () {
+          cliError("无法连接管理服务，请重试。");
+        });
+      }
+      function cliCloseDrawer() {
+        cliClearPoll();
+        if (typeof cliDrawer.close === "function") {
+          if (cliDrawer.open) { cliDrawer.close(); }
+        }
+      }
+      function cliOnDrawerClosed() {
+        cliClearPoll();
+        var stillRunning = cliState.op && cliState.op.status === "running";
+        if (cliState.changed && !stillRunning) {
+          cliState.changed = false;
+          window.location.reload();
+        }
+      }
+      openCLIManage.addEventListener("click", function () {
+        cliState.view = null;
+        cliState.phase = "idle";
+        cliState.token = "";
+        cliState.preview = null;
+        cliState.changed = false;
+        cliState.pendingError = "";
+        cliError("");
+        if (typeof cliDrawer.showModal === "function") {
+          if (!cliDrawer.open) { cliDrawer.showModal(); }
+        }
+        cliLoadVersions();
+      });
+      var cliCloseBtn = cliEl("cli-drawer-close");
+      if (cliCloseBtn) { cliCloseBtn.addEventListener("click", cliCloseDrawer); }
+      var cliRecheck = cliEl("cli-recheck");
+      if (cliRecheck) {
+        cliRecheck.addEventListener("click", function () {
+          if (cliState.phase === "progress" && cliState.op && cliState.op.status === "running") {
+            cliError("操作仍在进行，请稍候查看进度。");
+            return;
+          }
+          cliError("");
+          cliLoadVersions();
+        });
+      }
+      var cliSecondary = cliEl("cli-secondary");
+      if (cliSecondary) {
+        cliSecondary.addEventListener("click", function () {
+          if (cliState.phase === "confirm") {
+            cliState.token = "";
+            cliError("");
+            cliLoadVersions();
+            return;
+          }
+          cliCloseDrawer();
+        });
+      }
+      var cliPrimary = cliEl("cli-primary");
+      if (cliPrimary) {
+        cliPrimary.addEventListener("click", function () {
+          if (cliState.busy) { return; }
+          if (cliState.phase === "confirm") {
+            cliSubmitInstall();
+          } else if (cliState.phase === "idle" && cliState.view) {
+            cliStartPrepare(false);
+          } else {
+            cliError("");
+            cliLoadVersions();
+          }
+        });
+      }
+      var cliConsent = cliEl("cli-consent");
+      if (cliConsent) {
+        cliConsent.addEventListener("change", function () {
+          if (cliState.busy) { return; }
+          if (cliConsent.checked) {
+            cliStartPrepare(true);
+          } else {
+            cliState.token = "";
+            var primary = cliEl("cli-primary");
+            if (primary) { primary.disabled = true; }
+          }
+        });
+      }
+      var cliRestart = cliEl("cli-restart");
+      if (cliRestart) {
+        cliRestart.addEventListener("click", function () {
+          cliState.changed = false;
+          cliCloseDrawer();
+          if (typeof daemonRestartAction === "function") {
+            daemonRestartAction();
+          }
+        });
+      }
+      if (cliDrawer.addEventListener) {
+        cliDrawer.addEventListener("close", cliOnDrawerClosed);
+      }
+    }
 
     // Leaving with unsaved edits uses the same save/discard prompt.
     window.addEventListener("beforeunload", function (event) {

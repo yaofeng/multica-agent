@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -581,6 +582,7 @@ func TestInstallMulticaCLIOfflineBackupAndStamp(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{Home: dir, NativeMode: true, Now: func() time.Time { return time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC) }}
+	cfg.LookPath = func(name string) (string, error) { return filepath.Join(installDir, name), nil }
 	result, err := InstallMulticaCLI(t.Context(), cfg, InstallCLIOptions{
 		Version: "0.17.1", InstallDir: installDir, OfflineDir: offlineDir,
 	})
@@ -621,22 +623,22 @@ func TestInstallMulticaCLIOfflineBackupAndStamp(t *testing.T) {
 	if !strings.Contains(string(backupRaw), "echo old") {
 		t.Fatalf("backup content = %q", string(backupRaw))
 	}
-	// Re-installing over a managed binary does not create another backup.
+	// Re-installing over a managed binary still backs up the previous file.
 	second, err := InstallMulticaCLI(t.Context(), cfg, InstallCLIOptions{
 		Version: "0.17.1", InstallDir: installDir, OfflineDir: offlineDir,
 	})
 	if err != nil {
 		t.Fatalf("second offline install: %v", err)
 	}
-	if second.Backup != "" {
-		t.Fatalf("managed reinstall created backup %q", second.Backup)
+	if second.Backup == "" || second.Backup == result.Backup {
+		t.Fatalf("second install backup = %q (first %q)", second.Backup, result.Backup)
 	}
 	backups, err := filepath.Glob(filepath.Join(installDir, "multica.bak.*"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(backups) != 1 {
-		t.Fatalf("backups = %v, want 1", backups)
+	if len(backups) != 2 {
+		t.Fatalf("backups = %v, want 2", backups)
 	}
 	// Checksum mismatch rejects offline install and leaves the binary intact.
 	if err := os.WriteFile(filepath.Join(offlineDir, "SHA256SUMS"), []byte(strings.Repeat("0", 64)+"  multica\n"), 0o644); err != nil {
@@ -678,6 +680,7 @@ func TestInstallMulticaCLIOnlineMockAndWhitelistGate(t *testing.T) {
 	dir := t.TempDir()
 	installDir := filepath.Join(dir, "bin")
 	cfg := Config{Home: dir, NativeMode: true, CLIDownloadBaseURL: server.URL, Now: func() time.Time { return time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC) }}
+	cfg.LookPath = func(name string) (string, error) { return filepath.Join(installDir, name), nil }
 	result, err := InstallMulticaCLI(t.Context(), cfg, InstallCLIOptions{
 		Version: "0.17.1", InstallDir: installDir, DownloadBaseURL: server.URL,
 	})
@@ -749,18 +752,73 @@ func TestNativeWebCLIInstallEndpoint(t *testing.T) {
 	env.cfg.Scheme = SchemeHTTPS
 	env.cfg.CLIOfflineDir = offlineDir
 	env.cfg.CLIInstallDir = filepath.Join(dir, "bin")
+	target := filepath.Join(dir, "bin", "multica")
+	env.cfg.LookPath = func(name string) (string, error) {
+		if name == "multica" {
+			if _, err := os.Stat(target); err == nil {
+				return target, nil
+			}
+		}
+		return "", errors.New("not found")
+	}
+	env.cfg.RunCommand = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("multica 0.17.1\n"), nil
+	}
 	srv, err := New(env.cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	defer srv.Close()
 	session, csrf := newBAPISession(t, srv)
-	code, payload := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/cli/install", map[string]any{})
-	if code != http.StatusOK || payload["ok"] != true {
-		t.Fatalf("native install code=%d payload=%v", code, payload)
+	code, view := apiJSONCall(t, srv, session, csrf, http.MethodGet, "/api/multica/cli/versions", nil)
+	if code != http.StatusOK || view["action"] != CLIActionInstall || view["recommended"] != "0.17.1" || view["allowed"] != true {
+		t.Fatalf("versions code=%d view=%v", code, view)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "bin", "multica")); err != nil {
+	code, prepared := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/cli/prepare", map[string]any{
+		"action": "install", "version": "0.17.1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("prepare code=%d payload=%v", code, prepared)
+	}
+	token, _ := prepared["confirm_token"].(string)
+	if token == "" {
+		t.Fatalf("prepare missing token: %v", prepared)
+	}
+	code, started := apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/cli/install", map[string]any{"confirm_token": token})
+	if code != http.StatusAccepted {
+		t.Fatalf("install code=%d payload=%v", code, started)
+	}
+	opID, _ := started["operation_id"].(string)
+	if opID == "" {
+		t.Fatalf("install missing operation id: %v", started)
+	}
+	var op map[string]any
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		code, op = apiJSONCall(t, srv, session, csrf, http.MethodGet, "/api/multica/operations/"+opID, nil)
+		if code != http.StatusOK {
+			t.Fatalf("operation code=%d payload=%v", code, op)
+		}
+		if op["status"] != "running" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if op["status"] != "success" {
+		t.Fatalf("operation status=%v payload=%v", op["status"], op)
+	}
+	if _, err := os.Stat(target); err != nil {
 		t.Fatalf("installed multica missing: %v", err)
+	}
+	// A consumed token cannot be replayed.
+	code, _ = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/cli/install", map[string]any{"confirm_token": token})
+	if code == http.StatusAccepted || code == http.StatusOK {
+		t.Fatalf("replayed confirm token accepted: code=%d", code)
+	}
+	// Missing token is rejected before any operation starts.
+	code, _ = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/multica/cli/install", map[string]any{})
+	if code != http.StatusBadRequest {
+		t.Fatalf("empty token code=%d, want 400", code)
 	}
 
 	containerEnv := newTestEnv(t)
