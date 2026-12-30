@@ -273,12 +273,26 @@ func TestHarnessDaemonRuntimeTemplateShowsDiscoveryStatusAndRestart(t *testing.T
 	})
 	for _, want := range []string{
 		`data-harness-daemon-runtime="claude"`, `data-daemon-mismatch="true"`, `data-daemon-registered="true"`,
-		"任务发现", "发现路径不一致", `data-harness-daemon-warning`, "~/.npm-global/bin/claude",
+		"发现路径不一致", `data-harness-daemon-warning`, "~/.npm-global/bin/claude",
 		"2.1.337", "重启 daemon 生效", `data-harness-daemon-restart="claude"`,
 		`data-harness-detail-daemon="claude"`, "受管入口",
 	} {
 		if !strings.Contains(writable, want) {
 			t.Errorf("writable harness page missing %q", want)
+		}
+	}
+	cardPath := harnessCardPathSection(t, writable, "claude")
+	for _, want := range []string{
+		`<dt>CLI<span class="status-pill warn">发现路径不一致</span></dt>`,
+		"~/.npm-global/bin/claude", "2.1.337",
+	} {
+		if !strings.Contains(cardPath, want) {
+			t.Errorf("card path section missing %q:\n%s", want, cardPath)
+		}
+	}
+	for _, forbidden := range []string{"任务发现", "<dt>CLI</dt>"} {
+		if strings.Contains(cardPath, forbidden) {
+			t.Errorf("card path section still renders %q:\n%s", forbidden, cardPath)
 		}
 	}
 	if strings.Contains(writable, `data-harness-daemon-restart="claude" disabled`) {
@@ -312,6 +326,182 @@ func TestHarnessDaemonRuntimeTemplateShowsDiscoveryStatusAndRestart(t *testing.T
 	}
 	if strings.Contains(healthy, "data-harness-daemon-warning") || strings.Contains(healthy, "data-harness-daemon-restart=") {
 		t.Fatal("healthy harness page rendered restart warning")
+	}
+}
+
+func harnessCardPathSection(t *testing.T, page, toolID string) string {
+	t.Helper()
+	marker := `data-harness-tool="` + toolID + `"`
+	start := strings.Index(page, marker)
+	if start < 0 {
+		t.Fatalf("page missing card for %s", toolID)
+	}
+	rest := page[start:]
+	cardEnd := strings.Index(rest, "</article>")
+	if cardEnd < 0 {
+		t.Fatalf("card for %s has no closing article", toolID)
+	}
+	card := rest[:cardEnd]
+	sectionStart := strings.Index(card, `<section class="harness-card-section harness-path-section">`)
+	if sectionStart < 0 {
+		t.Fatalf("card for %s missing path section:\n%s", toolID, card)
+	}
+	section := card[sectionStart:]
+	sectionEnd := strings.Index(section, "</section>")
+	if sectionEnd < 0 {
+		t.Fatalf("path section for %s is not closed:\n%s", toolID, section)
+	}
+	return section[:sectionEnd]
+}
+
+func harnessSectionCodeValues(section string) []string {
+	var values []string
+	rest := section
+	for {
+		start := strings.Index(rest, "<code>")
+		if start < 0 {
+			return values
+		}
+		rest = rest[start+len("<code>"):]
+		end := strings.Index(rest, "</code>")
+		if end < 0 {
+			return values
+		}
+		values = append(values, rest[:end])
+		rest = rest[end+len("</code>"):]
+	}
+}
+
+func TestHarnessPathSectionShowsSingleCLIRowWithoutDuplicatePaths(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	tools := []HarnessToolView{
+		{
+			ID: "dsh", Name: "DSH", Direct: false,
+			CLIDisplay: "~/.local/share/multica-harness/bin/dsh",
+			TaskEntry:  "~/.local/bin/multica-dsh-wrapper", TaskEntryText: "~/.local/bin/multica-dsh-wrapper",
+			DaemonRuntime: HarnessDaemonRuntimeView{
+				DaemonRunning: true, Checked: true, Registered: true,
+				Path: "~/.local/share/multica-harness/bin/dsh", PathDisplay: "~/.local/share/multica-harness/bin/dsh",
+				Version: "1.0.0", ExpectedDisplay: "~/.local/share/multica-harness/bin/dsh",
+			},
+			Files: []HarnessFileView{
+				{Display: "~/.dsh/profiles/multica/cordis.patch.yml", Exists: true},
+				{Display: "~/.dsh/cordis.patch.yml", Exists: true},
+			},
+		},
+		{
+			ID: "codex", Name: "Codex", Direct: false,
+			CLIDisplay: "~/.local/share/multica-harness/bin/codex",
+			TaskEntry:  "~/.local/bin/multica-codex-wrapper", TaskEntryText: "~/.local/bin/multica-codex-wrapper",
+			DaemonRuntime: HarnessDaemonRuntimeView{
+				DaemonRunning: true, Checked: true, Registered: true,
+				Path: "~/.local/share/multica-harness/bin/codex", PathDisplay: "~/.local/share/multica-harness/bin/codex",
+				Version: "1.0.0", ExpectedDisplay: "~/.local/share/multica-harness/bin/codex",
+			},
+			Files: []HarnessFileView{
+				{Display: "~/.codex/config.toml", Exists: true},
+				{Display: "~/.codex/models.json", Exists: true},
+			},
+		},
+		{
+			ID: "claude", Name: "Claude Code", Direct: true,
+			CLIDisplay: "~/.local/share/multica-harness/bin/claude",
+			TaskEntry:  "~/.local/share/multica-harness/bin/claude", TaskEntryText: "~/.local/share/multica-harness/bin/claude · 直接调用",
+			DaemonRuntime: HarnessDaemonRuntimeView{
+				DaemonRunning: true, Checked: true, Registered: true,
+				Path: "~/.local/share/multica-harness/bin/claude", PathDisplay: "~/.local/share/multica-harness/bin/claude",
+				Version: "1.0.0", ExpectedDisplay: "~/.local/share/multica-harness/bin/claude",
+			},
+			Files: []HarnessFileView{
+				{Display: "~/.claude/settings.json", Exists: true},
+				{Display: "~/.claude.json", Exists: true},
+			},
+		},
+	}
+	page := executeTestPage(t, "harness", harnessPageData{
+		View: HarnessPageView{Tools: tools}, Now: now,
+	})
+	for _, tool := range tools {
+		section := harnessCardPathSection(t, page, tool.ID)
+		if got := strings.Count(section, "<dt>CLI"); got != 1 {
+			t.Errorf("%s card path section rendered %d CLI rows, want 1:\n%s", tool.ID, got, section)
+		}
+		if !strings.Contains(section, `<dt>CLI<span class="status-pill ok">已发现</span></dt>`) {
+			t.Errorf("%s card path section missing CLI discovery badge:\n%s", tool.ID, section)
+		}
+		if strings.Contains(section, "<dt>CLI</dt>") {
+			t.Errorf("%s card path section still renders standalone CLI row:\n%s", tool.ID, section)
+		}
+		if strings.Contains(section, "任务发现") {
+			t.Errorf("%s card path section still renders 任务发现 label:\n%s", tool.ID, section)
+		}
+		if !strings.Contains(section, "<code>"+tool.CLIDisplay+"</code>") || !strings.Contains(section, " · 1.0.0") {
+			t.Errorf("%s card path section missing CLI path or version:\n%s", tool.ID, section)
+		}
+		if !strings.Contains(section, "<dt>配置文件") {
+			t.Errorf("%s card path section missing config files row:\n%s", tool.ID, section)
+		}
+		for _, file := range tool.Files {
+			if !strings.Contains(section, "<code>"+file.Display+"</code>") {
+				t.Errorf("%s card path section missing config file %q:\n%s", tool.ID, file.Display, section)
+			}
+		}
+		if tool.Direct {
+			if strings.Contains(section, "任务入口") {
+				t.Errorf("direct %s card still renders duplicated task entry row:\n%s", tool.ID, section)
+			}
+		} else {
+			if !strings.Contains(section, "<dt>任务入口 · wrapper</dt>") || !strings.Contains(section, "<code>"+tool.TaskEntryText+"</code>") {
+				t.Errorf("%s card path section missing wrapper task entry:\n%s", tool.ID, section)
+			}
+		}
+		seen := map[string]bool{}
+		for _, value := range harnessSectionCodeValues(section) {
+			if seen[value] {
+				t.Errorf("%s card path section rendered duplicate path %q:\n%s", tool.ID, value, section)
+			}
+			seen[value] = true
+		}
+	}
+
+	uninstalled := make([]HarnessToolView, len(tools))
+	copy(uninstalled, tools)
+	for i := range uninstalled {
+		uninstalled[i].DaemonRuntime = HarnessDaemonRuntimeView{
+			DaemonRunning: true, Checked: true, NotInstalled: true,
+		}
+	}
+	uninstalledPage := executeTestPage(t, "harness", harnessPageData{
+		View: HarnessPageView{Tools: uninstalled}, Now: now,
+	})
+	for _, tool := range uninstalled {
+		section := harnessCardPathSection(t, uninstalledPage, tool.ID)
+		if !strings.Contains(section, `<dt>CLI<span class="status-pill muted">未安装</span></dt>`) {
+			t.Errorf("%s uninstalled card path section missing 未安装 badge:\n%s", tool.ID, section)
+		}
+		if !strings.Contains(section, `<span class="muted">未安装</span>`) {
+			t.Errorf("%s uninstalled card path section missing 未安装 value:\n%s", tool.ID, section)
+		}
+		if strings.Contains(section, "<dt>CLI</dt>") || strings.Contains(section, "任务发现") {
+			t.Errorf("%s uninstalled card path section kept old CLI/discovery label:\n%s", tool.ID, section)
+		}
+		if !strings.Contains(section, "<dt>配置文件") {
+			t.Errorf("%s uninstalled card path section lost config files row:\n%s", tool.ID, section)
+		}
+		if tool.Direct {
+			if strings.Contains(section, "任务入口") {
+				t.Errorf("direct %s uninstalled card still renders duplicated task entry row:\n%s", tool.ID, section)
+			}
+		} else if !strings.Contains(section, "<dt>任务入口 · wrapper</dt>") {
+			t.Errorf("%s uninstalled card path section lost wrapper task entry:\n%s", tool.ID, section)
+		}
+		seen := map[string]bool{}
+		for _, value := range harnessSectionCodeValues(section) {
+			if seen[value] {
+				t.Errorf("%s uninstalled card path section rendered duplicate path %q:\n%s", tool.ID, value, section)
+			}
+			seen[value] = true
+		}
 	}
 }
 
