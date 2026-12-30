@@ -95,6 +95,7 @@ type MulticaPageView struct {
 	ServerRoot        string               `json:"server_root,omitempty"`
 	Sources           ExternalSources      `json:"sources"`
 	SourcesView       map[string]string    `json:"sources_view"`
+	DeviceName        string               `json:"device_name,omitempty"`
 	Daemon            DaemonStatusView     `json:"daemon"`
 	LastLogin         *ResultSummary       `json:"last_login,omitempty"`
 	DefaultWorkspace  string               `json:"default_workspace,omitempty"`
@@ -367,6 +368,7 @@ func (c *RuntimeController) initializeRuntime(stateErr error) {
 		c.setRecovery(err)
 		return
 	}
+	c.daemon.SetDeviceName(c.deviceNameForSnapshot(snapshot))
 	stateMode := snapshot.Connections.Multica.Mode
 	if stateMode == "" {
 		stateMode = ConnectionModeInherited
@@ -1280,6 +1282,11 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 		snapshot, snapErr = c.store.Snapshot()
 	}
 	if snapErr != nil {
+		deviceName := strings.TrimSpace(cfg.DeviceName)
+		if deviceName == "" {
+			deviceName = defaultDeviceNameFor(cfg.NativeMode)
+		}
+		view.DeviceName = deviceName
 		c.daemon.SetContext(ConnectionModeInherited, CredentialTarget{})
 		view.Daemon = c.daemon.LivenessView()
 		if probeDaemon {
@@ -1294,6 +1301,7 @@ func (c *RuntimeController) buildPageViewWithOptions(probeVersion, probeDaemon b
 		view.Status.ManualRecovery = true
 		view.Status.RecoveryAction = "请从备份恢复状态主密钥或状态快照后重启服务。"
 	} else {
+		view.DeviceName = c.deviceNameForSnapshot(snapshot)
 		saved := snapshot.Connections.Multica.Saved
 		if saved != nil {
 			view.Saved = MulticaSavedView{

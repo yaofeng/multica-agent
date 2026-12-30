@@ -231,7 +231,7 @@ func TestMulticaPageHeroBannersAndDaemonDetails(t *testing.T) {
 		for _, want := range []string{
 			`id="daemon-card"`,
 			`id="overview-registered-workspaces">2 个`,
-			`id="overview-device">dev-test</dd>`,
+			`id="overview-device-name">dev-test</span>`,
 			"版本</dt><dd>0.17.1</dd>",
 			"上次退出：信号 9",
 			"停止 daemon 会中断运行中的任务。",

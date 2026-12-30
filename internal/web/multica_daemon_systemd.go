@@ -136,6 +136,161 @@ func (d *DaemonRunner) systemdAction(ctx context.Context, action string) error {
 	return nil
 }
 
+func (d *DaemonRunner) systemdDaemonReload(ctx context.Context) error {
+	path, err := d.systemctlPath()
+	if err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, path, "--user", "daemon-reload")
+	cmd.Env = d.systemctlEnv()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		text := sanitizeStatusText(stderr.String())
+		if text == "" {
+			text = sanitizeStatusText(err.Error())
+		}
+		return fmt.Errorf("systemctl daemon-reload 失败：%s", text)
+	}
+	return nil
+}
+
+func (d *DaemonRunner) systemdUnitPaths() []string {
+	unit := d.systemdUnit()
+	dir := filepath.Join(d.cfg.Home, ".config", "systemd", "user")
+	paths := []string{filepath.Join(dir, unit)}
+	if at := strings.Index(unit, "@"); at >= 0 {
+		if dot := strings.LastIndex(unit, "."); dot > at {
+			template := unit[:at+1] + "." + unit[dot+1:]
+			candidate := filepath.Join(dir, template)
+			if candidate != paths[0] {
+				paths = append(paths, candidate)
+			}
+		}
+	}
+	return paths
+}
+
+func replaceDeviceNameFlag(line, name string) (string, bool) {
+	idx := strings.Index(line, "--device-name")
+	if idx < 0 {
+		return line, false
+	}
+	if idx > 0 && line[idx-1] != ' ' && line[idx-1] != '\t' {
+		return line, false
+	}
+	after := idx + len("--device-name")
+	valueStart := -1
+	if after < len(line) && line[after] == '=' {
+		valueStart = after + 1
+	} else {
+		pos := after
+		for pos < len(line) && (line[pos] == ' ' || line[pos] == '\t') {
+			pos++
+		}
+		if pos == after || pos >= len(line) {
+			return line, false
+		}
+		valueStart = pos
+	}
+	valueEnd := valueStart
+	for valueEnd < len(line) {
+		c := line[valueEnd]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			break
+		}
+		valueEnd++
+	}
+	if valueStart == valueEnd || line[valueStart:valueEnd] == name {
+		return line, false
+	}
+	return line[:valueStart] + name + line[valueEnd:], true
+}
+
+func unitHasDeviceNameFlag(raw string) bool {
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "ExecStart=") && strings.Contains(line, "--device-name") {
+			return true
+		}
+	}
+	return false
+}
+
+func rewriteDeviceNameUnitText(raw, name string) (string, bool) {
+	lines := strings.Split(raw, "\n")
+	changed := false
+	for index, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "ExecStart=") || !strings.Contains(line, "--device-name") {
+			continue
+		}
+		if updated, ok := replaceDeviceNameFlag(line, name); ok {
+			lines[index] = updated
+			changed = true
+		}
+	}
+	return strings.Join(lines, "\n"), changed
+}
+
+// systemdRewriteDeviceNameUnit keeps older generated units working after a
+// Web device-name change: those units pass an explicit --device-name flag
+// (which overrides the environment) instead of reading it from daemon.env.
+func (d *DaemonRunner) systemdRewriteDeviceNameUnit(name string) (bool, error) {
+	for _, path := range d.systemdUnitPaths() {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return false, err
+		}
+		updated, changed := rewriteDeviceNameUnitText(string(raw), name)
+		if !changed {
+			// Legacy units with an explicit flag already holding the requested
+			// name still need a reload: a previous rewrite may have succeeded
+			// while daemon-reload failed transiently.
+			return unitHasDeviceNameFlag(string(raw)), nil
+		}
+		dir := filepath.Dir(path)
+		tmp, err := os.CreateTemp(dir, ".unit-*")
+		if err != nil {
+			return false, err
+		}
+		tmpName := tmp.Name()
+		cleanup := func() {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+		if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+			cleanup()
+			return false, err
+		}
+		if _, err := tmp.WriteString(updated); err != nil {
+			cleanup()
+			return false, err
+		}
+		if err := tmp.Sync(); err != nil {
+			cleanup()
+			return false, err
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpName)
+			return false, err
+		}
+		if err := os.Rename(tmpName, path); err != nil {
+			_ = os.Remove(tmpName)
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func (d *DaemonRunner) systemdExternalRunningFor(mode string, target CredentialTarget) bool {
 	if mode == "" {
 		mode = ConnectionModeInherited
@@ -171,13 +326,17 @@ func (d *DaemonRunner) systemdRefreshLocked(ctx context.Context) (systemdUnitSta
 	return state, false, nil
 }
 
-func (d *DaemonRunner) systemdWriteEnvFile(mode string, target CredentialTarget) error {
+func (d *DaemonRunner) systemdWriteEnvFile(mode string, target CredentialTarget, deviceName string) error {
 	path := strings.TrimSpace(d.cfg.DaemonEnvFile)
 	if path == "" {
 		return errors.New("未配置 daemon 环境文件路径")
 	}
+	if strings.TrimSpace(deviceName) == "" {
+		deviceName = d.currentDeviceName()
+	}
 	env := daemonEnvironment(d.cfg, mode, target)
-	env = filterEnvironment(env, map[string]bool{"MULTICA_TOKEN": true})
+	env = filterEnvironment(env, map[string]bool{"MULTICA_TOKEN": true, "MULTICA_DAEMON_DEVICE_NAME": true})
+	env = append(env, "MULTICA_DAEMON_DEVICE_NAME="+deviceName)
 	lines := make([]string, 0, len(env))
 	for _, entry := range env {
 		key, value, ok := strings.Cut(entry, "=")
@@ -252,13 +411,36 @@ func (d *DaemonRunner) systemdStart(mode string, target CredentialTarget, starte
 	if d.systemdExternalRunningFor(d.contextMode, d.contextTarget) {
 		return errors.New("检测到外部启动的 daemon 正在运行；管理台不会停止或接管外部 daemon。")
 	}
-	if err := d.systemdWriteEnvFile(mode, target); err != nil {
+	deviceName := d.currentDeviceName()
+	if err := d.systemdWriteEnvFile(mode, target, deviceName); err != nil {
 		failure := failureForClass(FailureCLI)
 		failure.Reason = "写入 daemon 环境文件失败。"
 		failure.NextStep = "请检查配置目录权限后重试。"
 		d.lastExit = failure.Reason
 		d.lastFailure = &failure
 		return errors.New(failure.Reason)
+	}
+	unitChanged, err := d.systemdRewriteDeviceNameUnit(deviceName)
+	if err != nil {
+		failure := failureForClass(FailureCLI)
+		failure.Reason = "更新 systemd 单元设备名称失败。"
+		failure.NextStep = "请检查 systemd user 单元文件权限后重试。"
+		d.lastExit = failure.Reason
+		d.lastFailure = &failure
+		return errors.New(failure.Reason)
+	}
+	if unitChanged {
+		if err := d.systemdDaemonReload(ctx); err != nil {
+			failure := failureForClass(FailureCLI)
+			failure.Reason = sanitizeStatusText(err.Error())
+			if failure.Reason == "" {
+				failure.Reason = "刷新 systemd 单元失败。"
+			}
+			failure.NextStep = "请检查 systemd user 会话后重试。"
+			d.lastExit = failure.Reason
+			d.lastFailure = &failure
+			return errors.New(failure.Reason)
+		}
 	}
 	d.contextMode = mode
 	d.contextTarget = target
@@ -281,6 +463,7 @@ func (d *DaemonRunner) systemdStart(mode string, target CredentialTarget, starte
 	d.lastExit = ""
 	d.lastFailure = nil
 	d.pendingErr = nil
+	d.markStartedDeviceName(deviceName)
 	_, active, err = d.systemdRefreshLocked(ctx)
 	if err != nil || !active {
 		failure := failureForClass(FailureUnknown)

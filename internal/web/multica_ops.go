@@ -685,6 +685,7 @@ func (c *RuntimeController) startDaemonOwnedLocked() error {
 	} else if !profileCfg.HasLogin() {
 		return errors.New("profile 尚无可用登录，请先完成启动时登录。")
 	}
+	c.daemon.SetDeviceName(c.deviceNameForSnapshot(snapshot))
 	if err := c.daemon.Start(mode, target, c.loginFingerprint(snapshot, profileCfg, mode)); err != nil {
 		return err
 	}

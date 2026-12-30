@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -63,6 +64,11 @@ type DaemonRunner struct {
 	contextMode     string
 	contextTarget   CredentialTarget
 	instance        uint64
+	// deviceName is the effective Web-managed device name; startedDeviceName
+	// records what the current daemon generation was launched with so status
+	// output remains readable until a restart applies a pending change.
+	deviceName        atomic.Value
+	startedDeviceName atomic.Value
 	// cleanupGroupOverride is a test seam for injecting process-group cleanup
 	// failures. It is nil in production.
 	cleanupGroupOverride func(pid int, deadline time.Time) error
@@ -74,7 +80,42 @@ type DaemonRunner struct {
 }
 
 func NewDaemonRunner(cfg Config) *DaemonRunner {
-	return &DaemonRunner{cfg: cfg.withDefaults()}
+	defaults := cfg.withDefaults()
+	runner := &DaemonRunner{cfg: defaults}
+	runner.deviceName.Store(defaults.DeviceName)
+	return runner
+}
+
+// SetDeviceName updates the device name passed to subsequent daemon starts
+// and accepted from daemon status output.
+func (d *DaemonRunner) SetDeviceName(name string) {
+	if trimmed := strings.TrimSpace(name); trimmed != "" {
+		d.deviceName.Store(trimmed)
+	}
+}
+
+func (d *DaemonRunner) currentDeviceName() string {
+	if value, ok := d.deviceName.Load().(string); ok && value != "" {
+		return value
+	}
+	return d.cfg.DeviceName
+}
+
+func (d *DaemonRunner) markStartedDeviceName(name string) {
+	if name != "" {
+		d.startedDeviceName.Store(name)
+	}
+}
+
+func (d *DaemonRunner) deviceNameMatches(candidate string) bool {
+	if candidate == "" {
+		return false
+	}
+	if candidate == d.currentDeviceName() {
+		return true
+	}
+	started, _ := d.startedDeviceName.Load().(string)
+	return started != "" && candidate == started
 }
 
 // groupCleanupFunc returns the cleanup function bound to the current retained
@@ -94,12 +135,12 @@ func (d *DaemonRunner) commandPath() (string, error) {
 	return multicaCLIPath(d.cfg)
 }
 
-func (d *DaemonRunner) daemonArgs() []string {
+func (d *DaemonRunner) daemonArgs(deviceName string) []string {
 	return []string{
 		"--profile", NormalizeRuntimeProfile(d.cfg.Profile),
 		"daemon", "start", "--foreground", "--no-auto-update",
 		"--workspaces-root", d.cfg.WorkspacesRoot,
-		"--device-name", d.cfg.DeviceName,
+		"--device-name", deviceName,
 	}
 }
 
@@ -291,7 +332,8 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	}
 	d.contextMode = mode
 	d.contextTarget = target
-	cmd := exec.Command(path, d.daemonArgs()...)
+	deviceName := d.currentDeviceName()
+	cmd := exec.Command(path, d.daemonArgs(deviceName)...)
 	cmd.Env = daemonEnvironment(d.cfg, mode, target)
 	groupMarker, identityFile := createDaemonGroupIdentity()
 	if identityFile != nil {
@@ -344,6 +386,7 @@ func (d *DaemonRunner) Start(mode string, target CredentialTarget, startedFor st
 	d.lastExit = ""
 	d.lastFailure = nil
 	d.startedFor = startedFor
+	d.markStartedDeviceName(deviceName)
 	d.cleanupErr = nil
 	d.stopDeadline = time.Time{}
 	d.instance++
@@ -992,7 +1035,7 @@ func (d *DaemonRunner) queryStatus(mode string, target CredentialTarget) (saniti
 	for _, key := range []string{"device_name", "device"} {
 		if raw, ok := fields[key]; ok && result.Device == "" {
 			var deviceText string
-			if json.Unmarshal(raw, &deviceText) == nil && deviceText == d.cfg.DeviceName {
+			if json.Unmarshal(raw, &deviceText) == nil && d.deviceNameMatches(deviceText) {
 				result.Device = deviceText
 			}
 		}

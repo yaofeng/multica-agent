@@ -2109,6 +2109,160 @@
       });
     }
 
+    var deviceNameView = document.getElementById("device-name-view");
+    var deviceNameEdit = document.getElementById("device-name-edit");
+    var deviceNameForm = document.getElementById("device-name-form");
+    var deviceNameInput = document.getElementById("device-name-input");
+    var deviceNameCancel = document.getElementById("device-name-cancel");
+    var deviceNameError = document.getElementById("device-name-error");
+
+    function setElementHidden(el, hidden) {
+      if (!el) {
+        return;
+      }
+      el.hidden = !!hidden;
+      if (hidden && el.setAttribute) {
+        el.setAttribute("hidden", "");
+      } else if (!hidden && el.removeAttribute) {
+        el.removeAttribute("hidden");
+      }
+    }
+
+    function closeDeviceNameEdit() {
+      setElementHidden(deviceNameForm, true);
+      setElementHidden(deviceNameView, false);
+      showBox(deviceNameError, "");
+      if (deviceNameForm && deviceNameInput) {
+        deviceNameInput.value = deviceNameForm.getAttribute("data-current") || "";
+      }
+      if (deviceNameEdit && deviceNameEdit.focus) {
+        deviceNameEdit.focus();
+      }
+    }
+
+    function openDeviceNameEdit() {
+      if (!deviceNameForm || !deviceNameInput) {
+        return;
+      }
+      showBox(deviceNameError, "");
+      deviceNameInput.value = deviceNameForm.getAttribute("data-current") || "";
+      setElementHidden(deviceNameView, true);
+      setElementHidden(deviceNameForm, false);
+      if (deviceNameInput.focus) {
+        deviceNameInput.focus();
+      }
+    }
+
+    function submitDeviceNameEdit() {
+      if (!deviceNameInput) {
+        return;
+      }
+      var value = deviceNameInput.value;
+      showBox(deviceNameError, "");
+      if (!value.trim()) {
+        showBox(deviceNameError, "请输入设备名称。");
+        return;
+      }
+      var flow = beginConfirmFlow();
+      if (!flow) {
+        return;
+      }
+      postJSON("/api/multica/device-name/preview", { name: value }).then(function (res) {
+        if (!confirmFlowActive(flow)) {
+          return;
+        }
+        if (!res.ok) {
+          showBox(deviceNameError, res.data.error || "无法预览设备名称修改。");
+          endConfirmFlow(flow);
+          return;
+        }
+        if (!hasConfirmToken(res.data)) {
+          failUnknownResponse(deviceNameError, flow, "响应缺少必要字段");
+          return;
+        }
+        var preview = res.data;
+        var token = preview.confirm_token;
+        var lines = ["原设备名称：" + (preview.old || "未设置"), "新设备名称：" + (preview.new || value)];
+        if (preview.impact && !preview.restart_required) {
+          lines.push(preview.impact);
+        }
+        return confirmWithToken({
+          title: "确认修改设备名称",
+          lines: lines,
+          warning: preview.restart_required ? (preview.impact || "保存后将重启 daemon，正在运行的任务可能中断。") : ""
+        }, token, deviceNameError, flow).then(function (choice) {
+          if (!confirmFlowActive(flow)) {
+            return;
+          }
+          if (!choice.ok) {
+            return cancelToken(token, deviceNameError, flow).then(function () {
+              endConfirmFlow(flow);
+            });
+          }
+          return postJSON("/api/multica/device-name/save", { name: value, confirm_token: token }).then(function (done) {
+            if (!confirmFlowActive(flow)) {
+              return;
+            }
+            if (!done.ok) {
+              showBox(deviceNameError, done.data.error || "设备名称修改失败。");
+              endConfirmFlow(flow);
+              if (done.data && done.data.saved) {
+                window.setTimeout(function () {
+                  window.location.reload();
+                }, 1200);
+              }
+              return;
+            }
+            endConfirmFlow(flow);
+            window.location.reload();
+          }, function (err) {
+            if (!confirmFlowActive(flow)) {
+              return;
+            }
+            showBox(deviceNameError, executionUncertainMessage(err));
+            endConfirmFlow(flow);
+          });
+        });
+      }, function (err) {
+        if (!confirmFlowActive(flow)) {
+          return;
+        }
+        showBox(deviceNameError, confirmRequestErrorMessage(err));
+        endConfirmFlow(flow);
+      }).catch(function (err) {
+        if (!confirmFlowActive(flow)) {
+          return;
+        }
+        handleConfirmFlowError(deviceNameError, err);
+        endConfirmFlow(flow);
+      });
+    }
+
+    if (deviceNameEdit) {
+      deviceNameEdit.addEventListener("click", openDeviceNameEdit);
+    }
+    if (deviceNameCancel) {
+      deviceNameCancel.addEventListener("click", closeDeviceNameEdit);
+    }
+    if (deviceNameForm) {
+      deviceNameForm.addEventListener("submit", function (event) {
+        if (event && event.preventDefault) {
+          event.preventDefault();
+        }
+        submitDeviceNameEdit();
+      });
+    }
+    if (deviceNameInput) {
+      deviceNameInput.addEventListener("keydown", function (event) {
+        if (event && event.key === "Escape") {
+          if (event.preventDefault) {
+            event.preventDefault();
+          }
+          closeDeviceNameEdit();
+        }
+      });
+    }
+
     function closeMoreMenu() {
       if (!moreMenu || !openMore) {
         return;

@@ -380,6 +380,10 @@ type RuntimeState struct {
 	// so an old auto-selected value can never be treated as a confirmed choice.
 	DefaultWorkspace string              `json:"default_workspace,omitempty"`
 	Workspace        *WorkspaceSelection `json:"workspace,omitempty"`
+	// DeviceName is the Web-managed override for the daemon --device-name.
+	// Empty means the startup configuration default (MULTICA_DAEMON_DEVICE_NAME
+	// or the host-derived default) remains in effect.
+	DeviceName string `json:"device_name,omitempty"`
 }
 
 type State struct {
@@ -650,6 +654,9 @@ func parseState(raw []byte, key []byte) (*State, error) {
 		return nil, fmt.Errorf("%w: %w", ErrStateCorrupt, err)
 	}
 	if err := validateWorkspaceSelection(state.Runtime.Workspace); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrStateCorrupt, err)
+	}
+	if err := validateRuntimeDeviceName(state.Runtime.DeviceName); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrStateCorrupt, err)
 	}
 	if err := validateSyncState(state.Sync); err != nil {

@@ -1219,6 +1219,7 @@ func (c *RuntimeController) startupAuto() {
 	if mode == "" {
 		mode = ConnectionModeInherited
 	}
+	c.daemon.SetDeviceName(c.deviceNameForSnapshot(snapshot))
 	switch mode {
 	case ConnectionModeDisabled:
 		return
