@@ -13,9 +13,14 @@ import (
 )
 
 const (
-	harnessDSHProfileBundleEnv    = "MULTICA_DSH_PROFILE_BUNDLE"
-	harnessDSHLegacyProfileBundle = "dsh-profile-multica"
-	harnessDSHProfileInstallWait  = 2 * time.Minute
+	harnessDSHProfileBundleEnv        = "MULTICA_DSH_PROFILE_BUNDLE"
+	harnessDSHLegacyProfileBundle     = "dsh-profile-multica"
+	harnessDSHProfileInstallWait      = 2 * time.Minute
+	harnessDSHProfileBundleDirName    = "dsh-bundle"
+	harnessDSHProfileBundleFileName   = "dsh-runtime.tgz"
+	harnessDSHProfileBundleMaxBytes   = 128 << 20
+	harnessDSHProfileBundleSourceEnv  = "env"
+	harnessDSHProfileBundleSourceData = "bundled"
 
 	dshProfileStateOK             = "ok"
 	dshProfileStateMissing        = "missing"
@@ -23,6 +28,58 @@ const (
 	dshProfileStateLegacy         = "legacy"
 	dshProfileStateRuntimeMissing = "runtime_missing"
 )
+
+// HarnessDSHProfileView is the network-free profile/bundle status shown on the
+// DSH card. It lets operators initialize the profile from the bundled release
+// artifact or upload a local tgz without needing GitHub access.
+type HarnessDSHProfileView struct {
+	State           string `json:"state"`
+	OK              bool   `json:"ok"`
+	Reason          string `json:"reason,omitempty"`
+	Detail          string `json:"detail,omitempty"`
+	BundleAvailable bool   `json:"bundle_available"`
+	BundleSource    string `json:"bundle_source,omitempty"`
+	BundlePath      string `json:"bundle_path,omitempty"`
+	BundleDisplay   string `json:"bundle_display,omitempty"`
+}
+
+func (v HarnessDSHProfileView) StateLabel() string {
+	switch v.State {
+	case dshProfileStateOK:
+		return "已就绪"
+	case dshProfileStateMissing:
+		return "未初始化"
+	case dshProfileStateRuntimeMissing:
+		return "缺少运行时"
+	case dshProfileStateLegacy:
+		return "需手动迁移"
+	default:
+		return "不合法"
+	}
+}
+
+func (v HarnessDSHProfileView) StateTone() string {
+	if v.OK {
+		return "ok"
+	}
+	if v.State == dshProfileStateLegacy {
+		return "warn"
+	}
+	return "warn"
+}
+
+func (v HarnessDSHProfileView) BundleLabel() string {
+	if !v.BundleAvailable {
+		if v.BundleSource == harnessDSHProfileBundleSourceEnv {
+			return "已禁用（环境变量为空）"
+		}
+		return "未找到本地 bundle"
+	}
+	if v.BundleSource == harnessDSHProfileBundleSourceEnv {
+		return "已通过环境变量配置"
+	}
+	return "已使用本地/内置 bundle"
+}
 
 // dshProfileStatus describes whether the host's multica DSH profile is usable
 // before a version is switched. DSH resolves profile bundles from
@@ -183,19 +240,22 @@ func dshProfileGuidance(cfg Config, status dshProfileStatus) string {
 	cfg = cfg.withDefaults()
 	manifest := harnessDisplayPath(status.ManifestPath, cfg.Home)
 	dir := harnessDisplayPath(status.Dir, cfg.Home)
+	bundle := resolveDSHProfileBundle(cfg)
+	bundleHint := fmt.Sprintf("请在 Harness 页 DSH 卡片上传 %s 的 .tgz，或设置 %s=<tgz> 后重试自动安装。", harnessDSHPluginPackage, harnessDSHProfileBundleEnv)
+	if bundle.Path != "" {
+		bundleHint = fmt.Sprintf("已找到本地 bundle（%s）；可在 Harness 页重试 DSH 安装/切换自动初始化，或上传新的 bundle .tgz。", harnessDisplayPath(bundle.Path, cfg.Home))
+	}
 	switch status.State {
 	case dshProfileStateMissing:
-		return fmt.Sprintf("缺少 DSH profile：未找到 %s。请先安装 %s bundle（例如 `dsh plugin --profile %s add <dsh-runtime.tgz>`），或将本地 bundle 路径设置为 %s=<tgz> 后重试自动安装。",
-			manifest, harnessDSHPluginPackage, harnessDSHProbeProfile, harnessDSHProfileBundleEnv)
+		return fmt.Sprintf("缺少 DSH profile：未找到 %s。%s", manifest, bundleHint)
 	case dshProfileStateInvalid:
-		return fmt.Sprintf("DSH profile 不合法（%s）：%s。请确保 %s/dsh.profile.bundles 包含 %s，且该 bundle 已安装到 profile；仅写 dependencies 不会加载运行时。",
-			dir, status.Reason, filepath.Join(dir, "package.json"), harnessDSHPluginPackage)
+		return fmt.Sprintf("DSH profile 不合法（%s）：%s。请确保 %s/dsh.profile.bundles 包含 %s，且该 bundle 已安装到 profile；仅写 dependencies 不会加载运行时。%s",
+			dir, status.Reason, filepath.Join(dir, "package.json"), harnessDSHPluginPackage, bundleHint)
 	case dshProfileStateLegacy:
-		return fmt.Sprintf("DSH profile 需要手动迁移（%s）：%s。请备份 profile，从 https://github.com/multica-ai/dsh-multica-runtime 构建兼容的 %s bundle 并用 `dsh plugin --profile %s add <bundle.tgz>` 安装，然后将 dsh.profile.bundles 改为加载 %s（仅写 dependencies 不会加载运行时）。",
-			dir, status.Reason, harnessDSHPluginPackage, harnessDSHProbeProfile, harnessDSHPluginPackage)
+		return fmt.Sprintf("DSH profile 需要手动迁移（%s）：%s。请备份 profile，安装兼容的 %s bundle 并将 dsh.profile.bundles 改为加载 %s（仅写 dependencies 不会加载运行时）；可在 Harness 页上传该 bundle .tgz。",
+			dir, status.Reason, harnessDSHPluginPackage, harnessDSHPluginPackage)
 	case dshProfileStateRuntimeMissing:
-		return fmt.Sprintf("DSH profile 缺少运行时（%s）：%s。请安装 %s bundle（例如 `dsh plugin --profile %s add <dsh-runtime.tgz>`），或设置 %s=<tgz> 后重试自动安装。",
-			dir, status.Reason, harnessDSHPluginPackage, harnessDSHProbeProfile, harnessDSHProfileBundleEnv)
+		return fmt.Sprintf("DSH profile 缺少运行时（%s）：%s。%s", dir, status.Reason, bundleHint)
 	}
 	return ""
 }
@@ -203,9 +263,72 @@ func dshProfileGuidance(cfg Config, status dshProfileStatus) string {
 // Test seam for installing the configured DSH runtime bundle into a profile.
 var harnessDSHProfileBundleInstall = defaultDSHProfileBundleInstall
 
-func configuredDSHProfileBundle(cfg Config) string {
+type dshBundleResolution struct {
+	Path       string
+	Source     string
+	Configured bool
+}
+
+func defaultDSHProfileBundlePath(cfg Config) string {
 	cfg = cfg.withDefaults()
-	return strings.TrimSpace(cfg.Env(harnessDSHProfileBundleEnv))
+	if strings.TrimSpace(cfg.DataDir) == "" {
+		return ""
+	}
+	return filepath.Join(cfg.DataDir, harnessDSHProfileBundleDirName, harnessDSHProfileBundleFileName)
+}
+
+func dshBundleFileExists(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+// dshProfileBundleEnvValue reports both the env value and whether the variable
+// is present at all, so an explicitly empty MULTICA_DSH_PROFILE_BUNDLE can keep
+// its documented "disable automatic install" meaning on standalone hosts that
+// ship a bundled tgz.
+func dshProfileBundleEnvValue(cfg Config) (string, bool) {
+	if value := strings.TrimSpace(cfg.Env(harnessDSHProfileBundleEnv)); value != "" {
+		return value, true
+	}
+	for _, entry := range cfg.Environ() {
+		name, value, ok := strings.Cut(entry, "=")
+		if ok && name == harnessDSHProfileBundleEnv {
+			return strings.TrimSpace(value), true
+		}
+	}
+	return "", false
+}
+
+// resolveDSHProfileBundle selects the local bundle used for automatic profile
+// initialization. An explicit MULTICA_DSH_PROFILE_BUNDLE always wins, including
+// a broken path or an explicit empty value (disabled), so operator choices stay
+// visible. Otherwise standalone installations use the release-bundled (or
+// page-uploaded) stable data-dir copy.
+func resolveDSHProfileBundle(cfg Config) dshBundleResolution {
+	cfg = cfg.withDefaults()
+	if bundle, explicit := dshProfileBundleEnvValue(cfg); explicit {
+		return dshBundleResolution{Path: bundle, Source: harnessDSHProfileBundleSourceEnv, Configured: true}
+	}
+	bundled := defaultDSHProfileBundlePath(cfg)
+	if dshBundleFileExists(bundled) {
+		return dshBundleResolution{Path: bundled, Source: harnessDSHProfileBundleSourceData}
+	}
+	return dshBundleResolution{}
+}
+
+func configuredDSHProfileBundle(cfg Config) string {
+	return resolveDSHProfileBundle(cfg).Path
+}
+
+func dshProfileBundleUploadDestination(cfg Config) string {
+	cfg = cfg.withDefaults()
+	if bundle, explicit := dshProfileBundleEnvValue(cfg); explicit {
+		return bundle
+	}
+	return defaultDSHProfileBundlePath(cfg)
 }
 
 func ensureDSHProfileBundleManifest(status dshProfileStatus) error {
@@ -309,7 +432,7 @@ func defaultDSHProfileBundleInstall(ctx context.Context, cfg Config, binPath, bu
 func installDSHProfileBundle(ctx context.Context, cfg Config, binPath, bundlePath string, baseEnv []string) error {
 	bundlePath = strings.TrimSpace(bundlePath)
 	if bundlePath == "" {
-		return errors.New("未配置 " + harnessDSHProfileBundleEnv)
+		return errors.New("未找到 DSH runtime bundle（" + harnessDSHProfileBundleEnv + " 未配置且安装包未内置）")
 	}
 	raw, err := readDSHBundleManifest(bundlePath)
 	if err != nil {
@@ -323,25 +446,26 @@ func installDSHProfileBundle(ctx context.Context, cfg Config, binPath, bundlePat
 }
 
 // ensureDSHProfileReady verifies the multica profile before probing. When a
-// repairable profile problem is found and MULTICA_DSH_PROFILE_BUNDLE points at
-// a local bundle, it installs the bundle once and re-checks the manifest.
+// repairable profile problem is found and a local bundle is available (explicit
+// MULTICA_DSH_PROFILE_BUNDLE or the bundled standalone data-dir copy), it
+// installs the bundle once and re-checks the manifest.
 func ensureDSHProfileReady(ctx context.Context, cfg Config, binPath string, baseEnv []string) (bool, error) {
 	status := inspectDSHProfile(cfg, baseEnv)
 	if status.OK() {
 		return false, nil
 	}
-	bundle := configuredDSHProfileBundle(cfg)
-	if status.AutoFixable() && bundle != "" {
+	bundle := resolveDSHProfileBundle(cfg)
+	if status.AutoFixable() && bundle.Path != "" {
 		installCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), harnessDSHProfileInstallWait)
 		defer cancel()
-		if err := installDSHProfileBundle(installCtx, cfg, binPath, bundle, baseEnv); err != nil {
-			return false, fmt.Errorf("%s；自动安装 %s 失败：%s", dshProfileGuidance(cfg, status), harnessDSHProfileBundleEnv, redactHarnessError(err.Error()))
+		if err := installDSHProfileBundle(installCtx, cfg, binPath, bundle.Path, baseEnv); err != nil {
+			return false, fmt.Errorf("%s；自动安装 DSH profile bundle 失败：%s", dshProfileGuidance(cfg, status), redactHarnessError(err.Error()))
 		}
 		status = inspectDSHProfile(cfg, baseEnv)
 		if status.OK() {
 			return true, nil
 		}
-		return false, fmt.Errorf("%s；自动安装 %s 后仍未得到合法 profile：%s", dshProfileGuidance(cfg, status), harnessDSHProfileBundleEnv, status.Reason)
+		return false, fmt.Errorf("%s；自动安装 DSH profile bundle 后仍未得到合法 profile：%s", dshProfileGuidance(cfg, status), status.Reason)
 	}
 	return false, errors.New(dshProfileGuidance(cfg, status))
 }

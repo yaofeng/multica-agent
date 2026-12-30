@@ -659,6 +659,7 @@
       var entry = {
         path: path,
         method: init.method || "GET",
+        headers: init.headers || {},
         body: {},
         signal: init.signal || null,
         index: env.requests.length
@@ -7058,6 +7059,101 @@
     assertContains(failing.el("harness-daemon-confirm-error").textContent, "daemon restart failed", "daemon restart failure not shown");
     assertContains(failing.el("harness-daemon-confirm-error").textContent, "请取消后重新发起", "daemon restart failure recovery hint missing");
     assert(failing.el("harness-daemon-confirm-ok").disabled, "daemon restart confirm stayed enabled after failure");
+  });
+
+  function dshBundleUploadEnv() {
+    var env = harnessPageEnv("dsh", "DSH");
+    var input = env.el("harness-dsh-bundle-input", "INPUT");
+    var label = env.el("harness-dsh-bundle-label", "LABEL");
+    label.classList = { add: function () {}, remove: function () {} };
+    input.closest = function (selector) { return selector === "label" ? label : null; };
+    env.el("harness-dsh-bundle-error", "P").hidden = true;
+    env.el("harness-dsh-bundle-status", "P").hidden = true;
+    env.dshInput = input;
+    return env;
+  }
+
+  scenario("harness DSH bundle upload posts multipart with CSRF and reloads on success", async function () {
+    var env = dshBundleUploadEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/harness/dsh/bundle" && req.method === "POST") {
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            saved: true,
+            installed: true,
+            message: "已保存 DSH runtime bundle 并初始化 DSH profile（multica）。",
+            profile: { state: "ok", ok: true }
+          }
+        };
+      }
+      return { status: 404, data: { error: "unexpected " + req.method + " " + req.path } };
+    };
+    env.load();
+    var file = new File(["dsh-bundle-bytes"], "dsh-runtime.tgz", { type: "application/gzip" });
+    env.dshInput.files = [file];
+    env.dshInput.dispatchEvent({ type: "change" });
+    await env.flush(80);
+
+    var uploads = env.requestsTo("/api/harness/dsh/bundle");
+    assert(uploads.length === 1, "bundle upload request count = " + uploads.length);
+    assert(uploads[0].method === "POST", "bundle upload method = " + uploads[0].method);
+    assert(uploads[0].headers["X-CSRF-Token"] === "csrf-test-value", "bundle upload missing CSRF header");
+    assert(uploads[0].body._raw && typeof uploads[0].body._raw.get === "function", "bundle upload did not send multipart FormData");
+    var sent = uploads[0].body._raw.get("bundle");
+    assert(sent && sent.name === "dsh-runtime.tgz", "bundle upload filename missing");
+    assertContains(env.el("harness-dsh-bundle-status").textContent, "已保存 DSH runtime bundle", "bundle upload success message missing");
+    assert(env.el("harness-dsh-bundle-error").hidden, "bundle upload error shown on success");
+    assert(env.dshInput.disabled === false && env.dshInput.value === "", "bundle input not reset after upload");
+    assert(env.reloads === 0, "bundle upload reloaded before status became visible");
+    await env.advance(900);
+    assert(env.reloads === 1, "bundle upload success did not reload the page");
+  });
+
+  scenario("harness DSH bundle upload shows errors and keeps init failures visible", async function () {
+    var env = dshBundleUploadEnv();
+    env.respond = function (req) {
+      if (req.path === "/api/harness/dsh/bundle" && req.method === "POST") {
+        return { status: 400, data: { error: "DSH runtime bundle 无效：包名是 @other/runtime，需要 @multica-ai/dsh-runtime" } };
+      }
+      return { status: 404, data: { error: "unexpected" } };
+    };
+    env.load();
+    env.dshInput.files = [new File(["bad"], "bad.tgz")];
+    env.dshInput.dispatchEvent({ type: "change" });
+    await env.flush(80);
+    assertContains(env.el("harness-dsh-bundle-error").textContent, "包名是 @other/runtime", "bundle upload validation error missing");
+    assert(env.el("harness-dsh-bundle-status").hidden, "bundle upload status shown on validation error");
+    assert(env.dshInput.disabled === false && env.dshInput.value === "", "bundle input stuck after validation error");
+    await env.advance(1000);
+    assert(env.reloads === 0, "failed bundle upload reloaded the page");
+
+    var initFail = dshBundleUploadEnv();
+    initFail.respond = function (req) {
+      if (req.path === "/api/harness/dsh/bundle" && req.method === "POST") {
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            saved: true,
+            installed: false,
+            init_error: "缺少 DSH profile：未找到 package.json",
+            message: "bundle 已保存，但初始化 DSH profile 失败：缺少 DSH profile：未找到 package.json",
+            profile: { state: "missing", ok: false }
+          }
+        };
+      }
+      return { status: 404, data: { error: "unexpected" } };
+    };
+    initFail.load();
+    initFail.dshInput.files = [new File(["good"], "dsh-runtime.tgz")];
+    initFail.dshInput.dispatchEvent({ type: "change" });
+    await initFail.flush(80);
+    assertContains(initFail.el("harness-dsh-bundle-error").textContent, "bundle 已保存，但初始化 DSH profile 失败", "bundle init failure not shown");
+    assert(initFail.el("harness-dsh-bundle-status").hidden, "bundle init failure status should be treated as error");
+    await initFail.advance(1000);
+    assert(initFail.reloads === 0, "bundle init failure reloaded and hid the error");
   });
 
   async function main() {

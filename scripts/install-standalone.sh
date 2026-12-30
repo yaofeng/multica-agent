@@ -51,9 +51,11 @@ usage: install-standalone.sh [--version VERSION] [--source-dir DIR] [--install-d
 
 Installs runtime-manager into ~/.local/lib/multica-web/<version>, switches the
 current symlink, creates ~/.local/bin command symlinks, runs web-init (only
-fills missing secrets), installs systemd --user unit files and enables
-multica-web.service. --offline also installs the bundled verified multica CLI
-without network access. --skip-cli keeps the host CLI untouched.
+fills missing secrets), installs any bundled @multica-ai/dsh-runtime bundle
+into the stable data directory and configures MULTICA_DSH_PROFILE_BUNDLE when
+unset, installs systemd --user unit files and enables multica-web.service.
+--offline also installs the bundled verified multica CLI without network
+access. --skip-cli keeps the host CLI untouched.
 USAGE
 }
 
@@ -148,6 +150,39 @@ MULTICA_NATIVE_MODE=1 MULTICA_DEPLOY_MODE=native "$VERSION_DIR/runtime-manager" 
     --tls-dir "$CONFIG_DIR/tls" \
     --state-dir "$DATA_DIR" >/dev/null
 
+# Install the release-bundled @multica-ai/dsh-runtime tgz into a stable data
+# directory (survives version switches) and point MULTICA_DSH_PROFILE_BUNDLE at
+# it unless the operator already configured the variable. This keeps fresh
+# standalone installs working offline without asking users to build the bundle
+# from GitHub themselves.
+DSH_BUNDLE_SRC="$SOURCE_DIR/dsh-bundle/dsh-runtime.tgz"
+DSH_BUNDLE_DIR="$DATA_DIR/dsh-bundle"
+DSH_BUNDLE_DEST="$DSH_BUNDLE_DIR/dsh-runtime.tgz"
+DSH_BUNDLE_DEFAULT_ENV=0
+ENV_FILE="$CONFIG_DIR/env"
+if [ -f "$DSH_BUNDLE_SRC" ]; then
+    mkdir -p "$DSH_BUNDLE_DIR"
+    chmod 0700 "$DSH_BUNDLE_DIR" 2>/dev/null || true
+    tmp_bundle="$DSH_BUNDLE_DIR/.dsh-runtime.tgz.tmp.$$"
+    cp "$DSH_BUNDLE_SRC" "$tmp_bundle" || { rm -f "$tmp_bundle"; die "failed to stage DSH runtime bundle"; }
+    chmod 0644 "$tmp_bundle" || { rm -f "$tmp_bundle"; die "failed to set DSH runtime bundle permissions"; }
+    move_replace "$tmp_bundle" "$DSH_BUNDLE_DEST" \
+        || { rm -f "$tmp_bundle"; die "failed to install DSH runtime bundle at $DSH_BUNDLE_DEST"; }
+    if [ -f "$ENV_FILE" ] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?MULTICA_DSH_PROFILE_BUNDLE=' "$ENV_FILE"; then
+        info "installed bundled DSH runtime bundle; preserving existing MULTICA_DSH_PROFILE_BUNDLE in $ENV_FILE"
+    else
+        if [ -f "$ENV_FILE" ] && [ -s "$ENV_FILE" ] && [ -n "$(tail -c 1 "$ENV_FILE" 2>/dev/null || true)" ]; then
+            printf '\n' >> "$ENV_FILE"
+        fi
+        (
+            umask 077
+            printf '# Installed from the standalone release; override or remove to disable automatic DSH profile setup.\nMULTICA_DSH_PROFILE_BUNDLE=%s\n' "$DSH_BUNDLE_DEST" >> "$ENV_FILE"
+        )
+        DSH_BUNDLE_DEFAULT_ENV=1
+        info "installed bundled DSH runtime bundle at $DSH_BUNDLE_DEST"
+    fi
+fi
+
 # Optionally install the bundled verified multica CLI into ~/.local/bin.
 if [ "$SKIP_CLI" = "0" ]; then
     if [ -f "$SOURCE_DIR/multica" ]; then
@@ -200,19 +235,23 @@ refresh_daemon_env_file() {
     local env_file="$CONFIG_DIR/daemon.env"
     [ -f "$env_file" ] || return 0
     local tmp="$env_file.tmp.$$"
-    local canonical_path line
+    local canonical_path line has_dsh_bundle=0
     canonical_path="$HARNESS_BIN:$BIN_DIR:/usr/local/bin:/usr/bin:/bin"
     : > "$tmp"
     chmod 0600 "$tmp" 2>/dev/null || true
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in
             PATH=*|MULTICA_CLAUDE_PATH=*) continue ;;
+            MULTICA_DSH_PROFILE_BUNDLE=*) has_dsh_bundle=1 ;;
         esac
         printf '%s\n' "$line" >> "$tmp"
     done < "$env_file"
     printf 'PATH=%s\n' "$canonical_path" >> "$tmp"
     if [ -x "$HARNESS_BIN/claude" ]; then
         printf 'MULTICA_CLAUDE_PATH=%s\n' "$HARNESS_BIN/claude" >> "$tmp"
+    fi
+    if [ "$DSH_BUNDLE_DEFAULT_ENV" = "1" ] && [ "$has_dsh_bundle" = "0" ]; then
+        printf 'MULTICA_DSH_PROFILE_BUNDLE=%s\n' "$DSH_BUNDLE_DEST" >> "$tmp"
     fi
     if ! move_replace "$tmp" "$env_file"; then
         rm -f "$tmp"

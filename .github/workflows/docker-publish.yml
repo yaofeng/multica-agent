@@ -199,6 +199,25 @@ jobs:
           go mod vendor -o offline/vendor
           test -f offline/vendor/modules.txt
 
+      - name: Set up Node.js for DSH runtime bundle
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global pnpm
+          pnpm --version
+
+      - name: Build DSH runtime bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build-dsh-bundle.sh --output-file offline/dsh-bundle/dsh-runtime.tgz
+          test -s offline/dsh-bundle/dsh-runtime.tgz
+
       - name: Download bundled Multica CLI
         shell: bash
         run: |
@@ -227,7 +246,8 @@ jobs:
             --version "$VERSION" \
             --arch amd64 \
             --output-dir dist \
-            --with-multica
+            --with-multica \
+            --with-dsh-bundle
 
       - name: Verify standalone bundle
         shell: bash
@@ -251,6 +271,8 @@ jobs:
           test -x "$bundle/multica"
           test "$(sed -n '1p' "$bundle/multica.version")" = "$MULTICA_VERSION"
           test "$(sha256sum "$bundle/multica" | awk '{ print $1 }')" = "$(sed -n '2p' "$bundle/multica.version")"
+          test -s "$bundle/dsh-bundle/dsh-runtime.tgz"
+          grep -Fq 'dsh-bundle/dsh-runtime.tgz' "$bundle/SHA256SUMS"
 
       - name: Upload standalone assets to release
         shell: bash

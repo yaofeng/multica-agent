@@ -605,9 +605,11 @@ docker pull <DOCKERHUB_USERNAME>/multica-runtime:<version>
 发布 `vX.Y.Z` 形式的 GitHub Release 时，同工作流内的 `standalone` job 会与
 Docker 镜像 `publish` job 并行运行：它使用 `go mod vendor -o offline/vendor`
 准备 Go 依赖，按 `scripts/versions.env` 下载并校验包内附带的 Multica CLI，
-再调用 `scripts/build-standalone.sh` 生成 linux/amd64 安装包，上传前校验压缩包
-的 `.sha256`、解包后的 `VERSION` 与包内 `SHA256SUMS`，最后把以下资产上传到
-触发的 Release Assets（该 job 不依赖 `publish`，失败不会阻塞镜像推送）：
+调用 `scripts/build-dsh-bundle.sh` 构建与镜像同源的 `@multica-ai/dsh-runtime`
+bundle（`dsh-bundle/dsh-runtime.tgz`），再调用 `scripts/build-standalone.sh
+--with-dsh-bundle` 生成 linux/amd64 安装包，上传前校验压缩包
+的 `.sha256`、解包后的 `VERSION`、包内 `SHA256SUMS` 与内置 DSH bundle，最后把
+以下资产上传到触发的 Release Assets（该 job 不依赖 `publish`，失败不会阻塞镜像推送）：
 
 - `multica-web-standalone-linux-amd64-<version>.tar.gz`
 - `multica-web-standalone-linux-amd64-<version>.tar.gz.sha256`
