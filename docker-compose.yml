@@ -5,6 +5,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        APP_VERSION: ${APP_VERSION:-dev}
     image: multica-runtime:latest
     container_name: multica-runtime
     hostname: ${MULTICA_DEVICE_NAME:-multica-docker}

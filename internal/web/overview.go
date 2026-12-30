@@ -344,12 +344,17 @@ func (s *Server) collectOverview(full bool) Overview {
 // ShellView holds the cheap, already-rendered runtime summary used by the
 // left sidebar and bottom runtime status on every authenticated page.
 type ShellView struct {
-	Active      string
-	Hostname    string
-	StatusLabel string
-	StatusTone  string
-	Uptime      string
-	MagpieDot   string
+	Active          string
+	Hostname        string
+	StatusLabel     string
+	StatusTone      string
+	Uptime          string
+	MagpieDot       string
+	WebVersion      string
+	LatestVersion   string
+	UpdateAvailable bool
+	UpgradeRunning  bool
+	NativeMode      bool
 }
 
 func shellStateTone(state string) string {
@@ -405,13 +410,17 @@ func (s *Server) shellBase(active string) ShellView {
 		hostname = value
 	}
 	state := classifyStateOverview(s.stateErr)
-	return ShellView{
+	shell := ShellView{
 		Active:      active,
 		Hostname:    hostname,
 		StatusLabel: state.Label,
 		StatusTone:  shellStateTone(state.Status),
 		Uptime:      formatUptime(cfg.Now().Sub(cfg.StartedAt)),
 	}
+	if s.updates != nil {
+		s.updates.applyShell(&shell)
+	}
+	return shell
 }
 
 func (s *Server) shellForMultica(view MulticaPageView) ShellView {

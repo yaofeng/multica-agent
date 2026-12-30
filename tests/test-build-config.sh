@@ -555,4 +555,10 @@ grep -Fq 'gh release upload "$RELEASE_TAG"' "$WORKFLOW" || fail "standalone job 
 [ -f "$DOCS_DIR/standalone.md" ] && grep -Fq 'multica-web-standalone-linux-amd64-<version>.tar.gz' "$DOCS_DIR/standalone.md" || fail "standalone docs must describe the automatic release assets"
 [ -f "$DOCS_DIR/operations.md" ] && grep -Fq 'multica-web-standalone-linux-amd64-<version>.tar.gz' "$DOCS_DIR/operations.md" || fail "operations docs must describe the automatic release assets"
 
+grep -Fq 'ARG APP_VERSION=dev' "$DOCKERFILE" || fail "Dockerfile must expose the APP_VERSION build arg for version injection"
+grep -Fq 'internal/web.BuildVersion' "$DOCKERFILE" || fail "Dockerfile must inject internal/web.BuildVersion with ldflags"
+grep -Fq 'internal/web.BuildVersion' "$ROOT/scripts/build-standalone.sh" || fail "build-standalone.sh must inject internal/web.BuildVersion with ldflags"
+grep -Fq -- '--build-arg "APP_VERSION=${VERSION}"' "$WORKFLOW" || fail "workflow must pass the release version as APP_VERSION build arg"
+grep -Fq 'APP_VERSION: ${APP_VERSION:-dev}' "$ROOT/docker-compose.yml" || fail "compose build must pass APP_VERSION (default dev) without breaking offline builds"
+
 echo "PASS: build configuration invariants"

@@ -8317,7 +8317,424 @@
     }
   }
 
+  function initWebVersion() {
+    var line = document.getElementById("web-version-line");
+    var button = document.getElementById("web-upgrade-btn");
+    var dialog = document.getElementById("web-upgrade-dialog");
+    if (!line) {
+      return;
+    }
+    var dialogTitle = document.getElementById("web-upgrade-dialog-title");
+    var dialogIcon = document.getElementById("web-upgrade-dialog-icon");
+    var dialogIconUse = document.getElementById("web-upgrade-dialog-icon-use");
+    var dialogLine1 = document.getElementById("web-upgrade-dialog-line1");
+    var dialogLine2 = document.getElementById("web-upgrade-dialog-line2");
+    var dialogConfirm = document.getElementById("web-upgrade-dialog-confirm");
+    var dialogCancel = document.getElementById("web-upgrade-dialog-cancel");
+    var dialogClose = document.getElementById("web-upgrade-dialog-close");
+    var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+    var csrf = csrfMeta ? csrfMeta.getAttribute("content") : "";
+    var WEB_UPGRADE_SUBMITTED_MESSAGE = "升级已提交，服务将短暂重启，请稍后重新登录查看结果。";
+    var timer = null;
+    var polling = false;
+    var stopped = false;
+    var submitting = false;
+    var submitted = false;
+    var state = null;
+    var dialogAction = "";
+
+    function requestJSON(url, options, timeoutMs) {
+      return new Promise(function (resolve, reject) {
+        var settled = false;
+        var AbortCtor = (window && window.AbortController) || (typeof AbortController !== "undefined" ? AbortController : null);
+        var controller = AbortCtor ? new AbortCtor() : null;
+        var timeoutId = window.setTimeout(function () {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (controller) {
+            try {
+              controller.abort();
+            } catch (e) {}
+          }
+          reject(new Error("timeout"));
+        }, timeoutMs);
+        if (controller) {
+          options.signal = controller.signal;
+        }
+        var request;
+        try {
+          request = fetch(url, options);
+        } catch (err) {
+          window.clearTimeout(timeoutId);
+          settled = true;
+          reject(err);
+          return;
+        }
+        Promise.resolve(request).then(function (response) {
+          return response.json().then(function (data) {
+            return { ok: response.ok, status: response.status, data: data || {} };
+          }, function () {
+            return { ok: false, status: response.status, data: {} };
+          });
+        }).then(function (result) {
+          if (!settled) {
+            settled = true;
+            window.clearTimeout(timeoutId);
+            resolve(result);
+          }
+        }, function (err) {
+          if (!settled) {
+            settled = true;
+            window.clearTimeout(timeoutId);
+            reject(err);
+          }
+        });
+      });
+    }
+
+    function closeDialog() {
+      if (!dialog) {
+        return;
+      }
+      if (dialog.close && dialog.open) {
+        dialog.close();
+      } else if (dialog.removeAttribute) {
+        dialog.removeAttribute("open");
+      }
+      dialogAction = "";
+    }
+
+    function setDialogIcon(href, tone) {
+      if (dialogIconUse) {
+        dialogIconUse.setAttribute("href", href || "#i-info");
+      }
+      if (dialogIcon) {
+        dialogIcon.setAttribute("data-tone", tone || "info");
+      }
+    }
+
+    function openDialog(options) {
+      if (!dialog) {
+        return;
+      }
+      dialogAction = options.action || "";
+      if (dialogTitle) {
+        dialogTitle.textContent = options.title || "升级提示";
+      }
+      setDialogIcon(options.icon, options.tone);
+      if (dialogLine1) {
+        dialogLine1.textContent = options.line1 || "";
+      }
+      if (dialogLine2) {
+        dialogLine2.textContent = options.line2 || "";
+        dialogLine2.hidden = !options.line2;
+      }
+      if (dialogCancel) {
+        dialogCancel.hidden = !options.cancel;
+        dialogCancel.disabled = false;
+        dialogCancel.textContent = options.cancel || "取消";
+      }
+      if (dialogConfirm) {
+        dialogConfirm.hidden = false;
+        dialogConfirm.disabled = false;
+        dialogConfirm.textContent = options.confirm || "知道了";
+      }
+      if (dialogClose) {
+        dialogClose.disabled = false;
+      }
+      if (typeof dialog.showModal === "function") {
+        if (!dialog.open) {
+          dialog.showModal();
+        }
+      } else if (dialog.setAttribute) {
+        dialog.setAttribute("open", "");
+      }
+      if (options.cancel && dialogCancel && typeof dialogCancel.focus === "function") {
+        dialogCancel.focus();
+      } else if (dialogConfirm && typeof dialogConfirm.focus === "function") {
+        dialogConfirm.focus();
+      }
+    }
+
+    function showContainerDialog() {
+      openDialog({
+        title: "需要手动更新",
+        icon: "#i-box",
+        tone: "info",
+        line1: "当前为容器环境，请更新容器。",
+        line2: "使用新版镜像重新创建容器后，请重新登录。",
+        confirm: "知道了",
+        cancel: "",
+        action: ""
+      });
+    }
+
+    function showConfirmDialog(targetVersion) {
+      openDialog({
+        title: "升级至 Web v" + targetVersion + "?",
+        icon: "#i-upload",
+        tone: "info",
+        line1: "升级期间，Web 服务将短暂中断。",
+        line2: "请先保存更改，升级完成后需重新登录。",
+        confirm: "立即升级",
+        cancel: "取消",
+        action: "upgrade"
+      });
+    }
+
+    function showErrorDialog(message) {
+      openDialog({
+        title: "升级失败",
+        icon: "#i-alert-circle",
+        tone: "danger",
+        line1: message || "升级失败，请稍后重试。",
+        line2: "",
+        confirm: "知道了",
+        cancel: "",
+        action: ""
+      });
+    }
+
+    function showUpgradeResult(record) {
+      if (!record || !record.status) {
+        return;
+      }
+      if (record.status === "success") {
+        openDialog({
+          title: "升级成功",
+          icon: "#i-check-circle",
+          tone: "success",
+          line1: "Web 已升级至 v" + (record.target_version || "") + "，服务运行正常。",
+          line2: "",
+          confirm: "知道了",
+          cancel: "",
+          action: ""
+        });
+        return;
+      }
+      var message = record.message || "升级失败。";
+      var oldVersion = record.old_version || "";
+      var rollbackLine = "请查看服务日志，排查问题后再试。";
+      if (oldVersion) {
+        var prefix = message.indexOf("已保持原版本") !== -1 ? "已保持原版本 Web v" : "已回滚到原版本 Web v";
+        rollbackLine = prefix + oldVersion + "。" + rollbackLine;
+      }
+      openDialog({
+        title: "升级失败",
+        icon: "#i-alert-circle",
+        tone: "danger",
+        line1: message,
+        line2: rollbackLine,
+        confirm: "知道了",
+        cancel: "",
+        action: ""
+      });
+    }
+
+    function render(data) {
+      if (!data) {
+        return;
+      }
+      state = data;
+      line.textContent = "Web " + (data.version_label || "dev");
+      var available = !!data.update_available;
+      if (button) {
+        button.hidden = !available;
+        if (available) {
+          button.textContent = "升级至 v" + (data.latest_version || "");
+          button.setAttribute("data-latest-version", data.latest_version || "");
+        }
+        button.setAttribute("data-native-mode", data.native_mode ? "1" : "0");
+        button.disabled = submitting || submitted || !!data.upgrade_running;
+      }
+    }
+
+    function stopPolling() {
+      stopped = true;
+      if (timer) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    }
+
+    function fetchState() {
+      if (polling || stopped) {
+        return;
+      }
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
+      polling = true;
+      requestJSON("/api/web/version", {
+        method: "GET",
+        credentials: "same-origin",
+        headers: { "Accept": "application/json" }
+      }, 5000).then(function (result) {
+        polling = false;
+        if (result.status === 401) {
+          stopPolling();
+          return;
+        }
+        if (result.ok) {
+          render(result.data);
+        }
+      }, function () {
+        polling = false;
+      });
+    }
+
+    function consumeUpgradeResult() {
+      requestJSON("/api/web/upgrade-result/consume", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Accept": "application/json",
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf
+        },
+        body: "{}"
+      }, 10000).then(function (result) {
+        if (result.ok && result.data && result.data.result) {
+          showUpgradeResult(result.data.result);
+        }
+      }, function () {});
+    }
+
+    function startUpgrade() {
+      if (submitting || submitted) {
+        return;
+      }
+      submitting = true;
+      if (button) {
+        button.disabled = true;
+      }
+      if (dialogConfirm) {
+        dialogConfirm.disabled = true;
+        dialogConfirm.textContent = "正在提交…";
+      }
+      if (dialogCancel) {
+        dialogCancel.disabled = true;
+      }
+      if (dialogClose) {
+        dialogClose.disabled = true;
+      }
+      requestJSON("/api/web/upgrade", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Accept": "application/json",
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf
+        },
+        body: "{}"
+      // Not shorter than the server's 4-minute preparation timeout so slow
+      // downloads do not make the page report failure before the server.
+      }, 300000).then(function (result) {
+        submitting = false;
+        if (result.status === 401) {
+          window.location.assign("/");
+          return;
+        }
+        if (result.ok) {
+          submitted = true;
+          if (button) {
+            button.disabled = true;
+          }
+          openDialog({
+            title: "升级提示",
+            icon: "#i-info",
+            tone: "info",
+            line1: (result.data && result.data.message) || WEB_UPGRADE_SUBMITTED_MESSAGE,
+            line2: "",
+            confirm: "知道了",
+            cancel: "",
+            action: ""
+          });
+          return;
+        }
+        if (button) {
+          button.disabled = false;
+        }
+        var errorMessage = (result.data && result.data.error) || "升级失败，请稍后重试。";
+        if (errorMessage.indexOf("当前为容器环境") === 0) {
+          showContainerDialog();
+        } else {
+          showErrorDialog(errorMessage);
+        }
+      }, function () {
+        submitting = false;
+        if (button) {
+          button.disabled = false;
+        }
+        showErrorDialog("升级请求失败，请稍后重试。");
+      });
+    }
+
+    if (dialogConfirm) {
+      dialogConfirm.addEventListener("click", function () {
+        if (submitting) {
+          return;
+        }
+        if (dialogAction === "upgrade") {
+          startUpgrade();
+          return;
+        }
+        closeDialog();
+      });
+    }
+    if (dialogCancel) {
+      dialogCancel.addEventListener("click", function () {
+        if (!submitting) {
+          closeDialog();
+        }
+      });
+    }
+    if (dialogClose) {
+      dialogClose.addEventListener("click", function () {
+        if (!submitting) {
+          closeDialog();
+        }
+      });
+    }
+    if (dialog) {
+      dialog.addEventListener("cancel", function (event) {
+        if (submitting) {
+          event.preventDefault();
+          return;
+        }
+        dialogAction = "";
+      });
+    }
+    if (button) {
+      button.addEventListener("click", function () {
+        if (button.disabled || submitting || submitted) {
+          return;
+        }
+        var nativeMode = state ? !!state.native_mode : button.getAttribute("data-native-mode") === "1";
+        if (!nativeMode) {
+          showContainerDialog();
+          return;
+        }
+        var targetVersion = state && state.latest_version ? state.latest_version : (button.getAttribute("data-latest-version") || "");
+        showConfirmDialog(targetVersion);
+      });
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", function () {
+        if (!document.hidden) {
+          fetchState();
+        }
+      });
+    }
+    fetchState();
+    consumeUpgradeResult();
+    timer = window.setInterval(fetchState, 60000);
+  }
+
   initLogin();
+  initWebVersion();
   initOverview();
   initOverviewMagpie();
   initMultica();

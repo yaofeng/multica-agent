@@ -37,6 +37,7 @@ RUN --network=none \
  && test "$(go version)" = "go version go${GO_VERSION} linux/${GO_ARCH}"
 
 WORKDIR /src
+ARG APP_VERSION=dev
 COPY go.mod go.sum ./
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
@@ -44,7 +45,7 @@ COPY offline/vendor/ ./vendor/
 
 RUN --network=none \
     mkdir -p /out /licenses \
- && go build -mod=vendor -trimpath -o /out/runtime-manager ./cmd/runtime-manager \
+ && go build -mod=vendor -trimpath -ldflags "-s -w -X github.com/yaofeng/multica-agent/internal/web.BuildVersion=${APP_VERSION}" -o /out/runtime-manager ./cmd/runtime-manager \
  && go build -mod=vendor -trimpath -o /out/magpie-verify ./cmd/magpie-verify \
  && cp /usr/local/go/LICENSE /licenses/Go-LICENSE \
  && cp vendor/github.com/pelletier/go-toml/v2/LICENSE /licenses/go-toml-v2-LICENSE \

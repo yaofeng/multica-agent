@@ -25,7 +25,7 @@ func main() {
 		os.Exit(web.RunToolWrapper("dsh", os.Args[1:]))
 	}
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: runtime-manager <render-config|serve|web-init|runtime-gate|install-cli|harness-init>")
+		fmt.Fprintln(os.Stderr, "usage: runtime-manager <render-config|serve|web-init|runtime-gate|install-cli|harness-init|version>")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -41,6 +41,10 @@ func main() {
 		os.Exit(web.RunInstallCLI(web.LoadConfig(), os.Args[2:]))
 	case "harness-init":
 		os.Exit(web.RunHarnessInit(web.LoadConfig()))
+	case "version":
+		fmt.Println(web.VersionLabel(web.CurrentVersion()))
+	case "web-upgrade-helper":
+		os.Exit(web.RunUpgradeHelper(web.LoadConfig(), os.Args[2:]))
 	default:
 		fmt.Fprintf(os.Stderr, "runtime-manager: unknown command %q\n", os.Args[1])
 		os.Exit(2)

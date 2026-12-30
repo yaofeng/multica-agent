@@ -60,10 +60,10 @@ BIN_OUT="$WORK/out/runtime-manager"
 mkdir -p "$WORK/out"
 if [ -n "$VENDOR_DIR" ]; then
     info "building runtime-manager for linux/$ARCH with Go vendor tree"
-    (cd "$BUILD_SRC" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" "$GO_BIN" build -mod=vendor -trimpath -ldflags "-s -w" -o "$BIN_OUT" ./cmd/runtime-manager)
+    (cd "$BUILD_SRC" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" "$GO_BIN" build -mod=vendor -trimpath -ldflags "-s -w -X github.com/yaofeng/multica-agent/internal/web.BuildVersion=${VERSION}" -o "$BIN_OUT" ./cmd/runtime-manager)
 else
     info "building runtime-manager for linux/$ARCH (no vendor tree found; module cache or network required)"
-    (cd "$BUILD_SRC" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" "$GO_BIN" build -trimpath -ldflags "-s -w" -o "$BIN_OUT" ./cmd/runtime-manager)
+    (cd "$BUILD_SRC" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" "$GO_BIN" build -trimpath -ldflags "-s -w -X github.com/yaofeng/multica-agent/internal/web.BuildVersion=${VERSION}" -o "$BIN_OUT" ./cmd/runtime-manager)
 fi
 
 NAME="multica-web-standalone-linux-${ARCH}-${VERSION}"

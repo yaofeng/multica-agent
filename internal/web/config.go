@@ -14,43 +14,53 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
 
 const (
-	DefaultListenAddr       = ":8443"
-	DefaultScheme           = "https"
-	NativeDefaultListenAddr = "127.0.0.1:18443"
-	SchemeHTTP              = "http"
-	SchemeHTTPS             = "https"
-	DefaultDataDir          = "/var/lib/multica-web"
-	DefaultDigestFile       = "/run/secrets/web_admin_digest"
-	DefaultMasterKeyFile    = "/run/secrets/web_master"
-	DefaultCertFile         = "/run/web-tls/admin.crt"
-	DefaultKeyFile          = "/run/web-tls/admin.key"
-	DefaultDaemonBackend    = "child"
-	DaemonBackendChild      = "child"
-	DaemonBackendSystemd    = "systemd"
-	DefaultSystemctl        = "systemctl"
-	DefaultCLIDownloadBase  = "https://github.com/multica-ai/multica/releases/download"
-	DefaultSessionIdle      = 30 * time.Minute
-	DefaultSessionMax       = 8 * time.Hour
-	DefaultPreSessionTTL    = 30 * time.Minute
-	DefaultLoginWindow      = time.Minute
-	DefaultLoginMaxAttempts = 5
-	DefaultCLIProbeTimeout  = 2 * time.Second
-	DefaultServerURL        = "https://multica.ai"
-	DefaultLoginTimeout     = 60 * time.Second
-	DefaultWorkspaceTimeout = 30 * time.Second
-	DefaultStatusTimeout    = 10 * time.Second
-	DefaultDaemonStopGrace  = 10 * time.Second
-	DefaultDaemonStartGrace = 500 * time.Millisecond
-	DefaultMagpieTimeout    = 10 * time.Second
-	DefaultHarnessDir       = "/home/ubuntu/.local/share/multica-harness"
-	DefaultHarnessImageDir  = "/opt/multica-harness/initial"
-	DefaultHarnessRegistry  = "https://registry.npmmirror.com"
-	DefaultHarnessTimeout   = 20 * time.Second
+	DefaultListenAddr           = ":8443"
+	DefaultScheme               = "https"
+	NativeDefaultListenAddr     = "127.0.0.1:18443"
+	SchemeHTTP                  = "http"
+	SchemeHTTPS                 = "https"
+	DefaultDataDir              = "/var/lib/multica-web"
+	DefaultDigestFile           = "/run/secrets/web_admin_digest"
+	DefaultMasterKeyFile        = "/run/secrets/web_master"
+	DefaultCertFile             = "/run/web-tls/admin.crt"
+	DefaultKeyFile              = "/run/web-tls/admin.key"
+	DefaultDaemonBackend        = "child"
+	DaemonBackendChild          = "child"
+	DaemonBackendSystemd        = "systemd"
+	DefaultSystemctl            = "systemctl"
+	DefaultCLIDownloadBase      = "https://github.com/multica-ai/multica/releases/download"
+	DefaultSessionIdle          = 30 * time.Minute
+	DefaultSessionMax           = 8 * time.Hour
+	DefaultPreSessionTTL        = 30 * time.Minute
+	DefaultLoginWindow          = time.Minute
+	DefaultLoginMaxAttempts     = 5
+	DefaultCLIProbeTimeout      = 2 * time.Second
+	DefaultServerURL            = "https://multica.ai"
+	DefaultLoginTimeout         = 60 * time.Second
+	DefaultWorkspaceTimeout     = 30 * time.Second
+	DefaultStatusTimeout        = 10 * time.Second
+	DefaultDaemonStopGrace      = 10 * time.Second
+	DefaultDaemonStartGrace     = 500 * time.Millisecond
+	DefaultMagpieTimeout        = 10 * time.Second
+	DefaultHarnessDir           = "/home/ubuntu/.local/share/multica-harness"
+	DefaultHarnessImageDir      = "/opt/multica-harness/initial"
+	DefaultHarnessRegistry      = "https://registry.npmmirror.com"
+	DefaultHarnessTimeout       = 20 * time.Second
+	DefaultWebServiceUnit       = "multica-web.service"
+	DefaultUpdateInterval       = time.Hour
+	DefaultUpdateRetryDelay     = time.Minute
+	DefaultUpdateRequestTimeout = 10 * time.Second
+	DefaultUpdateMaxRetries     = 3
+	DefaultUpgradeVerifyTimeout = 20 * time.Second
+	DefaultUpgradeVerifyPoll    = 500 * time.Millisecond
+	MaxReleasePayloadBytes      = 1 << 20
+	MaxUpgradeArchiveBytes      = 256 << 20
 	// MaxMagpieTimeout keeps server-side Magpie requests clearly below the
 	// frontend's 20s request wait so a raised override cannot make the page
 	// time out before the server reports a failure.
@@ -98,6 +108,23 @@ type Config struct {
 	CLIInstallDir      string
 	CLIOfflineDir      string
 	CLIDownloadBaseURL string
+	StandaloneLibDir   string
+	WebServiceUnit     string
+
+	// Version display and GitHub Release update detection. Version overrides
+	// BuildVersion for tests; an empty value falls back to the ldflags-injected
+	// BuildVersion.
+	Version                string
+	ReleaseAPIURL          string
+	ReleaseDownloadBaseURL string
+	UpdateHTTPClient       *http.Client
+	UpdateInterval         time.Duration
+	UpdateRetryDelay       time.Duration
+	UpdateMaxRetries       int
+	UpdateRequestTimeout   time.Duration
+	UpgradePlatformOS      string
+	UpgradePlatformArch    string
+	Executable             func() (string, error)
 
 	// Harness manages the user-level CLI versions and configuration summary.
 	HarnessDir         string
@@ -620,6 +647,42 @@ func (c Config) withDefaults() Config {
 	}
 	if c.HarnessHTTPClient == nil {
 		c.HarnessHTTPClient = &http.Client{Timeout: DefaultHarnessTimeout}
+	}
+	if c.StandaloneLibDir == "" {
+		c.StandaloneLibDir = filepath.Join(c.Home, ".local", "lib", "multica-web")
+	}
+	if c.WebServiceUnit == "" {
+		c.WebServiceUnit = DefaultWebServiceUnit
+	}
+	if c.ReleaseAPIURL == "" {
+		c.ReleaseAPIURL = DefaultReleaseAPIURL
+	}
+	if c.ReleaseDownloadBaseURL == "" {
+		c.ReleaseDownloadBaseURL = strings.TrimRight(DefaultReleaseDownloadBaseURL, "/")
+	}
+	if c.UpdateInterval <= 0 {
+		c.UpdateInterval = DefaultUpdateInterval
+	}
+	if c.UpdateRetryDelay <= 0 {
+		c.UpdateRetryDelay = DefaultUpdateRetryDelay
+	}
+	if c.UpdateMaxRetries <= 0 {
+		c.UpdateMaxRetries = DefaultUpdateMaxRetries
+	}
+	if c.UpdateRequestTimeout <= 0 {
+		c.UpdateRequestTimeout = DefaultUpdateRequestTimeout
+	}
+	if c.UpdateHTTPClient == nil {
+		c.UpdateHTTPClient = &http.Client{Timeout: c.UpdateRequestTimeout}
+	}
+	if c.UpgradePlatformOS == "" {
+		c.UpgradePlatformOS = runtime.GOOS
+	}
+	if c.UpgradePlatformArch == "" {
+		c.UpgradePlatformArch = runtime.GOARCH
+	}
+	if c.Executable == nil {
+		c.Executable = os.Executable
 	}
 	if c.SessionIdle <= 0 {
 		c.SessionIdle = DefaultSessionIdle
