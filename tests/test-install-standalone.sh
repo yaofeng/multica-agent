@@ -49,6 +49,8 @@ Environment=PATH=@HARNESS_BIN@:@BIN_DIR@:/usr/local/bin:/usr/bin:/bin
 EOF
     printf '%s\n' "$version" >"$dir/VERSION"
     printf '# standalone %s\n' "$version" >"$dir/README.md"
+    mkdir -p "$dir/dsh-bundle"
+    printf 'dsh-bundle-%s\n' "$version" >"$dir/dsh-bundle/dsh-runtime.tgz"
 }
 
 run_install() {
@@ -72,7 +74,19 @@ no_temp_links() {
 current_target() { readlink "$LIB_ROOT/current"; }
 current_binary_version() { "$BIN_DIR/runtime-manager"; }
 
-# 1. First install v1 creates the initial current symlink.
+# 1. First install v1 creates the initial current symlink. Seed daemon.env
+# first so we can verify the bundled DSH runtime bundle path is injected there
+# as well as into the Web EnvironmentFile.
+CONFIG_DIR="$TMP/home/.config/multica-web"
+DATA_DIR="$TMP/home/.local/share/multica-web"
+DSH_BUNDLE_DEST="$DATA_DIR/dsh-bundle/dsh-runtime.tgz"
+ENV_FILE="$CONFIG_DIR/env"
+mkdir -p "$CONFIG_DIR"
+cat >"$CONFIG_DIR/daemon.env" <<'EOF'
+MULTICA_SERVER_URL=https://existing.example
+PATH=/stale/bin:/usr/bin:/bin
+EOF
+chmod 0600 "$CONFIG_DIR/daemon.env"
 check "initial install v1 succeeds" run_install "$TMP/bundle-v1" "0.1.0-v1"
 check "current points to v1 after first install" \
     [ "$(current_target)" = "0.1.0-v1" ]
@@ -81,6 +95,14 @@ check "v1 binary runs through current" \
 check "bin command symlink points at current" \
     [ "$(readlink "$BIN_DIR/runtime-manager")" = "../lib/multica-web/current/runtime-manager" ]
 check "no temporary links after v1 install" no_temp_links
+check "v1 install copies bundled DSH runtime bundle to stable data dir" \
+    [ "$(cat "$DSH_BUNDLE_DEST" 2>/dev/null)" = "dsh-bundle-0.1.0-v1" ]
+check "v1 install configures MULTICA_DSH_PROFILE_BUNDLE in Web env file" \
+    grep -Fqx "MULTICA_DSH_PROFILE_BUNDLE=$DSH_BUNDLE_DEST" "$ENV_FILE"
+check "v1 install injects MULTICA_DSH_PROFILE_BUNDLE into existing daemon.env" \
+    grep -Fqx "MULTICA_DSH_PROFILE_BUNDLE=$DSH_BUNDLE_DEST" "$CONFIG_DIR/daemon.env"
+check "bundle env file is private" \
+    [ "$(stat -c '%a' "$ENV_FILE" 2>/dev/null || stat -f '%Lp' "$ENV_FILE")" = "600" ]
 
 HARNESS_BIN="$TMP/home/.local/share/multica-harness/bin"
 UNIT_DIR="$TMP/home/.config/systemd/user"
@@ -124,6 +146,10 @@ check "refreshed daemon.env remains private" \
 check "no current.tmp link left inside the v1 directory" \
     [ -z "$(find "$LIB_ROOT/0.1.0-v1" -name '*current.tmp*' 2>/dev/null)" ]
 check "no temporary links after v2 upgrade" no_temp_links
+check "v2 upgrade refreshes stable DSH runtime bundle" \
+    [ "$(cat "$DSH_BUNDLE_DEST" 2>/dev/null)" = "dsh-bundle-0.1.0-v2" ]
+check "v2 upgrade keeps the single bundled env entry" \
+    [ "$(grep -Fc "MULTICA_DSH_PROFILE_BUNDLE=" "$ENV_FILE")" = "1" ]
 
 # 3. Rolling back by reinstalling v1 switches current back correctly, and
 # removes MULTICA_CLAUDE_PATH when the managed Claude install is gone.
@@ -136,6 +162,29 @@ check "v1 binary runs through current after rollback" \
 check "rollback removes stale MULTICA_CLAUDE_PATH when managed claude is absent" \
     bash -c "! grep -Fq 'MULTICA_CLAUDE_PATH=' '$DAEMON_ENV' && grep -Fqx 'PATH=$HARNESS_BIN:$BIN_DIR:/usr/local/bin:/usr/bin:/bin' '$DAEMON_ENV'"
 check "no temporary links after rollback" no_temp_links
+check "v1 rollback restores stable DSH runtime bundle content" \
+    [ "$(cat "$DSH_BUNDLE_DEST" 2>/dev/null)" = "dsh-bundle-0.1.0-v1" ]
+
+# 4. A preconfigured MULTICA_DSH_PROFILE_BUNDLE must never be overwritten by
+# the installer, while the bundled tgz is still copied for later use.
+HOME_CUSTOM="$TMP/home-custom"
+CUSTOM_CONFIG="$HOME_CUSTOM/.config/multica-web"
+CUSTOM_DATA="$HOME_CUSTOM/.local/share/multica-web"
+mkdir -p "$CUSTOM_CONFIG"
+printf 'MULTICA_DSH_PROFILE_BUNDLE=/opt/custom/dsh-runtime.tgz\n# operator note\n' >"$CUSTOM_CONFIG/env"
+if HOME="$HOME_CUSTOM" bash "$TMP/bundle-v2/install-standalone.sh" \
+    --version "0.1.0-v2" --skip-cli --no-start --install-dir "$TMP/base-custom" \
+    >"$TMP/install-custom.log" 2>&1; then
+    pass "custom bundle env install succeeds"
+else
+    fail "custom bundle env install succeeds"
+fi
+check "custom MULTICA_DSH_PROFILE_BUNDLE is preserved" \
+    grep -Fqx 'MULTICA_DSH_PROFILE_BUNDLE=/opt/custom/dsh-runtime.tgz' "$CUSTOM_CONFIG/env"
+check "custom env file keeps operator notes and no duplicate bundle entry" \
+    bash -c "grep -Fqx '# operator note' '$CUSTOM_CONFIG/env' && [ \"\$(grep -Fc 'MULTICA_DSH_PROFILE_BUNDLE=' '$CUSTOM_CONFIG/env')\" = '1' ]"
+check "bundled tgz is still staged for custom-env install" \
+    [ "$(cat "$CUSTOM_DATA/dsh-bundle/dsh-runtime.tgz" 2>/dev/null)" = "dsh-bundle-0.1.0-v2" ]
 
 echo
 if [ "$FAILURES" -eq 0 ]; then

@@ -14,6 +14,7 @@ ARCH="${ARCH:-amd64}"
 OUTPUT_DIR="$ROOT/dist"
 OFFLINE_DIR="$ROOT/offline"
 WITH_MULTICA="auto"
+WITH_DSH_BUNDLE="auto"
 while [ $# -gt 0 ]; do
     case "$1" in
         --version) [ $# -ge 2 ] || die "--version requires a value"; VERSION="$2"; shift 2 ;;
@@ -26,8 +27,10 @@ while [ $# -gt 0 ]; do
         --offline-dir=*) OFFLINE_DIR="${1#*=}"; shift ;;
         --with-multica) WITH_MULTICA=1; shift ;;
         --no-multica) WITH_MULTICA=0; shift ;;
+        --with-dsh-bundle) WITH_DSH_BUNDLE=1; shift ;;
+        --no-dsh-bundle) WITH_DSH_BUNDLE=0; shift ;;
         -h|--help)
-            echo "usage: build-standalone.sh [--version VERSION] [--arch amd64|arm64] [--output-dir DIR] [--offline-dir DIR] [--with-multica|--no-multica]"
+            echo "usage: build-standalone.sh [--version VERSION] [--arch amd64|arm64] [--output-dir DIR] [--offline-dir DIR] [--with-multica|--no-multica] [--with-dsh-bundle|--no-dsh-bundle]"
             exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
@@ -101,6 +104,20 @@ else
     info "no offline/bin/multica found; bundle will not include the CLI binary"
 fi
 
+BUNDLED_DSH_BUNDLE="$OFFLINE_DIR/dsh-bundle/dsh-runtime.tgz"
+if [ "$WITH_DSH_BUNDLE" = "0" ]; then
+    :
+elif [ -f "$BUNDLED_DSH_BUNDLE" ]; then
+    mkdir -p "$STAGE/dsh-bundle"
+    cp "$BUNDLED_DSH_BUNDLE" "$STAGE/dsh-bundle/dsh-runtime.tgz"
+    chmod 0644 "$STAGE/dsh-bundle/dsh-runtime.tgz"
+    info "bundling DSH runtime bundle from $BUNDLED_DSH_BUNDLE"
+elif [ "$WITH_DSH_BUNDLE" = "1" ]; then
+    die "--with-dsh-bundle requested but $BUNDLED_DSH_BUNDLE is missing (run scripts/prepare.sh or scripts/build-dsh-bundle.sh first)"
+else
+    info "no offline/dsh-bundle/dsh-runtime.tgz found; standalone package will not include the DSH runtime bundle"
+fi
+
 sha256_file() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | awk '{print $1}'
@@ -113,7 +130,7 @@ sha256_file() {
 (
     cd "$STAGE"
     : > SHA256SUMS
-    for file in runtime-manager install-standalone.sh VERSION systemd/multica-web.service systemd/multica-daemon@.service; do
+    for file in runtime-manager install-standalone.sh VERSION systemd/multica-web.service systemd/multica-daemon@.service dsh-bundle/dsh-runtime.tgz; do
         [ -f "$file" ] || continue
         printf '%s  %s\n' "$(sha256_file "$file")" "$file" >> SHA256SUMS
     done

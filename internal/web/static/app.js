@@ -5660,6 +5660,69 @@
         });
       });
     }
+    var dshBundleInput = document.getElementById("harness-dsh-bundle-input");
+    var dshBundleError = document.getElementById("harness-dsh-bundle-error");
+    var dshBundleStatus = document.getElementById("harness-dsh-bundle-status");
+    function setDSHBundleMessage(errorText, statusText) {
+      if (dshBundleError) {
+        dshBundleError.textContent = errorText || "";
+        dshBundleError.hidden = !errorText;
+      }
+      if (dshBundleStatus) {
+        dshBundleStatus.textContent = statusText || "";
+        dshBundleStatus.hidden = !statusText;
+      }
+    }
+    function uploadDSHBundle(file) {
+      if (!file) return;
+      var uploadBtn = dshBundleInput && dshBundleInput.closest ? dshBundleInput.closest("label") : null;
+      if (dshBundleInput) dshBundleInput.disabled = true;
+      if (uploadBtn) uploadBtn.classList.add("disabled");
+      setDSHBundleMessage("", "正在上传并校验 DSH runtime bundle…");
+      var body = new FormData();
+      body.append("bundle", file, file.name || "dsh-runtime.tgz");
+      var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      var timer = controller ? window.setTimeout(function () { try { controller.abort(); } catch (e) {} }, 240000) : null;
+      var headers = { "Accept": "application/json", "X-CSRF-Token": harnessCSRF() };
+      var options = { method: "POST", credentials: "same-origin", headers: headers, body: body };
+      if (controller) options.signal = controller.signal;
+      fetch("/api/harness/dsh/bundle", options).then(function (response) {
+        if (response.status === 401) {
+          window.location.assign("/");
+          return null;
+        }
+        return response.json().catch(function () { return {}; }).then(function (data) {
+          return { ok: response.ok, status: response.status, data: data || {} };
+        });
+      }).then(function (res) {
+        if (timer) window.clearTimeout(timer);
+        if (!res) return;
+        if (dshBundleInput) { dshBundleInput.disabled = false; dshBundleInput.value = ""; }
+        if (uploadBtn) uploadBtn.classList.remove("disabled");
+        if (!res.ok || res.data.ok === false) {
+          setDSHBundleMessage(res.data.error || "上传 DSH runtime bundle 失败，请检查文件后重试。", "");
+          return;
+        }
+        var data = res.data;
+        if (data.init_error) {
+          setDSHBundleMessage(data.message || ("bundle 已保存，但初始化 DSH profile 失败：" + data.init_error), "");
+          return;
+        }
+        setDSHBundleMessage("", data.message || "已保存 DSH runtime bundle，正在刷新页面…");
+        window.setTimeout(function () { window.location.reload(); }, 800);
+      }).catch(function () {
+        if (timer) window.clearTimeout(timer);
+        if (dshBundleInput) { dshBundleInput.disabled = false; dshBundleInput.value = ""; }
+        if (uploadBtn) uploadBtn.classList.remove("disabled");
+        setDSHBundleMessage("上传 DSH runtime bundle 超时或网络异常，请稍后重试。", "");
+      });
+    }
+    if (dshBundleInput) {
+      dshBundleInput.addEventListener("change", function () {
+        var file = dshBundleInput.files && dshBundleInput.files[0] ? dshBundleInput.files[0] : null;
+        uploadDSHBundle(file);
+      });
+    }
     var dialog = document.getElementById("harness-version-drawer");
     var detailDialog = document.getElementById("harness-detail-drawer");
     var detailClose = document.getElementById("harness-detail-close");

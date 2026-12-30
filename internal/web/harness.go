@@ -386,6 +386,7 @@ type HarnessToolView struct {
 	TaskEntry       string                    `json:"task_entry"`
 	TaskEntryText   string                    `json:"task_entry_text"`
 	Compatibility   *HarnessCompatibilityView `json:"compatibility,omitempty"`
+	DSHProfile      *HarnessDSHProfileView    `json:"dsh_profile,omitempty"`
 	DaemonRuntime   HarnessDaemonRuntimeView  `json:"daemon_runtime"`
 	Files           []HarnessFileView         `json:"files"`
 	Summary         HarnessConfigSummary      `json:"summary"`
@@ -717,6 +718,8 @@ func buildHarnessToolView(cfg Config, selection harnessSelection, tool HarnessTo
 
 	if tool.ID == "dsh" {
 		view.Compatibility = dshCompatibilityFor(cfg, view.CurrentVersion)
+		profileView := dshProfileViewForConfig(cfg)
+		view.DSHProfile = &profileView
 	}
 
 	home := cfg.Home

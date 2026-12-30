@@ -446,7 +446,7 @@ func readDSHBundleManifest(path string) ([]byte, error) {
 }
 
 func dshPluginManifestFromBundle(cfg Config) (dshPluginManifest, bool) {
-	bundle := strings.TrimSpace(cfg.Env("MULTICA_DSH_PROFILE_BUNDLE"))
+	bundle := resolveDSHProfileBundle(cfg).Path
 	if bundle == "" {
 		return dshPluginManifest{}, false
 	}

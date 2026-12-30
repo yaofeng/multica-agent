@@ -561,4 +561,23 @@ grep -Fq 'internal/web.BuildVersion' "$ROOT/scripts/build-standalone.sh" || fail
 grep -Fq -- '--build-arg "APP_VERSION=${VERSION}"' "$WORKFLOW" || fail "workflow must pass the release version as APP_VERSION build arg"
 grep -Fq 'APP_VERSION: ${APP_VERSION:-dev}' "$ROOT/docker-compose.yml" || fail "compose build must pass APP_VERSION (default dev) without breaking offline builds"
 
+# Standalone releases must ship the same @multica-ai/dsh-runtime bundle as the
+# Docker image, and the installer must wire it up for automatic profile setup.
+DSH_BUNDLE_BUILD="$ROOT/scripts/build-dsh-bundle.sh"
+[ -x "$DSH_BUNDLE_BUILD" ] || fail "scripts/build-dsh-bundle.sh must exist and be executable"
+grep -Fq 'https://github.com/multica-ai/dsh-multica-runtime.git' "$DSH_BUNDLE_BUILD" || fail "build-dsh-bundle.sh must clone the same DSH runtime source as prepare.sh"
+grep -Fq -- '--frozen-lockfile --config.strict-dep-builds=false' "$DSH_BUNDLE_BUILD" || fail "build-dsh-bundle.sh must install with the same pnpm flags as prepare.sh"
+grep -Fq 'pnpm' "$DSH_BUNDLE_BUILD" || fail "build-dsh-bundle.sh must use pnpm"
+grep -Fq 'pack --pack-destination' "$DSH_BUNDLE_BUILD" || fail "build-dsh-bundle.sh must pack the runtime bundle"
+grep -Fq '"@multica-ai/dsh-runtime"' "$DSH_BUNDLE_BUILD" || fail "build-dsh-bundle.sh must verify the bundle package name"
+grep -Fq 'setup-node@v4' "$WORKFLOW" || fail "standalone job must install Node.js for building the DSH runtime bundle"
+grep -Fq "node-version: '24'" "$WORKFLOW" || fail "standalone job must use Node.js 24 for the DSH runtime bundle"
+grep -Fq 'scripts/build-dsh-bundle.sh' "$WORKFLOW" || fail "standalone job must call scripts/build-dsh-bundle.sh"
+grep -Fq -- '--with-dsh-bundle' "$WORKFLOW" || fail "standalone job must require the bundled DSH runtime tgz"
+grep -Fq 'dsh-bundle/dsh-runtime.tgz' "$WORKFLOW" || fail "standalone job must verify the packaged DSH runtime tgz"
+grep -Fq 'dsh-bundle/dsh-runtime.tgz' "$ROOT/scripts/build-standalone.sh" || fail "build-standalone.sh must package dsh-bundle/dsh-runtime.tgz"
+grep -Fq -- '--with-dsh-bundle' "$ROOT/scripts/build-standalone.sh" || fail "build-standalone.sh must support requiring the DSH runtime bundle"
+grep -Fq 'dsh-bundle/dsh-runtime.tgz' "$ROOT/scripts/install-standalone.sh" || fail "install-standalone.sh must install the bundled DSH runtime tgz"
+grep -Fq 'MULTICA_DSH_PROFILE_BUNDLE' "$ROOT/scripts/install-standalone.sh" || fail "install-standalone.sh must configure MULTICA_DSH_PROFILE_BUNDLE"
+
 echo "PASS: build configuration invariants"
