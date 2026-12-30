@@ -38,7 +38,7 @@
 <a href="/magpie"><svg class="ico"><use href="#i-key"/></svg>Magpie{{if .Shell.MagpieDot}}<i class="dot {{.Shell.MagpieDot}}"></i><span class="sr-only">需处理</span>{{end}}</a>
 <a href="/harness" class="on" aria-current="page"><svg class="ico"><use href="#i-sync"/></svg>Harness</a>
 </nav>
-<div class="sideinfo"><i class="led {{.Shell.StatusTone}}"></i><div><b>{{.Shell.Hostname}}</b><span>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span></div></div>
+<div class="sideinfo"><i class="led {{.Shell.StatusTone}}"></i><div><b>{{.Shell.Hostname}}</b><span>{{.Shell.StatusLabel}} · {{.Shell.Uptime}}</span><span class="web-version" id="web-version-line">{{.Shell.WebVersion}}</span><button type="button" class="web-upgrade btn ghost sm" id="web-upgrade-btn"{{if not .Shell.UpdateAvailable}} hidden{{end}}>升级至 v{{.Shell.LatestVersion}}</button><span class="web-upgrade-note{{if .Shell.UpgradeFailed}} risk{{end}}" id="web-upgrade-note"{{if not .Shell.UpgradeNote}} hidden{{end}}>{{.Shell.UpgradeNote}}</span></div></div>
 <div class="tools">
 <form method="post" action="/logout" class="logout-form">
 <input type="hidden" name="csrf_token" value="{{.CSRF}}">

@@ -45,6 +45,7 @@ type Server struct {
 	store          *Store
 	stateErr       error
 	runtime        *RuntimeController
+	updates        *webUpdateManager
 	confirm        *ConfirmManager
 	loginTmpl      *template.Template
 	overviewTmpl   *template.Template
@@ -187,6 +188,7 @@ func New(cfg Config) (*Server, error) {
 		store:          store,
 		stateErr:       stateErr,
 		runtime:        runtime,
+		updates:        newWebUpdateManager(cfg),
 		loginTmpl:      loginTmpl,
 		overviewTmpl:   overviewTmpl,
 		multicaTmpl:    multicaTmpl,
@@ -307,6 +309,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/harness/versions", s.handleHarnessVersions)
 	mux.HandleFunc("POST /api/harness/version/apply", s.handleHarnessVersionApply)
 	mux.HandleFunc("GET /api/harness/startup", s.handleHarnessStartupAPI)
+	mux.HandleFunc("GET /api/web/version", s.handleWebVersionAPI)
+	mux.HandleFunc("POST /api/web/upgrade", s.handleWebUpgrade)
 	staticFS, err := fs.Sub(webAssets, "static")
 	if err == nil {
 		mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
@@ -525,9 +529,13 @@ func (s *Server) renderLogin(w http.ResponseWriter, r *http.Request, status int,
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if session, ok := s.sessionFromRequest(r); ok {
 		overview := s.collectOverview(false)
+		shell := shellViewFromOverview(overview)
+		if s.updates != nil {
+			s.updates.applyShell(&shell)
+		}
 		s.renderTemplate(w, http.StatusOK, s.overviewTmpl, overviewPageData{
 			Overview: overview,
-			Shell:    shellViewFromOverview(overview),
+			Shell:    shell,
 			CSRF:     session.csrfToken,
 			Now:      s.cfg.Now(),
 		})
@@ -859,6 +867,9 @@ func serveWithContext(ctx context.Context, cfg Config) int {
 	// bind failure returns before any automatic login/daemon/render work
 	// starts, and the admin page stays reachable while startup rendering runs.
 	onReady := func() {
+		if srv.updates != nil {
+			go srv.updates.Run(ctx)
+		}
 		startRuntimeStartup(srv.runtime, ctx)
 	}
 	if err := srv.serveContext(ctx, onReady); err != nil {

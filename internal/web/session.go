@@ -172,6 +172,27 @@ func (m *sessionManager) session(id string) (sessionRecord, bool) {
 	return *record, true
 }
 
+// peekSession validates a session without extending its idle deadline. It is
+// used by background page polling so periodic reads never keep an otherwise
+// idle admin session alive.
+func (m *sessionManager) peekSession(id string) (sessionRecord, bool) {
+	if id == "" {
+		return sessionRecord{}, false
+	}
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	record, ok := m.sessions[id]
+	if !ok {
+		return sessionRecord{}, false
+	}
+	if !now.Before(record.createdAt.Add(m.maximum)) || !now.Before(record.lastSeen.Add(m.idle)) {
+		delete(m.sessions, id)
+		return sessionRecord{}, false
+	}
+	return *record, true
+}
+
 func (m *sessionManager) deleteSession(id string) {
 	if id == "" {
 		return

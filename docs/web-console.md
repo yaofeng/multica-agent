@@ -41,7 +41,9 @@ cp .env.example .env
    Web 模式下只清理空环境变量、初始化 gh，然后由 `tini` 托管
    `runtime-manager serve`；Web 管理台提供概览、Multica 连接/登录/工作区/daemon
    与运行锁/接管标记。管理台采用左侧固定导航（概览、Multica、Magpie、配置同步）与
-   底部运行状态；宽度不超过 1100px 时多栏卡片与多栏区改为单栏、侧栏保留；
+   底部运行状态；侧栏运行时长下方显示 `Web vX.Y.Z`（未知构建显示 `Web dev`），
+   发现 GitHub 最新正式 Release 严格更高时显示「升级至 vX.Y.Z」按钮（独立部署可一键升级，
+   容器部署仅提示更新容器），已打开的页面定期读取后端缓存而不直接请求 GitHub，且不延长空闲会话；宽度不超过 1100px 时多栏卡片与多栏区改为单栏、侧栏保留；
    1101–1339px 时 Magpie 三列卡片改为两列（网关用量占满整行），1340px 及以上保持三列。界面内联 SVG
    图标来自 Lucide，使用的 symbol id、对应图标名与许可全文见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
    状态圆点为 8×8 圆形 `.dot`、状态灯为 9×9 `.led`，不加内边距或边框；黄/红/通知的

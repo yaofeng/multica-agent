@@ -96,6 +96,8 @@ systemctl --user restart multica-web.service
 
 `multica-daemon@<profile>.service` 独立运行，升级或重启 Web 不会停止正在执行任务的 daemon。
 
+**Web 页面内升级**：左侧栏显示当前版本 `Web vX.Y.Z`（未注入版本号的本地构建显示 `Web dev` 并禁用自动升级）。Web 就绪后异步检查一次 GitHub 最新正式 Release，此后每小时一轮；请求失败后每隔 1 分钟重试，首次失败最多重试 3 次（共 4 次尝试），全部失败则静默保留上次成功结果。仅接受非草稿、非预发布的 `vX.Y.Z` 标签，按数字逐段比较且严格更高时才显示「升级至 vX.Y.Z」按钮。独立部署点击后由服务端复核目标版本，下载并校验 `multica-web-standalone-linux-<arch>-<version>.tar.gz` 与 `.sha256`，仅提取 `runtime-manager` 并核对包内 `VERSION`，然后由独立的 `systemd --user` 临时任务原子切换 `current`、仅重启 `multica-web.service` 并验证新进程版本与可用性；启动验证失败会自动切回旧版本并重启。升级期间服务短暂中断，重新登录后可看到结果；目录、密钥、状态和独立 daemon 保持不变。容器部署不会执行升级，仅提示「当前为容器环境，请更新容器」。发布后资产尚未上传、架构不匹配、校验失败或无法确认受管安装时会说明原因并保持原版本。
+
 **回滚**：把 `current` 软链指回上一版本目录并重启 `multica-web.service`；`state.json` 与 secrets 外置不受影响。
 
 **卸载**：

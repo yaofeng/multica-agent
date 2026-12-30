@@ -8162,7 +8162,193 @@
     }
   }
 
+  function initWebVersion() {
+    var line = document.getElementById("web-version-line");
+    var button = document.getElementById("web-upgrade-btn");
+    var note = document.getElementById("web-upgrade-note");
+    if (!line) {
+      return;
+    }
+    var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+    var csrf = csrfMeta ? csrfMeta.getAttribute("content") : "";
+    var timer = null;
+    var polling = false;
+    var stopped = false;
+    var submitting = false;
+    var submitted = false;
+
+    function setNote(message, failed) {
+      if (!note) {
+        return;
+      }
+      note.textContent = message || "";
+      note.hidden = !message;
+      if (failed) {
+        note.classList.add("risk");
+      } else {
+        note.classList.remove("risk");
+      }
+    }
+
+    function render(data) {
+      if (!data) {
+        return;
+      }
+      line.textContent = "Web " + (data.version_label || "dev");
+      var available = !!data.update_available;
+      if (button) {
+        button.hidden = !available;
+        if (available) {
+          button.textContent = "升级至 v" + (data.latest_version || "");
+        }
+        button.disabled = submitting || submitted || !!data.upgrade_running;
+      }
+      if (submitted || submitting) {
+        return;
+      }
+      if (data.upgrade_note) {
+        setNote(data.upgrade_note, !!data.upgrade_failed);
+      } else {
+        setNote("", false);
+      }
+    }
+
+    function requestJSON(url, options, timeoutMs) {
+      return new Promise(function (resolve, reject) {
+        var settled = false;
+        var AbortCtor = (window && window.AbortController) || (typeof AbortController !== "undefined" ? AbortController : null);
+        var controller = AbortCtor ? new AbortCtor() : null;
+        var timeoutId = window.setTimeout(function () {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (controller) {
+            try {
+              controller.abort();
+            } catch (e) {}
+          }
+          reject(new Error("timeout"));
+        }, timeoutMs);
+        if (controller) {
+          options.signal = controller.signal;
+        }
+        var request;
+        try {
+          request = fetch(url, options);
+        } catch (err) {
+          window.clearTimeout(timeoutId);
+          settled = true;
+          reject(err);
+          return;
+        }
+        Promise.resolve(request).then(function (response) {
+          return response.json().then(function (data) {
+            return { ok: response.ok, status: response.status, data: data || {} };
+          }, function () {
+            return { ok: false, status: response.status, data: {} };
+          });
+        }).then(function (result) {
+          if (!settled) {
+            settled = true;
+            window.clearTimeout(timeoutId);
+            resolve(result);
+          }
+        }, function (err) {
+          if (!settled) {
+            settled = true;
+            window.clearTimeout(timeoutId);
+            reject(err);
+          }
+        });
+      });
+    }
+
+    function stopPolling() {
+      stopped = true;
+      if (timer) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    }
+
+    function fetchState() {
+      if (polling || stopped) {
+        return;
+      }
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
+      polling = true;
+      requestJSON("/api/web/version", {
+        method: "GET",
+        credentials: "same-origin",
+        headers: { "Accept": "application/json" }
+      }, 5000).then(function (result) {
+        polling = false;
+        if (result.status === 401) {
+          stopPolling();
+          return;
+        }
+        if (result.ok) {
+          render(result.data);
+        }
+      }, function () {
+        polling = false;
+      });
+    }
+
+    if (button) {
+      button.addEventListener("click", function () {
+        if (button.disabled || submitting || submitted) {
+          return;
+        }
+        submitting = true;
+        button.disabled = true;
+        setNote("正在升级，请稍候…", false);
+        requestJSON("/api/web/upgrade", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrf
+          },
+          body: "{}"
+        }, 180000).then(function (result) {
+          submitting = false;
+          if (result.status === 401) {
+            window.location.assign("/");
+            return;
+          }
+          if (result.ok) {
+            submitted = true;
+            button.disabled = true;
+            setNote(result.data.message || "已开始升级，服务将短暂中断，请稍后重新登录查看升级结果。", false);
+            return;
+          }
+          button.disabled = false;
+          setNote(result.data.error || "升级失败，请稍后重试。", true);
+        }, function () {
+          submitting = false;
+          button.disabled = false;
+          setNote("升级请求失败，请稍后重试。", true);
+        });
+      });
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", function () {
+        if (!document.hidden) {
+          fetchState();
+        }
+      });
+    }
+    fetchState();
+    timer = window.setInterval(fetchState, 60000);
+  }
+
   initLogin();
+  initWebVersion();
   initOverview();
   initOverviewMagpie();
   initMultica();
