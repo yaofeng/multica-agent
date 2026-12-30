@@ -79,15 +79,16 @@ type HarnessVersionResult struct {
 }
 
 type HarnessVersionList struct {
-	Tool            string               `json:"tool"`
-	Package         string               `json:"package"`
-	CurrentVersion  string               `json:"current_version,omitempty"`
-	LatestVersion   string               `json:"latest_version,omitempty"`
-	PreviousVersion string               `json:"previous_version,omitempty"`
-	InitialVersion  string               `json:"initial_version,omitempty"`
-	IncludePre      bool                 `json:"include_prerelease"`
-	Query           string               `json:"query,omitempty"`
-	Versions        []HarnessVersionView `json:"versions"`
+	Tool            string                    `json:"tool"`
+	Package         string                    `json:"package"`
+	CurrentVersion  string                    `json:"current_version,omitempty"`
+	LatestVersion   string                    `json:"latest_version,omitempty"`
+	PreviousVersion string                    `json:"previous_version,omitempty"`
+	InitialVersion  string                    `json:"initial_version,omitempty"`
+	IncludePre      bool                      `json:"include_prerelease"`
+	Query           string                    `json:"query,omitempty"`
+	Compatibility   *HarnessCompatibilityView `json:"compatibility,omitempty"`
+	Versions        []HarnessVersionView      `json:"versions"`
 }
 
 func (cfg Config) harnessRegistryURL(pkg string) string {
@@ -195,7 +196,7 @@ func sortHarnessVersionsDesc(versions []string) []string {
 	return sorted
 }
 
-func harnessVersionOptions(selection harnessSelection, tool string, versions []string) []HarnessVersionView {
+func harnessVersionOptions(selection harnessSelection, tool string, versions []string, compatibility *HarnessCompatibilityView) []HarnessVersionView {
 	current := selection.Current[tool]
 	previous := selection.Previous[tool]
 	initial := selection.Initial[tool]
@@ -206,16 +207,28 @@ func harnessVersionOptions(selection harnessSelection, tool string, versions []s
 			break
 		}
 	}
+	requirement := ""
+	if tool == "dsh" && compatibility != nil {
+		requirement = strings.TrimSpace(compatibility.Requirement)
+	}
 	out := make([]HarnessVersionView, 0, len(versions))
 	for _, version := range versions {
-		out = append(out, HarnessVersionView{
+		item := HarnessVersionView{
 			Version:   version,
 			Latest:    version == latest,
 			Current:   version == current,
 			Previous:  version == previous,
 			Available: version == current || version == previous || version == initial,
 			Initial:   version == initial,
-		})
+		}
+		if requirement != "" {
+			compatible := satisfiesHarnessSemverRange(version, requirement)
+			item.Compatible = &compatible
+			if !compatible {
+				item.CompatibilityNote = "与当前 Multica DSH 插件不兼容（要求 " + requirement + "）"
+			}
+		}
+		out = append(out, item)
 	}
 	return out
 }
@@ -226,6 +239,10 @@ func listHarnessVersions(ctx context.Context, cfg Config, tool HarnessTool, incl
 	if err != nil {
 		selection = emptyHarnessSelection()
 	}
+	var compatibility *HarnessCompatibilityView
+	if tool.ID == "dsh" {
+		compatibility = dshCompatibilityFor(cfg, selection.Current[tool.ID])
+	}
 	result := HarnessVersionList{
 		Tool:            tool.ID,
 		Package:         tool.Package,
@@ -235,12 +252,13 @@ func listHarnessVersions(ctx context.Context, cfg Config, tool HarnessTool, incl
 		InitialVersion:  selection.Initial[tool.ID],
 		IncludePre:      includePre,
 		Query:           query,
+		Compatibility:   compatibility,
 		Versions:        []HarnessVersionView{},
 	}
 	meta, err := fetchHarnessNPMMetadata(ctx, cfg, tool.Package)
 	if err != nil {
 		// Offline fallback: expose locally known versions only.
-		result.Versions = harnessVersionOptions(selection, tool.ID, []string{})
+		result.Versions = harnessVersionOptions(selection, tool.ID, []string{}, compatibility)
 		return result, err
 	}
 	names := make([]string, 0, len(meta.Versions))
@@ -264,7 +282,7 @@ func listHarnessVersions(ctx context.Context, cfg Config, tool HarnessTool, incl
 			}
 		}
 	}
-	result.Versions = harnessVersionOptions(selection, tool.ID, names)
+	result.Versions = harnessVersionOptions(selection, tool.ID, names, compatibility)
 	return result, nil
 }
 
@@ -623,13 +641,22 @@ func applyHarnessVersion(ctx context.Context, cfg Config, tool HarnessTool, acti
 	result.Version = target
 	if target == previous && action != harnessActionUpgrade && action != harnessActionRestoreInitial && action != harnessActionRollback {
 		setHarnessStep(result.Steps, "prepare", harnessStepOK, "目标版本已是当前版本")
-		setHarnessStep(result.Steps, "verify", harnessStepOK, "版本已存在，无需下载")
+		if tool.ID == "dsh" {
+			setHarnessStep(result.Steps, "verify", harnessStepRunning, "正在执行 DSH profile 兼容性探测…")
+			detail, profileErr := verifyHarnessDSHProfileForTarget(cfg, tool, target, harnessToolBin(cfg, toolID, target))
+			if profileErr != nil {
+				return fail("verify", profileErr.Error()+"；已保留当前版本 "+target)
+			}
+			setHarnessStep(result.Steps, "verify", harnessStepOK, detail)
+		} else {
+			setHarnessStep(result.Steps, "verify", harnessStepOK, "版本已存在，无需下载")
+		}
 		setHarnessStep(result.Steps, "switch", harnessStepOK, "当前版本保持不变")
 		entryErr := verifyHarnessTaskEntry(cfg, tool, target)
 		if entryErr != nil {
 			return fail("entry", entryErr.Error())
 		}
-		setHarnessStep(result.Steps, "entry", harnessStepOK, "任务入口已指向 "+target)
+		setHarnessStep(result.Steps, "entry", harnessStepOK, harnessTaskEntryReadyDetail(target))
 		result.Source = "local"
 		result.OK = true
 		return result
@@ -677,12 +704,33 @@ func applyHarnessVersion(ctx context.Context, cfg Config, tool HarnessTool, acti
 			}
 			return fail("verify", fmt.Sprintf("镜像初始版本核对不一致：期望 %s，实际 %s", target, got))
 		}
-		setHarnessStep(result.Steps, "verify", harnessStepOK, "离线恢复镜像初始版，版本核对通过")
+		if tool.ID == "dsh" {
+			setHarnessStep(result.Steps, "verify", harnessStepRunning, "正在执行 DSH profile 兼容性探测…")
+			detail, profileErr := verifyHarnessDSHProfileForTarget(cfg, tool, target, harnessToolBin(cfg, toolID, target))
+			if profileErr != nil {
+				if !versionExistedBefore {
+					_ = os.RemoveAll(harnessVersionDir(cfg, toolID, target))
+				}
+				return fail("verify", profileErr.Error()+"；已保留当前版本 "+firstNonEmpty(previous, "未知"))
+			}
+			setHarnessStep(result.Steps, "verify", harnessStepOK, "离线恢复镜像初始版，版本核对通过；"+detail)
+		} else {
+			setHarnessStep(result.Steps, "verify", harnessStepOK, "离线恢复镜像初始版，版本核对通过")
+		}
 	} else if alreadyInstalled {
 		if got := detectHarnessVersion(cfg, toolID, harnessVersionDir(cfg, toolID, target)); got != "" && got != target {
 			return fail("verify", fmt.Sprintf("已安装版本核对不一致：期望 %s，实际 %s", target, got))
 		}
-		setHarnessStep(result.Steps, "verify", harnessStepOK, "本地版本已存在，完整性已核对")
+		if tool.ID == "dsh" {
+			setHarnessStep(result.Steps, "verify", harnessStepRunning, "正在执行 DSH profile 兼容性探测…")
+			detail, profileErr := verifyHarnessDSHProfileForTarget(cfg, tool, target, harnessToolBin(cfg, toolID, target))
+			if profileErr != nil {
+				return fail("verify", profileErr.Error()+"；已保留当前版本 "+firstNonEmpty(previous, "未知"))
+			}
+			setHarnessStep(result.Steps, "verify", harnessStepOK, "本地版本已存在，完整性已核对；"+detail)
+		} else {
+			setHarnessStep(result.Steps, "verify", harnessStepOK, "本地版本已存在，完整性已核对")
+		}
 	} else {
 		setHarnessStep(result.Steps, "verify", harnessStepRunning, "正在查询 npm 元数据…")
 		meta, metaErr := fetchHarnessNPMMetadata(ctx, cfg, tool.Package)
@@ -723,10 +771,19 @@ func applyHarnessVersion(ctx context.Context, cfg Config, tool HarnessTool, acti
 		if got != target {
 			return fail("verify", fmt.Sprintf("安装后版本核对不一致：期望 %s，实际 %s", target, got))
 		}
+		verifyDetail := "安装包完整性与 --version 校验通过"
+		if tool.ID == "dsh" {
+			setHarnessStep(result.Steps, "verify", harnessStepRunning, "正在执行 DSH profile 兼容性探测…")
+			detail, profileErr := verifyHarnessDSHProfileForTarget(cfg, tool, target, stagedBin)
+			if profileErr != nil {
+				return fail("verify", profileErr.Error()+"；已保留当前版本 "+firstNonEmpty(previous, "未知"))
+			}
+			verifyDetail += "；" + detail
+		}
 		if err := os.WriteFile(harnessVersionMarker(stageDir), []byte(target+"\n"), 0o644); err != nil {
 			return fail("verify", "记录版本信息失败："+err.Error())
 		}
-		setHarnessStep(result.Steps, "verify", harnessStepOK, "安装包完整性与 --version 校验通过")
+		setHarnessStep(result.Steps, "verify", harnessStepOK, verifyDetail)
 	}
 
 	// Step 3: atomic switch with rollback on any failure.
@@ -771,7 +828,7 @@ func applyHarnessVersion(ctx context.Context, cfg Config, tool HarnessTool, acti
 		setHarnessStep(result.Steps, "switch", harnessStepOK, "已回退到 "+previous)
 		return fail("entry", "核对任务入口失败，已回退："+entryErr.Error())
 	}
-	setHarnessStep(result.Steps, "entry", harnessStepOK, "任务入口已指向 "+target)
+	setHarnessStep(result.Steps, "entry", harnessStepOK, harnessTaskEntryReadyDetail(target))
 	result.OK = true
 	return result
 }
@@ -793,7 +850,39 @@ func cloneHarnessSelection(selection harnessSelection) harnessSelection {
 	return copied
 }
 
+func harnessTaskEntryReadyDetail(version string) string {
+	return "任务入口已指向 " + version + "；仅新任务生效，已运行任务不受影响；daemon 若未立即发现新版本可重启 daemon。"
+}
+
+func verifyHarnessBinLink(cfg Config, toolID, version string) error {
+	link := harnessLinkPath(cfg, toolID)
+	display := harnessDisplayPath(link, cfg.Home)
+	info, err := os.Lstat(link)
+	if err != nil {
+		return fmt.Errorf("受管入口 %s 不可访问：%w", display, err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("受管入口 %s 不是版本软链", display)
+	}
+	target, err := os.Readlink(link)
+	if err != nil {
+		return fmt.Errorf("无法读取受管入口 %s 的软链目标：%w", display, err)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(link), target)
+	}
+	resolved := filepath.Clean(target)
+	expected := filepath.Clean(harnessToolBin(cfg, toolID, version))
+	if resolved != expected {
+		return fmt.Errorf("受管入口 %s 的版本软链指向 %s，未指向目标版本 %s", display, harnessDisplayPath(resolved, cfg.Home), version)
+	}
+	return nil
+}
+
 func verifyHarnessTaskEntry(cfg Config, tool HarnessTool, version string) error {
+	if err := verifyHarnessBinLink(cfg, tool.ID, version); err != nil {
+		return err
+	}
 	got, err := probeHarnessVersion(cfg, tool.ID, harnessLinkPath(cfg, tool.ID))
 	if err != nil {
 		return fmt.Errorf("CLI 入口 %s 不可执行：%w", harnessDisplayPath(harnessLinkPath(cfg, tool.ID), cfg.Home), err)

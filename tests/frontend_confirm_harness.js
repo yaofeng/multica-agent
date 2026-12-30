@@ -6342,18 +6342,27 @@
     var manage = button("harness-manage-" + tool, "[data-harness-tool]");
     var upgrade = button("harness-upgrade-" + tool, "[data-harness-tool]");
     var detail = button("harness-detail-" + tool, "[data-harness-tool]");
+    var daemonRestartButton = env.el("harness-daemon-restart-" + tool, "BUTTON");
     page.querySelectorAll = function (selector) {
       if (selector === "[data-harness-manage]") return [manage];
       if (selector === "[data-harness-upgrade]") return [upgrade];
       if (selector === "[data-harness-detail]") return [detail];
+      if (selector === "[data-harness-daemon-restart]") return [daemonRestartButton];
       return [];
     };
+    env.el("harness-daemon-confirm-body");
+    env.el("harness-daemon-confirm-error").hidden = true;
+    env.el("harness-daemon-confirm-cancel", "BUTTON");
+    env.el("harness-daemon-confirm-ok", "BUTTON");
+    env.daemonDialog = new FakeDialog(env, "harness-daemon-confirm-dialog");
+    env.elements["harness-daemon-confirm-dialog"] = env.daemonDialog;
 
     var drawer = new FakeDialog(env, "harness-version-drawer");
     env.elements["harness-version-drawer"] = drawer;
     env.el("harness-version-tool-name", "SPAN");
     env.el("harness-version-current-value", "STRONG");
     env.el("harness-version-current-line", "CODE");
+    env.el("harness-version-compat", "P").hidden = true;
     env.el("harness-version-list", "DIV");
     env.el("harness-version-error", "P").hidden = true;
     env.el("harness-version-search", "INPUT");
@@ -6435,6 +6444,35 @@
       return req.method === "GET" && req.path.indexOf("/api/harness/versions?tool=" + tool) === 0;
     });
   }
+
+  scenario("harness startup jump opens the record and cards work without a banner", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    var page = env.el("harness-page", "MAIN");
+    var baseQuery = page.querySelectorAll;
+    var jump = env.el("harness-startup-jump", "BUTTON");
+    var record = env.el("harness-startup-record", "DETAILS");
+    record.open = false;
+    var scrolled = 0;
+    record.scrollIntoView = function () { scrolled += 1; };
+    page.querySelectorAll = function (selector) {
+      if (selector === "[data-harness-startup-jump]") return [jump];
+      return baseQuery(selector);
+    };
+    env.respond = harnessPageResponder(env);
+    env.load();
+    jump.click();
+    assert(record.open === true, "startup jump did not open the startup record");
+    assert(scrolled === 1, "startup jump did not scroll to the startup record");
+
+    // No-change startup records hide the banner server-side; card actions must
+    // still initialize when the optional jump element is absent.
+    var noBanner = harnessPageEnv("claude", "Claude Code");
+    noBanner.respond = harnessPageResponder(noBanner);
+    noBanner.load();
+    noBanner.el("harness-manage-claude").click();
+    await noBanner.flush(80);
+    assert(noBanner.drawer.open, "harness cards stopped working without a startup banner");
+  });
 
   scenario("harness version drawer opens, titles from data-tool-name, and lists versions", async function () {
     var env = harnessPageEnv("claude", "Claude Code");
@@ -6556,6 +6594,66 @@
     assert(env.el("harness-version-prerelease").checked === false, "unchecking prerelease should not auto-check again");
     assert(harnessVersionRequests(env, "dsh").length === 3, "uncheck should load stable list without probing again");
     assertContains(env.el("harness-version-list").textContent, "含预发布版本", "empty list should hint prerelease versions");
+  });
+
+  scenario("harness DSH drawer marks versions incompatible with current Multica plugin", async function () {
+    var env = harnessPageEnv("dsh", "DSH");
+    var card = env.el("harness-card-dsh");
+    card.setAttribute("data-current", "0.3.0-rc.5");
+    card.setAttribute("data-latest", "0.4.1-alpha.1");
+    card.setAttribute("data-previous", "0.3.0-rc.4");
+    card.setAttribute("data-initial", "0.3.0-rc.4");
+    env.respond = function (req) {
+      if (req.path.indexOf("/api/harness/versions?tool=dsh") === 0 && req.method === "GET") {
+        return {
+          status: 200,
+          data: {
+            tool: "dsh",
+            package: "@example/dsh",
+            current_version: "0.3.0-rc.5",
+            latest_version: "0.4.1-alpha.1",
+            previous_version: "0.3.0-rc.4",
+            initial_version: "0.3.0-rc.4",
+            compatibility: {
+              plugin: "@multica-ai/dsh-runtime",
+              plugin_version: "0.2.1-private.1",
+              requirement: ">=0.2.2-rc.1 <0.3.0",
+              current_version: "0.3.0-rc.5",
+              current_compatible: true,
+              message: "@multica-ai/dsh-runtime@0.2.1-private.1 要求 DSH 版本 >=0.2.2-rc.1 <0.3.0，当前版本兼容。"
+            },
+            versions: [
+              { version: "0.4.1-alpha.1", latest: true, compatible: false, compatibility_note: "与当前 Multica DSH 插件不兼容（要求 >=0.2.2-rc.1 <0.3.0）" },
+              { version: "0.3.0-rc.6", compatible: true },
+              { version: "0.3.0-rc.5", current: true, compatible: true }
+            ]
+          }
+        };
+      }
+      return harnessPageResponder(env)(req);
+    };
+    env.load();
+    env.el("harness-upgrade-dsh").click();
+    await env.flush(120);
+
+    var compat = env.el("harness-version-compat");
+    assert(compat.hidden === false, "compatibility note stayed hidden");
+    assertContains(compat.textContent, "@multica-ai/dsh-runtime@0.2.1-private.1", "compat note missing plugin label");
+    assertContains(compat.textContent, ">=0.2.2-rc.1 <0.3.0", "compat note missing requirement");
+    var rows = env.el("harness-version-list").children;
+    assert(rows.length === 3, "DSH version rows = " + rows.length);
+    assert(rows[0].getAttribute("data-version-compatible") === "false", "incompatible row missing flag");
+    assertContains(rows[0].className, "incompatible", "incompatible row missing class");
+    assertContains(rows[0].textContent, "不兼容", "incompatible row missing badge");
+    assertContains(rows[0].textContent, "不兼容当前插件", "incompatible row missing status");
+    assert(rows[1].getAttribute("data-version-compatible") === "true", "compatible row flagged incompatible");
+    assert(env.el("harness-version-confirm").disabled === true, "preselected incompatible version should disable confirm");
+    assertContains(env.el("harness-upgrade-impact-text").textContent, "不兼容", "impact text did not warn incompatibility");
+
+    rows[1].click();
+    await env.flush();
+    assert(env.el("harness-version-confirm").disabled === false, "selecting compatible version kept confirm disabled");
+    assertContains(env.el("harness-version-confirm").textContent, "0.3.0-rc.6", "compatible selection did not update confirm label");
   });
 
   scenario("harness detail link opens right-side detail drawer and closes", async function () {
@@ -6718,6 +6816,106 @@
     assert(env.reloads === 0, "restore_initial failure reloaded the page");
     assert(actions.join(",") === "rollback,restore_initial", "rollback/restore actions = " + actions.join(","));
     assert(rollback.disabled === false && initial.disabled === false, "rollback/restore buttons stayed disabled after failure");
+  });
+
+  scenario("harness daemon restart prepares, confirms with the token, and reloads", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    var base = harnessPageResponder(env);
+    env.respond = function (req) {
+      if (req.path === "/api/multica/daemon/restart/prepare" && req.method === "POST") {
+        return { status: 200, data: { confirm_token: "harness-daemon-token", impact: "将重启 Multica daemon，正在运行的任务可能中断。" } };
+      }
+      if (req.path === "/api/multica/daemon/restart" && req.method === "POST") {
+        return { status: 200, data: { ok: true } };
+      }
+      return base(req);
+    };
+    env.load();
+    env.el("harness-daemon-restart-claude").click();
+    await env.flush(80);
+    var prepares = env.requestsTo("/api/multica/daemon/restart/prepare");
+    assert(prepares.length === 1, "daemon restart did not prepare a confirmation");
+    assert(env.daemonDialog.open, "daemon restart confirmation dialog did not open");
+    assertContains(env.el("harness-daemon-confirm-body").textContent, "将重启 Multica daemon", "daemon restart impact missing");
+    assert(env.el("harness-daemon-confirm-error").hidden, "daemon restart dialog error shown before confirmation");
+
+    env.el("harness-daemon-confirm-ok").click();
+    await env.flush(120);
+    var confirms = env.requestsTo("/api/multica/daemon/restart");
+    assert(confirms.length === 1, "daemon restart did not send the confirmed request");
+    assert(confirms[0].body.confirm_token === "harness-daemon-token", "daemon restart token mismatch: " + JSON.stringify(confirms[0].body));
+    assert(env.reloads === 1, "successful daemon restart did not reload the page");
+    assert(!env.daemonDialog.open, "daemon restart dialog stayed open after success");
+  });
+
+  scenario("harness daemon restart cancel returns the token and leaves the daemon untouched", async function () {
+    var env = harnessPageEnv("claude", "Claude Code");
+    var base = harnessPageResponder(env);
+    var prepareCount = 0;
+    env.respond = function (req) {
+      if (req.path === "/api/multica/daemon/restart/prepare" && req.method === "POST") {
+        prepareCount++;
+        return { status: 200, data: { confirm_token: "cancel-token-" + prepareCount, impact: "将重启当前 daemon。" } };
+      }
+      if (req.path === "/api/multica/confirm/cancel" && req.method === "POST") {
+        return { status: 200, data: { cancelled: true } };
+      }
+      return base(req);
+    };
+    env.load();
+    env.el("harness-daemon-restart-claude").click();
+    await env.flush(80);
+    assert(env.daemonDialog.open, "daemon restart dialog did not open before cancel");
+    env.el("harness-daemon-confirm-cancel").click();
+    await env.flush(80);
+    assert(!env.daemonDialog.open, "daemon restart dialog stayed open after cancel");
+    var cancels = env.requestsTo("/api/multica/confirm/cancel");
+    assert(cancels.length === 1, "daemon restart cancel did not release the token");
+    assert(cancels[0].body.confirm_token === "cancel-token-1", "daemon restart cancel token mismatch");
+    assert(env.requestsTo("/api/multica/daemon/restart").length === 0, "cancelled daemon restart still restarted");
+    assert(env.reloads === 0, "cancelled daemon restart reloaded the page");
+
+    env.el("harness-daemon-restart-claude").click();
+    await env.flush(80);
+    assert(env.daemonDialog.open && prepareCount === 2, "daemon restart could not be prepared again after cancel");
+    env.daemonDialog.pressEscape();
+    await env.flush(80);
+    assert(!env.daemonDialog.open, "Escape did not dismiss the daemon restart dialog");
+    assert(env.requestsTo("/api/multica/confirm/cancel").length === 2, "Escape did not cancel the second token");
+  });
+
+  scenario("harness daemon restart is blocked on a read-only page and surfaces failed confirmation", async function () {
+    var readonly = harnessPageEnv("claude", "Claude Code");
+    readonly.el("harness-page", "MAIN").setAttribute("data-readonly", "true");
+    readonly.respond = harnessPageResponder(readonly);
+    readonly.load();
+    readonly.el("harness-daemon-restart-claude").click();
+    await readonly.flush(80);
+    assert(readonly.requestsTo("/api/multica/daemon/restart/prepare").length === 0, "read-only harness page still requested daemon restart");
+    assert(!readonly.daemonDialog.open, "read-only harness page opened the daemon restart dialog");
+    assertContains(readonly.el("harness-refresh-error").textContent, "当前只读", "read-only daemon restart error missing");
+
+    var failing = harnessPageEnv("claude", "Claude Code");
+    var base = harnessPageResponder(failing);
+    failing.respond = function (req) {
+      if (req.path === "/api/multica/daemon/restart/prepare" && req.method === "POST") {
+        return { status: 200, data: { confirm_token: "fail-token", impact: "将重启当前 daemon。" } };
+      }
+      if (req.path === "/api/multica/daemon/restart" && req.method === "POST") {
+        return { status: 500, data: { error: "daemon restart failed" } };
+      }
+      return base(req);
+    };
+    failing.load();
+    failing.el("harness-daemon-restart-claude").click();
+    await failing.flush(80);
+    failing.el("harness-daemon-confirm-ok").click();
+    await failing.flush(120);
+    assert(failing.reloads === 0, "failed daemon restart reloaded the page");
+    assert(failing.daemonDialog.open, "failed daemon restart closed the dialog without explaining");
+    assertContains(failing.el("harness-daemon-confirm-error").textContent, "daemon restart failed", "daemon restart failure not shown");
+    assertContains(failing.el("harness-daemon-confirm-error").textContent, "请取消后重新发起", "daemon restart failure recovery hint missing");
+    assert(failing.el("harness-daemon-confirm-ok").disabled, "daemon restart confirm stayed enabled after failure");
   });
 
   async function main() {

@@ -41,6 +41,9 @@ func prepareToolWrapper(tool string, args, env []string, lookPath func(string) (
 	if !isTaskTool(tool) {
 		return "", nil, nil, errors.New("unsupported tool")
 	}
+	// Apply the shared Harness PATH before resolving the real tool so wrappers
+	// always select the Web-managed codex/dsh over a host npm-global copy.
+	env = normalizeWrapperEnvironment(env)
 	target, err := findRealTool(tool, env, lookPath, self)
 	if err != nil {
 		return "", nil, nil, err

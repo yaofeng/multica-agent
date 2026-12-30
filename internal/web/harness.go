@@ -359,36 +359,42 @@ type HarnessFileView struct {
 }
 
 type HarnessVersionView struct {
-	Version   string `json:"version"`
-	Latest    bool   `json:"latest,omitempty"`
-	Current   bool   `json:"current,omitempty"`
-	Previous  bool   `json:"previous,omitempty"`
-	Available bool   `json:"available,omitempty"`
-	Initial   bool   `json:"initial,omitempty"`
+	Version           string `json:"version"`
+	Latest            bool   `json:"latest,omitempty"`
+	Current           bool   `json:"current,omitempty"`
+	Previous          bool   `json:"previous,omitempty"`
+	Available         bool   `json:"available,omitempty"`
+	Initial           bool   `json:"initial,omitempty"`
+	Compatible        *bool  `json:"compatible,omitempty"`
+	CompatibilityNote string `json:"compatibility_note,omitempty"`
 }
 
 type HarnessToolView struct {
-	ID              string               `json:"id"`
-	Name            string               `json:"name"`
-	Package         string               `json:"package"`
-	InstallSource   string               `json:"install_source"`
-	InitialVersion  string               `json:"initial_version,omitempty"`
-	CurrentVersion  string               `json:"current_version,omitempty"`
-	LatestVersion   string               `json:"latest_version,omitempty"`
-	PreviousVersion string               `json:"previous_version,omitempty"`
-	Executable      bool                 `json:"executable"`
-	ExecutableText  string               `json:"executable_text"`
-	Direct          bool                 `json:"direct,omitempty"`
-	CLIPath         string               `json:"cli_path"`
-	CLIDisplay      string               `json:"cli_display"`
-	TaskEntry       string               `json:"task_entry"`
-	TaskEntryText   string               `json:"task_entry_text"`
-	Files           []HarnessFileView    `json:"files"`
-	Summary         HarnessConfigSummary `json:"summary"`
-	MissingFiles    []string             `json:"missing_files,omitempty"`
-	LatestKnown     bool                 `json:"latest_known"`
-	RegistryError   string               `json:"registry_error,omitempty"`
-	Versions        []HarnessVersionView `json:"versions,omitempty"`
+	ID              string                    `json:"id"`
+	Name            string                    `json:"name"`
+	Package         string                    `json:"package"`
+	InstallSource   string                    `json:"install_source"`
+	InitialVersion  string                    `json:"initial_version,omitempty"`
+	CurrentVersion  string                    `json:"current_version,omitempty"`
+	LatestVersion   string                    `json:"latest_version,omitempty"`
+	PreviousVersion string                    `json:"previous_version,omitempty"`
+	Executable      bool                      `json:"executable"`
+	ExecutableText  string                    `json:"executable_text"`
+	Direct          bool                      `json:"direct,omitempty"`
+	CLIPath         string                    `json:"cli_path"`
+	CLIDisplay      string                    `json:"cli_display"`
+	TaskEntry       string                    `json:"task_entry"`
+	TaskEntryText   string                    `json:"task_entry_text"`
+	Compatibility   *HarnessCompatibilityView `json:"compatibility,omitempty"`
+	DaemonRuntime   HarnessDaemonRuntimeView  `json:"daemon_runtime"`
+	Files           []HarnessFileView         `json:"files"`
+	Summary         HarnessConfigSummary      `json:"summary"`
+	MissingFiles    []string                  `json:"missing_files,omitempty"`
+	LatestKnown     bool                      `json:"latest_known"`
+	RegistryError   string                    `json:"registry_error,omitempty"`
+	Versions        []HarnessVersionView      `json:"versions,omitempty"`
+	nodeCheck       string
+	pnpmCheck       string
 }
 
 // Template helpers keep presentation labels derived from the same view data
@@ -474,8 +480,35 @@ func harnessBinaryCheck(name string) string {
 	return "未检测到"
 }
 
-func (v HarnessToolView) NodeCheck() string { return harnessBinaryCheck("node") }
-func (v HarnessToolView) PnpmCheck() string { return harnessBinaryCheck("pnpm") }
+func (v HarnessToolView) NodeCheck() string {
+	if v.nodeCheck != "" {
+		return v.nodeCheck
+	}
+	return harnessBinaryCheckWithLookPath(nil, "node")
+}
+
+func (v HarnessToolView) PnpmCheck() string {
+	if v.pnpmCheck != "" {
+		return v.pnpmCheck
+	}
+	return harnessBinaryCheckWithLookPath(nil, "pnpm")
+}
+
+// harnessBinaryCheckWithLookPath checks node/pnpm through the shared Harness
+// PATH when cfg is available, so Web probes match the daemon's tool runtime.
+func harnessBinaryCheckWithLookPath(cfg *Config, name string) string {
+	if cfg == nil {
+		if _, err := exec.LookPath(name); err == nil {
+			return "可用"
+		}
+		return "未检测到"
+	}
+	resolved := harnessLookPath(*cfg, name)
+	if resolved != "" {
+		return "可用"
+	}
+	return "未检测到"
+}
 
 type HarnessStartupItem struct {
 	Tool   string `json:"tool"`
@@ -510,8 +543,73 @@ type HarnessStartupRecord struct {
 	Items       []HarnessStartupItem `json:"items,omitempty"`
 }
 
+// BannerTitle returns the single-line banner heading. Older records may only
+// have TriggerText populated, so keep that as the fallback.
+func (v *HarnessStartupRecord) BannerTitle() string {
+	if v == nil {
+		return ""
+	}
+	if title := strings.TrimSpace(v.Label); title != "" {
+		return title
+	}
+	return strings.TrimSpace(v.TriggerText)
+}
+
+// BannerSummary omits copy that repeats the title so the banner never renders
+// the same sentence twice (legacy startup records stored the summary equal to
+// the label).
+func (v *HarnessStartupRecord) BannerSummary() string {
+	if v == nil {
+		return ""
+	}
+	summary := strings.TrimSpace(v.Summary)
+	if summary == "" || summary == v.BannerTitle() {
+		return ""
+	}
+	return summary
+}
+
+// NeedsAttention reports whether the top startup banner should be shown.
+// Routine normal restarts and no-change outcomes stay in the expanded startup
+// record below; only unfinished/failed recovery, first-start restore work and
+// skipped manual-sync items surface at the top.
+func (v *HarnessStartupRecord) NeedsAttention() bool {
+	if v == nil {
+		return false
+	}
+	status := strings.ToLower(strings.TrimSpace(v.Status))
+	switch status {
+	case "failed", "partial", "running", "pending":
+		return true
+	}
+	for _, item := range v.Items {
+		switch strings.ToLower(strings.TrimSpace(item.Status)) {
+		case "failed", "partial", "running", "pending":
+			return true
+		}
+	}
+	trigger := strings.ToLower(strings.TrimSpace(v.Trigger))
+	if trigger == "normal_restart" {
+		// A takeover-mode skip is an abnormal recovery block (for example a
+		// busy lock or invalid connection binding); disabled-mode skips are
+		// expected and remain in the details section only.
+		return status == "skipped" && strings.EqualFold(strings.TrimSpace(v.Mode), ConnectionModeTakeover)
+	}
+	if trigger == "container_first_start" {
+		return true
+	}
+	for _, item := range v.Items {
+		switch strings.ToLower(strings.TrimSpace(item.Status)) {
+		case "restored", "skipped", "manual":
+			return true
+		}
+	}
+	return false
+}
+
 type HarnessPageView struct {
 	NativeMode   bool                  `json:"-"`
+	ReadOnly     bool                  `json:"read_only,omitempty"`
 	Container    string                `json:"container"`
 	User         string                `json:"user"`
 	MagpieState  string                `json:"magpie_state"`
@@ -521,6 +619,12 @@ type HarnessPageView struct {
 	Tools        []HarnessToolView     `json:"tools"`
 	Startup      *HarnessStartupRecord `json:"startup_record,omitempty"`
 	LastSync     *SyncResultView       `json:"last_sync,omitempty"`
+}
+
+// ShowStartupBanner controls whether the attention banner is rendered above
+// the Harness cards. The detailed startup record below is always available.
+func (v HarnessPageView) ShowStartupBanner() bool {
+	return v.Startup != nil && v.Startup.NeedsAttention()
 }
 
 func harnessDisplayPath(path, home string) string {
@@ -563,6 +667,8 @@ func buildHarnessToolView(cfg Config, selection harnessSelection, tool HarnessTo
 		Package:         tool.Package,
 		Direct:          tool.Direct,
 		InstallSource:   "镜像预装",
+		nodeCheck:       harnessBinaryCheckWithLookPath(&cfg, "node"),
+		pnpmCheck:       harnessBinaryCheckWithLookPath(&cfg, "pnpm"),
 		InitialVersion:  selection.Initial[tool.ID],
 		CurrentVersion:  selection.Current[tool.ID],
 		PreviousVersion: selection.Previous[tool.ID],
@@ -594,6 +700,10 @@ func buildHarnessToolView(cfg Config, selection harnessSelection, tool HarnessTo
 		}
 	} else {
 		view.TaskEntryText = view.CLIDisplay + " · 直接调用"
+	}
+
+	if tool.ID == "dsh" {
+		view.Compatibility = dshCompatibilityFor(cfg, view.CurrentVersion)
 	}
 
 	home := cfg.Home

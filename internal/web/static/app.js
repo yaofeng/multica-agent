@@ -4940,6 +4940,7 @@
     var titleTool = document.getElementById("harness-version-tool-name");
     var currentValue = document.getElementById("harness-version-current-value");
     var currentLine = document.getElementById("harness-version-current-line");
+    var compatBox = document.getElementById("harness-version-compat");
     var list = document.getElementById("harness-version-list");
     var errorBox2 = document.getElementById("harness-version-error");
     var search = document.getElementById("harness-version-search");
@@ -4957,7 +4958,7 @@
     var moreBtn = document.getElementById("harness-version-more");
     var vstate = {
       tool: "", name: "", package: "", current: "", latest: "", previous: "", initial: "",
-      includePre: false, prereleaseProbed: false, hasPrerelease: false,
+      includePre: false, prereleaseProbed: false, hasPrerelease: false, compatibility: null,
       query: "", selected: null, selectedAction: "", loading: false, applying: false, versions: [], expanded: false
     };
     function vError(msg) {
@@ -4994,6 +4995,7 @@
       vstate.includePre = false;
       vstate.prereleaseProbed = false;
       vstate.hasPrerelease = false;
+      vstate.compatibility = null;
       vstate.expanded = false;
       if (search) search.value = "";
       if (preBox) preBox.checked = false;
@@ -5006,6 +5008,7 @@
         currentLine.appendChild(make("span", "sr-only", (vstate.package && vstate.current ? " · " : "") + (vstate.current || "未知")));
       }
       if (list) list.innerHTML = "";
+      if (compatBox) { compatBox.hidden = true; compatBox.textContent = ""; compatBox.className = "harness-version-compat"; }
       if (moreBtn) moreBtn.hidden = true;
       renderSteps(null, false);
       if (stepsList) stepsList.hidden = true;
@@ -5057,10 +5060,46 @@
       impactRoute.appendChild(make("span", "impact-arrow", "→"));
       impactRoute.appendChild(make("span", "impact-target", vstate.selected || "—"));
     }
+    function findVersionItem(version) {
+      var items = vstate.versions || [];
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        var ver = item && typeof item === "object" ? (item.version || "") : item;
+        if (ver === version) return item && typeof item === "object" ? item : { version: ver };
+      }
+      return null;
+    }
+    function isVersionIncompatible(version) {
+      var item = findVersionItem(version);
+      return !!(item && item.compatible === false);
+    }
+    function renderCompatibilityNote() {
+      if (!compatBox) return;
+      var c = vstate.compatibility;
+      if (!c || !c.requirement) {
+        compatBox.hidden = true;
+        compatBox.textContent = "";
+        compatBox.className = "harness-version-compat";
+        return;
+      }
+      var plugin = c.plugin || "Multica DSH 插件";
+      if (c.plugin_version) plugin += "@" + c.plugin_version;
+      var text = plugin + " 要求 DSH 版本 " + c.requirement;
+      if (c.current_version) {
+        text += "；当前 " + c.current_version + (c.current_compatible ? " 兼容" : " 不兼容");
+      }
+      if (c.message) text += "。" + c.message;
+      compatBox.hidden = false;
+      compatBox.textContent = text;
+      compatBox.className = "harness-version-compat" + (c.current_compatible === false ? " incompatible" : "");
+    }
     function updateImpact() {
       renderImpactRoute();
+      renderCompatibilityNote();
+      var selectedIncompatible = !!(vstate.selected && isVersionIncompatible(vstate.selected));
+      var selectedItem = vstate.selected ? findVersionItem(vstate.selected) : null;
       if (confirmBtn) {
-        confirmBtn.disabled = !vstate.selected || vstate.selected === vstate.current || vstate.applying;
+        confirmBtn.disabled = !vstate.selected || vstate.selected === vstate.current || vstate.applying || selectedIncompatible;
         if (vstate.selected) {
           var act = vstate.selectedAction || actionFor(vstate.selected);
           confirmBtn.textContent = act === "upgrade" ? "确认升级至 " + vstate.selected : "确认切换至 " + vstate.selected;
@@ -5069,7 +5108,10 @@
         }
       }
       if (!impact) return;
-      if (vstate.selected && vstate.selected !== vstate.current) {
+      if (selectedIncompatible) {
+        var note = selectedItem && selectedItem.compatibility_note ? selectedItem.compatibility_note : "与当前 Multica DSH 插件不兼容";
+        impact.textContent = "目标版本 " + vstate.selected + " " + note + "，无法切换；请选择兼容版本。";
+      } else if (vstate.selected && vstate.selected !== vstate.current) {
         impact.textContent = "将 " + vstate.name + " 从 " + (vstate.current || "未知") + " 切换至 " + vstate.selected + "。仅新任务使用目标版本，运行中的任务不受影响；保留现有配置，校验未通过时继续使用原版本。";
       } else if (vstate.selected === vstate.current) {
         impact.textContent = "当前已是该版本。";
@@ -5084,6 +5126,7 @@
       info.appendChild(tag);
     }
     function versionStatusText(item, v) {
+      if (item && item.compatible === false) return "不兼容当前插件";
       if (v === vstate.current) return "可重装";
       if (item.latest || v === vstate.latest) return "在线安装";
       if (v === vstate.initial) return "离线可用";
@@ -5116,8 +5159,11 @@
       for (var i = 0; i < visible.length; i++) {
         var item = visible[i];
         var v = item.version || item;
-        var row = make("div", "harness-version-row" + (v === vstate.selected ? " on" : ""));
+        var incompatible = item && typeof item === "object" && item.compatible === false;
+        var row = make("div", "harness-version-row" + (v === vstate.selected ? " on" : "") + (incompatible ? " incompatible" : ""));
         row.setAttribute("data-version", v);
+        row.setAttribute("data-version-compatible", incompatible ? "false" : "true");
+        if (incompatible && item.compatibility_note) row.setAttribute("title", item.compatibility_note);
         row.setAttribute("role", "radio");
         row.setAttribute("aria-checked", v === vstate.selected ? "true" : "false");
         row.setAttribute("tabindex", "0");
@@ -5128,8 +5174,9 @@
         if (v === vstate.current) addVersionTag(info, "当前版本", "current", "");
         if (v === vstate.previous) addVersionTag(info, "上一可用版", "previous", "");
         if (v === vstate.initial) addVersionTag(info, "镜像初始版", "initial", "");
+        if (incompatible) addVersionTag(info, "不兼容", "incompatible", "与当前插件不兼容");
         row.appendChild(info);
-        row.appendChild(make("span", "harness-version-status", versionStatusText(item, v)));
+        row.appendChild(make("span", "harness-version-status" + (incompatible ? " incompatible" : ""), versionStatusText(item, v)));
         (function (version) {
           function choose() { selectVersion(version); }
           row.addEventListener("click", choose);
@@ -5175,12 +5222,14 @@
           return;
         }
         vstate.versions = versions;
+        vstate.compatibility = data.compatibility || null;
         if (data.current_version) vstate.current = data.current_version;
         if (data.latest_version) vstate.latest = data.latest_version;
         if (data.previous_version) vstate.previous = data.previous_version;
         if (data.initial_version) vstate.initial = data.initial_version;
         if (currentValue) currentValue.textContent = vstate.current || "未安装";
         if (data.error) vError(data.error);
+        updateImpact();
         renderVersionList();
       }, function (err) {
         vstate.loading = false;
@@ -5376,6 +5425,112 @@
       });
     }
     if (detailClose) detailClose.addEventListener("click", closeDetail);
+
+    var daemonDialog = document.getElementById("harness-daemon-confirm-dialog");
+    var daemonDialogBody = document.getElementById("harness-daemon-confirm-body");
+    var daemonDialogError = document.getElementById("harness-daemon-confirm-error");
+    var daemonDialogOk = document.getElementById("harness-daemon-confirm-ok");
+    var daemonDialogCancel = document.getElementById("harness-daemon-confirm-cancel");
+    var daemonRestart = { token: "", busy: false };
+    function setDaemonDialogError(msg) {
+      if (!daemonDialogError) return;
+      daemonDialogError.textContent = msg || "";
+      daemonDialogError.hidden = !msg;
+    }
+    function closeDaemonDialog() {
+      if (!daemonDialog) return;
+      if (typeof daemonDialog.close === "function") {
+        if (daemonDialog.open) {
+          try { daemonDialog.close(); } catch (e) {}
+        }
+      } else {
+        daemonDialog.removeAttribute("open");
+      }
+    }
+    function cancelDaemonToken() {
+      var token = daemonRestart.token;
+      daemonRestart.token = "";
+      if (!token) return;
+      harnessRequest("POST", "/api/multica/confirm/cancel", { confirm_token: token }, 10000).then(function () {}, function () {});
+    }
+    function dismissDaemonDialog() {
+      if (daemonRestart.busy) return;
+      cancelDaemonToken();
+      closeDaemonDialog();
+    }
+    function beginDaemonRestart() {
+      if (daemonRestart.busy) return;
+      if (page.getAttribute("data-readonly") === "true") {
+        setError("当前只读，无法重启 daemon，请恢复后重试。");
+        return;
+      }
+      daemonRestart.busy = true;
+      setError("");
+      harnessRequest("POST", "/api/multica/daemon/restart/prepare", {}, 10000).then(function (res) {
+        daemonRestart.busy = false;
+        if (!res.ok || !res.data || !res.data.confirm_token) {
+          setError((res.data && res.data.error) || "无法准备 daemon 重启确认。");
+          return;
+        }
+        if (!daemonDialog) {
+          harnessRequest("POST", "/api/multica/confirm/cancel", { confirm_token: res.data.confirm_token }, 10000).then(function () {}, function () {});
+          setError("无法显示确认对话框，未重启 daemon。");
+          return;
+        }
+        daemonRestart.token = res.data.confirm_token;
+        setDaemonDialogError("");
+        if (daemonDialogBody) daemonDialogBody.textContent = res.data.impact || "将重启当前 daemon。";
+        if (daemonDialogOk) daemonDialogOk.disabled = false;
+        if (typeof daemonDialog.showModal === "function") {
+          if (!daemonDialog.open) daemonDialog.showModal();
+        } else {
+          daemonDialog.setAttribute("open", "");
+        }
+      }, function (err) {
+        daemonRestart.busy = false;
+        setError((err && err.message) || "无法准备 daemon 重启确认。");
+      });
+    }
+    function confirmDaemonRestart() {
+      if (!daemonRestart.token || daemonRestart.busy) return;
+      daemonRestart.busy = true;
+      var token = daemonRestart.token;
+      if (daemonDialogOk) daemonDialogOk.disabled = true;
+      setDaemonDialogError("");
+      harnessRequest("POST", "/api/multica/daemon/restart", { confirm_token: token }, 60000).then(function (res) {
+        daemonRestart.busy = false;
+        if (!res.ok || (res.data && res.data.error)) {
+          daemonRestart.token = "";
+          if (daemonDialogOk) daemonDialogOk.disabled = true;
+          var msg = (res.data && (res.data.error || (res.data.failure && res.data.failure.reason))) || "重启 daemon 失败，请稍后重试。";
+          setDaemonDialogError(msg + " 请取消后重新发起。");
+          return;
+        }
+        daemonRestart.token = "";
+        closeDaemonDialog();
+        window.location.reload();
+      }, function (err) {
+        daemonRestart.busy = false;
+        daemonRestart.token = "";
+        if (daemonDialogOk) daemonDialogOk.disabled = true;
+        setDaemonDialogError(((err && err.message) || "重启 daemon 请求失败，请稍后重试。") + " 请取消后重新发起。");
+      });
+    }
+    if (daemonDialog) {
+      daemonDialog.addEventListener("cancel", function (event) {
+        if (event && event.preventDefault) event.preventDefault();
+        dismissDaemonDialog();
+      });
+      daemonDialog.addEventListener("close", function () {
+        if (!daemonRestart.busy) cancelDaemonToken();
+      });
+    }
+    if (daemonDialogCancel) daemonDialogCancel.addEventListener("click", dismissDaemonDialog);
+    if (daemonDialogOk) daemonDialogOk.addEventListener("click", confirmDaemonRestart);
+    var daemonRestartButtons = page.querySelectorAll ? page.querySelectorAll("[data-harness-daemon-restart]") : [];
+    for (var dr = 0; dr < daemonRestartButtons.length; dr++) {
+      daemonRestartButtons[dr].addEventListener("click", beginDaemonRestart);
+    }
     window.addEventListener("pagehide", function () { vstate.applying = false; });
   }
 

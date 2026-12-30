@@ -170,6 +170,13 @@ func TestDaemonRunnerSystemdBackendLifecycleAndShutdown(t *testing.T) {
 	if !strings.Contains(envText, "MULTICA_SERVER_URL=https://central.example.com") {
 		t.Fatalf("daemon env file missing takeover target: %s", envText)
 	}
+	harnessBin := filepath.Join(cfg.Home, ".local", "share", "multica-harness", "bin")
+	if !strings.Contains(envText, "PATH="+harnessBin+string(os.PathListSeparator)) {
+		t.Fatalf("daemon env file missing harness bin first in PATH: %s", envText)
+	}
+	if strings.Contains(envText, "MULTICA_CLAUDE_PATH=") {
+		t.Fatalf("daemon env file set MULTICA_CLAUDE_PATH without managed claude: %s", envText)
+	}
 	info, err := os.Stat(cfg.DaemonEnvFile)
 	if err != nil {
 		t.Fatal(err)

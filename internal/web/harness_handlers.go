@@ -120,6 +120,26 @@ func (s *Server) harnessPageView(sessionID string) HarnessPageView {
 	if err != nil {
 		selection = emptyHarnessSelection()
 	}
+	var daemonRunning, daemonChecked bool
+	var daemonStatus sanitizedDaemonStatus
+	var daemonEnv []string
+	if s.runtime != nil {
+		view.ReadOnly = s.runtime.harnessPageReadOnly()
+		if s.runtime.daemon != nil {
+			daemonRunning = s.runtime.daemon.LivenessView().Running
+			if daemonRunning {
+				mode, target := s.runtime.harnessDaemonDiscoveryContext()
+				daemonEnv = daemonEnvironment(cfg, mode, target)
+				if status, ok := s.runtime.daemon.queryStatus(mode, target); ok {
+					daemonStatus = status
+					daemonChecked = true
+					if processEnv, ok := readDaemonProcessDiscoveryEnv(status.PID); ok {
+						daemonEnv = processEnv
+					}
+				}
+			}
+		}
+	}
 	cache := readHarnessRegistryCache(cfg)
 	for _, tool := range HarnessTools {
 		toolView := buildHarnessToolView(cfg, selection, tool)
@@ -152,7 +172,7 @@ func (s *Server) harnessPageView(sessionID string) HarnessPageView {
 				}
 			}
 			known = sortHarnessVersionsDesc(known)
-			toolView.Versions = harnessVersionOptions(selection, tool.ID, known)
+			toolView.Versions = harnessVersionOptions(selection, tool.ID, known, toolView.Compatibility)
 			if toolView.LatestVersion == "" {
 				for _, version := range known {
 					if !isPrereleaseVersion(version) {
@@ -166,8 +186,9 @@ func (s *Server) harnessPageView(sessionID string) HarnessPageView {
 			// Local-only known versions before the first registry refresh.
 			toolView.Versions = harnessVersionOptions(selection, tool.ID, sortHarnessVersionsDesc(compactStrings(
 				toolView.InitialVersion, toolView.PreviousVersion, toolView.CurrentVersion,
-			)))
+			)), toolView.Compatibility)
 		}
+		toolView.DaemonRuntime = buildHarnessDaemonRuntime(cfg, tool, toolView, selection, daemonStatus, daemonChecked, daemonRunning, daemonEnv)
 		view.Tools = append(view.Tools, toolView)
 	}
 	if s.runtime != nil {
@@ -257,6 +278,10 @@ func (c *RuntimeController) buildHarnessStartupRecord(trigger string) HarnessSta
 				if reconcile.NextStep != "" {
 					record.Summary += " " + reconcile.NextStep
 				}
+			} else if record.Status == SyncReconcileStatusUnchanged {
+				record.Summary = "已核对已确认范围内的配置，没有需要写入的变更。"
+			} else if record.Status == SyncReconcileStatusOK {
+				record.Summary = "已按确认范围自动补齐启动恢复所需的配置。"
 			}
 			if reconcile.At != "" {
 				record.At = reconcile.At

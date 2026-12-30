@@ -111,6 +111,8 @@ else
 fi
 CONFIG_DIR="$HOME_DIR/.config/multica-web"
 DATA_DIR="$HOME_DIR/.local/share/multica-web"
+HARNESS_DIR="${MULTICA_HARNESS_DIR:-$HOME_DIR/.local/share/multica-harness}"
+HARNESS_BIN="$HARNESS_DIR/bin"
 UNIT_DIR="$HOME_DIR/.config/systemd/user"
 VERSION_DIR="$LIB_ROOT/$VERSION"
 DAEMON_UNIT="multica-daemon@${PROFILE}.service"
@@ -170,23 +172,55 @@ fi
 sed_escape() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'; }
 render_unit() {
     local src="$1" dst="$2"
-    local h p hst du bd
+    local h p hst du bd hb
     h="$(sed_escape "$HOME_DIR")"
     p="$(sed_escape "$PROFILE")"
     hst="$(sed_escape "$(hostname 2>/dev/null || echo multica-host)")"
     du="$(sed_escape "$DAEMON_UNIT")"
     bd="$(sed_escape "$BIN_DIR")"
+    hb="$(sed_escape "$HARNESS_BIN")"
     sed -e "s|@HOME@|$h|g" \
         -e "s|@PROFILE@|$p|g" \
         -e "s|@HOSTNAME@|$hst|g" \
         -e "s|@DAEMON_UNIT@|$du|g" \
         -e "s|@BIN_DIR@|$bd|g" \
+        -e "s|@HARNESS_BIN@|$hb|g" \
         "$src" > "$dst.tmp.$$"
     chmod 0644 "$dst.tmp.$$"
     move_replace "$dst.tmp.$$" "$dst" || { rm -f "$dst.tmp.$$"; die "failed to install unit file $dst"; }
 }
 render_unit "$SOURCE_DIR/systemd/multica-web.service" "$UNIT_DIR/multica-web.service"
 render_unit "$SOURCE_DIR/systemd/multica-daemon@.service" "$UNIT_DIR/multica-daemon@.service"
+
+# EnvironmentFile is loaded after Environment=, so an old generated daemon.env
+# would otherwise override the refreshed unit PATH (and keep a stale managed
+# Claude path) when the daemon is restarted directly with systemctl. Update only
+# the generated PATH/MULTICA_CLAUDE_PATH lines and preserve every other variable.
+refresh_daemon_env_file() {
+    local env_file="$CONFIG_DIR/daemon.env"
+    [ -f "$env_file" ] || return 0
+    local tmp="$env_file.tmp.$$"
+    local canonical_path line
+    canonical_path="$HARNESS_BIN:$BIN_DIR:/usr/local/bin:/usr/bin:/bin"
+    : > "$tmp"
+    chmod 0600 "$tmp" 2>/dev/null || true
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            PATH=*|MULTICA_CLAUDE_PATH=*) continue ;;
+        esac
+        printf '%s\n' "$line" >> "$tmp"
+    done < "$env_file"
+    printf 'PATH=%s\n' "$canonical_path" >> "$tmp"
+    if [ -x "$HARNESS_BIN/claude" ]; then
+        printf 'MULTICA_CLAUDE_PATH=%s\n' "$HARNESS_BIN/claude" >> "$tmp"
+    fi
+    if ! move_replace "$tmp" "$env_file"; then
+        rm -f "$tmp"
+        die "failed to refresh daemon environment file $env_file"
+    fi
+    chmod 0600 "$env_file" 2>/dev/null || true
+}
+refresh_daemon_env_file
 
 if [ "$NO_START" = "1" ]; then
     info "installed version $VERSION at $VERSION_DIR (service start skipped)"
