@@ -625,12 +625,14 @@ func parseVersion(name string, raw string) string {
 
 func probeCLI(cfg Config, name string) CLIInfo {
 	cfg = cfg.withDefaults()
-	info := CLIInfo{Name: name, Version: "未知", Status: "未找到"}
+	info := CLIInfo{Name: name, Version: "未安装", Status: "未安装"}
 	path, err := cfg.LookPath(name)
 	if err != nil || strings.TrimSpace(path) == "" {
 		return info
 	}
 	info.Path = path
+	info.Version = "未知"
+	info.Status = "未找到"
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.CLIProbeTimeout)
 	defer cancel()
 	var output []byte
@@ -706,9 +708,16 @@ func CollectOverview(cfg Config) Overview {
 // renders this immediately and loads each CLI independently.
 func CollectOverviewShellWithState(cfg Config, stateErr error) Overview {
 	overview := collectOverviewBase(cfg, stateErr)
+	cfg = cfg.withDefaults()
 	overview.CLIs = make([]CLIInfo, len(cliNames))
 	for index, name := range cliNames {
 		overview.CLIs[index] = CLIInfo{Name: name, Version: "检测中…", Status: "检测中"}
+		// LookPath is a cheap local existence check (no subprocess): tools that
+		// are not installed are shown as 未安装 immediately instead of a
+		// permanent 检测中… placeholder while the browser probes the rest.
+		if path, err := cfg.LookPath(name); err != nil || strings.TrimSpace(path) == "" {
+			overview.CLIs[index] = CLIInfo{Name: name, Version: "未安装", Status: "未安装"}
+		}
 	}
 	return overview
 }

@@ -127,7 +127,7 @@ func TestCollectOverviewCLIFailureIsolation(t *testing.T) {
 	if overview.CLIs[0].Name != "multica" || !overview.CLIs[0].Available || overview.CLIs[0].Version != "2.3.4" {
 		t.Errorf("multica = %+v", overview.CLIs[0])
 	}
-	if overview.CLIs[1].Name != "claude" || overview.CLIs[1].Available || overview.CLIs[1].Status != "未找到" || overview.CLIs[1].Path != "" {
+	if overview.CLIs[1].Name != "claude" || overview.CLIs[1].Available || overview.CLIs[1].Status != "未安装" || overview.CLIs[1].Version != "未安装" || overview.CLIs[1].Path != "" {
 		t.Errorf("claude = %+v", overview.CLIs[1])
 	}
 	if overview.CLIs[2].Name != "codex" || overview.CLIs[2].Available || overview.CLIs[2].Status != "检测失败" {
@@ -168,7 +168,7 @@ func TestProbeCLIVersionSanitizationAndPanic(t *testing.T) {
 		{"other component version line ignored", nil, "gh version 2.107.0 (web test stub)\n", nil, false, false, "可用", true, "未知"},
 		{"unrecognized diagnostic only", nil, "SYNTHETIC_SECRET_MARKER_7f3a\n", nil, false, false, "可用", true, "未知"},
 		{"empty output", nil, "  \n", nil, false, false, "可用", true, "未知"},
-		{"lookup failure", errors.New("missing"), "", nil, false, false, "未找到", false, "未知"},
+		{"lookup failure", errors.New("missing"), "", nil, false, false, "未安装", false, "未安装"},
 		{"command failure", nil, "partial", errors.New("exit 1"), false, false, "检测失败", false, "未知"},
 		{"panic isolated", nil, "", nil, true, false, "检测失败", false, "未知"},
 		{"timeout", nil, "", nil, false, true, "检测超时", false, "未知"},

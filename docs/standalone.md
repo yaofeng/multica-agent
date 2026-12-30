@@ -14,6 +14,51 @@
 | Multica CLI | 优先复用宿主 `PATH` 中的 `multica` 或 `MULTICA_CLI_PATH`；可安装到 `~/.local/bin/multica` |
 | 运行工作区 | `~/.multica-runs` |
 
+## 宿主工具前置条件
+
+独立部署复用宿主机已有的 Claude Code、Codex 与 DSH；三者都可独立启用，未安装的工具在概览与 Harness 页面显示「未安装」，不影响其他工具和 Multica daemon。
+
+使用 DSH 时，除宿主 `dsh` 可执行文件外，还必须有一个合法的 `multica` profile（默认 `~/.dsh/profiles/multica/`，可用 `DSH_HOME` 覆盖）：
+
+- `package.json` 中存在 `dsh.profile.bundles`，且包含 `@multica-ai/dsh-runtime`：
+  ```json
+  {
+    "name": "dsh-profile-multica",
+    "private": true,
+    "dsh": { "profile": { "bundles": ["@multica-ai/dsh-runtime"] } }
+  }
+  ```
+- 该 bundle 已实际安装到 profile（`node_modules/@multica-ai/dsh-runtime/package.json` 存在）。
+- 只有配置同步生成的 `cordis.patch.yml`、或只在 `dependencies` 里写 `@multica-ai/dsh-runtime` 都不算有效 profile：DSH 不会从 `dependencies` 加载运行时，安装/切换版本前的 `dsh --profile multica --probe` 校验会报 `profile "multica" does not exist`。
+- 旧版 `dsh-profile-multica` bundle 不会自动迁移，需要手动备份并改到 `@multica-ai/dsh-runtime`。
+
+`@multica-ai/dsh-runtime` 不在公共 npm 上，需要从 https://github.com/multica-ai/dsh-multica-runtime 按仓库说明构建本地 bundle（`.tgz`，包名为 `@multica-ai/dsh-runtime`；与 `scripts/prepare.sh` 相同，需要宿主已有 Node.js/pnpm）：
+
+```bash
+git clone --depth 1 https://github.com/multica-ai/dsh-multica-runtime.git
+cd dsh-multica-runtime
+pnpm install --frozen-lockfile --config.strict-dep-builds=false
+pnpm build
+mkdir -p /tmp/dsh-bundle && pnpm pack --pack-destination /tmp/dsh-bundle
+# 产物：/tmp/dsh-bundle/multica-ai-dsh-runtime-<version>.tgz
+```
+
+然后二选一：
+
+```bash
+# 方式一：手动安装到 profile（dsh plugin 会处理 pnpm 依赖）
+dsh plugin --profile multica add /path/to/multica-ai-dsh-runtime-<version>.tgz
+
+# 方式二：交给 Web 在切换/安装 DSH 版本前自动安装
+install -d ~/.config/multica-web
+echo 'MULTICA_DSH_PROFILE_BUNDLE=/path/to/multica-ai-dsh-runtime-<version>.tgz' >> ~/.config/multica-web/env
+systemctl --user restart multica-web.service
+```
+
+- 自动安装使用本地 `.tgz`，不会访问 GitHub；但 `dsh plugin` 若需解析 pnpm peer 依赖，可能访问 npm registry 或需要本机已有的 pnpm store。完全离线的主机请先按方式一在可联网环境/预置 pnpm store 后安装好 profile，再启动 Web。
+- 未设置 `MULTICA_DSH_PROFILE_BUNDLE` 且 profile 缺失或不合法时，安装/切换会在 verify 阶段失败，清理暂存目录并保留当前版本软链与选择，页面给出上述修复指引；npm 下载/安装失败会单独显示为安装失败，与 profile 问题区分。
+- `MULTICA_DSH_PROFILE_BUNDLE` 由 `~/.config/multica-web/env` 提供给 Web 服务进程；daemon 侧只读取宿主 profile，不需要重复设置。
+
 ## 从 GitHub Release 安装（推荐）
 
 发布 `vX.Y.Z` 形式的 GitHub Release 时，`.github/workflows/docker-publish.yml`
@@ -128,6 +173,7 @@ rm -f ~/.local/bin/runtime-manager ~/.local/bin/render-config ~/.local/bin/multi
 | `MULTICA_CLI_OFFLINE_DIR` | 离线 CLI 目录（`multica` + `SHA256SUMS`） | 未设置 |
 | `MULTICA_CLI_DOWNLOAD_BASE_URL` | 在线下载基础 URL | GitHub release 地址 |
 | `MULTICA_CODEX_WRAPPER_PATH` / `MULTICA_DSH_WRAPPER_PATH` | wrapper 路径 | `~/.local/bin/...` |
+| `MULTICA_DSH_PROFILE_BUNDLE` | 本地 `@multica-ai/dsh-runtime` bundle `.tgz` 路径；设置后在 DSH 安装/切换前自动修复 `multica` profile | 未设置（仅给出手动指引） |
 
 `~/.config/multica-web/env` 会被 `multica-web.service` 作为 `EnvironmentFile` 读取，可用于追加 `PATH`、`CODEX_HOME`、`DSH_HOME` 等宿主工具路径配置。
 

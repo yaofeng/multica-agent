@@ -602,11 +602,15 @@ func extractDSHProbeFailureDetail(stderr, stdout string) string {
 			if strings.Contains(lower, "incompatible with dsh") || strings.Contains(trimmed, "skipping profile bundle") {
 				return truncateProbeDetail(redactHarnessError(trimmed))
 			}
+			if strings.Contains(lower, "profile \"multica\" does not exist") || (strings.Contains(lower, "profile") && strings.Contains(lower, "does not exist")) {
+				return truncateProbeDetail("缺少 DSH profile：需要先在 multica profile 安装 " + harnessDSHPluginPackage + " bundle")
+			}
 		}
 	}
 	for _, line := range strings.Split(stderr, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "at ") || strings.HasPrefix(trimmed, "dsh: warning") {
+		if trimmed == "" || strings.HasPrefix(trimmed, "at ") || strings.HasPrefix(trimmed, "dsh: warning") ||
+			strings.HasPrefix(trimmed, "file://") || strings.HasPrefix(trimmed, "Error:") && strings.Contains(trimmed, "at ") {
 			continue
 		}
 		return truncateProbeDetail(redactHarnessError(trimmed))
@@ -665,6 +669,12 @@ func verifyHarnessDSHProfileForTarget(cfg Config, tool HarnessTool, target, binP
 		}
 		return "", fmt.Errorf("目标版本 %s 与当前 Multica DSH 插件 %s 不兼容：插件要求 DSH 版本 %s", target, plugin, compat.Requirement)
 	}
+	// Profile installation may take longer than the probe timeout, so repair
+	// the profile first and only then start the probe deadline.
+	installedProfile, profileErr := ensureDSHProfileReady(context.Background(), cfg, binPath, nil)
+	if profileErr != nil {
+		return "", profileErr
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), harnessDSHProbeTimeout)
 	defer cancel()
 	result := runHarnessProfileProbe(ctx, cfg, binPath, nil)
@@ -676,6 +686,9 @@ func verifyHarnessDSHProfileForTarget(cfg Config, tool HarnessTool, target, binP
 		return "", fmt.Errorf("DSH profile 探测失败（--profile multica --probe）：%s", detail)
 	}
 	detail := "DSH profile 兼容性探测通过"
+	if installedProfile {
+		detail = "已自动安装 DSH profile bundle（" + harnessDSHPluginPackage + "）；" + detail
+	}
 	if compat != nil && compat.PluginLabel() != "" {
 		detail += "（" + compat.PluginLabel() + "）"
 	}

@@ -402,6 +402,7 @@ func TestVerifyHarnessTarballIntegrity(t *testing.T) {
 
 func TestApplyHarnessVersionOfflineRestoreSwitchAndRollback(t *testing.T) {
 	env, root := setupHarnessTestEnv(t, map[string]string{"dsh": "1.0.0", "codex": "1.0.0", "claude": "1.0.0"})
+	writeDSHPluginManifest(t, env.cfg.Home, "0.2.1-private.1", "")
 	cfg := env.cfg.withDefaults()
 	if _, err := ensureHarnessInitialized(cfg); err != nil {
 		t.Fatal(err)
@@ -456,6 +457,7 @@ func TestApplyHarnessVersionOfflineRestoreSwitchAndRollback(t *testing.T) {
 
 func TestApplyHarnessVersionRollbackOnEntryFailure(t *testing.T) {
 	env, root := setupHarnessTestEnv(t, map[string]string{"dsh": "1.0.0", "codex": "1.0.0", "claude": "1.0.0"})
+	writeDSHPluginManifest(t, env.cfg.Home, "0.2.1-private.1", "")
 	cfg := env.cfg.withDefaults()
 	if _, err := ensureHarnessInitialized(cfg); err != nil {
 		t.Fatal(err)
@@ -484,6 +486,7 @@ func TestApplyHarnessVersionRollbackOnEntryFailure(t *testing.T) {
 
 func TestHarnessVersionApplyAPIAuthCSRFAndLock(t *testing.T) {
 	env, root := setupHarnessTestEnv(t, map[string]string{"dsh": "1.0.0", "codex": "1.0.0", "claude": "1.0.0"})
+	writeDSHPluginManifest(t, env.cfg.Home, "0.2.1-private.1", "")
 	srv, err := New(env.cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -596,6 +599,7 @@ func mustLogin(t *testing.T, srv *Server) *http.Cookie {
 
 func TestHarnessInstallFromRegistryWithSeams(t *testing.T) {
 	env, _ := setupHarnessTestEnv(t, map[string]string{"dsh": "1.0.0", "codex": "1.0.0", "claude": "1.0.0"})
+	writeDSHPluginManifest(t, env.cfg.Home, "0.2.1-private.1", "")
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		payload := map[string]any{
 			"name":      "@deepseek-ai/dsh",
@@ -649,6 +653,7 @@ func TestHarnessInstallFromRegistryWithSeams(t *testing.T) {
 
 func TestApplyHarnessVersionUpgradeHonorsExplicitVersion(t *testing.T) {
 	env, _ := setupHarnessTestEnv(t, map[string]string{"dsh": "1.0.0", "codex": "1.0.0", "claude": "1.0.0"})
+	writeDSHPluginManifest(t, env.cfg.Home, "0.2.1-private.1", "")
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		payload := map[string]any{
 			"name":      "@deepseek-ai/dsh",

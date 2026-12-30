@@ -23,6 +23,7 @@ type HarnessDaemonRuntimeView struct {
 	ExpectedDisplay     string `json:"expected_display,omitempty"`
 	Mismatch            bool   `json:"mismatch"`
 	NeedsRestart        bool   `json:"needs_restart"`
+	NotInstalled        bool   `json:"not_installed,omitempty"`
 	CompatIncompatible  bool   `json:"compat_incompatible,omitempty"`
 	ProfileProbeChecked bool   `json:"profile_probe_checked,omitempty"`
 	ProfileProbeOK      bool   `json:"profile_probe_ok,omitempty"`
@@ -34,6 +35,9 @@ type HarnessDaemonRuntimeView struct {
 func (v HarnessDaemonRuntimeView) StatusLabel() string {
 	if !v.DaemonRunning {
 		return "daemon 未运行"
+	}
+	if v.NotInstalled {
+		return "未安装"
 	}
 	if v.CompatIncompatible {
 		return "插件不兼容"
@@ -58,6 +62,9 @@ func (v HarnessDaemonRuntimeView) StatusLabel() string {
 
 func (v HarnessDaemonRuntimeView) StatusTone() string {
 	if !v.DaemonRunning {
+		return "muted"
+	}
+	if v.NotInstalled {
 		return "muted"
 	}
 	if v.CompatIncompatible || (v.ProfileProbeChecked && !v.ProfileProbeOK) || v.Mismatch || (v.Checked && !v.Registered) || !v.Checked {
@@ -210,6 +217,7 @@ func buildHarnessDaemonRuntime(cfg Config, tool HarnessTool, view HarnessToolVie
 	}
 	expectedExists := view.Executable || harnessExecutableFile(view.CLIPath)
 	out.Mismatch = expectedExists && !sameExecutablePath(actual, view.CLIPath)
+	out.NotInstalled = !expectedExists && actual == ""
 
 	compat := view.Compatibility
 	versionForCompat := out.Version
@@ -223,24 +231,33 @@ func buildHarnessDaemonRuntime(cfg Config, tool HarnessTool, view HarnessToolVie
 		if compat == nil && versionForCompat != "" {
 			compat = dshCompatibilityFor(cfg, versionForCompat)
 		}
-		if compat != nil && strings.TrimSpace(compat.Requirement) != "" && versionForCompat != "" &&
+		if !out.NotInstalled && compat != nil && strings.TrimSpace(compat.Requirement) != "" && versionForCompat != "" &&
 			!satisfiesHarnessSemverRange(versionForCompat, compat.Requirement) {
 			compatIncompatible = true
 			probeFailed = true
 		}
-		if !compatIncompatible && out.Registered && actual != "" {
-			ctx, cancel := context.WithTimeout(context.Background(), harnessDSHProbeTimeout)
-			result := runHarnessProfileProbe(ctx, cfg, actual, daemonEnv)
-			cancel()
-			out.ProfileProbeChecked = true
-			out.ProfileProbeOK = result.OK
-			if !result.OK {
+		if !compatIncompatible && out.Registered && actual != "" && !out.NotInstalled {
+			profileStatus := inspectDSHProfile(cfg, daemonEnv)
+			if !profileStatus.OK() {
+				out.ProfileProbeChecked = true
+				out.ProfileProbeOK = false
 				probeFailed = true
-				probeDetail = strings.TrimSpace(result.Detail)
-				if probeDetail == "" {
-					probeDetail = "未返回 probe 结果"
-				}
+				probeDetail = dshProfileGuidance(cfg, profileStatus)
 				out.ProfileProbeDetail = probeDetail
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), harnessDSHProbeTimeout)
+				result := runHarnessProfileProbe(ctx, cfg, actual, daemonEnv)
+				cancel()
+				out.ProfileProbeChecked = true
+				out.ProfileProbeOK = result.OK
+				if !result.OK {
+					probeFailed = true
+					probeDetail = strings.TrimSpace(result.Detail)
+					if probeDetail == "" {
+						probeDetail = "未返回 probe 结果"
+					}
+					out.ProfileProbeDetail = probeDetail
+				}
 			}
 		}
 		if compatIncompatible {
@@ -253,7 +270,7 @@ func buildHarnessDaemonRuntime(cfg Config, tool HarnessTool, view HarnessToolVie
 		}
 	}
 
-	if checked && !out.Registered && expectedExists {
+	if checked && !out.Registered && expectedExists && !out.NotInstalled {
 		out.NeedsRestart = true
 	}
 	if out.Mismatch {
@@ -286,8 +303,13 @@ func buildHarnessDaemonRuntime(cfg Config, tool HarnessTool, view HarnessToolVie
 		if probeDetail == "" {
 			probeDetail = "未返回 probe 结果"
 		}
-		out.Message = "DSH profile 探测失败：" + probeDetail + "；daemon 未注册 DSH 运行时。"
-		out.Hint = "请检查 DSH profile 与 Multica 插件安装，修复后重启 daemon。"
+		if strings.Contains(probeDetail, "缺少 DSH profile") || strings.Contains(probeDetail, "DSH profile 不合法") || strings.Contains(probeDetail, "DSH profile 需要手动迁移") || strings.Contains(probeDetail, "DSH profile 缺少运行时") {
+			out.Message = probeDetail + "；daemon 未注册 DSH 运行时。"
+			out.Hint = "修复 DSH profile 后重启 daemon。"
+		} else {
+			out.Message = "DSH profile 探测失败：" + probeDetail + "；daemon 未注册 DSH 运行时。"
+			out.Hint = "请检查 DSH profile 与 Multica 插件安装，修复后重启 daemon。"
+		}
 	case out.Mismatch && actual == "":
 		out.Message = "daemon 尚未发现该工具的可执行文件，受管任务入口为 " + out.ExpectedDisplay + "。"
 	case out.Mismatch:

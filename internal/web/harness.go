@@ -403,6 +403,16 @@ func (v HarnessToolView) Prerelease() bool {
 	return isPrereleaseVersion(v.CurrentVersion) || isPrereleaseVersion(v.LatestVersion) || isPrereleaseVersion(v.InitialVersion)
 }
 
+func (v HarnessToolView) ExecutableTone() string {
+	if v.Executable {
+		return "ok"
+	}
+	if v.ExecutableText == "未安装" {
+		return "muted"
+	}
+	return "warn"
+}
+
 func (v HarnessToolView) InstallSubtitle() string {
 	if v.InstallSource == "用户安装" {
 		return "用户安装 · npm"
@@ -683,9 +693,12 @@ func buildHarnessToolView(cfg Config, selection harnessSelection, tool HarnessTo
 	if info, err := os.Stat(view.CLIPath); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 		view.Executable = true
 		view.ExecutableText = "可执行"
+	} else if err == nil && !info.IsDir() {
+		view.Executable = false
+		view.ExecutableText = "不可执行"
 	} else {
 		view.Executable = false
-		view.ExecutableText = "不可用"
+		view.ExecutableText = "未安装"
 	}
 	if !tool.Direct {
 		wrapper := cfg.CodexWrapperPath

@@ -256,7 +256,7 @@ Web 接管模式下，受管 daemon 通过 wrapper 在每次任务启动时向�
 | `MAGPIE_DEFAULT_MODEL` | 空 | 希望三个工具默认选中的模型（须与 `/v1/models` 的 `id` 完全一致） |
 | `DEEPSEEK_API_KEY` | 空 | DSH 内置 `deepseek-official` provider 密钥 |
 | `GH_TOKEN` | 空 | GitHub token，写入容器 `gh` 配置并用于 HTTPS Git |
-| `MULTICA_DSH_PROFILE_BUNDLE` | `/opt/dsh-bundle/dsh-runtime.tgz` | 容器内 DSH runtime bundle 路径；设为空禁用自动安装 |
+| `MULTICA_DSH_PROFILE_BUNDLE` | 容器 `/opt/dsh-bundle/dsh-runtime.tgz` / 独立部署空 | DSH runtime bundle tgz 路径；容器内用于首次安装，独立部署设置后在安装/切换版本前自动修复 `multica` profile；设为空禁用自动安装 |
 | `MULTICA_HARNESS_DIR` | 用户数据目录 | Harness 版本与配置状态目录 |
 | `MULTICA_HARNESS_IMAGE_DIR` | `/opt/multica-harness/initial` | 容器预装工具版本目录（离线恢复来源） |
 | `MULTICA_VERSION` | `0.17.1` | 仅 `prepare.sh` 使用的 Multica CLI 版本覆盖 |
