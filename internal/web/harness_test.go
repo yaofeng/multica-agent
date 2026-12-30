@@ -526,10 +526,19 @@ func TestHarnessVersionApplyAPIAuthCSRFAndLock(t *testing.T) {
 	if code != http.StatusConflict || body["ok"] == true {
 		t.Fatalf("locked apply = %d %+v", code, body)
 	}
+	// Seed the probe cache, then verify a version switch invalidates it.
+	code, _ = apiJSONCall(t, srv, session, "", http.MethodGet, "/api/harness", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/harness before switch = %d", code)
+	}
+	generationBefore := srv.harnessProbes.generationValue()
 	// Normal switch succeeds and is readable through the Harness API.
 	code, body = apiJSONCall(t, srv, session, csrf, http.MethodPost, "/api/harness/version/apply", map[string]any{"tool": "dsh", "version": "2.0.0", "action": "switch"})
 	if code != http.StatusOK || body["ok"] != true {
 		t.Fatalf("switch apply = %d %+v", code, body)
+	}
+	if got := srv.harnessProbes.generationValue(); got <= generationBefore {
+		t.Fatalf("version switch did not invalidate probe cache: generation %d -> %d", generationBefore, got)
 	}
 	_, apiBody := apiJSONCall(t, srv, session, "", http.MethodGet, "/api/harness", nil)
 	rawTools, _ := json.Marshal(apiBody["tools"])

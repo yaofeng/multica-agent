@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf-token" content="{{.CSRF}}">
 <title>Harness · Multica Runtime</title>
-<link rel="stylesheet" href="/static/app.css">
-<script src="/static/app.js" defer></script>
+<link rel="stylesheet" href="{{assetURL "app.css"}}">
+<script src="{{assetURL "app.js"}}" defer></script>
 </head>
 <body>
 <svg class="sprite" aria-hidden="true"><defs>
@@ -48,7 +48,7 @@
 </form>
 </div>
 </header>
-<main class="main harness-main" id="harness-page" data-magpie-state="{{.View.MagpieState}}" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-readonly="{{if .View.ReadOnly}}true{{else}}false{{end}}" data-startup-trigger="{{with .View.Startup}}{{.Trigger}}{{end}}">
+<main class="main harness-main" id="harness-page" data-harness-live-state="loading" data-magpie-state="{{.View.MagpieState}}" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-readonly="{{if .View.ReadOnly}}true{{else}}false{{end}}" data-startup-trigger="{{with .View.Startup}}{{.Trigger}}{{end}}">
 <section class="page harness-page">
 <header class="phead harness-headline">
 <div class="harness-headline-main">
@@ -57,7 +57,7 @@
 <span class="harness-env">{{.View.Container}}</span>
 <span class="harness-subsep" aria-hidden="true">|</span>
 <span class="harness-magpie-state" data-harness-magpie><i class="dot {{if eq .View.MagpieState "takeover"}}ok{{else if eq .View.MagpieState "manual_recovery"}}warn{{end}}"></i>Magpie {{.View.MagpieLabel}}{{if .View.MagpieTarget}} · <code>{{.View.MagpieTarget}}</code>{{end}}</span>
-{{if .View.GeneratedAt}}{{$det := adminTime .View.GeneratedAt .Now}}<span class="harness-subsep" aria-hidden="true">|</span><span class="muted"><time title="{{$det.Title}}" datetime="{{$det.Datetime}}">{{$det.Display}}</time> 检测</span>{{end}}
+{{if .View.GeneratedAt}}{{$det := adminTime .View.GeneratedAt .Now}}<span class="harness-subsep" aria-hidden="true">|</span><span class="muted"><time id="harness-detected-at" data-harness-detected-at title="{{$det.Title}}" datetime="{{$det.Datetime}}">{{$det.Display}}</time> 检测</span>{{end}}
 </p>
 </div>
 <div class="pact harness-actions">
@@ -76,24 +76,28 @@
 </div>
 {{end}}{{end}}
 <p class="error" id="harness-refresh-error" role="alert" hidden></p>
-<section class="card harness-deps-card" id="harness-deps-card" data-harness-deps data-deps-needs-repair="{{if .View.DependenciesNeedRepair}}true{{else}}false{{end}}">
+<div class="harness-live-error" id="harness-live-error" role="alert" hidden>
+<span id="harness-live-error-text">探测数据加载失败，当前显示为加载占位。</span>
+<button type="button" class="btn sm" id="harness-live-retry">重试</button>
+</div>
+<section class="card harness-deps-card" id="harness-deps-card" data-harness-deps data-deps-needs-repair="{{if .View.DependenciesNeedRepair}}true{{else}}false{{end}}" data-deps-pending="{{if .View.DependenciesPending}}true{{else}}false{{end}}">
 <header class="harness-deps-head">
 <div class="harness-deps-title">
 <h2>运行依赖</h2>
 <p class="muted">安装或切换 DSH 等组件前会确认 Node、npm、pnpm；缺失或不可用时可在此自动修复，无需 root。</p>
 </div>
-<span class="status-pill {{.View.DependenciesTone}}" data-harness-deps-overall>{{.View.DependenciesLabel}}</span>
+<span class="status-pill {{.View.DependenciesTone}}" id="harness-deps-overall" data-harness-deps-overall>{{.View.DependenciesLabel}}</span>
 </header>
 <div class="harness-deps-list">
 {{range .View.Dependencies}}
-<div class="harness-deps-item" data-harness-dep="{{.Name}}" data-dep-state="{{.State}}" data-dep-available="{{if .Available}}true{{else}}false{{end}}">
+<div class="harness-deps-item" id="harness-dep-{{.Name}}" data-harness-dep="{{.Name}}" data-dep-state="{{.State}}" data-dep-available="{{if .Available}}true{{else}}false{{end}}">
 <div class="harness-deps-item-head">
 <strong>{{.Label}}</strong>
 <span class="status-pill {{.Tone}}" data-harness-dep-status>{{.StatusText}}</span>
 </div>
-{{if .Path}}<code class="harness-deps-path" data-harness-dep-path>{{.Display}}</code>{{end}}
-{{if .Detail}}<p class="harness-deps-detail" data-harness-dep-detail>{{.Detail}}</p>{{end}}
-{{if .RepairHint}}<p class="harness-deps-hint" data-harness-dep-hint>{{.RepairHint}}</p>{{end}}
+<code class="harness-deps-path" data-harness-dep-path{{if not .Path}} hidden{{end}}>{{.Display}}</code>
+<p class="harness-deps-detail" data-harness-dep-detail{{if not .Detail}} hidden{{end}}>{{.Detail}}</p>
+<p class="harness-deps-hint" data-harness-dep-hint{{if not .RepairHint}} hidden{{end}}>{{.RepairHint}}</p>
 </div>
 {{end}}
 </div>
@@ -107,7 +111,7 @@
 <div class="harness-grid" id="harness-cards">
 {{range .View.Tools}}
 {{$toolID := .ID}}
-<article class="card harness-card" data-harness-tool="{{.ID}}" data-tool-name="{{.Name}}" data-package="{{.Package}}" data-install-source="{{.InstallSource}}" data-current="{{.CurrentVersion}}" data-latest="{{.LatestVersion}}" data-previous="{{.PreviousVersion}}" data-initial="{{.InitialVersion}}">
+<article class="card harness-card" id="harness-card-{{.ID}}" data-harness-tool="{{.ID}}" data-tool-name="{{.Name}}" data-package="{{.Package}}" data-install-source="{{.InstallSource}}" data-current="{{.CurrentVersion}}" data-latest="{{.LatestVersion}}" data-previous="{{.PreviousVersion}}" data-initial="{{.InitialVersion}}" data-version-pending="{{if .VersionPending}}true{{else}}false{{end}}">
 <header class="harness-card-header">
 <span class="harness-tool-icon tool-{{.ID}}"><svg class="ico"><use href="{{if eq .ID "dsh"}}#i-terminal{{else if eq .ID "codex"}}#i-box{{else}}#i-cpu{{end}}"/></svg></span>
 <div class="harness-card-title">
@@ -119,14 +123,14 @@
 <div class="harness-version-panel">
 <div class="harness-version-stat">
 <span class="harness-stat-label">当前版本</span>
-<strong class="harness-stat-value" data-harness-current="{{.ID}}">{{if .CurrentVersion}}{{.CurrentVersion}}{{else}}未安装{{end}}</strong>
+<strong class="harness-stat-value" id="harness-current-{{.ID}}" data-harness-current="{{.ID}}">{{if .VersionPending}}加载中…{{else if .CurrentVersion}}{{.CurrentVersion}}{{else}}未安装{{end}}</strong>
 </div>
 <div class="harness-version-stat">
 <span class="harness-stat-label">最新版本</span>
 {{if .LatestKnown}}
-<strong class="harness-stat-value{{if ne .LatestVersion .CurrentVersion}} is-new{{end}}" data-harness-latest="{{.ID}}">{{if .LatestVersion}}{{.LatestVersion}}{{else}}—{{end}}</strong>
+<strong class="harness-stat-value{{if ne .LatestVersion .CurrentVersion}} is-new{{end}}" id="harness-latest-{{.ID}}" data-harness-latest="{{.ID}}">{{if .LatestVersion}}{{.LatestVersion}}{{else}}—{{end}}</strong>
 {{else}}
-<span class="harness-stat-value is-empty" data-harness-latest="{{.ID}}">— <small>未刷新</small></span>
+<span class="harness-stat-value is-empty" id="harness-latest-{{.ID}}" data-harness-latest="{{.ID}}">— <small>未刷新</small></span>
 {{end}}
 {{if .RegistryError}}<span class="harness-stat-note">查询失败</span>{{end}}
 </div>
@@ -250,9 +254,9 @@
 <dl class="harness-detail-kv">
 <div><dt>包名</dt><dd><code>{{.Package}}</code></dd></div>
 <div><dt>安装来源</dt><dd>{{.InstallSubtitle}}</dd></div>
-<div><dt>当前版本</dt><dd>{{if .CurrentVersion}}{{.CurrentVersion}}{{else}}未安装{{end}}</dd></div>
-<div><dt>最新版本</dt><dd>{{if .LatestKnown}}{{if .LatestVersion}}{{.LatestVersion}}{{else}}—{{end}}{{else}}尚未刷新{{end}}</dd></div>
-<div><dt>镜像初始版</dt><dd>{{if .InitialVersion}}{{.InitialVersion}}{{else}}—{{end}}</dd></div>
+<div><dt>当前版本</dt><dd id="harness-detail-current-{{.ID}}">{{if .VersionPending}}加载中…{{else if .CurrentVersion}}{{.CurrentVersion}}{{else}}未安装{{end}}</dd></div>
+<div><dt>最新版本</dt><dd id="harness-detail-latest-{{.ID}}">{{if .LatestKnown}}{{if .LatestVersion}}{{.LatestVersion}}{{else}}—{{end}}{{else}}尚未刷新{{end}}</dd></div>
+<div><dt>镜像初始版</dt><dd id="harness-detail-initial-{{.ID}}">{{if .VersionPending}}加载中…{{else if .InitialVersion}}{{.InitialVersion}}{{else}}—{{end}}</dd></div>
 <div><dt>上一可用版</dt><dd>{{if .PreviousVersion}}{{.PreviousVersion}}{{else}}无{{end}}</dd></div>
 </dl>
 </section>
@@ -262,7 +266,7 @@
 <div><dt>CLI 入口</dt><dd><code>{{.CLIDisplay}}</code></dd></div>
 <div><dt>任务入口</dt><dd><code>{{.TaskEntryDisplay}}</code><span class="harness-inline-note">{{if .Direct}}直接执行{{else}}wrapper{{end}}</span></dd></div>
 {{range .Dependencies}}
-<div data-harness-detail-dep="{{.Name}}"><dt>{{.Name}} 检查</dt><dd><span class="harness-check-state {{.Tone}}">{{.StatusText}}</span>{{if .Path}} <code>{{.Display}}</code>{{end}}{{if .Detail}}<span class="harness-inline-note">{{.Detail}}</span>{{end}}</dd></div>
+<div data-harness-detail-dep="{{.Name}}"><dt>{{.Name}} 检查</dt><dd><span class="harness-check-state {{.Tone}}" data-harness-detail-dep-status>{{.StatusText}}</span><code data-harness-detail-dep-path{{if not .Path}} hidden{{end}}>{{.Display}}</code><span class="harness-inline-note" data-harness-detail-dep-detail{{if not .Detail}} hidden{{end}}>{{.Detail}}</span></dd></div>
 {{end}}
 </dl>
 </section>
@@ -276,21 +280,21 @@
 {{if .Message}}<div><dt>说明</dt><dd>{{.Message}}</dd></div>{{end}}
 </dl>
 </section>{{end}}
-<section class="harness-detail-section" data-harness-detail-daemon="{{.ID}}">
+<section class="harness-detail-section" data-harness-detail-daemon="{{.ID}}" data-harness-daemon-pending="{{if .DaemonRuntime.Pending}}true{{else}}false{{end}}">
 <h4>任务发现状态</h4>
 <dl class="harness-detail-kv">
 {{with .DaemonRuntime}}
-<div><dt>daemon</dt><dd><span class="harness-check-state {{if eq .StatusTone "ok"}}ok{{else}}warn{{end}}">{{.StatusLabel}}</span></dd></div>
-<div><dt>实际发现</dt><dd>{{if .PathDisplay}}<code>{{.PathDisplay}}</code>{{if .Version}} · {{.Version}}{{end}}{{else}}—{{end}}</dd></div>
+<div><dt>daemon</dt><dd><span class="harness-check-state {{if eq .StatusTone "ok"}}ok{{else if eq .StatusTone "warn"}}warn{{end}}" data-harness-daemon-status>{{.StatusLabel}}</span></dd></div>
+<div><dt>实际发现</dt><dd><code data-harness-daemon-path{{if or .Pending (not .PathDisplay)}} hidden{{end}}>{{.PathDisplay}}</code><span data-harness-daemon-version{{if or .Pending (not .Version)}} hidden{{end}}> · {{.Version}}</span><span data-harness-daemon-pending{{if not .Pending}} hidden{{end}}>加载中…</span><span data-harness-daemon-empty{{if or .Pending .PathDisplay}} hidden{{end}}>—</span></dd></div>
 <div><dt>受管入口</dt><dd><code>{{.ExpectedDisplay}}</code></dd></div>
-{{if .Message}}<div><dt>说明</dt><dd>{{.Message}}</dd></div>{{end}}
-{{if .Hint}}<div><dt>处理</dt><dd>{{.Hint}}</dd></div>{{end}}
+<div data-harness-daemon-message-row{{if not .Message}} hidden{{end}}><dt>说明</dt><dd data-harness-daemon-message>{{.Message}}</dd></div>
+<div data-harness-daemon-hint-row{{if not .Hint}} hidden{{end}}><dt>处理</dt><dd data-harness-daemon-hint>{{.Hint}}</dd></div>
 {{else}}
 <div><dt>daemon</dt><dd>未检测</dd></div>
 {{end}}
 </dl>
-{{with .DaemonRuntime}}{{if .NeedsRestart}}
-<div class="harness-daemon-warning" data-harness-daemon-warning>
+{{with .DaemonRuntime}}{{if or .NeedsRestart .Pending}}
+<div class="harness-daemon-warning" data-harness-daemon-warning{{if not .NeedsRestart}} hidden{{end}}>
 <button type="button" class="btn sm harness-daemon-restart" data-harness-daemon-restart="{{$toolID}}" {{if $.View.ReadOnly}}disabled title="当前只读，无法重启 daemon"{{end}}>重启 daemon 生效</button>
 {{if $.View.ReadOnly}}<span class="muted harness-daemon-readonly">当前只读，无法重启 daemon。</span>{{end}}
 </div>

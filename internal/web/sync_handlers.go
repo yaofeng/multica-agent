@@ -536,6 +536,7 @@ func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render
 			op.Message = "同步已完成，但结果未能写入状态存储；请刷新后核实。"
 		}
 	})
+	s.invalidateHarnessProbeCache()
 }
 
 func (s *Server) handleSyncOperationGet(w http.ResponseWriter, r *http.Request) {

@@ -907,12 +907,35 @@ func TestHarnessDepsRepairEndpointAndPageCard(t *testing.T) {
 	}
 	for _, want := range []string{
 		`data-harness-deps`, `data-harness-dep="node"`, `data-harness-dep="npm"`, `data-harness-dep="pnpm"`,
-		`id="harness-deps-repair"`, "自动修复 npm / pnpm", `data-deps-needs-repair="true"`,
+		`id="harness-deps-repair"`, "自动修复 npm / pnpm", `data-deps-pending="true"`,
+		`data-deps-needs-repair="false"`, "加载中…",
 		"MULTICA_NPM_BUNDLE", "MULTICA_PNPM_BUNDLE",
 	} {
 		if !strings.Contains(page.Body.String(), want) {
-			t.Fatalf("harness page missing dependency UI %q", want)
+			t.Fatalf("harness page missing pending dependency UI %q", want)
 		}
+	}
+	if strings.Contains(page.Body.String(), `data-deps-needs-repair="true"`) {
+		t.Fatal("first paint must not classify pending dependencies as needing repair")
+	}
+
+	api := performRequest(srv, http.MethodGet, "/api/harness", nil, nil, session)
+	if api.Code != http.StatusOK {
+		t.Fatalf("GET /api/harness status = %d", api.Code)
+	}
+	apiBefore := map[string]any{}
+	if err := json.Unmarshal(api.Body.Bytes(), &apiBefore); err != nil {
+		t.Fatal(err)
+	}
+	beforeDeps, _ := apiBefore["dependencies"].([]any)
+	beforeByName := map[string]map[string]any{}
+	for _, raw := range beforeDeps {
+		dep, _ := raw.(map[string]any)
+		name, _ := dep["name"].(string)
+		beforeByName[name] = dep
+	}
+	if len(beforeDeps) != 4 || beforeByName["npm"]["available"] != false || beforeByName["pnpm"]["available"] != false {
+		t.Fatalf("API dependencies before repair = %+v", apiBefore["dependencies"])
 	}
 
 	if rec, _ := harnessDepsRepairRequest(t, srv, nil, "", `{}`); rec.Code != http.StatusUnauthorized {
@@ -956,10 +979,10 @@ func TestHarnessDepsRepairEndpointAndPageCard(t *testing.T) {
 	}
 
 	page = performRequest(srv, http.MethodGet, "/harness", nil, nil, session)
-	if !strings.Contains(page.Body.String(), `data-deps-needs-repair="false"`) {
-		t.Fatalf("harness page still reports dependencies need repair after repair")
+	if !strings.Contains(page.Body.String(), `data-deps-pending="true"`) {
+		t.Fatalf("harness shell should keep dependency probes out of first paint")
 	}
-	api := performRequest(srv, http.MethodGet, "/api/harness", nil, nil, session)
+	api = performRequest(srv, http.MethodGet, "/api/harness", nil, nil, session)
 	if api.Code != http.StatusOK {
 		t.Fatalf("GET /api/harness status = %d", api.Code)
 	}
@@ -967,7 +990,19 @@ func TestHarnessDepsRepairEndpointAndPageCard(t *testing.T) {
 	if err := json.Unmarshal(api.Body.Bytes(), &apiData); err != nil {
 		t.Fatal(err)
 	}
-	if deps, _ := apiData["dependencies"].([]any); len(deps) != 4 {
+	deps, _ = apiData["dependencies"].([]any)
+	if len(deps) != 4 {
 		t.Fatalf("API dependencies = %+v", apiData["dependencies"])
+	}
+	afterByName := map[string]map[string]any{}
+	for _, raw := range deps {
+		dep, _ := raw.(map[string]any)
+		name, _ := dep["name"].(string)
+		afterByName[name] = dep
+	}
+	for _, name := range []string{"npm", "pnpm"} {
+		if afterByName[name]["available"] != true {
+			t.Fatalf("repair must invalidate cached dependency probe for %s: %+v", name, afterByName[name])
+		}
 	}
 }

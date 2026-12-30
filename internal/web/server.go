@@ -47,6 +47,7 @@ type Server struct {
 	runtime        *RuntimeController
 	updates        *webUpdateManager
 	confirm        *ConfirmManager
+	harnessProbes  *harnessProbeCache
 	loginTmpl      *template.Template
 	overviewTmpl   *template.Template
 	multicaTmpl    *template.Template
@@ -88,6 +89,7 @@ func parsePageTemplate(name string) (*template.Template, error) {
 		"text": func(value string) template.HTML {
 			return template.HTML(template.HTMLEscapeString(value))
 		},
+		"assetURL":               assetURL,
 		"magpieTokens":           magpieFormatTokens,
 		"magpieTokensM":          magpieFormatTokensM,
 		"adminTime":              formatAdminTime,
@@ -196,6 +198,7 @@ func New(cfg Config) (*Server, error) {
 		syncTmpl:       syncTmpl,
 		harnessTmpl:    harnessTmpl,
 		confirm:        NewConfirmManager(cfg.Now),
+		harnessProbes:  newHarnessProbeCache(cfg.Now),
 	}
 	s.handler = s.buildHandler()
 	return s, nil
@@ -339,9 +342,21 @@ func (s *Server) buildHandler() http.Handler {
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		headers := w.Header()
-		headers.Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-		headers.Set("Pragma", "no-cache")
-		headers.Set("Expires", "0")
+		if strings.HasPrefix(r.URL.Path, "/static/") {
+			// Embedded static assets are addressed through content-hashed URLs
+			// (assetURL), so browsers may cache them aggressively. Pages and
+			// JSON APIs keep no-store below.
+			headers.Set("Cache-Control", "public, max-age=31536000, immutable")
+			if name := strings.TrimPrefix(r.URL.Path, "/static/"); name != "" && !strings.Contains(name, "/") {
+				if version := staticAssetVersion(name); version != "" {
+					headers.Set("ETag", `"`+version+`"`)
+				}
+			}
+		} else {
+			headers.Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+			headers.Set("Pragma", "no-cache")
+			headers.Set("Expires", "0")
+		}
 		headers.Set("X-Content-Type-Options", "nosniff")
 		headers.Set("X-Frame-Options", "DENY")
 		headers.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")

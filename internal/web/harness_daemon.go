@@ -16,6 +16,7 @@ type HarnessDaemonRuntimeView struct {
 	DaemonRunning       bool   `json:"daemon_running"`
 	Checked             bool   `json:"checked"`
 	Registered          bool   `json:"registered"`
+	Pending             bool   `json:"pending,omitempty"`
 	Path                string `json:"path,omitempty"`
 	PathDisplay         string `json:"path_display,omitempty"`
 	Version             string `json:"version,omitempty"`
@@ -32,7 +33,19 @@ type HarnessDaemonRuntimeView struct {
 	Hint                string `json:"hint,omitempty"`
 }
 
+func pendingHarnessDaemonRuntimeView(view HarnessToolView) HarnessDaemonRuntimeView {
+	return HarnessDaemonRuntimeView{
+		Pending:         true,
+		ExpectedPath:    view.CLIPath,
+		ExpectedDisplay: view.CLIDisplay,
+		Message:         "正在检测 daemon 任务发现状态…",
+	}
+}
+
 func (v HarnessDaemonRuntimeView) StatusLabel() string {
+	if v.Pending {
+		return "加载中…"
+	}
 	if !v.DaemonRunning {
 		return "daemon 未运行"
 	}
@@ -61,6 +74,9 @@ func (v HarnessDaemonRuntimeView) StatusLabel() string {
 }
 
 func (v HarnessDaemonRuntimeView) StatusTone() string {
+	if v.Pending {
+		return "muted"
+	}
 	if !v.DaemonRunning {
 		return "muted"
 	}
@@ -74,6 +90,9 @@ func (v HarnessDaemonRuntimeView) StatusTone() string {
 }
 
 func (v HarnessDaemonRuntimeView) ShowWarning() bool {
+	if v.Pending {
+		return false
+	}
 	if v.Message == "" && v.Hint == "" {
 		return false
 	}

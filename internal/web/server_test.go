@@ -22,11 +22,40 @@ import (
 
 func assertSecurityHeaders(t *testing.T, rec interface{ Result() *http.Response }, label string) {
 	t.Helper()
+	assertBaseSecurityHeaders(t, rec, label)
 	headers := rec.Result().Header
 	checks := map[string]string{
-		"Cache-Control":                "no-store",
-		"Pragma":                       "no-cache",
-		"Expires":                      "0",
+		"Cache-Control": "no-store",
+		"Pragma":        "no-cache",
+		"Expires":       "0",
+	}
+	for name, want := range checks {
+		got := headers.Get(name)
+		if !strings.Contains(got, want) {
+			t.Errorf("%s: header %s = %q, want contains %q", label, name, got, want)
+		}
+	}
+}
+
+func assertStaticAssetSecurityHeaders(t *testing.T, rec interface{ Result() *http.Response }, label string) {
+	t.Helper()
+	assertBaseSecurityHeaders(t, rec, label)
+	headers := rec.Result().Header
+	if got := headers.Get("Cache-Control"); !strings.Contains(got, "public") || !strings.Contains(got, "immutable") || !strings.Contains(got, "max-age=31536000") {
+		t.Errorf("%s: static Cache-Control = %q, want immutable public cache", label, got)
+	}
+	if got := headers.Get("ETag"); len(got) < 3 || got[0] != '"' || got[len(got)-1] != '"' {
+		t.Errorf("%s: static ETag = %q, want strong quoted hash", label, got)
+	}
+	if got := headers.Get("Pragma"); got != "" {
+		t.Errorf("%s: static Pragma = %q, want empty", label, got)
+	}
+}
+
+func assertBaseSecurityHeaders(t *testing.T, rec interface{ Result() *http.Response }, label string) {
+	t.Helper()
+	headers := rec.Result().Header
+	checks := map[string]string{
 		"X-Content-Type-Options":       "nosniff",
 		"X-Frame-Options":              "DENY",
 		"Content-Security-Policy":      "frame-ancestors 'none'",
@@ -627,16 +656,58 @@ func TestSecurityHeadersAndStaticAssets(t *testing.T) {
 	for _, tc := range reqs {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := performRequest(srv, tc.method, tc.path, nil, tc.headers)
-			assertSecurityHeaders(t, rec, tc.name)
 			if tc.name == "static css" || tc.name == "static js" {
+				assertStaticAssetSecurityHeaders(t, rec, tc.name)
 				if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
 					t.Fatalf("static asset status=%d len=%d", rec.Code, rec.Body.Len())
 				}
 				if strings.Contains(rec.Body.String(), "http://") || strings.Contains(rec.Body.String(), "https://") {
 					t.Fatal("embedded static asset references an external URL")
 				}
+				return
 			}
+			assertSecurityHeaders(t, rec, tc.name)
 		})
+	}
+}
+
+func TestStaticAssetVersionedURLsAndETag(t *testing.T) {
+	srv, _ := newTestServer(t)
+	rec := performRequest(srv, http.MethodGet, "/", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, name := range []string{"app.css", "app.js"} {
+		version := staticAssetVersion(name)
+		if len(version) != 12 {
+			t.Fatalf("staticAssetVersion(%q) = %q, want 12 hex chars", name, version)
+		}
+		url := assetURL(name)
+		if url != "/static/"+name+"?v="+version {
+			t.Fatalf("assetURL(%q) = %q", name, url)
+		}
+		if !strings.Contains(body, url) {
+			t.Errorf("login page missing versioned asset URL %q", url)
+		}
+		versioned := performRequest(srv, http.MethodGet, url, nil, nil)
+		if versioned.Code != http.StatusOK || versioned.Body.Len() == 0 {
+			t.Fatalf("GET %s status=%d len=%d", url, versioned.Code, versioned.Body.Len())
+		}
+		plain := performRequest(srv, http.MethodGet, "/static/"+name, nil, nil)
+		if plain.Code != http.StatusOK {
+			t.Fatalf("GET /static/%s status=%d", name, plain.Code)
+		}
+		if versioned.Body.String() != plain.Body.String() {
+			t.Errorf("versioned asset body differs for %s", name)
+		}
+		wantETag := `"` + version + `"`
+		if got := versioned.Header().Get("ETag"); got != wantETag {
+			t.Errorf("%s ETag = %q, want %q", url, got, wantETag)
+		}
+		if got := versioned.Header().Get("Cache-Control"); !strings.Contains(got, "immutable") || !strings.Contains(got, "max-age=31536000") {
+			t.Errorf("%s Cache-Control = %q", url, got)
+		}
 	}
 }
 

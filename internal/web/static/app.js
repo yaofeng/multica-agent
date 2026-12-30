@@ -5647,7 +5647,7 @@
         if (refreshAll.disabled) return;
         refreshAll.disabled = true;
         setError("");
-        harnessRequest("POST", "/api/harness/refresh", {}, 30000).then(function (res) {
+        harnessRequest("POST", "/api/harness/refresh", {}, 120000).then(function (res) {
           refreshAll.disabled = false;
           if (!res.ok) {
             setError((res.data && res.data.error) || "刷新失败，请稍后重试。");
@@ -6357,6 +6357,405 @@
       daemonRestartButtons[dr].addEventListener("click", beginDaemonRestart);
     }
     window.addEventListener("pagehide", function () { vstate.applying = false; });
+
+    // The first paint is a local-only skeleton with loading placeholders.
+    // Fetch the live probe data asynchronously and fill dependencies, daemon
+    // discovery and version placeholders without blocking the page load.
+    var liveError = document.getElementById("harness-live-error");
+    var liveErrorText = document.getElementById("harness-live-error-text");
+    var liveRetry = document.getElementById("harness-live-retry");
+    var liveLoading = false;
+
+    function harnessDepStatusText(dep) {
+      if (!dep || dep.pending) return "加载中…";
+      if (dep.available) return dep.version ? "可用 · " + dep.version : "可用";
+      if (dep.state === "missing") return "未检测到";
+      if (dep.state === "unavailable") return "不可用";
+      return dep.state || "—";
+    }
+    function harnessDepTone(dep) {
+      if (!dep || dep.pending) return "muted";
+      return dep.available ? "ok" : "warn";
+    }
+    function harnessDaemonStatusLabel(rt) {
+      if (!rt || rt.pending) return "加载中…";
+      if (!rt.daemon_running) return "daemon 未运行";
+      if (rt.not_installed) return "未安装";
+      if (rt.compat_incompatible) return "插件不兼容";
+      if (rt.profile_probe_checked && !rt.profile_probe_ok) return "profile 探测失败";
+      if (rt.mismatch) return rt.path ? "发现路径不一致" : "未发现任务入口";
+      if (rt.checked && !rt.registered) return "未注册为运行时";
+      if (!rt.checked) return "未确认";
+      return "已发现";
+    }
+    function harnessDaemonTone(rt) {
+      if (!rt || rt.pending) return "muted";
+      if (!rt.daemon_running || rt.not_installed) return "muted";
+      if (rt.compat_incompatible || (rt.profile_probe_checked && !rt.profile_probe_ok) || rt.mismatch || (rt.checked && !rt.registered) || !rt.checked) return "warn";
+      return "ok";
+    }
+    function setStatusPill(el, tone, text) {
+      if (!el) return;
+      el.className = "status-pill" + (tone ? " " + tone : "");
+      el.textContent = text == null ? "" : String(text);
+    }
+    function setCheckState(el, tone, text) {
+      if (!el) return;
+      el.className = "harness-check-state" + (tone === "ok" ? " ok" : (tone === "warn" ? " warn" : ""));
+      el.textContent = text == null ? "" : String(text);
+    }
+    function setOptionalText(container, selector, text) {
+      if (!container || typeof container.querySelector !== "function") return;
+      var el = container.querySelector(selector);
+      if (!el) return;
+      el.textContent = text || "";
+      el.hidden = !text;
+    }
+    function findHarnessDep(deps, name) {
+      var list = deps || [];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] && list[i].name === name) return list[i];
+      }
+      return null;
+    }
+    function applyHarnessDependencies(deps) {
+      var list = deps || [];
+      var needsRepair = false;
+      var nodeAvailable = false;
+      var targetMissing = false;
+      for (var i = 0; i < list.length; i++) {
+        var dep = list[i] || {};
+        if (dep.pending) continue;
+        if (dep.required && !dep.available) needsRepair = true;
+        if (dep.name === "node") nodeAvailable = !!dep.available;
+        if ((dep.name === "npm" || dep.name === "pnpm") && !dep.available) targetMissing = true;
+      }
+      var card = document.getElementById("harness-deps-card");
+      if (card) {
+        card.setAttribute("data-deps-needs-repair", needsRepair ? "true" : "false");
+        card.setAttribute("data-deps-pending", "false");
+      }
+      var overall = document.getElementById("harness-deps-overall");
+      if (overall) setStatusPill(overall, needsRepair ? "warn" : "ok", needsRepair ? "需要处理" : "依赖就绪");
+      var repairBtn = document.getElementById("harness-deps-repair");
+      if (repairBtn) repairBtn.hidden = !(nodeAvailable && targetMissing);
+
+      var names = ["node", "npm", "pnpm", "corepack"];
+      for (var n = 0; n < names.length; n++) {
+        var name = names[n];
+        var item = document.getElementById("harness-dep-" + name);
+        if (!item) continue;
+        var depView = findHarnessDep(list, name);
+        item.setAttribute("data-dep-state", depView ? (depView.pending ? "pending" : (depView.state || "")) : "");
+        item.setAttribute("data-dep-available", depView && depView.available ? "true" : "false");
+        if (typeof item.querySelector === "function") {
+          setStatusPill(item.querySelector("[data-harness-dep-status]"), harnessDepTone(depView), harnessDepStatusText(depView));
+        }
+        setOptionalText(item, "[data-harness-dep-path]", depView ? (depView.display || depView.path || "") : "");
+        setOptionalText(item, "[data-harness-dep-detail]", depView ? (depView.detail || "") : "");
+        setOptionalText(item, "[data-harness-dep-hint]", depView ? (depView.repair_hint || "") : "");
+      }
+
+      if (page.querySelectorAll) {
+        var rows = page.querySelectorAll("[data-harness-detail-dep]");
+        for (var r = 0; r < rows.length; r++) {
+          var row = rows[r];
+          if (!row || typeof row.querySelector !== "function") continue;
+          var rowName = row.getAttribute("data-harness-detail-dep") || "";
+          var rowDep = findHarnessDep(list, rowName);
+          var stateEl = row.querySelector("[data-harness-detail-dep-status]");
+          if (stateEl) {
+            var tone = rowDep && !rowDep.pending ? (rowDep.available ? "ok" : "warn") : "muted";
+            setCheckState(stateEl, tone, harnessDepStatusText(rowDep));
+          }
+          var depPath = rowDep ? (rowDep.display || rowDep.path || "") : "";
+          var pathEl = row.querySelector("[data-harness-detail-dep-path]");
+          if (pathEl) {
+            pathEl.textContent = depPath;
+            pathEl.hidden = !depPath;
+          }
+          var depDetail = rowDep ? (rowDep.detail || "") : "";
+          var detailEl = row.querySelector("[data-harness-detail-dep-detail]");
+          if (detailEl) {
+            detailEl.textContent = depDetail;
+            detailEl.hidden = !depDetail;
+          }
+        }
+      }
+    }
+    function applyHarnessDaemonRuntime(tool) {
+      if (!page.querySelectorAll) return;
+      var rt = tool.daemon_runtime || {};
+      var sections = page.querySelectorAll("[data-harness-detail-daemon]");
+      for (var i = 0; i < sections.length; i++) {
+        var section = sections[i];
+        if (!section || typeof section.querySelector !== "function") continue;
+        if ((section.getAttribute("data-harness-detail-daemon") || "") !== (tool.id || "")) continue;
+        section.setAttribute("data-harness-daemon-pending", rt.pending ? "true" : "false");
+        setCheckState(section.querySelector("[data-harness-daemon-status]"), harnessDaemonTone(rt), harnessDaemonStatusLabel(rt));
+        var pathEl = section.querySelector("[data-harness-daemon-path]");
+        if (pathEl) {
+          pathEl.textContent = rt.path_display || "";
+          pathEl.hidden = !!rt.pending || !rt.path_display;
+        }
+        var versionEl = section.querySelector("[data-harness-daemon-version]");
+        if (versionEl) {
+          versionEl.textContent = rt.version ? " · " + rt.version : "";
+          versionEl.hidden = !!rt.pending || !rt.version;
+        }
+        var pendingEl = section.querySelector("[data-harness-daemon-pending]");
+        if (pendingEl) pendingEl.hidden = !rt.pending;
+        var emptyEl = section.querySelector("[data-harness-daemon-empty]");
+        if (emptyEl) emptyEl.hidden = !!rt.pending || !!rt.path_display;
+        var msgEl = section.querySelector("[data-harness-daemon-message]");
+        var msgRow = section.querySelector("[data-harness-daemon-message-row]");
+        if (msgEl) msgEl.textContent = rt.message || "";
+        if (msgRow) msgRow.hidden = !rt.message;
+        var hintEl = section.querySelector("[data-harness-daemon-hint]");
+        var hintRow = section.querySelector("[data-harness-daemon-hint-row]");
+        if (hintEl) hintEl.textContent = rt.hint || "";
+        if (hintRow) hintRow.hidden = !rt.hint;
+        var warning = section.querySelector("[data-harness-daemon-warning]");
+        if (rt.needs_restart) {
+          var readonly = page.getAttribute("data-readonly") === "true";
+          if (!warning) {
+            warning = make("div", "harness-daemon-warning");
+            warning.setAttribute("data-harness-daemon-warning", "");
+            var btn = make("button", "btn sm harness-daemon-restart", "重启 daemon 生效");
+            btn.type = "button";
+            btn.setAttribute("data-harness-daemon-restart", tool.id || "");
+            if (readonly) {
+              btn.disabled = true;
+              btn.title = "当前只读，无法重启 daemon";
+            }
+            btn.addEventListener("click", beginDaemonRestart);
+            warning.appendChild(btn);
+            if (readonly) {
+              warning.appendChild(make("span", "muted harness-daemon-readonly", "当前只读，无法重启 daemon。"));
+            }
+            section.appendChild(warning);
+          }
+          warning.hidden = false;
+          var restartBtn = section.querySelector("[data-harness-daemon-restart]");
+          if (restartBtn) {
+            restartBtn.disabled = readonly;
+            restartBtn.title = readonly ? "当前只读，无法重启 daemon" : "";
+          }
+        } else if (warning) {
+          warning.hidden = true;
+        }
+      }
+    }
+    function applyHarnessToolLive(tool) {
+      if (!tool) return;
+      var card = document.getElementById("harness-card-" + tool.id);
+      if (card) {
+        card.setAttribute("data-install-source", tool.install_source || "");
+        card.setAttribute("data-current", tool.current_version || "");
+        card.setAttribute("data-latest", tool.latest_version || "");
+        card.setAttribute("data-previous", tool.previous_version || "");
+        card.setAttribute("data-initial", tool.initial_version || "");
+        card.setAttribute("data-version-pending", tool.version_pending ? "true" : "false");
+      }
+      var currentEl = document.getElementById("harness-current-" + tool.id);
+      if (currentEl) currentEl.textContent = tool.version_pending ? "加载中…" : (tool.current_version || "未安装");
+      var detailCurrent = document.getElementById("harness-detail-current-" + tool.id);
+      if (detailCurrent) detailCurrent.textContent = tool.version_pending ? "加载中…" : (tool.current_version || "未安装");
+      var detailInitial = document.getElementById("harness-detail-initial-" + tool.id);
+      if (detailInitial) detailInitial.textContent = tool.version_pending ? "加载中…" : (tool.initial_version || "—");
+      var latestEl = document.getElementById("harness-latest-" + tool.id);
+      if (latestEl && tool.latest_known) {
+        var baseClass = String(latestEl.className || "").replace(/\bis-empty\b/g, "").replace(/\s+/g, " ").trim();
+        latestEl.className = baseClass + (tool.latest_version && tool.latest_version !== tool.current_version ? " is-new" : "");
+        latestEl.textContent = tool.latest_version || "—";
+      }
+      var detailLatest = document.getElementById("harness-detail-latest-" + tool.id);
+      if (detailLatest) detailLatest.textContent = tool.latest_known ? (tool.latest_version || "—") : "尚未刷新";
+      applyHarnessDaemonRuntime(tool);
+    }
+    function formatHarnessLiveTime(raw) {
+      if (!raw) return "";
+      var parsed = new Date(raw);
+      if (!parsed || isNaN(parsed.getTime())) return String(raw);
+      function pad(n) { return n < 10 ? "0" + n : String(n); }
+      return pad(parsed.getMonth() + 1) + "-" + pad(parsed.getDate()) + " " + pad(parsed.getHours()) + ":" + pad(parsed.getMinutes());
+    }
+    function setLiveErrorVisible(text) {
+      if (liveError) liveError.hidden = !text;
+      if (liveErrorText && text) liveErrorText.textContent = text;
+    }
+    function markHarnessVersionPlaceholders(text) {
+      var ids = ["dsh", "codex", "claude"];
+      for (var i = 0; i < ids.length; i++) {
+        var id = ids[i];
+        var card = document.getElementById("harness-card-" + id);
+        if (!card || card.getAttribute("data-version-pending") !== "true") continue;
+        var currentEl = document.getElementById("harness-current-" + id);
+        if (currentEl) currentEl.textContent = text;
+        var detailCurrent = document.getElementById("harness-detail-current-" + id);
+        if (detailCurrent) detailCurrent.textContent = text;
+        var detailInitial = document.getElementById("harness-detail-initial-" + id);
+        if (detailInitial) detailInitial.textContent = text;
+      }
+    }
+    function resetHarnessPlaceholders() {
+      page.setAttribute("data-harness-live-state", "loading");
+      var card = document.getElementById("harness-deps-card");
+      if (card) {
+        card.setAttribute("data-deps-needs-repair", "false");
+        card.setAttribute("data-deps-pending", "true");
+      }
+      var overall = document.getElementById("harness-deps-overall");
+      if (overall) setStatusPill(overall, "muted", "加载中…");
+      var repairBtn = document.getElementById("harness-deps-repair");
+      if (repairBtn) repairBtn.hidden = true;
+      markHarnessVersionPlaceholders("加载中…");
+      if (page.querySelectorAll) {
+        var deps = page.querySelectorAll("[data-harness-dep]");
+        for (var i = 0; i < deps.length; i++) {
+          var item = deps[i];
+          if (!item) continue;
+          item.setAttribute("data-dep-state", "pending");
+          item.setAttribute("data-dep-available", "false");
+          if (typeof item.querySelector === "function") {
+            setStatusPill(item.querySelector("[data-harness-dep-status]"), "muted", "加载中…");
+          }
+          setOptionalText(item, "[data-harness-dep-path]", "");
+          setOptionalText(item, "[data-harness-dep-detail]", "");
+          setOptionalText(item, "[data-harness-dep-hint]", "");
+        }
+        var depRows = page.querySelectorAll("[data-harness-detail-dep]");
+        for (var d = 0; d < depRows.length; d++) {
+          var row = depRows[d];
+          if (!row || typeof row.querySelector !== "function") continue;
+          setCheckState(row.querySelector("[data-harness-detail-dep-status]"), "muted", "加载中…");
+          var rowPath = row.querySelector("[data-harness-detail-dep-path]");
+          if (rowPath) { rowPath.textContent = ""; rowPath.hidden = true; }
+          var rowDetail = row.querySelector("[data-harness-detail-dep-detail]");
+          if (rowDetail) { rowDetail.textContent = ""; rowDetail.hidden = true; }
+        }
+        var sections = page.querySelectorAll("[data-harness-detail-daemon]");
+        for (var s = 0; s < sections.length; s++) {
+          var section = sections[s];
+          if (!section || typeof section.querySelector !== "function") continue;
+          section.setAttribute("data-harness-daemon-pending", "true");
+          setCheckState(section.querySelector("[data-harness-daemon-status]"), "muted", "加载中…");
+          var pathEl = section.querySelector("[data-harness-daemon-path]");
+          if (pathEl) { pathEl.textContent = ""; pathEl.hidden = true; }
+          var verEl = section.querySelector("[data-harness-daemon-version]");
+          if (verEl) { verEl.textContent = ""; verEl.hidden = true; }
+          var pendingEl = section.querySelector("[data-harness-daemon-pending]");
+          if (pendingEl) { pendingEl.textContent = "加载中…"; pendingEl.hidden = false; }
+          var emptyEl = section.querySelector("[data-harness-daemon-empty]");
+          if (emptyEl) emptyEl.hidden = true;
+          var msgRow = section.querySelector("[data-harness-daemon-message-row]");
+          var msgEl = section.querySelector("[data-harness-daemon-message]");
+          if (msgEl) msgEl.textContent = "正在检测 daemon 任务发现状态…";
+          if (msgRow) msgRow.hidden = false;
+          var hintRow = section.querySelector("[data-harness-daemon-hint-row]");
+          if (hintRow) hintRow.hidden = true;
+          var warning = section.querySelector("[data-harness-daemon-warning]");
+          if (warning) warning.hidden = true;
+        }
+      }
+    }
+    function markHarnessLiveFailure() {
+      page.setAttribute("data-harness-live-state", "failed");
+      setLiveErrorVisible("探测数据加载失败，当前显示的数据不完整，请稍后重试。");
+      var overall = document.getElementById("harness-deps-overall");
+      if (overall) setStatusPill(overall, "warn", "加载失败");
+      markHarnessVersionPlaceholders("加载失败");
+      if (page.querySelectorAll) {
+        var deps = page.querySelectorAll("[data-harness-dep]");
+        for (var i = 0; i < deps.length; i++) {
+          var item = deps[i];
+          if (!item) continue;
+          item.setAttribute("data-dep-state", "failed");
+          item.setAttribute("data-dep-available", "false");
+          if (typeof item.querySelector === "function") {
+            setStatusPill(item.querySelector("[data-harness-dep-status]"), "warn", "加载失败");
+          }
+        }
+        var rows = page.querySelectorAll("[data-harness-detail-dep]");
+        for (var r = 0; r < rows.length; r++) {
+          if (!rows[r] || typeof rows[r].querySelector !== "function") continue;
+          setCheckState(rows[r].querySelector("[data-harness-detail-dep-status]"), "warn", "加载失败");
+        }
+        var sections = page.querySelectorAll("[data-harness-detail-daemon]");
+        for (var s = 0; s < sections.length; s++) {
+          var section = sections[s];
+          if (!section || typeof section.querySelector !== "function") continue;
+          setCheckState(section.querySelector("[data-harness-daemon-status]"), "warn", "加载失败");
+          var pathEl = section.querySelector("[data-harness-daemon-path]");
+          if (pathEl) { pathEl.textContent = ""; pathEl.hidden = true; }
+          var verEl = section.querySelector("[data-harness-daemon-version]");
+          if (verEl) { verEl.textContent = ""; verEl.hidden = true; }
+          var pendingEl = section.querySelector("[data-harness-daemon-pending]");
+          if (pendingEl) { pendingEl.textContent = "加载失败"; pendingEl.hidden = false; }
+          var emptyEl = section.querySelector("[data-harness-daemon-empty]");
+          if (emptyEl) emptyEl.hidden = true;
+          var msgEl = section.querySelector("[data-harness-daemon-message]");
+          var msgRow = section.querySelector("[data-harness-daemon-message-row]");
+          if (msgEl) msgEl.textContent = "daemon 探测数据加载失败，请重试。";
+          if (msgRow) msgRow.hidden = false;
+          var hintRow = section.querySelector("[data-harness-daemon-hint-row]");
+          if (hintRow) hintRow.hidden = true;
+          var warning = section.querySelector("[data-harness-daemon-warning]");
+          if (warning) warning.hidden = true;
+        }
+      }
+    }
+    function applyHarnessLiveView(view) {
+      page.setAttribute("data-harness-live-state", "ready");
+      setLiveErrorVisible("");
+      var deps = view.dependencies || [];
+      applyHarnessDependencies(deps);
+      var tools = view.tools || [];
+      for (var i = 0; i < tools.length; i++) {
+        var tool = tools[i] || {};
+        applyHarnessToolLive(tool);
+        if (!deps.length && tool.dependencies && tool.dependencies.length) {
+          applyHarnessDependencies(tool.dependencies);
+        }
+      }
+      var detectedAt = document.getElementById("harness-detected-at");
+      if (detectedAt && view.generated_at) {
+        detectedAt.textContent = formatHarnessLiveTime(view.generated_at);
+        detectedAt.setAttribute("datetime", view.generated_at);
+      }
+    }
+    function loadHarnessLive(isRetry) {
+      if (liveLoading) return;
+      liveLoading = true;
+      if (isRetry) resetHarnessPlaceholders();
+      else page.setAttribute("data-harness-live-state", "loading");
+      if (liveRetry) liveRetry.disabled = true;
+      setLiveErrorVisible("");
+      if (typeof fetch !== "function") {
+        liveLoading = false;
+        if (liveRetry) liveRetry.disabled = false;
+        markHarnessLiveFailure();
+        return;
+      }
+      harnessRequest("GET", "/api/harness", null, 60000).then(function (res) {
+        liveLoading = false;
+        if (liveRetry) liveRetry.disabled = false;
+        if (res && res.status === 401) return;
+        if (!res || !res.ok || !res.data || !res.data.tools) {
+          markHarnessLiveFailure();
+          return;
+        }
+        applyHarnessLiveView(res.data);
+      }, function () {
+        liveLoading = false;
+        if (liveRetry) liveRetry.disabled = false;
+        markHarnessLiveFailure();
+      });
+    }
+    if (liveRetry) {
+      liveRetry.addEventListener("click", function () { loadHarnessLive(true); });
+    }
+    loadHarnessLive(false);
   }
 
   function initSync() {

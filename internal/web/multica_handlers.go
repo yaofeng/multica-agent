@@ -722,6 +722,7 @@ func (s *Server) handleDaemonStart(w http.ResponseWriter, r *http.Request) {
 	if !requireSessionCSRF(w, r, session) {
 		return
 	}
+	defer s.invalidateHarnessProbeCache()
 	if err := s.runtime.startDaemonOwned(); err != nil {
 		info := s.daemonFailureFrom(err)
 		status := http.StatusConflict
@@ -769,6 +770,7 @@ func (s *Server) handleDaemonStop(w http.ResponseWriter, r *http.Request) {
 	if !requireSessionCSRF(w, r, session) {
 		return
 	}
+	defer s.invalidateHarnessProbeCache()
 	var req struct {
 		ConfirmToken string `json:"confirm_token"`
 	}
@@ -832,6 +834,7 @@ func (s *Server) handleDaemonRestart(w http.ResponseWriter, r *http.Request) {
 	if !requireSessionCSRF(w, r, session) {
 		return
 	}
+	defer s.invalidateHarnessProbeCache()
 	var req struct {
 		ConfirmToken string `json:"confirm_token"`
 	}
