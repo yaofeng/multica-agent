@@ -62,7 +62,7 @@ func TestPlanAConsoleTemplatesAndStaticAssets(t *testing.T) {
 	for _, want := range []string{
 		`class="shell"`, `id="open-magpie-edit"`, `id="magpie-edit-drawer"`,
 		`id="magpie-edit-scrim"`, `id="magpie-edit-cancel"`, `id="magpie-model-search"`,
-		`id="magpie-model-search-empty"`, `id="magpie-models-card"`, `id="magpie-key-models-wrap"`, `id="unsaved-dialog"`,
+		`id="magpie-model-search-empty"`, `id="magpie-models-card"`, `id="unsaved-dialog"`,
 		`aria-modal="true"`, `aria-label="修改 Magpie 连接"`, `id="magpie-confirm-cancel" autofocus`,
 		`配置密钥后才能查询用量与额度。`, `配置密钥后才能显示模型目录。`,
 	} {
@@ -140,7 +140,6 @@ func TestPlanAConsoleTemplatesAndStaticAssets(t *testing.T) {
 	for _, want := range []string{
 		`getElementById("multica-edit-drawer")`, `getElementById("magpie-edit-drawer")`,
 		`getElementById("magpie-model-search")`, `getElementById("unsaved-dialog")`,
-		`getElementById("magpie-key-models-wrap")`,
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js missing Plan A interaction marker %q", want)
@@ -214,7 +213,6 @@ func TestPlanAMagpiePageRendersShellDrawerSearchAndStatus(t *testing.T) {
 	for _, want := range []string{
 		`class="shell"`, `id="open-magpie-edit"`, `id="magpie-edit-drawer"`,
 		`id="magpie-edit-scrim"`, `id="magpie-model-search"`, `id="magpie-models-card"`,
-		`id="magpie-key-models-wrap"`,
 		`id="unsaved-dialog"`, `id="magpie-confirm-cancel" autofocus`,
 		`id="magpie-query-button"`, `id="magpie-key-state"`,
 	} {

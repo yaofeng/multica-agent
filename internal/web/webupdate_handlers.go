@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"net/http"
 	"time"
 )
@@ -29,6 +30,44 @@ func (s *Server) handleWebVersionAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.updates.snapshot())
+}
+
+// handleWebVersionCheck triggers one proactive GitHub Release check. Unlike
+// the cached GET endpoint it requires an active session and CSRF token; a
+// single check runs at a time and the fresh snapshot is always returned so the
+// sidebar can link a discovered update to the upgrade button.
+func (s *Server) handleWebVersionCheck(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	if !requireSessionCSRF(w, r, session) {
+		return
+	}
+	var request struct{}
+	if !decodeRequestJSON(w, r, &request) {
+		return
+	}
+	if s.updates == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "更新状态不可用")
+		return
+	}
+	if err := s.updates.checkNow(r.Context()); err != nil {
+		if errors.Is(err, errUpdateCheckInProgress) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    false,
+			"error": oneLineMessage(err.Error(), 120),
+			"view":  s.updates.snapshot(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"view": s.updates.snapshot(),
+	})
 }
 
 // handleWebUpgradeResultConsume returns and clears the persisted one-time

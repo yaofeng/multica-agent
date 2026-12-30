@@ -355,7 +355,6 @@ func (s *Server) writeMagpieResult(w http.ResponseWriter, view MagpiePageView, q
 			"status_html":     s.renderMagpieFragment("magpie-status-body", view),
 			"query_html":      s.renderMagpieFragment("magpie-query-result", view),
 			"models_html":     s.renderMagpieFragment("magpie-models-result", view),
-			"key_models_html": s.renderMagpieFragment("magpie-key-models", view),
 		})
 		return
 	}
@@ -376,7 +375,6 @@ func (s *Server) writeMagpieResult(w http.ResponseWriter, view MagpiePageView, q
 		"status_html":     s.renderMagpieFragment("magpie-status-body", view),
 		"query_html":      s.renderMagpieFragment("magpie-query-result", view),
 		"models_html":     s.renderMagpieFragment("magpie-models-result", view),
-		"key_models_html": s.renderMagpieFragment("magpie-key-models", view),
 	})
 }
 

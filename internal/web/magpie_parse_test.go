@@ -161,11 +161,8 @@ func TestParseMagpieQueryResponseNonZeroUsageReadOnlyAndLimits(t *testing.T) {
 	if strings.Contains(html, "读取 错误") {
 		t.Errorf("errors were mixed into detail line:\n%s", html)
 	}
-	keyHTML := renderMagpieTestTemplate(t, "magpie-key-models", page)
-	for _, want := range []string{"密钥模型与档位", "example/model", "示例模型", "claude-opus-x"} {
-		if !strings.Contains(keyHTML, want) {
-			t.Errorf("key models HTML missing %q:\n%s", want, keyHTML)
-		}
+	if strings.Contains(html, "密钥模型") || strings.Contains(html, "Claude 档位") {
+		t.Errorf("query HTML still rendered removed key models block:\n%s", html)
 	}
 }
 
@@ -196,19 +193,10 @@ func TestParseMagpieQueryResponseMissingFieldsShowUnknown(t *testing.T) {
 			t.Errorf("empty query HTML missing %q:\n%s", want, html)
 		}
 	}
-	keyHTML := renderMagpieTestTemplate(t, "magpie-key-models", MagpiePageView{Query: view, KeyConfigured: true})
-	for _, want := range []string{
-		"这组密钥没有可用模型。", "网关未返回 Claude 档位配置。", "0 个模型",
-	} {
-		if !strings.Contains(keyHTML, want) {
-			t.Errorf("empty key models HTML missing %q:\n%s", want, keyHTML)
+	for _, unwanted := range []string{"密钥模型与档位", "Claude 档位", "这组密钥没有可用模型。"} {
+		if strings.Contains(html, unwanted) {
+			t.Errorf("empty query HTML still rendered removed key models copy %q:\n%s", unwanted, html)
 		}
-	}
-	if strings.Contains(keyHTML, "Claude 档位未设置") || strings.Contains(html, `<p class="mini">Claude 档位</p>`) {
-		t.Errorf("empty query moved/duplicated tier subtitle copy:\n%s", keyHTML)
-	}
-	if got := strings.Count(keyHTML, "网关未返回 Claude 档位配置。"); got != 1 {
-		t.Errorf("empty key models rendered tier empty copy %d times, want 1:\n%s", got, keyHTML)
 	}
 	if strings.Contains(html, "只读") {
 		t.Errorf("non-readonly query showed readonly tag:\n%s", html)
@@ -358,7 +346,8 @@ func TestParseMagpieModelsResponseAndDisplay(t *testing.T) {
 	}
 	html := renderMagpieTestTemplate(t, "magpie-models-result", MagpiePageView{Models: view, KeyConfigured: true})
 	for _, want := range []string{
-		"2026-12-23 14:33 UTC+8 刷新成功", "example/model", "示例模型",
+		"2026-12-23 14:33 UTC+8 刷新成功", "<th>模型ID</th><th>模型名称</th>",
+		"<td><code>example/model</code></td><td>示例模型</td>",
 		"上下文 32K", "最大输出 4K", "文本", "文本、图像",
 	} {
 		if !strings.Contains(html, want) {
@@ -367,6 +356,9 @@ func TestParseMagpieModelsResponseAndDisplay(t *testing.T) {
 	}
 	if strings.Contains(html, "未知") {
 		t.Errorf("models HTML rendered an unknown display label:\n%s", html)
+	}
+	if strings.Contains(html, "<td><code>m2</code></td><td><code>") || strings.Contains(html, "<td><code>m2</code></td><td>m2</td>") {
+		t.Errorf("models HTML repeated the model ID in the name column:\n%s", html)
 	}
 	empty, failure := parseMagpieModelsResponse(decodeMagpieTestJSON(t, `{"data":[]}`), now)
 	if failure != nil {

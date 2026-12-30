@@ -290,16 +290,19 @@ func TestMagpiePageStructureAndUnknownLabels(t *testing.T) {
 		`密钥「示***」`,
 		"2026-12-23 16:32 UTC+8 查询成功",
 		`id="magpie-gateway-version">v1.2</b>`,
-		`<article class="card magpie-top-models" id="magpie-top-models">`,
-		`<section class="magpie-key-models" id="magpie-key-models">`,
-		`<li><code>m1</code></li>`,
+		`<article class="card magpie-more" id="magpie-more">`,
+		`<section class="magpie-more-block magpie-top-models" id="magpie-top-models">`,
+		`<section class="magpie-more-block magpie-limits" id="magpie-limits">`,
+		`<div class="grid g2">`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("queried Magpie page missing %q:\n%s", want, html)
 		}
 	}
-	if strings.Contains(html, `<small>未知</small>`) {
-		t.Errorf("queried Magpie page rendered unknown key model label:\n%s", html)
+	for _, unwanted := range []string{`magpie-key-models`, `密钥模型与档位`, `<small>未知</small>`} {
+		if strings.Contains(html, unwanted) {
+			t.Errorf("queried Magpie page still rendered %q:\n%s", unwanted, html)
+		}
 	}
 }
 
@@ -591,15 +594,15 @@ func TestMagpieTableAndRetryStyles(t *testing.T) {
 	css := string(raw)
 	for _, want := range []string{
 		`@media(min-width:1101px) and (max-width:1339px)`,
-		`.magpie-query .grid.g3{grid-template-columns:repeat(2,minmax(0,1fr))}`,
-		`.magpie-query .grid.g3 > .magpie-usage{grid-column:1 / -1}`,
 		`.magpie-usage .tbl{font-size:13px}`,
 		`.magpie-usage .tbl th,.magpie-usage .tbl td{padding-left:6px;padding-right:6px}`,
 		`.magpie-usage .tbl th:first-child,.magpie-usage .tbl td:first-child{padding-left:0}`,
 		`.magpie-usage .tbl th:last-child,.magpie-usage .tbl td:last-child{padding-right:0}`,
 		`.magpie-usage > .table-wrap:first-of-type td{white-space:nowrap;overflow-wrap:normal}`,
 		`.magpie-usage .tbl td.num{white-space:nowrap;font-variant-numeric:tabular-nums}`,
-		`.magpie-key-models{border-top:1px solid var(--ln);margin-top:4px;padding-top:12px;display:flex;flex-direction:column;gap:10px;min-width:0}`,
+		`.magpie-more{display:flex;flex-direction:column;gap:14px;min-width:0}`,
+		`.magpie-more-block{display:flex;flex-direction:column;gap:10px;min-width:0}`,
+		`.magpie-more-block + .magpie-more-block{border-top:1px solid var(--ln);padding-top:14px}`,
 		`.magpie-usage > .table-wrap:first-of-type td:first-child{white-space:nowrap}`,
 		`.magpie-usage-breakdown th,.magpie-usage-breakdown td{white-space:nowrap}`,
 		`.magpie-usage-breakdown tbody th{font-size:13px;color:var(--tx2)}`,

@@ -3319,7 +3319,6 @@
     var queryButton = document.getElementById("magpie-query-button");
     var queryResult = document.getElementById("magpie-query-result");
     var modelsResult = document.getElementById("magpie-models-result");
-    var keyModelsWrap = document.getElementById("magpie-key-models-wrap");
     var statusBody = document.getElementById("magpie-status-body");
     var drawer = document.getElementById("magpie-edit-drawer");
     var shell = typeof document.querySelector === "function" ? document.querySelector(".shell") : null;
@@ -3585,9 +3584,6 @@
       if (gatewayVersion) {
         gatewayVersion.textContent = "查询失败";
       }
-      if (keyModelsWrap) {
-        keyModelsWrap.innerHTML = '<p class="muted">密钥查询失败，无法显示密钥模型与档位。</p>';
-      }
     }
 
     function drawerSaveContextCurrent(epoch, target, key) {
@@ -3636,9 +3632,6 @@
       if (statusBody && (Object.prototype.hasOwnProperty.call(data, "startup_render") || (data.view && Object.prototype.hasOwnProperty.call(data.view, "startup_render")))) {
         var startupRender = data.startup_render || (data.view && data.view.startup_render) || null;
         statusBody.setAttribute("data-startup-render-status", startupRender && startupRender.status ? startupRender.status : "");
-      }
-      if (typeof data.key_models_html === "string" && keyModelsWrap) {
-        keyModelsWrap.innerHTML = data.key_models_html;
       }
       if (kind === "query" && typeof data.query_html === "string" && queryResult) {
         queryResult.innerHTML = data.query_html;
@@ -9145,6 +9138,8 @@
   function initWebVersion() {
     var line = document.getElementById("web-version-line");
     var button = document.getElementById("web-upgrade-btn");
+    var checkButton = document.getElementById("web-check-btn");
+    var checkStatus = document.getElementById("web-check-status");
     var dialog = document.getElementById("web-upgrade-dialog");
     if (!line) {
       return;
@@ -9165,6 +9160,7 @@
     var stopped = false;
     var submitting = false;
     var submitted = false;
+    var checking = false;
     var state = null;
     var dialogAction = "";
 
@@ -9363,7 +9359,7 @@
         return;
       }
       state = data;
-      line.textContent = "Web " + (data.version_label || "dev");
+      line.textContent = data.version_label || "dev";
       var available = !!data.update_available;
       if (button) {
         button.hidden = !available;
@@ -9374,6 +9370,75 @@
         button.setAttribute("data-native-mode", data.native_mode ? "1" : "0");
         button.disabled = submitting || submitted || !!data.upgrade_running;
       }
+    }
+
+    function showCheckStatus(text, tone) {
+      if (!checkStatus) {
+        return;
+      }
+      checkStatus.textContent = text || "";
+      checkStatus.hidden = !text;
+      checkStatus.className = "web-check-status" + (tone ? " " + tone : "");
+    }
+
+    function setChecking(value) {
+      checking = !!value;
+      if (!checkButton) {
+        return;
+      }
+      checkButton.disabled = checking;
+      if (checking) {
+        checkButton.setAttribute("aria-busy", "true");
+      } else {
+        checkButton.removeAttribute("aria-busy");
+      }
+    }
+
+    function checkUpdates() {
+      if (checking) {
+        return;
+      }
+      setChecking(true);
+      showCheckStatus("正在检查更新…", "");
+      requestJSON("/api/web/version/check", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Accept": "application/json",
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf
+        },
+        body: "{}"
+      }, 15000).then(function (result) {
+        if (result.status === 401) {
+          setChecking(false);
+          window.location.assign("/");
+          return;
+        }
+        if (result.status === 409) {
+          setChecking(false);
+          showCheckStatus((result.data && result.data.error) || "正在检查更新，请稍候。", "");
+          return;
+        }
+        setChecking(false);
+        if (result.ok && result.data && result.data.view) {
+          render(result.data.view);
+        }
+        if (result.ok && result.data && result.data.ok) {
+          var view = result.data.view || state;
+          if (view && view.update_available) {
+            showCheckStatus("发现新版本 v" + (view.latest_version || ""), "warn");
+          } else {
+            showCheckStatus("已是最新版本", "ok");
+          }
+          return;
+        }
+        var reason = result.data && result.data.error ? result.data.error : "请稍后重试。";
+        showCheckStatus("检查更新失败：" + reason, "err");
+      }, function () {
+        setChecking(false);
+        showCheckStatus("检查更新失败，请稍后重试。", "err");
+      });
     }
 
     function stopPolling() {
@@ -9530,6 +9595,11 @@
           return;
         }
         dialogAction = "";
+      });
+    }
+    if (checkButton) {
+      checkButton.addEventListener("click", function () {
+        checkUpdates();
       });
     }
     if (button) {
