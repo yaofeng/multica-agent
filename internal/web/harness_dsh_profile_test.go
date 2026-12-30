@@ -335,12 +335,14 @@ func TestDefaultDSHProfileBundleInstallPrechecksPnpmInHarnessPATH(t *testing.T) 
 		t.Fatal(err)
 	}
 	// The install environment PATH is empty; the shared Harness PATH adds
-	// ~/.local/bin, which is checked below.
+	// ~/.local/bin, which is checked below. Keep npm offline so automatic
+	// repair cannot fetch pnpm from a registry on a networked test host.
 	cfg.Environ = func() []string {
 		return []string{
 			"HOME=" + home,
 			"PATH=" + emptyBin,
 			"DSH_HOME=" + dshHome,
+			"NPM_CONFIG_OFFLINE=true",
 			harnessDSHProfileBundleEnv + "=" + bundlePath,
 		}
 	}
@@ -464,11 +466,14 @@ func TestApplyHarnessVersionDSHPnpmMissingReportsFullGuidance(t *testing.T) {
 	if err := os.MkdirAll(emptyBin, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// Keep npm offline so automatic repair cannot fetch pnpm from a registry
+	// on a networked test host.
 	cfg.Environ = func() []string {
 		return []string{
 			"HOME=" + home,
 			"PATH=" + emptyBin,
 			"DSH_HOME=" + dshHome,
+			"NPM_CONFIG_OFFLINE=true",
 			harnessDSHProfileBundleEnv + "=" + bundlePath,
 		}
 	}
