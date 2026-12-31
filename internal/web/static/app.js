@@ -4776,20 +4776,29 @@
     var tabs = {};
     var tabNodes = root.querySelectorAll ? root.querySelectorAll("[data-harness-sync-step]") : [];
     for (var ti = 0; ti < tabNodes.length; ti++) tabs[tabNodes[ti].getAttribute("data-harness-sync-step")] = tabNodes[ti];
+    var diffCard = byId("harness-sync-diff-card");
+    var diffHead = byId("harness-sync-diff-head");
+    var diffTableWrap = byId("harness-sync-diff-table-wrap");
     var diffBody = byId("harness-sync-diff-body");
     var diffCount = byId("harness-sync-diff-count");
     var previewSummary = byId("harness-sync-preview-summary");
     var previewWarning = byId("harness-sync-preview-warning");
     var previewHint = byId("harness-sync-preview-hint-text");
-    var upToDate = byId("harness-sync-uptodate");
+    var clean = byId("harness-sync-clean");
+    var cleanTitle = byId("harness-sync-clean-title");
     var unchangedWrap = byId("harness-sync-unchanged-wrap");
+    var unchangedLabel = byId("harness-sync-unchanged-label");
     var unchangedCount = byId("harness-sync-unchanged-count");
     var unchangedList = byId("harness-sync-unchanged-list");
-    var previewEmpty = byId("harness-sync-preview-empty");
+    var previewActions = byId("harness-sync-preview-actions");
     var previewBar = byId("harness-sync-preview-bar-text");
     var toConfirm = byId("harness-sync-to-confirm");
     var repreviewBtn = byId("harness-sync-repreview");
+    var loadingTitle = byId("harness-sync-loading-title");
+    var confirmStepSub = byId("harness-sync-step-confirm-sub");
+    var resultStepSub = byId("harness-sync-step-result-sub");
     var scopeOpen = byId("harness-sync-scope-open");
+    var scopeOpenClean = byId("harness-sync-scope-open-clean");
     var confirmSummary = byId("harness-sync-confirm-summary");
     var confirmFiles = byId("harness-sync-confirm-files");
     var claudeWarn = byId("harness-sync-claude-warning");
@@ -4838,6 +4847,18 @@
       else errorBox.textContent = msg || "";
       errorBox.hidden = !msg;
     }
+    function setSkipSteps(skip) {
+      if (confirmStepSub) confirmStepSub.hidden = !skip;
+      if (resultStepSub) resultStepSub.hidden = !skip;
+      if (tabs.confirm) {
+        if (skip) tabs.confirm.setAttribute("aria-disabled", "true");
+        else tabs.confirm.removeAttribute("aria-disabled");
+      }
+      if (tabs.result) {
+        if (skip) tabs.result.setAttribute("aria-disabled", "true");
+        else tabs.result.removeAttribute("aria-disabled");
+      }
+    }
     function setStep(step) {
       var order = ["preview", "confirm", "result"];
       var titles = { preview: "差异预览", confirm: "确认写入", result: "同步结果" };
@@ -4869,6 +4890,7 @@
       models: [],
       uncompared: [],
       unchangedFiles: [],
+      busy: false,
       pollTimer: null,
       pollGeneration: 0
     };
@@ -5009,6 +5031,23 @@
         sourceMeta.appendChild(make("span", "", (source.models_at_text || source.models_at) + " 更新"));
       }
     }
+    function setBusy(on) {
+      state.busy = !!on;
+      if (repreviewBtn) repreviewBtn.disabled = !!on;
+      if (errorRetry) errorRetry.disabled = !!on;
+      if (uncomparedRetry) uncomparedRetry.disabled = !!on;
+      if (scopeOpen) scopeOpen.disabled = !!on;
+      if (scopeOpenClean) scopeOpenClean.disabled = !!on;
+    }
+    function updateUnchangedToggle() {
+      var count = String((state.unchangedFiles || []).length);
+      var open = !!(unchangedWrap && unchangedWrap.open);
+      if (unchangedLabel) unchangedLabel.textContent = open ? "收起未变化的文件（" + count + "）" : "查看未变化的文件";
+      if (unchangedCount) {
+        unchangedCount.textContent = count;
+        unchangedCount.hidden = open || count === "0";
+      }
+    }
     function renderPreview(preview, token, unchanged) {
       state.preview = preview;
       state.token = token || "";
@@ -5016,6 +5055,7 @@
       state.resultContents = null;
       state.resultSource = null;
       state.uncompared = [];
+      setBusy(false);
       setHidden(uncompared, true);
       setHidden(loading, true);
       setStep("preview");
@@ -5025,10 +5065,12 @@
       var addedFiles = 0;
       var updatedFiles = 0;
       var changedTools = 0;
-      var previewContents = (preview && preview.selection && preview.selection.contents) || (state.selection && state.selection.contents) || [];
+      var selection = (preview && preview.selection) || state.selection || {};
+      var previewContents = selection.contents || (state.selection && state.selection.contents) || [];
+      var selectedTargets = selection.targets || [];
+      var scopeEmpty = !selectedTargets.length || !previewContents.length;
       if (previewHint) previewHint.textContent = harnessPreviewScopeHint(previewContents);
       if (diffBody) clear(diffBody);
-      if (unchangedList) clear(unchangedList);
       var unchangedFiles = [];
       var warnings = (preview && preview.warnings) || [];
       var blockedReason = "";
@@ -5071,35 +5113,63 @@
       }
       if (diffCount) diffCount.textContent = changed + " 个文件有变化";
       var hasChanges = !!(preview && preview.has_changes) && changed > 0;
+      var recheck = !!(preview && preview.recheck_required);
+      var cleanState = !scopeEmpty && !hasChanges && !blockedReason && !recheck;
+      var showClean = cleanState || scopeEmpty;
       if (previewSummary) {
         if (hasChanges) previewSummary.textContent = "涉及 " + changedTools + " 款工具 · 新建 " + addedFiles + " 个，更新 " + updatedFiles + " 个";
-        else if (preview && preview.recheck_required) previewSummary.textContent = "文件状态已变化，需要重新预览核对。";
-        else previewSummary.textContent = blockedReason ? "存在无法安全写入的文件" : "所有工具配置均已是最新";
+        else if (recheck) previewSummary.textContent = "文件状态已变化，需要重新预览核对。";
+        else previewSummary.textContent = blockedReason ? "存在无法安全写入的文件" : (scopeEmpty ? "请选择比对范围" : "");
       }
-      if (upToDate) upToDate.hidden = hasChanges || !!blockedReason;
-      if (previewEmpty) previewEmpty.hidden = hasChanges || !!blockedReason;
       if (previewWarning) {
         var warnText = blockedReason || warnings.join(" ");
         previewWarning.hidden = !warnText;
         previewWarning.textContent = warnText;
       }
-      if (unchangedWrap) unchangedWrap.hidden = unchangedFiles.length === 0;
-      if (unchangedCount) unchangedCount.textContent = String(unchangedFiles.length);
+      if (diffHead) diffHead.hidden = showClean;
+      if (diffTableWrap) diffTableWrap.hidden = changed === 0;
+      if (clean) clean.hidden = !showClean;
+      if (cleanTitle) cleanTitle.textContent = scopeEmpty ? "请选择比对范围" : "当前范围内的配置已是最新，无需同步";
+      if (scopeOpenClean) scopeOpenClean.className = scopeEmpty ? "btn primary" : "btn";
+      if (diffCard) diffCard.className = "card harness-sync-card harness-diff-card" + (showClean ? " is-clean" : "") + (unchangedFiles.length ? " has-unchanged" : "");
+      if (unchangedWrap) {
+        unchangedWrap.open = false;
+        unchangedWrap.hidden = unchangedFiles.length === 0;
+      }
       if (unchangedList) {
+        clear(unchangedList);
+        var groupOrder = [];
+        var groups = {};
         for (var u = 0; u < unchangedFiles.length; u++) {
-          var li = make("li", "");
-          li.appendChild(make("b", "", toolLabel(unchangedFiles[u].tool) + " · "));
-          var c = make("code", "", shortPath(unchangedFiles[u].file.path));
-          c.title = unchangedFiles[u].file.path || "";
-          li.appendChild(c);
-          unchangedList.appendChild(li);
+          var key = unchangedFiles[u].tool || "";
+          if (!groups[key]) { groups[key] = []; groupOrder.push(key); }
+          groups[key].push(unchangedFiles[u].file || {});
+        }
+        for (var g = 0; g < groupOrder.length; g++) {
+          var toolKey = groupOrder[g];
+          var groupLi = make("li", "harness-unchanged-group");
+          groupLi.appendChild(make("strong", "harness-unchanged-tool", toolLabel(toolKey)));
+          var pathList = make("ul", "harness-unchanged-paths");
+          for (var f = 0; f < groups[toolKey].length; f++) {
+            var fileItem = groups[toolKey][f];
+            var pLi = make("li", "");
+            var pathCode = make("code", "", shortPath(fileItem.path));
+            pathCode.title = fileItem.path || "";
+            pLi.appendChild(pathCode);
+            pathList.appendChild(pLi);
+          }
+          groupLi.appendChild(pathList);
+          unchangedList.appendChild(groupLi);
         }
       }
       state.unchangedFiles = unchangedFiles;
+      updateUnchangedToggle();
       state.previewAdded = addedFiles;
       state.previewUpdated = updatedFiles;
+      setSkipSteps(cleanState);
       if (previewBar) previewBar.textContent = hasChanges ? "当前仅预览，尚未写入文件。" : "当前无需写入文件。";
-      if (toConfirm) toConfirm.hidden = !hasChanges || !!blockedReason;
+      if (previewActions) previewActions.hidden = showClean;
+      if (toConfirm) toConfirm.hidden = !hasChanges || !!blockedReason || scopeEmpty;
       updateScopeCounts();
       renderConfirm(preview, hasChanges);
     }
@@ -5192,8 +5262,9 @@
     function setApplying(on, text) {
       state.applying = !!on;
       if (confirmSubmit) confirmSubmit.disabled = !!on;
-      if (repreviewBtn) repreviewBtn.disabled = !!on;
-      if (scopeOpen) scopeOpen.disabled = !!on;
+      if (repreviewBtn) repreviewBtn.disabled = !!on || state.busy;
+      if (scopeOpen) scopeOpen.disabled = !!on || state.busy;
+      if (scopeOpenClean) scopeOpenClean.disabled = !!on || state.busy;
       setHidden(confirmProgress, !on);
       if (text && confirmProgressText) confirmProgressText.textContent = text;
     }
@@ -5261,6 +5332,8 @@
       state.uncompared = rows;
       cancelToken();
       state.token = "";
+      setBusy(false);
+      setSkipSteps(false);
       setHidden(loading, true);
       showRootError("");
       if (!uncompared) return;
@@ -5309,17 +5382,18 @@
       }
       return rows;
     }
-    function refreshAndPreview(selection, token) {
+    function refreshAndPreview(selection, token, recompare) {
       state.selection = selection;
       showRootError("");
-      if (uncomparedRetry) uncomparedRetry.disabled = true;
+      setBusy(true);
+      setSkipSteps(false);
+      if (loadingTitle) loadingTitle.textContent = recompare ? "正在比对…" : "正在获取最新配置并完成比对…";
       setHidden(uncompared, true);
       setHidden(loading, false);
       for (var name in panels) {
         if (Object.prototype.hasOwnProperty.call(panels, name)) setHidden(panels[name], true);
       }
       return ensureSource().then(function (failures) {
-        if (uncomparedRetry) uncomparedRetry.disabled = false;
         var rows = uncomparedRows(failures, selection);
         if (rows.length) {
           showUncompared(rows);
@@ -5334,7 +5408,7 @@
       setHidden(uncompared, true);
       state.uncompared = [];
       setHidden(loading, false);
-      if (repreviewBtn) repreviewBtn.disabled = true;
+      setBusy(true);
       var body = {
         targets: selection.targets,
         contents: selection.contents,
@@ -5343,7 +5417,6 @@
       };
       if (token) body.confirm_token = token;
       return harnessRequest("POST", "/api/sync/preview", body, 45000).then(function (res) {
-        if (repreviewBtn) repreviewBtn.disabled = false;
         if (!res.ok) {
           var data = res.data || {};
           var msg = data.error || data.message || (data.failure && (data.failure.reason || data.failure.class)) || "预览失败，请稍后重试。";
@@ -5364,6 +5437,7 @@
             return null;
           }
           setHidden(loading, true);
+          setBusy(false);
           showRootError(msg);
           return null;
         }
@@ -5371,11 +5445,13 @@
           writeScope(res.data.preview.selection || selection);
           renderPreview(res.data.preview, res.data.confirm_token || "", !!res.data.unchanged);
           if (res.data.message) setHidden(loading, true);
+        } else {
+          setBusy(false);
         }
         return res.data;
       }, function (err) {
-        if (repreviewBtn) repreviewBtn.disabled = false;
         setHidden(loading, true);
+        setBusy(false);
         showRootError((err && err.message) || "预览请求失败，请稍后重试。");
         return null;
       });
@@ -5700,25 +5776,26 @@
     }
     if (repreviewBtn) {
       repreviewBtn.addEventListener("click", function () {
-        if (state.applying) return;
+        if (state.applying || state.busy) return;
         var sel = state.preview && state.preview.selection ? state.preview.selection : state.selection;
-        refreshAndPreview(sel, "");
+        refreshAndPreview(sel, "", true);
       });
     }
     if (errorRetry) {
       errorRetry.addEventListener("click", function () {
-        if (state.applying) return;
+        if (state.applying || state.busy) return;
         var sel = state.preview && state.preview.selection ? state.preview.selection : state.selection;
-        refreshAndPreview(sel || initialSelection(), "");
+        refreshAndPreview(sel || initialSelection(), "", true);
       });
     }
     if (uncomparedRetry) {
       uncomparedRetry.addEventListener("click", function () {
-        if (uncomparedRetry.disabled || state.applying) return;
-        refreshAndPreview(state.selection, "");
+        if (uncomparedRetry.disabled || state.applying || state.busy) return;
+        refreshAndPreview(state.selection, "", true);
       });
     }
     if (scopeOpen) scopeOpen.addEventListener("click", openScope);
+    if (scopeOpenClean) scopeOpenClean.addEventListener("click", openScope);
     if (scopeClose) scopeClose.addEventListener("click", function (e) { if (e && e.preventDefault) e.preventDefault(); closeScope(); });
     if (scopeCancel) scopeCancel.addEventListener("click", function (e) { if (e && e.preventDefault) e.preventDefault(); closeScope(); });
     if (scopeDialog) scopeDialog.addEventListener("click", function (e) { if (e && e.target === scopeDialog) closeScope(); });
@@ -5735,12 +5812,8 @@
       scopeApply.addEventListener("click", function (e) {
         if (e && e.preventDefault) e.preventDefault();
         var sel = readScope();
-        if (!sel.targets.length) {
-          showScopeError("请至少选择一个目标工具。");
-          return;
-        }
-        if (!sel.contents.length) {
-          showScopeError("请至少选择一项同步内容。");
+        if (!sel.targets.length || !sel.contents.length) {
+          showScopeError("请选择比对范围");
           return;
         }
         if (sel.change_default_model && !sel.default_model) {
@@ -5749,7 +5822,7 @@
         }
         clearScopeError();
         closeScope();
-        refreshAndPreview(sel, state.token);
+        refreshAndPreview(sel, state.token, true);
       });
     }
     if (toConfirm) toConfirm.addEventListener("click", showConfirm);
@@ -5757,15 +5830,16 @@
     if (confirmSubmit) confirmSubmit.addEventListener("click", confirmApply);
     if (resultAgain) resultAgain.addEventListener("click", function () {
       var sel = state.preview && state.preview.selection ? state.preview.selection : state.selection;
-      refreshAndPreview(sel, "");
+      refreshAndPreview(sel, "", true);
     });
     if (resultRetry) {
       resultRetry.addEventListener("click", function () {
         var sel = toSelectionFromTargets(state.failedTools || []);
         if (!sel.targets.length) return;
-        refreshAndPreview(sel, "");
+        refreshAndPreview(sel, "", true);
       });
     }
+    if (unchangedWrap) unchangedWrap.addEventListener("toggle", updateUnchangedToggle);
     var dialogOpen = function () { return scopeDialog && (scopeDialog.open || (scopeDialog.hasAttribute && scopeDialog.hasAttribute("open"))); };
     window.addEventListener("keydown", function (event) {
       if (!event || !dialogOpen()) return;
@@ -5812,7 +5886,7 @@
     state.selection = initialSelection();
     writeScope(state.selection);
     loadConfirmedScope();
-    refreshAndPreview(state.selection, "");
+    refreshAndPreview(state.selection, "", false);
   }
 
   function initHarness() {
