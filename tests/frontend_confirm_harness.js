@@ -6758,12 +6758,15 @@
       box.checked = false;
       box.dispatchEvent({ type: "change" });
     });
-    var previewCallsBefore = env.requestsTo("/api/sync/preview").length;
-    env.el("harness-sync-scope-apply").click();
-    await env.flush(80);
     assert(env.el("harness-sync-scope-error").textContent === "请选择比对范围",
       "empty scope prompt mismatch: " + env.el("harness-sync-scope-error").textContent);
     assert(!env.el("harness-sync-scope-error").hidden, "empty scope prompt hidden");
+    var scopeApply = env.el("harness-sync-scope-apply");
+    assert(scopeApply.disabled === true, "empty target scope should disable re-preview");
+    assert(scopeApply.getAttribute("aria-disabled") === "true", "empty target scope aria-disabled mismatch");
+    var previewCallsBefore = env.requestsTo("/api/sync/preview").length;
+    if (!scopeApply.disabled) scopeApply.click();
+    await env.flush(80);
     assert(env.requestsTo("/api/sync/preview").length === previewCallsBefore, "empty scope still requested preview");
 
     state.preview = harnessSyncNoDiffFixture(function (preview) {
@@ -6811,6 +6814,79 @@
     assert(env.el("harness-sync-clean-icon-use").getAttribute("href") === "#i-check",
       "success check icon not restored after returning to no-diff");
     assertNotContains(env.el("harness-sync-clean-icon").className, "is-warn", "warning style stayed after returning to no-diff");
+  });
+
+  function harnessMCPAllConfirmedPreviewFixture() {
+    return {
+      selection: {
+        targets: ["dsh"], contents: ["models", "mcp"], mcp_mode: "all",
+        mcp_services: [{ name: "magpie-web-search" }, { name: "example-docs" }]
+      },
+      targets: [{ tool: "dsh", changed_files: 0, files: [] }],
+      warnings: [], has_changes: false, changes: 0, total_files: 0, blocked: false,
+      scope_changed: true, confirmable: true
+    };
+  }
+
+  scenario("harness sync clearing all MCP keeps re-preview available for cleanup and scope-only", async function () {
+    var env = harnessSyncMCPEnv();
+    var state = {
+      keyMode: "ok", modelsMode: "ok", previewCalls: 0, previewPath: "/home/ubuntu/.dsh/cordis.patch.yml",
+      refreshScope: harnessMCPScopeFixture(),
+      preview: harnessMCPAllConfirmedPreviewFixture()
+    };
+    env.respond = harnessSyncMCPResponder(env, state);
+    env.load();
+    await env.flush(150);
+    env.el("harness-sync-scope-open").click();
+    await env.flush(150);
+    env.el("harness-sync-mcp-clear").click();
+    var apply = env.el("harness-sync-scope-apply");
+    assert(apply.disabled === false, "clearing MCP disabled re-preview for cleanup/scope-only");
+    assert(apply.getAttribute("aria-disabled") === "false", "clearing MCP aria-disabled=true");
+    var before = env.requestsTo("/api/sync/preview").length;
+    apply.click();
+    await env.flush(150);
+    var reqs = env.requestsTo("/api/sync/preview");
+    assert(reqs.length === before + 1, "clearing MCP did not request preview");
+    var body = reqs[reqs.length - 1].body;
+    assert(body.mcp_mode === "custom", "cleared MCP preview mode = " + body.mcp_mode);
+    assert((body.mcp_services || []).length === 0, "cleared MCP preview services = " + JSON.stringify(body.mcp_services));
+  });
+
+  scenario("harness sync empty target scope keeps MCP scope-only re-preview available", async function () {
+    var env = harnessSyncMCPEnv();
+    var state = {
+      keyMode: "ok", modelsMode: "ok", previewCalls: 0, previewPath: "/home/ubuntu/.dsh/cordis.patch.yml",
+      refreshScope: harnessMCPScopeFixture(),
+      preview: harnessMCPAllConfirmedPreviewFixture()
+    };
+    env.respond = harnessSyncMCPResponder(env, state);
+    env.load();
+    await env.flush(150);
+    env.el("harness-sync-scope-open").click();
+    await env.flush(150);
+    ["dsh", "codex", "claude"].forEach(function (tool) {
+      var box = env.el("harness-scope-target-" + tool, "INPUT");
+      box.checked = false;
+      box.dispatchEvent({ type: "change" });
+    });
+    assert(env.el("harness-sync-scope-error").textContent === "请选择比对范围",
+      "empty target prompt mismatch: " + env.el("harness-sync-scope-error").textContent);
+    var apply = env.el("harness-sync-scope-apply");
+    assert(apply.disabled === true, "plain empty target scope should disable re-preview");
+    env.el("harness-sync-mcp-clear").click();
+    assert(apply.disabled === false, "MCP scope change blocked by disabled when no target tools selected");
+    assert(apply.getAttribute("aria-disabled") === "false", "MCP scope-only re-preview aria-disabled=true");
+    var before = env.requestsTo("/api/sync/preview").length;
+    apply.click();
+    await env.flush(150);
+    var reqs = env.requestsTo("/api/sync/preview");
+    assert(reqs.length === before + 1, "empty target MCP scope-only change did not request preview");
+    var body = reqs[reqs.length - 1].body;
+    assert((body.targets || []).length === 0, "empty target preview expanded targets: " + JSON.stringify(body.targets));
+    assert(body.mcp_mode === "custom", "empty target preview mcp_mode = " + body.mcp_mode);
+    assert((body.mcp_services || []).length === 0, "empty target preview mcp_services = " + JSON.stringify(body.mcp_services));
   });
 
   function harnessPageEnv(tool, displayName) {

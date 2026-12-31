@@ -658,3 +658,22 @@ func TestSyncDynamicMCPZeroSelectedClaudeDoesNotCreateConfig(t *testing.T) {
 		t.Fatalf("zero-service dynamic MCP created .claude.json: %v", err)
 	}
 }
+
+func TestSyncScopeErrorMarkupStaysOutsideScrollableBody(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("templates", "sync.html"))
+	if err != nil {
+		t.Fatalf("read sync.html: %v", err)
+	}
+	html := string(raw)
+	errorIdx := strings.Index(html, `id="harness-sync-scope-error"`)
+	bodyIdx := strings.Index(html, `class="harness-drawer-body harness-side-body"`)
+	if errorIdx < 0 {
+		t.Fatal("sync.html missing scope error element")
+	}
+	if bodyIdx < 0 {
+		t.Fatal("sync.html missing scope drawer body")
+	}
+	if errorIdx > bodyIdx {
+		t.Fatal("scope error element sits inside the scrollable drawer body instead of remaining visible in the initial viewport")
+	}
+}

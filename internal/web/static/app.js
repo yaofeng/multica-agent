@@ -5385,11 +5385,23 @@
       for (var k = 0; k < newNames.length; k++) if (oldNames.indexOf(newNames[k]) < 0) return true;
       return false;
     }
-    function scopeCanApply(sel) {
-      if (!sel || !sel.targets || !sel.targets.length) return false;
-      if (sel.contents && sel.contents.length) return true;
+    function scopePendingMCPChange(sel) {
+      if (!hasMCPUI) return false;
       if (mcpDraftChangedFromConfirmed(sel)) return true;
-      if (hasMCPUI && state.mcpDraft && state.mcpDraft.cleanup && state.mcpDraft.cleanup.length) return true;
+      if (state.mcpDraft && state.mcpDraft.cleanup && state.mcpDraft.cleanup.length) return true;
+      var cleanup = state.preview && state.preview.cleanup;
+      for (var i = 0; i < (cleanup || []).length; i++) {
+        var candidate = cleanup[i];
+        if (candidate && candidate.deletable && candidate.selected) return true;
+      }
+      return false;
+    }
+    function scopeCanApply(sel) {
+      if (!sel) return false;
+      var pendingMCP = scopePendingMCPChange(sel);
+      if (!sel.targets || !sel.targets.length) return pendingMCP;
+      if (sel.contents && sel.contents.length) return true;
+      if (pendingMCP) return true;
       if (state.preview && (state.preview.cleanup || []).length) return true;
       return false;
     }
@@ -5400,12 +5412,13 @@
         var can = scopeCanApply(sel);
         scopeApply.disabled = !can;
         scopeApply.setAttribute("aria-disabled", can ? "false" : "true");
+        var missingText = !sel.targets.length ? "请选择比对范围" : "请选择同步内容。";
         if (!can) {
           if (scopeError) {
-            scopeError.textContent = "请选择同步内容。";
+            scopeError.textContent = missingText;
             scopeError.hidden = false;
           }
-        } else if (scopeError && scopeError.textContent === "请选择同步内容。") {
+        } else if (scopeError && (scopeError.textContent === "请选择比对范围" || scopeError.textContent === "请选择同步内容。")) {
           scopeError.textContent = "";
           scopeError.hidden = true;
         }
@@ -6631,7 +6644,10 @@
       (function (box) {
         box.addEventListener("change", function () {
           clearScopeError();
-          if (!hasMCPUI || box.value !== "mcp") return;
+          if (!hasMCPUI || box.value !== "mcp") {
+            updateScopeWarning();
+            return;
+          }
           state.mcpDraft.touched = true;
           if (box.checked) {
             if (!state.mcpDraft.selected.length && state.mcpDraft.restored && state.mcpDraft.restored.length) {
@@ -6758,12 +6774,8 @@
       scopeApply.addEventListener("click", function (e) {
         if (e && e.preventDefault) e.preventDefault();
         var sel = readScope();
-        if (!sel.targets.length) {
-          showScopeError("请选择比对范围");
-          return;
-        }
-        if (!sel.contents.length && !scopeCanApply(sel)) {
-          showScopeError("请选择同步内容。");
+        if (!scopeCanApply(sel)) {
+          showScopeError(!sel.targets.length ? "请选择比对范围" : "请选择同步内容。");
           return;
         }
         if (sel.change_default_model && !sel.default_model) {

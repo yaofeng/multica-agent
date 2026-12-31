@@ -990,6 +990,7 @@ dialog.harness-side-drawer::backdrop { background: rgba(17,24,39,.28); }
 .harness-scope-warning p { font-size: 12.5px; margin: 6px 0 0 !important; color: #92400E; line-height: 1.6; }
 .harness-link-btn { min-height: 0; border: 0; background: transparent; padding: 6px 0 0; color: var(--ac); font-weight: 600; font-size: 13px; box-shadow: none; }
 .harness-scope-actions { justify-content: space-between; }
+.harness-side-head .harness-scope-error { margin: 8px 0 0 !important; padding: 8px 10px !important; font-size: 13px; color: var(--er-t); }
 .harness-scope-selected { font-size: 13px; color: var(--tx3); white-space: nowrap; }
 .harness-scope-actions .harness-drawer-actions-right .btn { min-height: 38px; }
 #harness-sync-scope-warning[hidden] { display: none !important; }

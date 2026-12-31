@@ -442,7 +442,7 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 <dialog id="harness-sync-scope-drawer" class="modal harness-drawer harness-side-drawer" aria-labelledby="harness-sync-scope-title">
 <div class="harness-drawer-form">
 <header class="harness-drawer-head harness-side-head">
-<div><h3 id="harness-sync-scope-title">调整范围</h3><p class="muted" id="harness-sync-scope-subtitle">取消勾选会停止后续同步和恢复，已写入的条目默认保留。下次重建时将自动恢复 DSH 和 Codex；Claude Code 需手动同步。</p></div>
+<div><h3 id="harness-sync-scope-title">调整范围</h3><p class="muted" id="harness-sync-scope-subtitle">取消勾选会停止后续同步和恢复，已写入的条目默认保留。下次重建时将自动恢复 DSH 和 Codex；Claude Code 需手动同步。</p><p class="error harness-scope-error" id="harness-sync-scope-error" role="alert" hidden></p></div>
 <button type="button" class="btn harness-icon-btn" id="harness-sync-scope-close" aria-label="关闭"><svg class="ico"><use href="#i-x"/></svg></button>
 </header>
 <form method="dialog" id="harness-sync-scope-form" class="harness-scope-form">
@@ -507,7 +507,6 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 </select>
 </div>
 </div>
-<p class="error" id="harness-sync-scope-error" role="alert" hidden></p>
 <div class="harness-scope-warning" id="harness-sync-scope-warning" role="status" hidden>
 <div class="harness-warning-head"><svg class="ico"><use href="#i-alert"/></svg><strong id="harness-sync-scope-warning-title">下次重建的自动恢复范围将改变</strong></div>
 <p id="harness-sync-scope-warning-text">下次重建的自动恢复范围以本次确认结果为准；当前已写入的文件不会被删除。</p>
