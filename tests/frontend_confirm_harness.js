@@ -5961,9 +5961,10 @@
       return selector === "[data-harness-sync-step]" ? tabs : [];
     };
     env.el("harness-sync-loading", "DIV");
+    env.el("harness-sync-loading-title", "STRONG");
     env.el("harness-sync-error", "P").hidden = true;
     env.el("harness-sync-error-text", "SPAN");
-    env.el("harness-sync-error-retry", "BUTTON").textContent = "重新获取并比对";
+    env.el("harness-sync-error-retry", "BUTTON").textContent = "重试";
     env.el("harness-sync-uncompared", "DIV").hidden = true;
     env.el("harness-sync-uncompared-summary", "SPAN");
     env.el("harness-sync-uncompared-list", "UL");
@@ -5971,20 +5972,32 @@
     env.el("harness-sync-step-preview", "SECTION");
     env.el("harness-sync-step-confirm", "SECTION").hidden = true;
     env.el("harness-sync-step-result", "SECTION").hidden = true;
+    env.el("harness-sync-step-confirm-sub", "SPAN").textContent = "无需执行";
+    env.el("harness-sync-step-confirm-sub").hidden = true;
+    env.el("harness-sync-step-result-sub", "SPAN").textContent = "无需执行";
+    env.el("harness-sync-step-result-sub").hidden = true;
+    env.el("harness-sync-diff-card", "ARTICLE");
+    env.el("harness-sync-diff-head", "HEADER");
+    env.el("harness-sync-diff-table-wrap", "DIV");
     env.el("harness-sync-diff-body", "TBODY");
     env.el("harness-sync-diff-count", "SPAN");
     env.el("harness-sync-preview-summary", "P");
     env.el("harness-sync-preview-warning", "DIV").hidden = true;
     env.el("harness-sync-preview-hint-text", "SPAN");
-    env.el("harness-sync-uptodate", "DIV").hidden = true;
+    env.el("harness-sync-clean", "DIV").hidden = true;
+    env.el("harness-sync-clean-title", "H2");
+    env.el("harness-sync-clean-icon", "SPAN");
+    env.el("harness-sync-clean-icon-use", "USE").setAttribute("href", "#i-check");
     env.el("harness-sync-unchanged-wrap", "DETAILS").hidden = true;
+    env.el("harness-sync-unchanged-label", "SPAN");
     env.el("harness-sync-unchanged-count", "SPAN");
     env.el("harness-sync-unchanged-list", "UL");
-    env.el("harness-sync-preview-empty", "P").hidden = true;
+    env.el("harness-sync-preview-actions", "DIV");
     env.el("harness-sync-preview-bar-text", "SPAN");
     env.el("harness-sync-to-confirm", "BUTTON");
     env.el("harness-sync-repreview", "BUTTON");
     env.el("harness-sync-scope-open", "BUTTON");
+    env.el("harness-sync-scope-open-clean", "BUTTON");
     env.el("harness-sync-confirm-summary", "P");
     env.el("harness-sync-confirm-files", "UL");
     env.el("harness-sync-claude-warning", "DIV").hidden = true;
@@ -6015,6 +6028,7 @@
     env.el("harness-sync-scope-warning-title", "STRONG");
     env.el("harness-sync-scope-warning-text", "SPAN");
     env.el("harness-sync-scope-subtitle", "P");
+    env.el("harness-sync-scope-error", "P").hidden = true;
     env.el("harness-sync-scope-selected", "SPAN");
     env.el("harness-sync-scope-restore", "BUTTON");
     env.el("harness-sync-scope-cancel", "BUTTON");
@@ -6528,7 +6542,7 @@
     assertContains(env.el("harness-sync-error-text").textContent, "确认已失效", "error banner message missing");
     assert(env.el("harness-sync-step-preview").hidden, "preview panel visible in error state");
     assert(env.el("harness-sync-error-retry").hidden === false, "error banner lost its retry button");
-    assertContains(env.el("harness-sync-error-retry").textContent, "重新获取并比对", "error retry button label mismatch");
+    assertContains(env.el("harness-sync-error-retry").textContent, "重试", "error retry button label mismatch");
 
     failNoToken = false;
     env.el("harness-sync-error-retry").click();
@@ -6587,6 +6601,216 @@
     assertNotContains(configText, "3 个模型", "MCP-only result summary still showed model count");
     assertNotContains(configText, "个模型", "MCP-only result summary still mentioned models");
     assertContains(configText, "明文密钥已写入，实际生效情况未验证", "MCP-only Claude description mismatch");
+  });
+
+  function harnessSyncNoDiffFixture(extra) {
+    var preview = syncPreviewFixture([
+      syncTargetPlan("dsh", [
+        syncFilePlan("/home/ubuntu/.dsh/profiles/multica/cordis.patch.yml", false),
+        syncFilePlan("/home/ubuntu/.dsh/profiles/multica/mcp.yml", false),
+        syncFilePlan("/home/ubuntu/.dsh/cordis.patch.yml", false)
+      ]),
+      syncTargetPlan("codex", [
+        syncFilePlan("/home/ubuntu/.codex/config.toml", false),
+        syncFilePlan("/home/ubuntu/.codex/models.json", false),
+        syncFilePlan("/home/ubuntu/.codex/auth.json", false)
+      ]),
+      syncTargetPlan("claude", [
+        syncFilePlan("/home/ubuntu/.claude/settings.json", false),
+        syncFilePlan("/home/ubuntu/.claude.json", false),
+        syncFilePlan("/home/ubuntu/.claude/mcp.json", false)
+      ])
+    ], {
+      selection: { targets: ["dsh", "codex", "claude"], contents: ["models", "mcp"], default_model: "", change_default_model: false },
+      source: syncSourceView({ models_count: 2 })
+    });
+    if (extra) preview = extra(preview) || preview;
+    return preview;
+  }
+
+  scenario("harness sync no-diff collapses empty table and marks later steps skipped", async function () {
+    var env = harnessSyncEnv();
+    var state = { keyMode: "ok", modelsMode: "ok", previewCalls: 0, preview: harnessSyncNoDiffFixture() };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+    assert(!env.el("harness-sync-clean").hidden, "no-diff conclusion stayed hidden");
+    assert(env.el("harness-sync-clean-title").textContent === "当前范围内的配置已是最新，无需同步",
+      "no-diff conclusion mismatch: " + env.el("harness-sync-clean-title").textContent);
+    assert(env.el("harness-sync-diff-head").hidden, "diff header stayed visible with no changes");
+    assert(env.el("harness-sync-diff-table-wrap").hidden, "empty diff table stayed visible with no changes");
+    assert(env.el("harness-sync-diff-body").children.length === 0, "no-diff preview rendered diff rows");
+    assert(env.el("harness-sync-to-confirm").hidden, "confirm entry stayed available with no changes");
+    assert(env.el("harness-sync-preview-actions").hidden, "preview action bar stayed visible with no changes");
+    assert(!env.el("harness-sync-scope-open-clean").disabled, "adjust-scope entry disabled in no-diff state");
+    assert(!env.el("harness-sync-step-confirm-sub").hidden, "confirm step skip label hidden");
+    assert(env.el("harness-sync-step-confirm-sub").textContent === "无需执行", "confirm skip label mismatch");
+    assert(!env.el("harness-sync-step-result-sub").hidden, "result step skip label hidden");
+    assert(env.el("harness-sync-step-result-sub").textContent === "无需执行", "result skip label mismatch");
+    assert(env.el("harness-sync-step-tab-confirm").getAttribute("aria-disabled") === "true", "confirm step not marked disabled");
+    assert(env.el("harness-sync-step-tab-result").getAttribute("aria-disabled") === "true", "result step not marked disabled");
+
+    var wrap = env.el("harness-sync-unchanged-wrap");
+    assert(!wrap.hidden, "unchanged files entry hidden with 9 unchanged files");
+    assert(env.el("harness-sync-unchanged-count").textContent === "9", "unchanged count mismatch: " + env.el("harness-sync-unchanged-count").textContent);
+    assert(env.el("harness-sync-unchanged-label").textContent === "查看未变化的文件", "collapsed unchanged label mismatch");
+    var groups = env.el("harness-sync-unchanged-list").children;
+    assert(groups.length === 3, "unchanged files not grouped by tool, got " + groups.length);
+    var pathCount = 0;
+    for (var i = 0; i < groups.length; i++) pathCount += groups[i].children[1].children.length;
+    assert(pathCount === 9, "unchanged group path count = " + pathCount);
+    assertContains(groups[0].children[0].textContent, "DSH", "first unchanged group missing DSH label");
+    assertContains(env.el("harness-sync-unchanged-list").textContent, "~/.codex/config.toml", "unchanged paths missing codex config");
+
+    wrap.open = true;
+    wrap.dispatchEvent({ type: "toggle" });
+    assert(env.el("harness-sync-unchanged-label").textContent === "收起未变化的文件（9）",
+      "expanded unchanged label mismatch: " + env.el("harness-sync-unchanged-label").textContent);
+    assert(env.el("harness-sync-unchanged-count").hidden, "unchanged count badge stayed visible when expanded");
+    wrap.open = false;
+    wrap.dispatchEvent({ type: "toggle" });
+    assert(env.el("harness-sync-unchanged-label").textContent === "查看未变化的文件", "collapse did not restore unchanged label");
+    assert(!env.el("harness-sync-unchanged-count").hidden, "unchanged count badge stayed hidden when collapsed");
+  });
+
+  scenario("harness sync re-preview shows comparing state and handles 0 to diff to 0", async function () {
+    var env = harnessSyncEnv();
+    var state = { keyMode: "ok", modelsMode: "ok", previewCalls: 0, preview: harnessSyncNoDiffFixture() };
+    var deferredPreview = null;
+    var base = harnessSyncResponder(env, state);
+    env.respond = function (req) {
+      if (req.path === "/api/sync/preview" && req.method === "POST" && deferredPreview) {
+        var d = deferredPreview;
+        deferredPreview = null;
+        state.previewCalls++;
+        return d(req);
+      }
+      return base(req);
+    };
+    env.load();
+    await env.flush(120);
+    assert(!env.el("harness-sync-clean").hidden, "initial no-diff state missing");
+
+    deferredPreview = function () { return { defer: true }; };
+    var previewCallsBefore = env.requestsTo("/api/sync/preview").length;
+    env.el("harness-sync-repreview").click();
+    await env.flush(120);
+    var pending = env.requestsTo("/api/sync/preview");
+    assert(pending.length === previewCallsBefore + 1, "re-preview did not request preview once");
+    var lastReq = pending[pending.length - 1];
+    assert(!env.el("harness-sync-loading").hidden, "loading card hidden while comparing");
+    assert(env.el("harness-sync-loading-title").textContent === "正在比对…",
+      "comparing loading label mismatch: " + env.el("harness-sync-loading-title").textContent);
+    assert(env.el("harness-sync-step-preview").hidden, "preview panel stayed visible while comparing");
+    assert(env.el("harness-sync-step-confirm-sub").hidden, "skip label stayed visible while comparing");
+    assert(env.el("harness-sync-repreview").disabled, "re-preview button not disabled while comparing");
+    env.el("harness-sync-repreview").click();
+    await env.flush(80);
+    assert(env.requestsTo("/api/sync/preview").length === previewCallsBefore + 1, "duplicate preview submitted while comparing");
+
+    lastReq.resolve(200, { preview: harnessSyncPreviewFixture("/home/ubuntu/.codex/config.toml"), confirm_token: "token-diff" });
+    await env.flush(120);
+    assert(env.el("harness-sync-loading").hidden, "loading card stayed visible after diff preview");
+    assert(env.el("harness-sync-clean").hidden, "no-diff conclusion stayed visible with changes");
+    assert(!env.el("harness-sync-diff-head").hidden, "diff header hidden with changes");
+    assert(!env.el("harness-sync-diff-table-wrap").hidden, "diff table hidden with changes");
+    assert(env.el("harness-sync-diff-body").children.length === 1, "diff row not rendered");
+    assert(!env.el("harness-sync-to-confirm").hidden, "confirm entry hidden with changes");
+    assert(env.el("harness-sync-step-confirm-sub").hidden, "skip label visible with changes");
+    assert(!env.el("harness-sync-repreview").disabled, "re-preview button stayed disabled after success");
+
+    deferredPreview = function () { return { defer: true }; };
+    env.el("harness-sync-repreview").click();
+    await env.flush(120);
+    pending = env.requestsTo("/api/sync/preview");
+    pending[pending.length - 1].resolve(500, { error: "比对失败，请稍后重试。" });
+    await env.flush(120);
+    assert(!env.el("harness-sync-error").hidden, "error banner hidden after failed compare");
+    assertContains(env.el("harness-sync-error-text").textContent, "比对失败", "compare failure reason missing");
+    assert(env.el("harness-sync-step-preview").hidden, "preview panel visible after failed compare");
+    assert(env.el("harness-sync-step-confirm-sub").hidden, "skip label visible after failed compare");
+    assertContains(env.el("harness-sync-error-retry").textContent, "重试", "error retry label missing");
+
+    deferredPreview = function () { return { defer: true }; };
+    env.el("harness-sync-error-retry").click();
+    await env.flush(120);
+    pending = env.requestsTo("/api/sync/preview");
+    pending[pending.length - 1].resolve(200, { preview: harnessSyncNoDiffFixture(), confirm_token: "" });
+    await env.flush(120);
+    assert(env.el("harness-sync-error").hidden, "error banner stayed visible after successful retry");
+    assert(!env.el("harness-sync-clean").hidden, "no-diff conclusion missing after retry");
+    assert(env.el("harness-sync-diff-table-wrap").hidden, "diff table visible after returning to no-diff");
+    assert(env.el("harness-sync-to-confirm").hidden, "confirm entry visible after returning to no-diff");
+    assert(!env.el("harness-sync-step-confirm-sub").hidden, "skip label hidden after returning to no-diff");
+    assert(env.el("harness-sync-unchanged-count").textContent === "9", "unchanged count not restored after retry");
+  });
+
+  scenario("harness sync empty scope prompts and highlights adjust-scope", async function () {
+    var env = harnessSyncEnv();
+    var state = { keyMode: "ok", modelsMode: "ok", previewCalls: 0, preview: harnessSyncNoDiffFixture() };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+    env.el("harness-sync-scope-open-clean").click();
+    await env.flush();
+    ["dsh", "codex", "claude"].forEach(function (tool) {
+      var box = env.el("harness-scope-target-" + tool, "INPUT");
+      box.checked = false;
+      box.dispatchEvent({ type: "change" });
+    });
+    var previewCallsBefore = env.requestsTo("/api/sync/preview").length;
+    env.el("harness-sync-scope-apply").click();
+    await env.flush(80);
+    assert(env.el("harness-sync-scope-error").textContent === "请选择比对范围",
+      "empty scope prompt mismatch: " + env.el("harness-sync-scope-error").textContent);
+    assert(!env.el("harness-sync-scope-error").hidden, "empty scope prompt hidden");
+    assert(env.requestsTo("/api/sync/preview").length === previewCallsBefore, "empty scope still requested preview");
+
+    state.preview = harnessSyncNoDiffFixture(function (preview) {
+      preview.selection = { targets: [], contents: ["models", "mcp"], default_model: "", change_default_model: false };
+      preview.targets = [];
+      return preview;
+    });
+    env.el("harness-sync-repreview").click();
+    await env.flush(120);
+    assert(env.el("harness-sync-clean-title").textContent === "请选择比对范围",
+      "empty scope result title mismatch: " + env.el("harness-sync-clean-title").textContent);
+    assertContains(env.el("harness-sync-scope-open-clean").className, "primary", "adjust-scope entry not highlighted for empty scope");
+    assert(env.el("harness-sync-unchanged-wrap").hidden, "unchanged entry shown for empty scope");
+    assert(env.el("harness-sync-to-confirm").hidden, "confirm entry shown for empty scope");
+  });
+
+  scenario("harness sync empty scope shows warning icon instead of success check", async function () {
+    var env = harnessSyncEnv();
+    var state = { keyMode: "ok", modelsMode: "ok", previewCalls: 0, preview: harnessSyncNoDiffFixture() };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+    assert(env.el("harness-sync-clean-icon-use").getAttribute("href") === "#i-check",
+      "no-diff state should keep success check icon: " + env.el("harness-sync-clean-icon-use").getAttribute("href"));
+    assertNotContains(env.el("harness-sync-clean-icon").className, "is-warn", "no-diff state marked as warning");
+
+    state.preview = harnessSyncNoDiffFixture(function (preview) {
+      preview.selection = { targets: [], contents: ["models", "mcp"], default_model: "", change_default_model: false };
+      preview.targets = [];
+      return preview;
+    });
+    env.el("harness-sync-repreview").click();
+    await env.flush(120);
+    assert(env.el("harness-sync-clean-title").textContent === "请选择比对范围",
+      "empty scope result title mismatch: " + env.el("harness-sync-clean-title").textContent);
+    var iconUse = env.el("harness-sync-clean-icon-use").getAttribute("href");
+    assert(iconUse !== "#i-check", "empty scope kept success check icon");
+    assert(iconUse === "#i-alert", "empty scope icon should be warning alert: " + iconUse);
+    assertContains(env.el("harness-sync-clean-icon").className, "is-warn", "empty scope icon not styled as warning");
+    assertContains(env.el("harness-sync-scope-open-clean").className, "primary", "adjust-scope entry not highlighted for empty scope");
+
+    state.preview = harnessSyncNoDiffFixture();
+    env.el("harness-sync-repreview").click();
+    await env.flush(120);
+    assert(env.el("harness-sync-clean-icon-use").getAttribute("href") === "#i-check",
+      "success check icon not restored after returning to no-diff");
+    assertNotContains(env.el("harness-sync-clean-icon").className, "is-warn", "warning style stayed after returning to no-diff");
   });
 
   function harnessPageEnv(tool, displayName) {

@@ -60,18 +60,18 @@
 </div>
 {{if eq .View.Entry.Kind "form"}}
 <ol class="stepper harness-stepper" id="harness-sync-stepper" aria-label="同步步骤">
-<li id="harness-sync-step-tab-preview" data-harness-sync-step="preview" data-n="1" class="on">差异预览</li>
-<li id="harness-sync-step-tab-confirm" data-harness-sync-step="confirm" data-n="2">确认写入</li>
-<li id="harness-sync-step-tab-result" data-harness-sync-step="result" data-n="3">同步结果</li>
+<li id="harness-sync-step-tab-preview" data-harness-sync-step="preview" data-n="1" class="on"><span class="harness-step-body"><span class="harness-step-label">差异预览</span></span></li>
+<li id="harness-sync-step-tab-confirm" data-harness-sync-step="confirm" data-n="2"><span class="harness-step-body"><span class="harness-step-label">确认写入</span><span class="harness-step-sub" id="harness-sync-step-confirm-sub" hidden>无需执行</span></span></li>
+<li id="harness-sync-step-tab-result" data-harness-sync-step="result" data-n="3"><span class="harness-step-body"><span class="harness-step-label">同步结果</span><span class="harness-step-sub" id="harness-sync-step-result-sub" hidden>无需执行</span></span></li>
 </ol>
 {{end}}
 </header>
 {{if eq .View.Entry.Kind "form"}}
 <div id="harness-sync-loading" class="card harness-state-card" role="status">
 <span class="harness-state-icon info"><svg class="ico"><use href="#i-sync"/></svg></span>
-<div class="harness-state-copy"><strong>正在获取最新配置并完成比对…</strong><p class="muted">自动刷新模型目录和任务密钥，并对比三个工具的配置文件。</p></div>
+<div class="harness-state-copy"><strong id="harness-sync-loading-title">正在获取最新配置并完成比对…</strong><p class="muted">自动刷新模型目录和任务密钥，并对比三个工具的配置文件。</p></div>
 </div>
-<div id="harness-sync-error" class="error harness-sync-error" role="alert" hidden><span id="harness-sync-error-text"></span><button type="button" class="btn" id="harness-sync-error-retry"><svg class="ico"><use href="#i-sync"/></svg>重新获取并比对</button></div>
+<div id="harness-sync-error" class="error harness-sync-error" role="alert" hidden><span id="harness-sync-error-text"></span><button type="button" class="btn" id="harness-sync-error-retry"><svg class="ico"><use href="#i-sync"/></svg>重试</button></div>
 <div id="harness-sync-uncompared" class="card harness-state-card warn" role="alert" hidden>
 <span class="harness-state-icon warn"><svg class="ico"><use href="#i-alert"/></svg></span>
 <div class="harness-state-copy">
@@ -97,41 +97,46 @@
 {{else if eq .View.Entry.Kind "address_invalid"}}
 <article class="card" id="harness-sync-entry-card" data-sync-entry="address_invalid"><p class="muted">当前 Magpie 地址不能用于配置同步。</p></article>
 {{else if eq .View.Entry.Kind "form"}}
-<section class="sync-step harness-sync-step" id="harness-sync-step-preview" data-harness-sync-panel="preview">
+<section class="sync-step harness-sync-step" id="harness-sync-step-preview" data-harness-sync-panel="preview" hidden>
 <div class="card harness-sync-status-card" id="harness-sync-source-banner">
-<span class="harness-status-check"><svg class="ico"><use href="#i-check"/></svg></span>
+<span class="harness-status-check"><svg class="ico"><use href="#i-server"/></svg></span>
 <div class="harness-status-copy">
-<strong id="harness-sync-source-title">已自动获取最新配置并完成比对</strong>
+<strong id="harness-sync-source-title">比对完成</strong>
 <p class="muted" id="harness-sync-source-meta">
 Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{{if .View.Source.QueryReady}} <span class="harness-meta-sep">｜</span> 密钥可用{{end}}{{if .View.Source.ModelsReady}} <span class="harness-meta-sep">｜</span> {{.View.Source.ModelsCount}} 个模型{{end}}{{if .View.Source.ModelsAt}}{{$mt := syncTime .View.Source.ModelsAt .Now}} <span class="harness-meta-sep">｜</span> <time title="{{$mt.Title}}" datetime="{{$mt.Datetime}}">{{$mt.Display}}</time> 更新{{end}}
 </p>
 </div>
 <button type="button" class="btn" id="harness-sync-repreview"><svg class="ico"><use href="#i-sync"/></svg>重新获取并比对</button>
 </div>
-<article class="card harness-sync-card harness-diff-card">
-<header class="harness-sync-card-head">
+<article class="card harness-sync-card harness-diff-card" id="harness-sync-diff-card">
+<header class="harness-sync-card-head harness-diff-head" id="harness-sync-diff-head">
 <div class="harness-sync-card-title">
 <h2 id="harness-sync-diff-count">—</h2>
 <span class="harness-diff-meta" id="harness-sync-preview-summary"></span>
 </div>
 <button type="button" class="btn" id="harness-sync-scope-open"><svg class="ico"><use href="#i-edit"/></svg>调整范围</button>
 </header>
+<div class="harness-sync-clean" id="harness-sync-clean" hidden>
+<div class="harness-clean-head">
+<span class="harness-clean-icon" id="harness-sync-clean-icon"><svg class="ico"><use id="harness-sync-clean-icon-use" href="#i-check"/></svg></span>
+<h2 class="harness-clean-title" id="harness-sync-clean-title">当前范围内的配置已是最新，无需同步</h2>
+<button type="button" class="btn" id="harness-sync-scope-open-clean"><svg class="ico"><use href="#i-edit"/></svg>调整范围</button>
+</div>
+</div>
 <div class="note warn" id="harness-sync-preview-warning" role="status" hidden></div>
-<div class="note" id="harness-sync-uptodate" role="status" hidden><strong>当前已是最新</strong><span>三个工具的配置与 Magpie 一致，无需写入。</span></div>
-<div class="table-wrap">
+<div class="table-wrap" id="harness-sync-diff-table-wrap">
 <table class="tbl harness-diff-table" id="harness-sync-diff-table">
 <thead><tr><th>工具</th><th>配置文件</th><th>操作</th><th>本地 → 同步后</th></tr></thead>
 <tbody id="harness-sync-diff-body"></tbody>
 </table>
 </div>
 <details class="harness-unchanged-wrap" id="harness-sync-unchanged-wrap" hidden>
-<summary id="harness-sync-unchanged-toggle">另有 <span id="harness-sync-unchanged-count">0</span> 个文件无变化 <span class="harness-fold-hint">查看未变化的文件</span></summary>
+<summary id="harness-sync-unchanged-toggle" tabindex="0"><span class="harness-unchanged-label" id="harness-sync-unchanged-label">查看未变化的文件</span><span class="harness-unchanged-count" id="harness-sync-unchanged-count">0</span></summary>
 <ul class="harness-unchanged-list" id="harness-sync-unchanged-list"></ul>
 </details>
-<p class="muted" id="harness-sync-preview-empty" hidden>没有需要同步的文件。</p>
 </article>
 <div class="harness-preview-hint"><svg class="ico"><use href="#i-info"/></svg><span id="harness-sync-preview-hint-text">模型与网关、MCP 均已纳入比对。保留当前默认模型，Codex 和 Claude Code 保留来源未知的模型。</span></div>
-<div class="actionbar harness-sticky-bar">
+<div class="actionbar harness-sticky-bar" id="harness-sync-preview-actions">
 <span class="harness-bar-hint"><svg class="ico"><use href="#i-lock"/></svg><span id="harness-sync-preview-bar-text">当前仅预览，尚未写入文件。</span></span>
 <a class="btn" href="/harness">返回 Harness</a>
 <button type="button" class="btn primary" id="harness-sync-to-confirm">核对写入清单 →</button>
