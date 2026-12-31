@@ -6828,6 +6828,23 @@
     };
   }
 
+  function harnessMCPEmptyTargetScopeOnlyPreview() {
+    return {
+      selection: {
+        targets: [], contents: [], mcp_mode: "custom", mcp_services: [], mcp_cleanup: []
+      },
+      targets: [],
+      cleanup: [{
+        id: "dsh|/home/ubuntu/.dsh/cordis.patch.yml|magpie-web-search",
+        tool: "dsh", file: "/home/ubuntu/.dsh/cordis.patch.yml",
+        service: "magpie-web-search", title: "网页搜索",
+        deletable: true, selected: false
+      }],
+      warnings: [], has_changes: false, changes: 0, total_files: 0, blocked: false,
+      scope_changed: true, scope_only: true, confirmable: true
+    };
+  }
+
   scenario("harness sync clearing all MCP keeps re-preview available for cleanup and scope-only", async function () {
     var env = harnessSyncMCPEnv();
     var state = {
@@ -6878,6 +6895,7 @@
     env.el("harness-sync-mcp-clear").click();
     assert(apply.disabled === false, "MCP scope change blocked by disabled when no target tools selected");
     assert(apply.getAttribute("aria-disabled") === "false", "MCP scope-only re-preview aria-disabled=true");
+    state.preview = harnessMCPEmptyTargetScopeOnlyPreview();
     var before = env.requestsTo("/api/sync/preview").length;
     apply.click();
     await env.flush(150);
@@ -6887,6 +6905,10 @@
     assert((body.targets || []).length === 0, "empty target preview expanded targets: " + JSON.stringify(body.targets));
     assert(body.mcp_mode === "custom", "empty target preview mcp_mode = " + body.mcp_mode);
     assert((body.mcp_services || []).length === 0, "empty target preview mcp_services = " + JSON.stringify(body.mcp_services));
+    assert(env.el("harness-sync-clean-title").textContent === "仅改变恢复范围，配置文件保持不变",
+      "empty target scope-only title mismatch: " + env.el("harness-sync-clean-title").textContent);
+    assert(env.el("harness-sync-scope-error").hidden, "scope-only empty target kept empty-scope error");
+    assert(env.el("harness-sync-to-confirm").hidden === false, "scope-only empty target confirm entry hidden");
   });
 
   function harnessPageEnv(tool, displayName) {
@@ -8122,6 +8144,15 @@
   function harnessSyncMCPResponder(env, state) {
     var base = harnessSyncResponder(env, state);
     return function (req) {
+      if (req.path === "/api/sync/preview" && req.method === "POST") {
+        var previewBody = req.body || {};
+        var hasMCPChange = (!!previewBody.mcp_mode) ||
+          (previewBody.mcp_services && previewBody.mcp_services.length > 0) ||
+          (previewBody.mcp_cleanup && previewBody.mcp_cleanup.length > 0);
+        if ((!previewBody.targets || !previewBody.targets.length) && !hasMCPChange) {
+          return { status: 400, data: { error: "请至少选择一个工具。" } };
+        }
+      }
       if (req.path === "/api/sync" && req.method === "GET") {
         return {
           status: 200,

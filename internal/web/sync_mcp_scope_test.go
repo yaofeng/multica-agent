@@ -677,3 +677,160 @@ func TestSyncScopeErrorMarkupStaysOutsideScrollableBody(t *testing.T) {
 		t.Fatal("scope error element sits inside the scrollable drawer body instead of remaining visible in the initial viewport")
 	}
 }
+
+func TestSyncEmptyTargetMCPChangeContract(t *testing.T) {
+	t.Run("fresh empty targets rejected without confirmed MCP scope", func(t *testing.T) {
+		state := &syncMCPTestGateway{}
+		g := newSyncMCPTestGateway(t, state)
+		srv, _ := startSyncTestEnv(t, g, nil)
+		session, csrf := newBAPISession(t, srv)
+		syncQueryAndRefresh(t, srv, session, csrf)
+		for _, body := range []map[string]any{
+			{"targets": []string{}, "contents": []string{"mcp"}, "mcp_mode": "custom", "mcp_services": []string{}},
+			{"targets": []string{}, "contents": []string{}, "mcp_mode": "custom", "mcp_services": []string{}, "mcp_cleanup": []string{}},
+			{"targets": []string{}, "contents": []string{"mcp"}},
+		} {
+			code, payload := syncPreviewCall(t, srv, session, csrf, body)
+			if code != http.StatusBadRequest || payload["error"] != "请至少选择一个工具。" {
+				t.Fatalf("fresh empty targets %v code=%d payload=%v, want 400 请至少选择一个工具。", body, code, payload)
+			}
+		}
+	})
+
+	t.Run("confirmed MCP scope allows empty targets scope-only and cleanup contract", func(t *testing.T) {
+		state := &syncMCPTestGateway{}
+		g := newSyncMCPTestGateway(t, state)
+		srv, env := startSyncTestEnv(t, g, nil)
+		session, csrf := newBAPISession(t, srv)
+		syncQueryAndRefresh(t, srv, session, csrf)
+
+		initialBody := map[string]any{
+			"targets":      []string{"dsh", "codex"},
+			"contents":     []string{"mcp"},
+			"mcp_mode":     "custom",
+			"mcp_services": []string{"magpie-web-search", "magpie-image-gen", "magpie-vision"},
+		}
+		_, initialToken := syncMCPPreview(t, srv, session, csrf, initialBody)
+		syncMCPApply(t, srv, session, csrf, initialToken)
+
+		emptyBody := map[string]any{
+			"targets":      []string{},
+			"contents":     []string{},
+			"mcp_mode":     "custom",
+			"mcp_services": []string{},
+			"mcp_cleanup":  []string{},
+		}
+		preview, token := syncMCPPreview(t, srv, session, csrf, emptyBody)
+		if len(preview.Selection.Targets) != 0 {
+			t.Fatalf("empty target selection targets = %v", preview.Selection.Targets)
+		}
+		if !preview.ScopeChanged || !preview.ScopeOnly || !preview.Confirmable || token == "" {
+			t.Fatalf("empty target scope-only preview = %+v token=%q", preview, token)
+		}
+		if preview.HasChanges || preview.Changes != 0 {
+			t.Fatalf("empty target scope-only preview changed files: %+v", preview)
+		}
+		if len(preview.Cleanup) == 0 {
+			t.Fatalf("empty target preview missing cleanup candidates from confirmed targets")
+		}
+
+		mcpContentPreview, _ := syncMCPPreview(t, srv, session, csrf, map[string]any{
+			"targets":      []string{},
+			"contents":     []string{"mcp"},
+			"mcp_mode":     "custom",
+			"mcp_services": []string{},
+			"mcp_cleanup":  []string{},
+		})
+		if len(mcpContentPreview.Selection.Targets) != 0 || !mcpContentPreview.ScopeOnly || len(mcpContentPreview.Cleanup) == 0 {
+			t.Fatalf("empty target mcp-content preview = %+v", mcpContentPreview)
+		}
+
+		selectedServicePreview, _ := syncMCPPreview(t, srv, session, csrf, map[string]any{
+			"targets":      []string{},
+			"contents":     []string{"mcp"},
+			"mcp_mode":     "custom",
+			"mcp_services": []string{"magpie-web-search"},
+			"mcp_cleanup":  []string{},
+		})
+		if selectedServicePreview.HasChanges || !selectedServicePreview.ScopeOnly {
+			t.Fatalf("empty target selected-service preview must stay scope-only: %+v", selectedServicePreview)
+		}
+		if raw, err := os.ReadFile(filepath.Join(env.cfg.Home, ".dsh", "cordis.patch.yml")); err != nil {
+			t.Fatalf("read DSH config: %v", err)
+		} else if !strings.Contains(string(raw), "magpie-image-gen") {
+			t.Fatalf("scope-only preview changed DSH config:\n%s", raw)
+		}
+
+		candidate := preview.Cleanup[0]
+		cleanupBody := map[string]any{
+			"targets":      []string{},
+			"contents":     []string{},
+			"mcp_mode":     "custom",
+			"mcp_services": []string{},
+			"mcp_cleanup":  []string{candidate.ID},
+		}
+		cleanupPreview, cleanupToken := syncMCPPreview(t, srv, session, csrf, cleanupBody)
+		if !cleanupPreview.HasChanges || !cleanupPreview.Confirmable || cleanupToken == "" {
+			t.Fatalf("empty target cleanup preview = %+v token=%q", cleanupPreview, cleanupToken)
+		}
+		syncMCPApply(t, srv, session, csrf, cleanupToken)
+		if raw, err := os.ReadFile(candidate.File); err != nil {
+			t.Fatalf("read cleanup candidate file: %v", err)
+		} else if strings.Contains(string(raw), candidate.Service) {
+			t.Fatalf("cleanup did not remove %q from %s:\n%s", candidate.Service, candidate.File, raw)
+		}
+		current := mustSyncState(t, srv)
+		if len(current.Sync.Targets) != 0 {
+			t.Fatalf("empty target apply saved targets = %v", current.Sync.Targets)
+		}
+		if !syncScopeConfirmedState(current.Sync) {
+			t.Fatalf("empty target apply did not record a confirmed scope: %+v", current.Sync)
+		}
+		apiView := decodeSyncPage(t, apiJSONCallGet(t, srv, session, "/api/sync"))
+		if !apiView.ScopeConfirmed || apiView.ConfirmedScope == nil || len(apiView.ConfirmedScope.Targets) != 0 {
+			t.Fatalf("empty target confirmed scope view = confirmed %v scope=%+v", apiView.ScopeConfirmed, apiView.ConfirmedScope)
+		}
+	})
+
+	t.Run("empty targets scope-only apply saves empty confirmed scope without writes", func(t *testing.T) {
+		state := &syncMCPTestGateway{}
+		g := newSyncMCPTestGateway(t, state)
+		srv, env := startSyncTestEnv(t, g, nil)
+		session, csrf := newBAPISession(t, srv)
+		syncQueryAndRefresh(t, srv, session, csrf)
+		_, initialToken := syncMCPPreview(t, srv, session, csrf, map[string]any{
+			"targets":      []string{"dsh"},
+			"contents":     []string{"mcp"},
+			"mcp_mode":     "custom",
+			"mcp_services": []string{"magpie-web-search"},
+		})
+		syncMCPApply(t, srv, session, csrf, initialToken)
+		dshPath := filepath.Join(env.cfg.Home, ".dsh", "cordis.patch.yml")
+		before, err := os.ReadFile(dshPath)
+		if err != nil {
+			t.Fatalf("read DSH config: %v", err)
+		}
+		preview, token := syncMCPPreview(t, srv, session, csrf, map[string]any{
+			"targets":      []string{},
+			"contents":     []string{},
+			"mcp_mode":     "custom",
+			"mcp_services": []string{},
+			"mcp_cleanup":  []string{},
+		})
+		if !preview.ScopeOnly || token == "" {
+			t.Fatalf("empty target scope-only preview = %+v token=%q", preview, token)
+		}
+		syncMCPApply(t, srv, session, csrf, token)
+		after, err := os.ReadFile(dshPath)
+		if err != nil {
+			t.Fatalf("read DSH config after scope-only apply: %v", err)
+		}
+		if string(after) != string(before) {
+			t.Fatalf("empty target scope-only apply changed DSH config:\nbefore=%s\nafter=%s", before, after)
+		}
+		current := mustSyncState(t, srv)
+		if len(current.Sync.Targets) != 0 || !syncScopeConfirmedState(current.Sync) {
+			t.Fatalf("empty target scope-only state = %+v confirmed=%v", current.Sync, syncScopeConfirmedState(current.Sync))
+		}
+	})
+}

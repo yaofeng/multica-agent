@@ -5673,10 +5673,11 @@
       var selection = (preview && preview.selection) || state.selection || {};
       var previewContents = selection.contents || (state.selection && state.selection.contents) || [];
       var selectedTargets = selection.targets || [];
-      var scopeEmpty = !selectedTargets.length || !previewContents.length;
-      if (previewHint) previewHint.textContent = harnessPreviewScopeHint(previewContents);
       var previewDynamicMCP = !!(hasMCPUI && preview && preview.selection && mcpSelectionIsDynamic(preview.selection));
       var previewScopeOnly = !!(preview && preview.scope_only);
+      var previewScopeChanged = !!(preview && preview.scope_changed && preview.confirmable !== false);
+      var scopeEmpty = (!selectedTargets.length || !previewContents.length) && !previewScopeOnly && !previewScopeChanged;
+      if (previewHint) previewHint.textContent = harnessPreviewScopeHint(previewContents);
       var previewCleanup = previewCleanupCandidates(preview);
       if (hasCleanupUI) {
         state.cleanupBusy = false;

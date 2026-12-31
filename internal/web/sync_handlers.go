@@ -102,9 +102,18 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 	}
 	previousModels := copyRenderModels(snapshot.Sync.ModelsSnapshot)
 	cfg := c.syncRenderConfig(resolved)
+	scanOnly := len(selection.Targets) == 0 && syncSelectionMCPWork(snapshot, selection)
+	planTargets := append([]string(nil), selection.Targets...)
+	planContents := append([]string(nil), selection.Contents...)
+	if scanOnly {
+		// With no target tools selected, only scan previously confirmed target
+		// files for explicit MCP cleanup. Saving the scope stays side-effect free.
+		planTargets = append([]string(nil), snapshot.Sync.Targets...)
+		planContents = []string{"mcp"}
+	}
 	input := render.PlanInput{
-		Targets:            append([]string(nil), selection.Targets...),
-		Contents:           append([]string(nil), selection.Contents...),
+		Targets:            planTargets,
+		Contents:           planContents,
 		Models:             planModels,
 		PreviousModels:     previousModels,
 		OverwriteUnmanaged: selection.OverwriteUnmanaged,
@@ -116,6 +125,9 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 		if selected == nil {
 			selected = []render.MCPServer{}
 		}
+		if scanOnly {
+			selected = []render.MCPServer{}
+		}
 		input.MCPServers = selected
 		prevServices, _, _, _ := syncMCPStatePrevious(snapshot)
 		if len(prevServices) == 0 && len(snapshot.Sync.MCPServices) > 0 {
@@ -124,8 +136,8 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 		input.MCPPreviousServers = syncMCPServicesToRender(prevServices)
 		input.MCPManifest = append([]render.MCPOwnedEntry(nil), snapshot.Sync.MCPManifest...)
 		input.MCPCleanup = append([]string(nil), selection.MCPCleanup...)
-		if !syncSelectionHas(selection.Contents, "mcp") {
-			input.Contents = append(append([]string(nil), selection.Contents...), "mcp")
+		if !syncSelectionHas(input.Contents, "mcp") {
+			input.Contents = append(append([]string(nil), input.Contents...), "mcp")
 		}
 	}
 	plan, err := render.Plan(cfg, input)
@@ -191,10 +203,9 @@ func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mcpReq := syncMCPSelectionRequest{MCPMode: req.MCPMode, MCPServices: req.MCPServices, MCPCleanup: req.MCPCleanup}
-	selection, err := parseSyncSelection(req.Targets, req.Contents, req.DefaultModel, req.OverwriteUnmanaged)
-	if err != nil && len(req.Contents) == 0 && mcpReq.hasNewRequest() && strings.Contains(err.Error(), "请至少选择一项同步内容") {
-		selection, err = parseSyncSelectionAllowEmptyContents(req.Targets, req.Contents, req.DefaultModel, req.OverwriteUnmanaged)
-	}
+	allowEmptyTargets := len(req.Targets) == 0 && mcpReq.hasNewRequest()
+	allowEmptyContents := len(req.Contents) == 0 && mcpReq.hasNewRequest()
+	selection, err := parseSyncSelectionWithOptions(req.Targets, req.Contents, req.DefaultModel, req.OverwriteUnmanaged, allowEmptyTargets, allowEmptyContents)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -222,6 +233,10 @@ func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		info := magpieFailure("状态存储只读", "状态存储只读，无法读取同步所需状态。", "请从备份恢复状态后重启服务。")
 		writeSyncFailure(w, http.StatusConflict, &info)
+		return
+	}
+	if len(selection.Targets) == 0 && !syncStateHasConfirmedMCP(snapshot.Sync) && len(snapshot.Sync.MCPManifest) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "请至少选择一个工具。")
 		return
 	}
 	if len(selection.Contents) == 0 && !syncStateHasConfirmedMCP(snapshot.Sync) && len(req.MCPCleanup) == 0 {
@@ -402,16 +417,9 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payloadMCP := syncSelectionHasNewMCPFields(syncSelectionFromPayload(payload))
-	if _, selectionErr := parseSyncSelection(payload.Targets, payload.Contents, payload.DefaultModel, payload.OverwriteUnmanaged); selectionErr != nil {
-		allowEmpty := len(payload.Contents) == 0 && payloadMCP
-		if !allowEmpty {
-			writeJSONErrorCode(w, http.StatusConflict, syncCodeSyncChanged, "来源或文件有变化，请重新预览。")
-			return
-		}
-		if _, emptyErr := parseSyncSelectionAllowEmptyContents(payload.Targets, payload.Contents, payload.DefaultModel, payload.OverwriteUnmanaged); emptyErr != nil {
-			writeJSONErrorCode(w, http.StatusConflict, syncCodeSyncChanged, "来源或文件有变化，请重新预览。")
-			return
-		}
+	if _, selectionErr := parseSyncSelectionWithOptions(payload.Targets, payload.Contents, payload.DefaultModel, payload.OverwriteUnmanaged, len(payload.Targets) == 0 && payloadMCP, len(payload.Contents) == 0 && payloadMCP); selectionErr != nil {
+		writeJSONErrorCode(w, http.StatusConflict, syncCodeSyncChanged, "来源或文件有变化，请重新预览。")
+		return
 	}
 	selection := syncSelectionFromPayload(payload)
 	snapshot, snapshotErr := s.runtime.store.Snapshot()

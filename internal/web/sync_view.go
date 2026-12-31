@@ -395,7 +395,7 @@ func syncFinalSummary(items []SyncItemResult, at string, selection syncSelection
 }
 
 func syncScopeConfirmedState(sync SyncState) bool {
-	return sync.Connection != nil && sync.ConfirmedAt != "" && len(sync.Targets) > 0
+	return sync.Connection != nil && sync.ConfirmedAt != ""
 }
 
 func syncScopeConfirmed(snapshot State) bool {
@@ -1610,15 +1610,15 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 }
 
 func parseSyncSelection(rawTargets, rawContents []string, defaultModel string, overwriteUnmanaged bool) (syncSelection, error) {
-	return parseSyncSelectionWithContents(rawTargets, rawContents, defaultModel, overwriteUnmanaged, false)
+	return parseSyncSelectionWithOptions(rawTargets, rawContents, defaultModel, overwriteUnmanaged, false, false)
 }
 
 func parseSyncSelectionAllowEmptyContents(rawTargets, rawContents []string, defaultModel string, overwriteUnmanaged bool) (syncSelection, error) {
-	return parseSyncSelectionWithContents(rawTargets, rawContents, defaultModel, overwriteUnmanaged, true)
+	return parseSyncSelectionWithOptions(rawTargets, rawContents, defaultModel, overwriteUnmanaged, false, true)
 }
 
-func parseSyncSelectionWithContents(rawTargets, rawContents []string, defaultModel string, overwriteUnmanaged bool, allowEmptyContents bool) (syncSelection, error) {
-	if len(rawTargets) == 0 {
+func parseSyncSelectionWithOptions(rawTargets, rawContents []string, defaultModel string, overwriteUnmanaged, allowEmptyTargets, allowEmptyContents bool) (syncSelection, error) {
+	if len(rawTargets) == 0 && !allowEmptyTargets {
 		return syncSelection{}, errors.New("请至少选择一个工具。")
 	}
 	seenTargets := make(map[string]bool)
