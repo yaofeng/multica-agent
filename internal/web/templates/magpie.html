@@ -50,15 +50,15 @@
 <section class="page">
 <header class="phead">
 <div><h1>Magpie</h1><p class="sub" id="magpie-title-line">{{template "magpie-title-row" .View}}</p></div>
-<div class="pact">{{if .View.GoSync}}<a class="btn" id="magpie-go-sync" href="/harness/sync">去同步</a>{{end}}<button type="button" id="magpie-query-button" class="btn" aria-label="密钥查询">查询密钥</button></div>
+<div class="pact">{{if .View.GoSync}}<a class="btn" id="magpie-go-sync" href="/harness/sync">去同步</a>{{end}}<button type="button" id="magpie-query-button" class="btn" aria-label="刷新页面">刷新</button></div>
 </header>
 <div id="magpie-status-title-src" hidden>{{template "magpie-title-status" .View.Status}}</div>
 
 <article class="card compact" id="magpie-connection-card">
-<header class="chead"><h2>连接</h2><span class="badge {{if or (eq .View.Status.State "takeover") (eq .View.Status.State "inherited")}}ok{{else if or (eq .View.Status.State "manual_recovery") (eq .View.Status.State "disabled")}}warn{{end}}">{{if .View.KeySource}}{{.View.KeySource}}{{else}}未配置{{end}}</span><span class="spacer"></span><button type="button" id="open-magpie-edit" class="btn sm"><svg class="ico"><use href="#i-edit"/></svg>修改连接</button></header>
+<header class="chead"><h2>连接</h2><span class="badge {{if or (eq .View.Status.State "takeover") (eq .View.Status.State "inherited")}}ok{{else if or (eq .View.Status.State "manual_recovery") (eq .View.Status.State "disabled")}}warn{{end}}" id="magpie-key-source-badge">{{if .View.KeySource}}{{.View.KeySource}}{{else}}未配置{{end}}</span><span class="spacer"></span><button type="button" id="open-magpie-edit" class="btn sm"><svg class="ico"><use href="#i-edit"/></svg>修改连接</button></header>
 <dl class="kv cols3">
 <div><dt>服务根地址</dt><dd>{{if .View.Target}}<code>{{.View.Target}}</code>{{else}}未设置{{end}}</dd></div>
-<div><dt>密钥</dt><dd><b id="magpie-key-state">{{if .View.KeyConfigured}}已配置{{else}}未配置{{end}}</b>{{if .View.KeyConfigured}} <span class="muted">（{{.View.KeySource}}）</span>{{end}}</dd></div>
+<div><dt>密钥</dt><dd><b id="magpie-key-state">{{if .View.KeyConfigured}}已配置{{else}}未配置{{end}}</b> <span class="muted" id="magpie-key-source"{{if not .View.KeyConfigured}} hidden{{end}}>{{if .View.KeyConfigured}}（{{.View.KeySource}}）{{end}}</span></dd></div>
 <div><dt>网关版本</dt><dd><b id="magpie-gateway-version">{{if .View.QueryFailure}}查询失败{{else if .View.Query}}{{text .View.Query.Version}}{{else}}尚未查询{{end}}</b></dd></div>
 </dl>
 <div id="magpie-status-body" data-status-state="{{.View.Status.State}}" data-startup-render-status="{{if .View.StartupRender}}{{.View.StartupRender.Status}}{{end}}"{{if not .View.HasStatusContent}} hidden{{end}}>{{template "magpie-status-body" .View}}</div>

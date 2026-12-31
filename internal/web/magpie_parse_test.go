@@ -400,11 +400,14 @@ func TestMagpieTemplateEscapesGatewayContentAndHasExactCopy(t *testing.T) {
 	page := buffer.String()
 	for _, want := range []string{
 		`id="magpie-page"`, `确认 Magpie 操作`, `id="magpie-confirm-cancel" autofocus`,
-		`配置密钥后才能查询用量与额度。`, `配置密钥后才能显示模型目录。`, `查询密钥`, `/harness`,
+		`配置密钥后才能查询用量与额度。`, `配置密钥后才能显示模型目录。`, `id="magpie-query-button"`, `aria-label="刷新页面"`, `刷新`, `/harness`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("page HTML missing %q", want)
 		}
+	}
+	if strings.Contains(page, `查询密钥</button>`) {
+		t.Errorf("page HTML still renders the old query button label:\n%s", page)
 	}
 	if strings.Contains(page, `id="magpie-models-button"`) {
 		t.Errorf("page HTML still renders the manual model refresh button:\n%s", page)

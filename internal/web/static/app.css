@@ -2,6 +2,7 @@
 [hidden]{display:none!important}
 html{-webkit-text-size-adjust:100%}
 html,body{height:100%}
+body:not(.login-body){overflow:hidden}
 :root{--bg:#F5F6F8;--srf:#FFFFFF;--srf2:#F3F4F6;--ln:#E6E8EC;--ln2:#D3D8DF;--tx:#111827;--tx2:#4B5563;--tx3:#5F6B7A;--ac:#4F46E5;--ac2:#EEF2FF;--ac-h:#4338CA;--ok:#059669;--ok-t:#047857;--ok-bg:#ECFDF5;--wn:#D97706;--wn-t:#B45309;--wn-bg:#FFFBEB;--er:#DC2626;--er-t:#B91C1C;--er-bg:#FEF2F2;--in:#2563EB;--in-t:#1D4ED8;--in-bg:#EFF6FF;--ring:rgba(79,70,229,.45);--r:12px;--sh:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.06);--ui:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Segoe UI",sans-serif}
 body{margin:0;font:14px/1.55 var(--ui);color:var(--tx);background:var(--bg);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 h1,h2,h3,h4,p,dl,dd,figure{margin:0}
@@ -28,7 +29,7 @@ code{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:.93em
 .logo{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;background:linear-gradient(135deg,#6366F1,#4338CA);color:#fff;flex:none;box-shadow:0 6px 12px -4px rgba(79,70,229,.55)}
 .logo .ico{width:17px;height:17px}
 .chip{padding:0 7px;border-radius:999px;background:var(--srf2);font-size:12px;font-weight:500;color:var(--tx2);white-space:nowrap;line-height:1.7}
-.shell{display:grid;grid-template-columns:232px minmax(0,1fr);grid-template-rows:auto 1fr auto auto;height:100vh}
+.shell{display:grid;grid-template-columns:232px minmax(0,1fr);grid-template-rows:auto 1fr auto auto;height:100%;overflow:hidden}
 .topbar{display:contents}
 .brand{grid-column:1;grid-row:1;display:flex;align-items:center;gap:10px;padding:18px 16px 16px;background:var(--srf);border-right:1px solid var(--ln)}
 .brand-name{font-weight:650;font-size:15px;letter-spacing:-.01em;white-space:nowrap}

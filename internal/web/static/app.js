@@ -3317,6 +3317,9 @@
     var connectionError = document.getElementById("magpie-connection-error");
     var actionError = document.getElementById("magpie-action-error");
     var queryButton = document.getElementById("magpie-query-button");
+    var keyState = document.getElementById("magpie-key-state");
+    var keySource = document.getElementById("magpie-key-source");
+    var keySourceBadge = document.getElementById("magpie-key-source-badge");
     var queryResult = document.getElementById("magpie-query-result");
     var modelsResult = document.getElementById("magpie-models-result");
     var mcpDirectory = document.getElementById("magpie-mcp-directory");
@@ -3350,6 +3353,7 @@
     var confirmResolve = null;
     var queryPending = false;
     var modelsPending = false;
+    var refreshPending = false;
     var savePending = false;
     var actionPending = false;
     var startupPending = false;
@@ -3628,6 +3632,54 @@
       }
     }
 
+    function applyConnectionView(view) {
+      if (!view) {
+        return;
+      }
+      var state = view.status && view.status.state ? String(view.status.state) : "";
+      if (typeof view.key_configured === "boolean") {
+        if (keyState) {
+          keyState.textContent = view.key_configured ? "已配置" : "未配置";
+        }
+        if (keySource) {
+          var sourceLabel = typeof view.key_source === "string" ? view.key_source : "";
+          if (view.key_configured && sourceLabel) {
+            keySource.textContent = "（" + sourceLabel + "）";
+            keySource.hidden = false;
+          } else {
+            keySource.textContent = "";
+            keySource.hidden = true;
+          }
+        }
+      }
+      if (keySourceBadge) {
+        if (typeof view.key_source === "string") {
+          keySourceBadge.textContent = view.key_source || "未配置";
+        }
+        if (state) {
+          var tone = "";
+          if (state === "takeover" || state === "inherited") {
+            tone = " ok";
+          } else if (state === "manual_recovery" || state === "disabled") {
+            tone = " warn";
+          }
+          keySourceBadge.className = "badge" + tone;
+        }
+      }
+      if (state && statusBody) {
+        statusBody.setAttribute("data-status-state", state);
+      }
+    }
+
+    function updateRefreshButton() {
+      if (!queryButton) {
+        return;
+      }
+      var pending = refreshPending || queryPending || modelsPending || mcpDirectoryPending || mcpHubPending;
+      queryButton.disabled = pending;
+      queryButton.textContent = pending ? "刷新中…" : "刷新";
+    }
+
     function applyResult(data, kind) {
       if (!data) {
         return;
@@ -3648,6 +3700,7 @@
         modelsResult.innerHTML = data.models_html;
         applyModelFilter();
       }
+      applyConnectionView(data.view);
       if (data.view && data.view.status && data.view.status.state) {
         page.setAttribute("data-magpie-state", data.view.status.state);
       }
@@ -3821,10 +3874,7 @@
         return;
       }
       queryPending = true;
-      if (queryButton) {
-        queryButton.disabled = true;
-        queryButton.textContent = "查询中…";
-      }
+      updateRefreshButton();
       setResultProgress(queryResult, "正在查询密钥…");
       return requestJSON("/api/magpie/key/query", {}, 20000).then(function (res) {
         if (!res || res.redirect) {
@@ -3844,10 +3894,7 @@
         resetQueryPresentation();
       }).then(function () {
         queryPending = false;
-        if (queryButton) {
-          queryButton.disabled = false;
-          queryButton.textContent = "查询密钥";
-        }
+        updateRefreshButton();
       });
     }
 
@@ -3856,6 +3903,7 @@
         return;
       }
       modelsPending = true;
+      updateRefreshButton();
       setResultProgress(modelsResult, "正在刷新模型目录…");
       if (searchEmpty) {
         searchEmpty.hidden = true;
@@ -3876,6 +3924,32 @@
         localResultError(modelsResult, err && err.requestTimedOut ? "刷新超时，请重试。" : "无法连接管理服务，请重试。", "models");
       }).then(function () {
         modelsPending = false;
+        updateRefreshButton();
+      });
+    }
+
+    function mcpConfiguredForRefresh() {
+      var body = document.getElementById("magpie-mcp-body");
+      return !!(body && body.getAttribute("data-mcp-configured") === "true");
+    }
+
+    function runRefresh() {
+      if (refreshPending) {
+        return;
+      }
+      refreshPending = true;
+      updateRefreshButton();
+      var jobs = [runQuery(), runModels()];
+      if (mcpConfiguredForRefresh()) {
+        jobs.push(runMCP("directory"));
+        jobs.push(runMCP("hub"));
+      }
+      return Promise.all(jobs).then(function () {
+        refreshPending = false;
+        updateRefreshButton();
+      }, function () {
+        refreshPending = false;
+        updateRefreshButton();
       });
     }
 
@@ -3970,6 +4044,7 @@
       if (mcpFootnote) {
         mcpFootnote.hidden = !mcpHasResultFromView(data.view);
       }
+      applyConnectionView(data.view);
       if (data.view && data.view.status && data.view.status.state) {
         page.setAttribute("data-magpie-state", data.view.status.state);
       }
@@ -3997,6 +4072,7 @@
       } else {
         mcpHubPending = true;
       }
+      updateRefreshButton();
       var epoch = mcpRequestEpoch;
       var hadFocus = !!(button && document.activeElement === button);
       if (button) {
@@ -4027,6 +4103,7 @@
         } else {
           mcpHubPending = false;
         }
+        updateRefreshButton();
         if (hadFocus && epoch === mcpRequestEpoch) {
           var heading = document.getElementById(mcpHeadingId(kind));
           if (heading && heading.focus) {
@@ -4437,7 +4514,8 @@
       });
     }
     if (queryButton) {
-      queryButton.addEventListener("click", runQuery);
+      queryButton.addEventListener("click", runRefresh);
+      updateRefreshButton();
     }
     if (clearButton) {
       clearButton.addEventListener("click", function () {

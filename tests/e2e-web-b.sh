@@ -976,7 +976,7 @@ assert page["status"]["state"] == "unconfigured", page["status"]
 assert page["status"]["label"] == "未配置 Magpie", page["status"]
 assert page.get("target") in ("", None) and page.get("key_configured") is False, page
 html = page_html(client)
-assert "未配置 Magpie" in html and "查询密钥" in html and "尚未开放" not in html
+assert "未配置 Magpie" in html and 'id="magpie-query-button"' in html and ">刷新</button>" in html and "尚未开放" not in html
 assert "配置密钥后才能查询用量与额度。" in html
 assert "配置密钥后才能显示模型目录。" in html
 assert "还没有配置 Magpie 密钥" not in html
