@@ -595,7 +595,9 @@ func TestMagpieTableAndRetryStyles(t *testing.T) {
 	for _, want := range []string{
 		`body:not(.login-body){overflow:hidden}`,
 		`.shell{display:grid;grid-template-columns:232px minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:100%;overflow:hidden}`,
-		`.topbar{grid-column:1;grid-row:1;display:flex;flex-direction:column;min-height:0;overflow-y:auto;background:var(--srf);border-right:1px solid var(--ln)}`,
+		`.topbar{grid-column:1;grid-row:1;display:flex;flex-direction:column;min-height:0;overflow-x:hidden;overflow-y:auto;background:var(--srf);border-right:1px solid var(--ln)}`,
+		`.brand{min-width:0;padding:14px 12px}`,
+		`.brand-name{min-width:0;overflow:hidden;text-overflow:ellipsis}`,
 		`.main{grid-column:2;grid-row:1;min-height:0;overflow:auto;padding:28px 32px;display:flex;flex-direction:column}`,
 		`@media(min-width:1101px) and (max-width:1339px)`,
 		`.magpie-usage .tbl{font-size:13px}`,
