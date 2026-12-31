@@ -6745,6 +6745,64 @@
     assert(env.el("harness-sync-unchanged-count").textContent === "9", "unchanged count not restored after retry");
   });
 
+  scenario("harness sync reload with confirmed empty scope skips auto preview and keeps scope entry", async function () {
+    var env = harnessSyncEnv();
+    env.el("harness-sync-root", "DIV").setAttribute("data-scope-confirmed", "true");
+    ["dsh", "codex", "claude"].forEach(function (tool) {
+      env.el("harness-scope-target-" + tool, "INPUT").checked = false;
+    });
+    ["models", "mcp"].forEach(function (content) {
+      env.el("harness-scope-content-" + content, "INPUT").checked = false;
+    });
+    var state = {
+      keyMode: "ok", modelsMode: "ok", previewCalls: 0,
+      confirmedScope: { targets: [], contents: [] }
+    };
+    var base = harnessSyncResponder(env, state);
+    env.respond = function (req) {
+      if (req.path === "/api/sync/preview" && req.method === "POST") {
+        var body = req.body || {};
+        if (!(body.targets || []).length && !(body.contents || []).length) {
+          return { status: 400, data: { error: "请至少选择一个工具。" } };
+        }
+      }
+      return base(req);
+    };
+    env.load();
+    await env.flush(150);
+    assert(env.requestsTo("/api/sync/preview").length === 0, "confirmed empty scope auto-sent preview");
+    assert(env.el("harness-sync-error").hidden, "confirmed empty scope fell into root error");
+    assert(env.el("harness-sync-loading").hidden, "loading stayed visible on confirmed empty scope");
+    assert(!env.el("harness-sync-clean").hidden, "confirmed empty scope clean card hidden");
+    assert(env.el("harness-sync-clean-title").textContent === "请选择比对范围",
+      "confirmed empty scope title mismatch: " + env.el("harness-sync-clean-title").textContent);
+    assertContains(env.el("harness-sync-scope-open-clean").className, "primary",
+      "confirmed empty scope adjust-scope entry not highlighted");
+    env.el("harness-sync-scope-open-clean").click();
+    await env.flush();
+    var dsh = env.el("harness-scope-target-dsh", "INPUT");
+    var models = env.el("harness-scope-content-models", "INPUT");
+    assert(dsh.checked === false && models.checked === false, "confirmed empty scope reload kept stale checkbox selection");
+    assert(env.el("harness-sync-scope-apply").disabled === true, "empty scope apply should stay disabled until selection");
+    dsh.checked = true;
+    dsh.dispatchEvent({ type: "change" });
+    models.checked = true;
+    models.dispatchEvent({ type: "change" });
+    assert(env.el("harness-sync-scope-apply").disabled === false, "scope apply stayed disabled after selecting tool and content");
+    state.preview = harnessSyncNoDiffFixture(function (preview) {
+      preview.selection = { targets: ["dsh"], contents: ["models"], default_model: "", change_default_model: false };
+      preview.targets = [];
+      return preview;
+    });
+    env.el("harness-sync-scope-apply").click();
+    await env.flush(150);
+    var reqs = env.requestsTo("/api/sync/preview");
+    assert(reqs.length === 1, "scope apply did not send preview after empty reload: " + reqs.length);
+    assert(reqs[0].body.targets.join(",") === "dsh", "scope apply targets = " + JSON.stringify(reqs[0].body.targets));
+    assert(reqs[0].body.contents.join(",") === "models", "scope apply contents = " + JSON.stringify(reqs[0].body.contents));
+    assert(env.el("harness-sync-error").hidden, "valid scope preview after empty reload failed");
+  });
+
   scenario("harness sync empty scope prompts and highlights adjust-scope", async function () {
     var env = harnessSyncEnv();
     var state = { keyMode: "ok", modelsMode: "ok", previewCalls: 0, preview: harnessSyncNoDiffFixture() };

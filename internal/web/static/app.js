@@ -6239,8 +6239,14 @@
         return null;
       });
     }
+    function scopeConfirmedOnPage() {
+      return !!(root && root.getAttribute && root.getAttribute("data-scope-confirmed") === "true");
+    }
+    function scopeSelectionEmpty(selection) {
+      return !selection || !(selection.targets || []).length || !(selection.contents || []).length;
+    }
     function initialSelection() {
-      var scopeConfirmed = !!(root && root.getAttribute && root.getAttribute("data-scope-confirmed") === "true");
+      var scopeConfirmed = scopeConfirmedOnPage();
       var targets = [];
       for (var i = 0; i < targetBoxes.length; i++) {
         if (!scopeConfirmed || targetBoxes[i].checked) targets.push(targetBoxes[i].value);
@@ -6263,9 +6269,9 @@
     }
     function loadConfirmedScope() {
       return harnessRequest("GET", "/api/sync", null, 15000).then(function (res) {
-        if (res.ok && res.data && res.data.confirmed_scope && res.data.confirmed_scope.targets) {
+        if (res.ok && res.data && res.data.confirmed_scope) {
           var cs = res.data.confirmed_scope;
-          state.confirmedTargets = cs.targets.slice();
+          state.confirmedTargets = (cs.targets || []).slice();
           state.confirmedContents = (cs.contents || []).slice();
           if (hasMCPUI) {
             state.confirmedMCPMode = cs.mcp_mode || "";
@@ -6831,8 +6837,8 @@
           state.resultTargets = (ls.targets || (res.data.confirmed_scope && res.data.confirmed_scope.targets) || []).slice();
           state.resultContents = (ls.contents || (res.data.confirmed_scope && res.data.confirmed_scope.contents) || []).slice();
           state.resultSource = res.data.source || null;
-          if (res.data.confirmed_scope && res.data.confirmed_scope.targets) {
-            state.confirmedTargets = res.data.confirmed_scope.targets.slice();
+          if (res.data.confirmed_scope) {
+            state.confirmedTargets = (res.data.confirmed_scope.targets || []).slice();
             state.confirmedContents = (res.data.confirmed_scope.contents || []).slice();
           }
           renderResult(ls.items || [], ls.status, ls.detail || ls.label || "", false);
@@ -6850,9 +6856,37 @@
       return;
     }
 
+    function renderConfirmedEmptyScope(selection) {
+      var sel = selection || state.selection || { targets: [], contents: [] };
+      var preview = {
+        selection: {
+          targets: (sel.targets || []).slice(),
+          contents: (sel.contents || []).slice(),
+          default_model: sel.default_model || "",
+          change_default_model: !!sel.change_default_model,
+          overwrite_unmanaged: !!sel.overwrite_unmanaged
+        },
+        targets: [],
+        warnings: [],
+        has_changes: false,
+        changes: 0,
+        total_files: 0,
+        blocked: false,
+        scope_changed: false,
+        scope_only: false,
+        confirmable: false
+      };
+      renderPreview(preview, "", true);
+      if (repreviewBtn) repreviewBtn.disabled = true;
+    }
+
     state.selection = initialSelection();
     writeScope(state.selection);
     loadConfirmedScope();
+    if (scopeConfirmedOnPage() && scopeSelectionEmpty(state.selection)) {
+      renderConfirmedEmptyScope(state.selection);
+      return;
+    }
     refreshAndPreview(state.selection, "", false);
   }
 

@@ -407,8 +407,8 @@ func syncScopeFromState(sync SyncState) *SyncScopeView {
 		return nil
 	}
 	view := &SyncScopeView{
-		Targets:       append([]string(nil), sync.Targets...),
-		Contents:      append([]string(nil), sync.Contents...),
+		Targets:       append([]string{}, sync.Targets...),
+		Contents:      append([]string{}, sync.Contents...),
 		ChangeDefault: sync.ChangeDefault,
 		DefaultModel:  sync.DefaultModel,
 		ConfirmedAt:   sync.ConfirmedAt,
@@ -1694,8 +1694,8 @@ func syncSelectionFromPayload(payload syncTokenPayload) syncSelection {
 
 func syncSelectionView(selection syncSelection) SyncSelectionView {
 	return SyncSelectionView{
-		Targets:            append([]string(nil), selection.Targets...),
-		Contents:           append([]string(nil), selection.Contents...),
+		Targets:            append([]string{}, selection.Targets...),
+		Contents:           append([]string{}, selection.Contents...),
 		DefaultModel:       selection.DefaultModel,
 		ChangeDefault:      selection.ChangeDefault,
 		OverwriteUnmanaged: selection.OverwriteUnmanaged,

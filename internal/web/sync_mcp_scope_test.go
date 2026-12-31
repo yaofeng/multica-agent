@@ -834,3 +834,66 @@ func TestSyncEmptyTargetMCPChangeContract(t *testing.T) {
 		}
 	})
 }
+
+func TestSyncEmptyTargetReloadContract(t *testing.T) {
+	state := &syncMCPTestGateway{}
+	g := newSyncMCPTestGateway(t, state)
+	srv, _ := startSyncTestEnv(t, g, nil)
+	session, csrf := newBAPISession(t, srv)
+	syncQueryAndRefresh(t, srv, session, csrf)
+
+	_, initialToken := syncMCPPreview(t, srv, session, csrf, map[string]any{
+		"targets":      []string{"dsh", "codex"},
+		"contents":     []string{"mcp"},
+		"mcp_mode":     "custom",
+		"mcp_services": []string{"magpie-web-search", "magpie-image-gen", "magpie-vision"},
+	})
+	syncMCPApply(t, srv, session, csrf, initialToken)
+	_, emptyToken := syncMCPPreview(t, srv, session, csrf, map[string]any{
+		"targets":      []string{},
+		"contents":     []string{},
+		"mcp_mode":     "custom",
+		"mcp_services": []string{},
+		"mcp_cleanup":  []string{},
+	})
+	syncMCPApply(t, srv, session, csrf, emptyToken)
+
+	payload := apiJSONCallGet(t, srv, session, "/api/sync")
+	if payload["scope_confirmed"] != true {
+		t.Fatalf("reload scope_confirmed = %v payload=%v", payload["scope_confirmed"], payload)
+	}
+	confirmed, ok := payload["confirmed_scope"].(map[string]any)
+	if !ok {
+		t.Fatalf("reload confirmed_scope = %#v", payload["confirmed_scope"])
+	}
+	targets, ok := confirmed["targets"].([]any)
+	if !ok || len(targets) != 0 {
+		t.Fatalf("reload confirmed_scope.targets = %#v, want empty JSON array", confirmed["targets"])
+	}
+	contents, ok := confirmed["contents"].([]any)
+	if !ok || len(contents) != 0 {
+		t.Fatalf("reload confirmed_scope.contents = %#v, want empty JSON array", confirmed["contents"])
+	}
+
+	page := performRequest(srv, http.MethodGet, "/harness/sync", nil, nil, session)
+	if page.Code != http.StatusOK {
+		t.Fatalf("reload page status = %d", page.Code)
+	}
+	html := page.Body.String()
+	if !strings.Contains(html, `data-scope-confirmed="true"`) {
+		t.Fatal("reload page missing confirmed scope marker")
+	}
+	for _, tool := range []string{"dsh", "codex", "claude"} {
+		if strings.Contains(html, `data-harness-scope-target="`+tool+`" checked`) {
+			t.Fatalf("reload page checked %s target for empty confirmed scope", tool)
+		}
+	}
+
+	code, previewPayload := syncPreviewCall(t, srv, session, csrf, map[string]any{
+		"targets":  []string{},
+		"contents": []string{},
+	})
+	if code != http.StatusBadRequest || previewPayload["error"] != "请至少选择一个工具。" {
+		t.Fatalf("reload-like empty preview code=%d payload=%v, want 400 请至少选择一个工具。", code, previewPayload)
+	}
+}
