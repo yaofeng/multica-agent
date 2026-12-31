@@ -3319,6 +3319,13 @@
     var queryButton = document.getElementById("magpie-query-button");
     var queryResult = document.getElementById("magpie-query-result");
     var modelsResult = document.getElementById("magpie-models-result");
+    var mcpDirectory = document.getElementById("magpie-mcp-directory");
+    var mcpHub = document.getElementById("magpie-mcp-hub");
+    var mcpQueryTime = document.getElementById("magpie-mcp-query-time");
+    var mcpFootnote = document.getElementById("magpie-mcp-footnote");
+    var mcpDirectoryPending = false;
+    var mcpHubPending = false;
+    var mcpRequestEpoch = 0;
     var statusBody = document.getElementById("magpie-status-body");
     var drawer = document.getElementById("magpie-edit-drawer");
     var shell = typeof document.querySelector === "function" ? document.querySelector(".shell") : null;
@@ -3872,6 +3879,163 @@
       });
     }
 
+    function mcpHasResultFromView(view) {
+      return !!(view && (view.mcp_directory || view.mcp_directory_failure || view.mcp_hub || view.mcp_hub_failure));
+    }
+
+    function showMCPLoading(kind) {
+      var container = kind === "directory" ? mcpDirectory : mcpHub;
+      if (!container) {
+        return;
+      }
+      if (kind === "directory") {
+        container.innerHTML = '<section class="mcp-section" aria-labelledby="magpie-mcp-directory-title"><h3 id="magpie-mcp-directory-title" tabindex="-1">服务目录</h3><p class="muted mcp-loading" role="status" aria-live="polite">正在查询服务目录...</p></section>';
+      } else {
+        container.innerHTML = '<section class="mcp-hub" aria-labelledby="magpie-mcp-hub-title"><div class="mcp-hub-head"><h3 id="magpie-mcp-hub-title" tabindex="-1">Hub</h3><p class="muted mcp-loading" role="status" aria-live="polite">正在查询 Hub...</p></div></section>';
+      }
+    }
+
+    function clearMCPResults() {
+      if (mcpDirectory) {
+        mcpDirectory.textContent = "";
+      }
+      if (mcpHub) {
+        mcpHub.textContent = "";
+      }
+      if (mcpQueryTime) {
+        mcpQueryTime.textContent = "目录查询时间";
+        mcpQueryTime.hidden = true;
+      }
+      if (mcpFootnote) {
+        mcpFootnote.hidden = true;
+      }
+      page.setAttribute("data-mcp-directory-status", "none");
+      page.setAttribute("data-mcp-hub-status", "none");
+    }
+
+    function localMCPError(kind, message) {
+      var container = kind === "directory" ? mcpDirectory : mcpHub;
+      if (!container) {
+        return;
+      }
+      container.textContent = "";
+      var section = document.createElement("section");
+      section.className = kind === "directory" ? "mcp-section" : "mcp-hub";
+      var heading = document.createElement("h3");
+      heading.id = kind === "directory" ? "magpie-mcp-directory-title" : "magpie-mcp-hub-title";
+      heading.setAttribute("tabindex", "-1");
+      heading.textContent = kind === "directory" ? "服务目录" : "Hub";
+      section.appendChild(heading);
+      var box = document.createElement("div");
+      box.className = "error mcp-failure";
+      box.setAttribute("role", "alert");
+      var line = document.createElement("p");
+      line.className = "mcp-failure-line";
+      line.textContent = message || "查询失败，请重试。";
+      box.appendChild(line);
+      var retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "btn sm";
+      retry.textContent = "重试";
+      retry.setAttribute("data-magpie-retry", kind === "directory" ? "mcp-directory" : "mcp-hub");
+      retry.setAttribute("aria-label", kind === "directory" ? "重试服务目录查询" : "重试 Hub 查询");
+      box.appendChild(retry);
+      section.appendChild(box);
+      container.appendChild(section);
+      if (mcpFootnote) {
+        mcpFootnote.hidden = false;
+      }
+    }
+
+    function applyMCPResult(data, kind) {
+      if (!data) {
+        return;
+      }
+      if (kind === "directory" && typeof data.directory_html === "string" && mcpDirectory) {
+        mcpDirectory.innerHTML = data.directory_html;
+      }
+      if (kind === "hub" && typeof data.hub_html === "string" && mcpHub) {
+        mcpHub.innerHTML = data.hub_html;
+      }
+      if (kind === "directory" && mcpQueryTime) {
+        var queryTime = typeof data.query_time === "string" ? data.query_time : "";
+        if (queryTime) {
+          mcpQueryTime.textContent = "目录查询时间 " + queryTime;
+          mcpQueryTime.hidden = false;
+        } else {
+          mcpQueryTime.textContent = "目录查询时间";
+          mcpQueryTime.hidden = true;
+        }
+      }
+      if (mcpFootnote) {
+        mcpFootnote.hidden = !mcpHasResultFromView(data.view);
+      }
+      if (data.view && data.view.status && data.view.status.state) {
+        page.setAttribute("data-magpie-state", data.view.status.state);
+      }
+    }
+
+    function mcpHeadingId(kind) {
+      if (kind === "hub") {
+        return document.getElementById("magpie-mcp-hub-title") ? "magpie-mcp-hub-title" : "magpie-mcp-title";
+      }
+      if (document.getElementById("magpie-mcp-directory-title")) {
+        return "magpie-mcp-directory-title";
+      }
+      if (document.getElementById("magpie-mcp-builtin-title")) {
+        return "magpie-mcp-builtin-title";
+      }
+      return "magpie-mcp-title";
+    }
+
+    function runMCP(kind, button) {
+      if (kind === "directory" ? mcpDirectoryPending : mcpHubPending) {
+        return Promise.resolve();
+      }
+      if (kind === "directory") {
+        mcpDirectoryPending = true;
+      } else {
+        mcpHubPending = true;
+      }
+      var epoch = mcpRequestEpoch;
+      var hadFocus = !!(button && document.activeElement === button);
+      if (button) {
+        button.disabled = true;
+        button.textContent = "重试中…";
+      } else {
+        showMCPLoading(kind);
+      }
+      var path = kind === "directory" ? "/api/magpie/mcp/directory" : "/api/magpie/mcp/hub";
+      var htmlKey = kind + "_html";
+      return requestJSON(path, {}, 20000).then(function (res) {
+        if (!res || res.redirect || epoch !== mcpRequestEpoch) {
+          return;
+        }
+        if (!res.ok || !res.data || typeof res.data[htmlKey] !== "string") {
+          localMCPError(kind, firstLineError(res.data, "查询失败，请重试。"));
+          return;
+        }
+        applyMCPResult(res.data, kind);
+      }).catch(function (err) {
+        if (epoch !== mcpRequestEpoch) {
+          return;
+        }
+        localMCPError(kind, err && err.requestTimedOut ? "查询超时，请稍后重试。" : "无法连接管理服务，请重试。");
+      }).then(function () {
+        if (kind === "directory") {
+          mcpDirectoryPending = false;
+        } else {
+          mcpHubPending = false;
+        }
+        if (hadFocus && epoch === mcpRequestEpoch) {
+          var heading = document.getElementById(mcpHeadingId(kind));
+          if (heading && heading.focus) {
+            heading.focus();
+          }
+        }
+      });
+    }
+
     function runStartupRetry(button) {
       if (startupPending) {
         return;
@@ -3993,6 +4157,8 @@
         if (!drawerSaveContextCurrent(startEpoch, target, key)) {
           return null;
         }
+        mcpRequestEpoch += 1;
+        clearMCPResults();
         return requestJSON("/api/magpie/connection/save", { target: target, api_key: key, confirm_token: confirmed.token }, 15000).then(function (saveRes) {
           if (!saveRes || saveRes.redirect) {
             return;
@@ -4045,6 +4211,8 @@
               return null;
             });
           }
+          mcpRequestEpoch += 1;
+          clearMCPResults();
           return requestJSON(actionPath, { confirm_token: token }, 15000).then(function (actionRes) {
             if (!actionRes || actionRes.redirect) {
               return;
@@ -4294,6 +4462,14 @@
             runModels();
             return;
           }
+          if (retry === "mcp-directory") {
+            runMCP("directory", target);
+            return;
+          }
+          if (retry === "mcp-hub") {
+            runMCP("hub", target);
+            return;
+          }
           if (retry === "startup") {
             runStartupRetry(target);
             return;
@@ -4328,6 +4504,20 @@
       if (modelsStatus === "none") {
         autoChain = autoChain.then(function () {
           return runModels();
+        });
+      }
+      var mcpDirectoryStatus = page.getAttribute("data-mcp-directory-status") || "none";
+      var mcpHubStatus = page.getAttribute("data-mcp-hub-status") || "none";
+      if (mcpDirectoryStatus === "none" || mcpHubStatus === "none") {
+        autoChain = autoChain.then(function () {
+          var jobs = [];
+          if (mcpDirectoryStatus === "none") {
+            jobs.push(runMCP("directory"));
+          }
+          if (mcpHubStatus === "none") {
+            jobs.push(runMCP("hub"));
+          }
+          return Promise.all(jobs);
         });
       }
     }

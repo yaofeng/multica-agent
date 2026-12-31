@@ -102,6 +102,8 @@ func parsePageTemplate(name string) (*template.Template, error) {
 		"syncResultKeyHint":      SyncResultKeyHint,
 		"syncRefusalLabel":       syncRefusalLabel,
 		"syncToolName":           SyncToolDisplayNameTemplate,
+		"magpieMCPRetryable":     magpieMCPRetryableFailure,
+		"magpieMCPTone":          magpieMCPFailureTone,
 	}
 	return template.New(name + ".html").Funcs(funcs).Parse(string(data))
 }
@@ -299,6 +301,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/magpie/connection/restore", s.handleMagpieRestore)
 	mux.HandleFunc("POST /api/magpie/key/query", s.handleMagpieKeyQuery)
 	mux.HandleFunc("POST /api/magpie/models/refresh", s.handleMagpieModelsRefresh)
+	mux.HandleFunc("POST /api/magpie/mcp/directory", s.handleMagpieMCPDirectory)
+	mux.HandleFunc("POST /api/magpie/mcp/hub", s.handleMagpieMCPHub)
 	mux.HandleFunc("GET /api/sync", s.handleSyncAPI)
 	mux.HandleFunc("POST /api/sync/preview", s.handleSyncPreview)
 	mux.HandleFunc("POST /api/sync/apply", s.handleSyncApply)

@@ -414,6 +414,55 @@ func (s *Server) handleMagpieModelsRefresh(w http.ResponseWriter, r *http.Reques
 	s.writeMagpieResult(w, view, nil, nil, models, failure)
 }
 
+func (s *Server) writeMagpieMCPResult(w http.ResponseWriter, view MagpiePageView, failure *FailureInfo) {
+	queryTime := ""
+	if view.MCPDirectory != nil {
+		queryTime = view.MCPDirectory.At
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             failure == nil,
+		"failure":        failure,
+		"view":           view,
+		"directory_html": s.renderMagpieFragment("magpie-mcp-directory", view),
+		"hub_html":       s.renderMagpieFragment("magpie-mcp-hub", view),
+		"query_time":     queryTime,
+	})
+}
+
+func (s *Server) handleMagpieMCPDirectory(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	if !requireSessionCSRF(w, r, session) {
+		return
+	}
+	_, failure := s.runtime.magpieMCPDirectory()
+	view := s.runtime.magpiePageView()
+	if failure != nil {
+		view.MCPDirectory = nil
+		view.MCPDirectoryFailure = failure
+	}
+	s.writeMagpieMCPResult(w, view, failure)
+}
+
+func (s *Server) handleMagpieMCPHub(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	if !requireSessionCSRF(w, r, session) {
+		return
+	}
+	_, failure := s.runtime.magpieMCPHub()
+	view := s.runtime.magpiePageView()
+	if failure != nil {
+		view.MCPHub = nil
+		view.MCPHubFailure = failure
+	}
+	s.writeMagpieMCPResult(w, view, failure)
+}
+
 func (s *Server) handleMagpieStartupRetry(w http.ResponseWriter, r *http.Request) {
 	session, ok := s.requireSessionAPI(w, r)
 	if !ok {

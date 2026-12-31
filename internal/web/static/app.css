@@ -1058,3 +1058,56 @@ dialog.harness-side-drawer::backdrop { background: rgba(17,24,39,.28); }
   .cli-drawer{width:100vw;max-width:100vw}
   .cli-meta-list > div,.cli-confirm-grid > div{grid-template-columns:84px minmax(0,1fr)}
 }
+
+/* PPY-105 MCP 服务卡片 */
+.mcp-card{container:mcp-card / inline-size;gap:14px}
+.mcp-query-time{font-size:13px;white-space:normal}
+.mcp-section{display:flex;flex-direction:column;gap:14px;min-width:0}
+.mcp-group{display:flex;flex-direction:column;gap:10px;min-width:0}
+.mcp-group + .mcp-group{border-top:1px solid var(--ln);padding-top:14px}
+.mcp-group-head,.mcp-hub-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.mcp-group-head h3,.mcp-hub-head h3,.mcp-section > h3,.mcp-hub > h3{font-size:15px;font-weight:600;margin:0;letter-spacing:0}
+.mcp-count{font-variant-numeric:tabular-nums}
+.mcp-table{font-size:14px;table-layout:fixed}
+.mcp-col-name{width:24%}
+.mcp-col-id{width:31%}
+.mcp-col-path{width:45%}
+.mcp-table th[scope="col"]{font-size:12px}
+.mcp-table td{padding-top:8px;padding-bottom:8px;line-height:1.4;overflow-wrap:anywhere}
+.mcp-table td code{font-size:13px;white-space:normal;overflow-wrap:anywhere}
+.mcp-table td.mcp-name{font-weight:500}
+.mcp-empty,.mcp-unavailable,.mcp-empty-state,.mcp-loading{margin:0;font-size:14px}
+.mcp-unavailable{color:var(--tx3)}
+.mcp-hub{display:flex;flex-direction:column;gap:10px;min-width:0;border-top:1px solid var(--ln);padding-top:14px}
+.mcp-hub-head .mcp-hub-entry{margin-left:auto;display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--tx2);min-width:0;flex-wrap:wrap}
+.mcp-hub-entry code{font-size:13px;color:var(--tx);overflow-wrap:anywhere}
+.mcp-failure{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:space-between}
+.mcp-table td.mcp-name{overflow-wrap:anywhere}
+.mcp-card .mcp-failure p{margin:0;min-width:0;overflow-wrap:anywhere}
+.mcp-failure .btn{flex:none;margin-top:0}
+.mcp-footnote{display:flex;align-items:flex-start;gap:6px;margin:0;font-size:12.5px;line-height:1.5;color:var(--tx3)}
+.mcp-footnote .ico{width:14px;height:14px;flex:none;margin-top:2px}
+.mcp-card .btn:focus-visible,.mcp-card [tabindex="-1"]:focus-visible{outline:3px solid var(--ring);outline-offset:2px;border-radius:4px}
+@container mcp-card (max-width: 519px){
+  .mcp-table-wrap{overflow:visible}
+  .mcp-table{display:block;font-size:14px;table-layout:auto}
+  .mcp-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+  .mcp-table colgroup{display:none}
+  .mcp-table tbody{display:block}
+  .mcp-table tr.mcp-row{display:block;padding:8px 0;border-bottom:1px solid var(--ln)}
+  .mcp-table tbody tr.mcp-row:last-child{border-bottom:0}
+  .mcp-table td{display:block;border:0;padding:1px 0;width:auto;overflow-wrap:anywhere}
+  .mcp-table td.mcp-id,.mcp-table td.mcp-path{margin-top:2px}
+  .mcp-table td[data-label]::before{content:attr(data-label) " ";color:var(--tx3);font-size:12px;font-weight:400}
+  .mcp-table-external td.mcp-id{display:none}
+  .mcp-hub-head .mcp-hub-entry{margin-left:0;flex-basis:100%}
+  .mcp-query-time{font-size:12px}
+}
+@container mcp-card (max-width: 299px){
+  .mcp-table td[data-label]::before{display:block;margin-bottom:1px}
+  .mcp-table td.mcp-name{font-weight:600;margin-bottom:2px}
+  .mcp-card .chead{align-items:flex-start}
+  .mcp-query-time{flex-basis:100%;white-space:normal}
+  .mcp-hub-entry{flex-direction:column;align-items:flex-start;gap:1px}
+  .mcp-failure{align-items:flex-start}
+}
