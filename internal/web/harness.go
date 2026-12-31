@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
@@ -54,6 +55,21 @@ func emptyHarnessSelection() harnessSelection {
 		Current:  map[string]string{},
 		Previous: map[string]string{},
 	}
+}
+
+// ensureHarnessSelectionMaps keeps any already-read selection data after a
+// non-fatal refresh error and only fills in missing maps.
+func ensureHarnessSelectionMaps(selection harnessSelection) harnessSelection {
+	if selection.Initial == nil {
+		selection.Initial = map[string]string{}
+	}
+	if selection.Current == nil {
+		selection.Current = map[string]string{}
+	}
+	if selection.Previous == nil {
+		selection.Previous = map[string]string{}
+	}
+	return selection
 }
 
 func harnessRoot(cfg Config) string {
@@ -215,11 +231,29 @@ func detectHarnessVersion(cfg Config, tool, versionDir string) string {
 	return ""
 }
 
-func harnessImageVersion(cfg Config, tool string) string {
+// harnessImageVersionLocal reads the preinstalled version marker without ever
+// executing a subprocess. The first paint must stay fast and side-effect free;
+// a missing marker is resolved later by the cached probe path.
+func harnessImageVersionLocal(cfg Config, tool string) string {
 	imageDir := cfg.withDefaults().HarnessImageDir
-	if version := readHarnessVersionFile(filepath.Join(imageDir, tool+".version")); version != "" {
+	return readHarnessVersionFile(filepath.Join(imageDir, tool+".version"))
+}
+
+func harnessImageVersionNeedsProbe(cfg Config, tool string) bool {
+	cfg = cfg.withDefaults()
+	if harnessImageVersionLocal(cfg, tool) != "" {
+		return false
+	}
+	bin := filepath.Join(cfg.HarnessImageDir, "bin", tool)
+	info, err := os.Stat(bin)
+	return err == nil && !info.IsDir()
+}
+
+func harnessImageVersion(cfg Config, tool string) string {
+	if version := harnessImageVersionLocal(cfg, tool); version != "" {
 		return version
 	}
+	imageDir := cfg.withDefaults().HarnessImageDir
 	bin := filepath.Join(imageDir, "bin", tool)
 	if info, err := os.Stat(bin); err == nil && !info.IsDir() {
 		if version, err := probeHarnessVersion(cfg, tool, bin); err == nil {
@@ -233,6 +267,16 @@ func harnessImageVersion(cfg Config, tool string) string {
 // the immutable image initial prefix. It is idempotent and never overwrites a
 // persisted selection or an installed user version.
 func ensureHarnessInitialized(cfg Config) (harnessSelection, error) {
+	return ensureHarnessInitializedWith(cfg, harnessImageVersion)
+}
+
+// ensureHarnessInitializedLocal uses only local version markers and never runs
+// a subprocess probe. The Harness page skeleton uses it for first paint.
+func ensureHarnessInitializedLocal(cfg Config) (harnessSelection, error) {
+	return ensureHarnessInitializedWith(cfg, harnessImageVersionLocal)
+}
+
+func ensureHarnessInitializedWith(cfg Config, resolveImageVersion func(Config, string) string) (harnessSelection, error) {
 	cfg = cfg.withDefaults()
 	if err := os.MkdirAll(harnessBinDir(cfg), 0o755); err != nil {
 		return harnessSelection{}, err
@@ -246,6 +290,24 @@ func ensureHarnessInitialized(cfg Config) (harnessSelection, error) {
 		// fresh and rewrite it from the image initial version.
 		selection = emptyHarnessSelection()
 	}
+	resolvedInitial := make(map[string]string, len(HarnessTools))
+	var resolveMu sync.Mutex
+	var resolveWG sync.WaitGroup
+	for _, tool := range HarnessTools {
+		toolID := tool.ID
+		if toolID != "" && selection.Initial[toolID] != "" {
+			continue
+		}
+		resolveWG.Add(1)
+		go func() {
+			defer resolveWG.Done()
+			version := resolveImageVersion(cfg, toolID)
+			resolveMu.Lock()
+			resolvedInitial[toolID] = version
+			resolveMu.Unlock()
+		}()
+	}
+	resolveWG.Wait()
 	changed := false
 	imageDir := cfg.HarnessImageDir
 	imageBinDir := filepath.Join(imageDir, "bin")
@@ -253,7 +315,7 @@ func ensureHarnessInitialized(cfg Config) (harnessSelection, error) {
 		toolID := tool.ID
 		initialVersion := selection.Initial[toolID]
 		if initialVersion == "" {
-			initialVersion = harnessImageVersion(cfg, toolID)
+			initialVersion = resolvedInitial[toolID]
 		}
 		if initialVersion != "" && selection.Initial[toolID] != initialVersion {
 			selection.Initial[toolID] = initialVersion
@@ -297,7 +359,16 @@ func ensureHarnessInitialized(cfg Config) (harnessSelection, error) {
 	return selection, nil
 }
 
+var harnessBinLinksMu sync.Mutex
+
 func syncHarnessBinLinks(cfg Config, selection harnessSelection) error {
+	// Serialize symlink replacement within the process and use a unique temp
+	// name per call. Concurrent version switches and page/API loads can invoke
+	// this at the same time; a shared ".tmp" name made the rename race and
+	// fail, which used to clear the whole selection fallback.
+	harnessBinLinksMu.Lock()
+	defer harnessBinLinksMu.Unlock()
+
 	if err := os.MkdirAll(harnessBinDir(cfg), 0o755); err != nil {
 		return err
 	}
@@ -320,8 +391,7 @@ func syncHarnessBinLinks(cfg Config, selection harnessSelection) error {
 			}
 		}
 		target := filepath.Join("..", "versions", toolID, version, "bin", toolID)
-		tmp := link + ".tmp"
-		_ = os.Remove(tmp)
+		tmp := fmt.Sprintf("%s.tmp.%d.%d", link, os.Getpid(), time.Now().UnixNano())
 		if err := os.Symlink(target, tmp); err != nil {
 			return err
 		}
@@ -392,6 +462,7 @@ type HarnessToolView struct {
 	MissingFiles    []string                  `json:"missing_files,omitempty"`
 	LatestKnown     bool                      `json:"latest_known"`
 	RegistryError   string                    `json:"registry_error,omitempty"`
+	VersionPending  bool                      `json:"version_pending,omitempty"`
 	Versions        []HarnessVersionView      `json:"versions,omitempty"`
 	Dependencies    []HarnessDependencyView   `json:"dependencies,omitempty"`
 }
@@ -600,10 +671,27 @@ func (v HarnessPageView) ShowStartupBanner() bool {
 	return v.Startup != nil && v.Startup.NeedsAttention()
 }
 
+// DependenciesPending reports whether dependency probes have not completed
+// yet. Placeholder rows carry no verdict and must not enable repair actions.
+func (v HarnessPageView) DependenciesPending() bool {
+	if len(v.Dependencies) == 0 {
+		return false
+	}
+	for _, dep := range v.Dependencies {
+		if dep.Pending {
+			return true
+		}
+	}
+	return false
+}
+
 // DependenciesNeedRepair reports whether any required runtime dependency
 // (Node/npm/pnpm) is missing or unusable. Corepack is optional and never blocks.
 func (v HarnessPageView) DependenciesNeedRepair() bool {
 	for _, dep := range v.Dependencies {
+		if dep.Pending {
+			continue
+		}
 		if dep.Required && !dep.Available {
 			return true
 		}
@@ -615,6 +703,9 @@ func (v HarnessPageView) DependenciesNeedRepair() bool {
 // meaningful path to try: Node must be usable (repair never installs Node) and
 // at least one of npm/pnpm must be missing or unavailable.
 func (v HarnessPageView) DependenciesCanRepair() bool {
+	if v.DependenciesPending() {
+		return false
+	}
 	nodeAvailable := false
 	targetMissing := false
 	for _, dep := range v.Dependencies {
@@ -631,6 +722,9 @@ func (v HarnessPageView) DependenciesCanRepair() bool {
 }
 
 func (v HarnessPageView) DependenciesTone() string {
+	if v.DependenciesPending() {
+		return "muted"
+	}
 	if v.DependenciesNeedRepair() {
 		return "warn"
 	}
@@ -638,6 +732,9 @@ func (v HarnessPageView) DependenciesTone() string {
 }
 
 func (v HarnessPageView) DependenciesLabel() string {
+	if v.DependenciesPending() {
+		return "加载中…"
+	}
 	if v.DependenciesNeedRepair() {
 		return "需要处理"
 	}

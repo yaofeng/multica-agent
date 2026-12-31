@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -20,6 +21,7 @@ const (
 	harnessDepStateOK          = "ok"
 	harnessDepStateMissing     = "missing"
 	harnessDepStateUnavailable = "unavailable"
+	harnessDepStatePending     = "pending"
 
 	harnessNpmBundleEnv             = "MULTICA_NPM_BUNDLE"
 	harnessPnpmBundleEnv            = "MULTICA_PNPM_BUNDLE"
@@ -51,6 +53,7 @@ type HarnessDependencyView struct {
 	Required   bool   `json:"required"`
 	State      string `json:"state"`
 	Available  bool   `json:"available"`
+	Pending    bool   `json:"pending,omitempty"`
 	Path       string `json:"path,omitempty"`
 	Display    string `json:"display,omitempty"`
 	Version    string `json:"version,omitempty"`
@@ -74,6 +77,9 @@ func (v HarnessDependencyView) Label() string {
 }
 
 func (v HarnessDependencyView) StateLabel() string {
+	if v.Pending || v.State == harnessDepStatePending {
+		return "加载中…"
+	}
 	switch v.State {
 	case harnessDepStateOK:
 		return "可用"
@@ -87,6 +93,9 @@ func (v HarnessDependencyView) StateLabel() string {
 }
 
 func (v HarnessDependencyView) Tone() string {
+	if v.Pending || v.State == harnessDepStatePending {
+		return "muted"
+	}
 	if v.Available {
 		return "ok"
 	}
@@ -94,6 +103,9 @@ func (v HarnessDependencyView) Tone() string {
 }
 
 func (v HarnessDependencyView) StatusText() string {
+	if v.Pending || v.State == harnessDepStatePending {
+		return "加载中…"
+	}
 	if !v.Available {
 		return v.StateLabel()
 	}
@@ -231,14 +243,37 @@ func verifyHarnessDependencyDirectContext(parent context.Context, cfg Config, ba
 	return probeDependencyPathDirectContext(parent, cfg, baseEnv, name, resolved, timeout)
 }
 
+func pendingHarnessDependencyViews() []HarnessDependencyView {
+	names := harnessDependencyNames()
+	views := make([]HarnessDependencyView, 0, len(names))
+	for _, name := range names {
+		views = append(views, HarnessDependencyView{
+			Name:     name,
+			Required: name != "corepack",
+			State:    harnessDepStatePending,
+			Pending:  true,
+		})
+	}
+	return views
+}
+
 func harnessDependencyViews(cfg Config, baseEnv []string) []HarnessDependencyView {
 	cfg = cfg.withDefaults()
-	views := make([]HarnessDependencyView, 0, 4)
-	states := make(map[string]HarnessDependencyView, 4)
-	for _, name := range harnessDependencyNames() {
-		view := probeHarnessDependency(cfg, baseEnv, name)
-		states[name] = view
-		views = append(views, view)
+	names := harnessDependencyNames()
+	views := make([]HarnessDependencyView, len(names))
+	var wait sync.WaitGroup
+	for index, name := range names {
+		index, name := index, name
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			views[index] = probeHarnessDependency(cfg, baseEnv, name)
+		}()
+	}
+	wait.Wait()
+	states := make(map[string]HarnessDependencyView, len(views))
+	for _, view := range views {
+		states[view.Name] = view
 	}
 	for i := range views {
 		views[i].RepairHint = dependencyRepairHint(cfg, views[i], states)

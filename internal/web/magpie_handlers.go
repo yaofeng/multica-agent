@@ -194,6 +194,7 @@ func (s *Server) handleMagpieSave(w http.ResponseWriter, r *http.Request) {
 		s.writeRuntimeMutationError(w, err)
 		return
 	}
+	s.invalidateHarnessProbeCache()
 	writeJSON(w, http.StatusOK, s.runtime.magpiePageView())
 }
 

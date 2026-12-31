@@ -98,8 +98,8 @@ func TestSyncPageStaticMarkupAndScript(t *testing.T) {
 	if strings.Contains(page, "尚未开放") || strings.Contains(page, "placeholder") {
 		t.Error("sync.html still references placeholder page")
 	}
-	if strings.Count(page, "<script") != 1 || !strings.Contains(page, `<script src="/static/app.js" defer></script>`) {
-		t.Error("sync.html must only load the shared app.js script")
+	if strings.Count(page, "<script") != 1 || !strings.Contains(page, `<script src="{{assetURL "app.js"}}" defer></script>`) {
+		t.Error("sync.html must only load the versioned shared app.js script")
 	}
 	if strings.Contains(page, "style=") || strings.Contains(page, "onclick=") || strings.Contains(page, "onsubmit=") {
 		t.Error("sync.html must not contain inline styles or handlers")

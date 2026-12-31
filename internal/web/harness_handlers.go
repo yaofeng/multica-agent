@@ -105,7 +105,144 @@ func refreshHarnessRegistry(ctx context.Context, cfg Config) harnessRegistryCach
 	return cache
 }
 
+const (
+	harnessDependencyProbeTTL   = 30 * time.Second
+	harnessDaemonStatusTTL      = 15 * time.Second
+	harnessDaemonRuntimeTTL     = 15 * time.Second
+	harnessImageVersionProbeTTL = 5 * time.Minute
+)
+
+type harnessDaemonStatusProbe struct {
+	running bool
+	checked bool
+	status  sanitizedDaemonStatus
+	env     []string
+}
+
+// invalidateHarnessProbeCache drops every cached subprocess probe result. It
+// is called after explicit refreshes and state-changing operations (dependency
+// repair, version switch, daemon start/stop/restart, DSH bundle upload) so the
+// next request probes fresh data instead of serving an old TTL entry.
+func (s *Server) invalidateHarnessProbeCache() {
+	if s == nil || s.harnessProbes == nil {
+		return
+	}
+	s.harnessProbes.invalidate()
+}
+
+func (s *Server) cachedHarnessDependencies(cfg Config) []HarnessDependencyView {
+	views, err := harnessProbeCached(s.harnessProbes, "deps", harnessDependencyProbeTTL, func() ([]HarnessDependencyView, error) {
+		return harnessDependencyViews(cfg, nil), nil
+	})
+	if err != nil {
+		return pendingHarnessDependencyViews()
+	}
+	return views
+}
+
+func (s *Server) cachedHarnessDaemonStatus(cfg Config) harnessDaemonStatusProbe {
+	probe, err := harnessProbeCached(s.harnessProbes, "daemon-status", harnessDaemonStatusTTL, func() (harnessDaemonStatusProbe, error) {
+		return s.probeHarnessDaemonStatus(cfg), nil
+	})
+	if err != nil {
+		return harnessDaemonStatusProbe{}
+	}
+	return probe
+}
+
+func (s *Server) probeHarnessDaemonStatus(cfg Config) harnessDaemonStatusProbe {
+	var out harnessDaemonStatusProbe
+	if s.runtime == nil || s.runtime.daemon == nil {
+		return out
+	}
+	out.running = s.runtime.daemon.LivenessView().Running
+	if !out.running {
+		return out
+	}
+	mode, target := s.runtime.harnessDaemonDiscoveryContext()
+	out.env = daemonEnvironment(cfg, mode, target)
+	if status, ok := s.runtime.daemon.queryStatus(mode, target); ok {
+		out.status = status
+		out.checked = true
+		if processEnv, ok := readDaemonProcessDiscoveryEnv(status.PID); ok {
+			out.env = processEnv
+		}
+	}
+	return out
+}
+
+func pendingHarnessImageVersionTools(cfg Config, selection harnessSelection) []string {
+	var out []string
+	for _, tool := range HarnessTools {
+		if selection.Initial[tool.ID] != "" {
+			continue
+		}
+		if harnessImageVersionNeedsProbe(cfg, tool.ID) {
+			out = append(out, tool.ID)
+		}
+	}
+	return out
+}
+
+func (s *Server) cachedHarnessImageVersions(cfg Config, tools []string) map[string]string {
+	if len(tools) == 0 {
+		return nil
+	}
+	key := "image-versions:" + strings.Join(tools, ",")
+	versions, err := harnessProbeCached(s.harnessProbes, key, harnessImageVersionProbeTTL, func() (map[string]string, error) {
+		out := make(map[string]string, len(tools))
+		var mu sync.Mutex
+		var wait sync.WaitGroup
+		for _, toolID := range tools {
+			toolID := toolID
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				if version := harnessImageVersion(cfg, toolID); version != "" {
+					mu.Lock()
+					out[toolID] = version
+					mu.Unlock()
+				}
+			}()
+		}
+		wait.Wait()
+		return out, nil
+	})
+	if err != nil {
+		return nil
+	}
+	return versions
+}
+
+func (s *Server) cachedHarnessDaemonRuntime(cfg Config, selection harnessSelection, tool HarnessTool, toolView HarnessToolView, status harnessDaemonStatusProbe) HarnessDaemonRuntimeView {
+	key := "daemon-runtime:" + tool.ID + ":" + toolView.CurrentVersion + ":" + toolView.CLIPath
+	if status.running {
+		key += ":running"
+	}
+	if status.checked {
+		key += ":checked"
+	}
+	runtimeView, err := harnessProbeCached(s.harnessProbes, key, harnessDaemonRuntimeTTL, func() (HarnessDaemonRuntimeView, error) {
+		return buildHarnessDaemonRuntime(cfg, tool, toolView, selection, status.status, status.checked, status.running, status.env), nil
+	})
+	if err != nil {
+		return pendingHarnessDaemonRuntimeView(toolView)
+	}
+	return runtimeView
+}
+
 func (s *Server) harnessPageView(sessionID string) HarnessPageView {
+	return s.harnessPageViewWithProbes(sessionID, true)
+}
+
+// harnessPageViewLocal is the first-paint view: it reads only local state and
+// never executes subprocess probes. Probe-dependent areas carry Pending
+// placeholders that the browser fills from GET /api/harness.
+func (s *Server) harnessPageViewLocal(sessionID string) HarnessPageView {
+	return s.harnessPageViewWithProbes(sessionID, false)
+}
+
+func (s *Server) harnessPageViewWithProbes(sessionID string, probes bool) HarnessPageView {
 	cfg := s.cfg.withDefaults()
 	view := HarnessPageView{
 		NativeMode:  cfg.NativeMode,
@@ -116,84 +253,83 @@ func (s *Server) harnessPageView(sessionID string) HarnessPageView {
 	if cfg.NativeMode {
 		view.Container = "主机 · " + cfg.Username() + " 可管理"
 	}
-	selection, err := ensureHarnessInitialized(cfg)
+	selection, err := ensureHarnessInitializedLocal(cfg)
 	if err != nil {
-		selection = emptyHarnessSelection()
+		// Keep the selection that was already read. Link refresh failures should
+		// not discard known versions and blank the page; only fill missing maps.
+		selection = ensureHarnessSelectionMaps(selection)
 	}
-	var daemonRunning, daemonChecked bool
-	var daemonStatus sanitizedDaemonStatus
-	var daemonEnv []string
 	if s.runtime != nil {
 		view.ReadOnly = s.runtime.harnessPageReadOnly()
-		if s.runtime.daemon != nil {
-			daemonRunning = s.runtime.daemon.LivenessView().Running
-			if daemonRunning {
-				mode, target := s.runtime.harnessDaemonDiscoveryContext()
-				daemonEnv = daemonEnvironment(cfg, mode, target)
-				if status, ok := s.runtime.daemon.queryStatus(mode, target); ok {
-					daemonStatus = status
-					daemonChecked = true
-					if processEnv, ok := readDaemonProcessDiscoveryEnv(status.PID); ok {
-						daemonEnv = processEnv
-					}
+	}
+
+	var dependencies []HarnessDependencyView
+	var daemonStatus harnessDaemonStatusProbe
+	var depsDone, daemonDone chan struct{}
+	if probes {
+		depsDone = make(chan struct{})
+		go func() {
+			defer close(depsDone)
+			dependencies = s.cachedHarnessDependencies(cfg)
+		}()
+		daemonDone = make(chan struct{})
+		go func() {
+			defer close(daemonDone)
+			daemonStatus = s.cachedHarnessDaemonStatus(cfg)
+		}()
+		if needed := pendingHarnessImageVersionTools(cfg, selection); len(needed) > 0 {
+			detected := s.cachedHarnessImageVersions(cfg, needed)
+			refreshed, refreshErr := ensureHarnessInitializedWith(cfg, func(c Config, toolID string) string {
+				if version := detected[toolID]; version != "" {
+					return version
 				}
+				return harnessImageVersionLocal(c, toolID)
+			})
+			if refreshErr != nil {
+				refreshed = ensureHarnessSelectionMaps(refreshed)
 			}
+			selection = refreshed
 		}
 	}
 	cache := readHarnessRegistryCache(cfg)
-	dependencies := harnessDependencyViews(cfg, nil)
-	view.Dependencies = dependencies
+	pendingDeps := pendingHarnessDependencyViews()
+	views := make([]HarnessToolView, 0, len(HarnessTools))
 	for _, tool := range HarnessTools {
 		toolView := buildHarnessToolView(cfg, selection, tool)
-		toolView.Dependencies = dependencies
-		if cached, ok := cache.Tools[tool.ID]; ok {
-			toolView.LatestVersion = cached.Latest
-			toolView.RegistryError = cached.Error
-			if cached.Latest != "" {
-				toolView.LatestKnown = true
-			}
-			var known []string
-			for _, version := range cached.Versions {
-				if isPrereleaseVersion(version) {
-					continue
-				}
-				known = append(known, version)
-			}
-			// Include locally known versions even if absent from the cache.
-			for _, local := range []string{toolView.CurrentVersion, toolView.PreviousVersion, toolView.InitialVersion} {
-				if local != "" {
-					found := false
-					for _, existing := range known {
-						if existing == local {
-							found = true
-							break
-						}
-					}
-					if !found {
-						known = append(known, local)
-					}
-				}
-			}
-			known = sortHarnessVersionsDesc(known)
-			toolView.Versions = harnessVersionOptions(selection, tool.ID, known, toolView.Compatibility)
-			if toolView.LatestVersion == "" {
-				for _, version := range known {
-					if !isPrereleaseVersion(version) {
-						toolView.LatestVersion = version
-						toolView.LatestKnown = true
-						break
-					}
-				}
-			}
-		} else if toolView.CurrentVersion != "" {
-			// Local-only known versions before the first registry refresh.
-			toolView.Versions = harnessVersionOptions(selection, tool.ID, sortHarnessVersionsDesc(compactStrings(
-				toolView.InitialVersion, toolView.PreviousVersion, toolView.CurrentVersion,
-			)), toolView.Compatibility)
+		if !probes {
+			toolView.VersionPending = selection.Initial[tool.ID] == "" && selection.Current[tool.ID] == "" && harnessImageVersionNeedsProbe(cfg, tool.ID)
 		}
-		toolView.DaemonRuntime = buildHarnessDaemonRuntime(cfg, tool, toolView, selection, daemonStatus, daemonChecked, daemonRunning, daemonEnv)
-		view.Tools = append(view.Tools, toolView)
+		applyHarnessRegistryCacheView(selection, cache, &toolView)
+		if !probes {
+			toolView.Dependencies = pendingDeps
+			toolView.DaemonRuntime = pendingHarnessDaemonRuntimeView(toolView)
+		}
+		views = append(views, toolView)
 	}
+	if probes {
+		<-depsDone
+		<-daemonDone
+		runtimes := make([]HarnessDaemonRuntimeView, len(views))
+		var wait sync.WaitGroup
+		for index := range views {
+			index := index
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				tool, _ := harnessToolByID(views[index].ID)
+				runtimes[index] = s.cachedHarnessDaemonRuntime(cfg, selection, tool, views[index], daemonStatus)
+			}()
+		}
+		wait.Wait()
+		for index := range views {
+			views[index].Dependencies = dependencies
+			views[index].DaemonRuntime = runtimes[index]
+		}
+		view.Dependencies = dependencies
+	} else {
+		view.Dependencies = pendingDeps
+	}
+	view.Tools = views
 	if s.runtime != nil {
 		magpieView := s.runtime.magpiePageView()
 		view.MagpieState = magpieView.Status.State
@@ -205,6 +341,55 @@ func (s *Server) harnessPageView(sessionID string) HarnessPageView {
 		view.LastSync = syncView.LastSync
 	}
 	return view
+}
+
+func applyHarnessRegistryCacheView(selection harnessSelection, cache harnessRegistryCache, toolView *HarnessToolView) {
+	cached, ok := cache.Tools[toolView.ID]
+	if ok {
+		toolView.LatestVersion = cached.Latest
+		toolView.RegistryError = cached.Error
+		if cached.Latest != "" {
+			toolView.LatestKnown = true
+		}
+		var known []string
+		for _, version := range cached.Versions {
+			if isPrereleaseVersion(version) {
+				continue
+			}
+			known = append(known, version)
+		}
+		// Include locally known versions even if absent from the cache.
+		for _, local := range []string{toolView.CurrentVersion, toolView.PreviousVersion, toolView.InitialVersion} {
+			if local != "" {
+				found := false
+				for _, existing := range known {
+					if existing == local {
+						found = true
+						break
+					}
+				}
+				if !found {
+					known = append(known, local)
+				}
+			}
+		}
+		known = sortHarnessVersionsDesc(known)
+		toolView.Versions = harnessVersionOptions(selection, toolView.ID, known, toolView.Compatibility)
+		if toolView.LatestVersion == "" {
+			for _, version := range known {
+				if !isPrereleaseVersion(version) {
+					toolView.LatestVersion = version
+					toolView.LatestKnown = true
+					break
+				}
+			}
+		}
+	} else if toolView.CurrentVersion != "" {
+		// Local-only known versions before the first registry refresh.
+		toolView.Versions = harnessVersionOptions(selection, toolView.ID, sortHarnessVersionsDesc(compactStrings(
+			toolView.InitialVersion, toolView.PreviousVersion, toolView.CurrentVersion,
+		)), toolView.Compatibility)
+	}
 }
 
 func compactStrings(values ...string) []string {
@@ -457,12 +642,13 @@ func (s *Server) handleHarnessPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	view := s.harnessPageView(session.id)
+	view := s.harnessPageViewLocal(session.id)
 	if r.URL.Query().Get("refresh") == "1" {
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		refreshHarnessRegistry(ctx, s.cfg)
 		cancel()
-		view = s.harnessPageView(session.id)
+		s.invalidateHarnessProbeCache()
+		view = s.harnessPageViewLocal(session.id)
 	}
 	s.renderTemplate(w, http.StatusOK, s.harnessTmpl, harnessPageData{
 		View:  view,
@@ -481,6 +667,7 @@ func (s *Server) handleHarnessAPI(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		refreshHarnessRegistry(ctx, s.cfg)
 		cancel()
+		s.invalidateHarnessProbeCache()
 	}
 	writeJSON(w, http.StatusOK, s.harnessPageView(session.id))
 }
@@ -496,6 +683,7 @@ func (s *Server) handleHarnessRefresh(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	cache := refreshHarnessRegistry(ctx, s.cfg)
+	s.invalidateHarnessProbeCache()
 	view := s.harnessPageView(session.id)
 	writeJSON(w, http.StatusOK, map[string]any{"view": view, "registry": cache})
 }
@@ -585,6 +773,7 @@ func (s *Server) handleHarnessVersionApply(w http.ResponseWriter, r *http.Reques
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
 	result := applyHarnessVersion(ctx, s.cfg.withDefaults(), tool, action, req.Version)
+	s.invalidateHarnessProbeCache()
 	status := http.StatusOK
 	if !result.OK && result.Error != "" && (action == harnessActionInstall || action == harnessActionSwitch) {
 		if !harnessVersionPattern.MatchString(normalizeHarnessVersion(req.Version)) || strings.TrimSpace(req.Version) == "" {
@@ -649,6 +838,7 @@ func (s *Server) handleHarnessDepsRepair(w http.ResponseWriter, r *http.Request)
 	ctx, cancel := context.WithTimeout(r.Context(), harnessDependencyRepairTotalWait)
 	defer cancel()
 	report := repairHarnessDependencies(ctx, s.cfg.withDefaults(), nil, tools)
+	s.invalidateHarnessProbeCache()
 	writeJSON(w, http.StatusOK, report)
 }
 

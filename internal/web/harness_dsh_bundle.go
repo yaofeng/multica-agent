@@ -166,6 +166,7 @@ func (s *Server) handleHarnessDSHBundleUpload(w http.ResponseWriter, r *http.Req
 		message = "已保存 DSH runtime bundle；安装 DSH 后会用它自动初始化 multica profile。"
 	}
 	profile := dshProfileViewForConfig(cfg)
+	s.invalidateHarnessProbeCache()
 	payload := map[string]any{
 		"ok":        true,
 		"saved":     true,

@@ -7323,6 +7323,236 @@
     assert(env.reloads === 1, "long dependency repair success did not reload the page");
   });
 
+  scenario("harness live data fills placeholders, surfaces failure, and retries", async function () {
+    var env = harnessPageEnv("dsh", "DSH");
+    var page = env.el("harness-page", "MAIN");
+    var depsCard = env.el("harness-deps-card", "SECTION");
+    depsCard.setAttribute("data-deps-needs-repair", "false");
+    depsCard.setAttribute("data-deps-pending", "true");
+    var overall = env.el("harness-deps-overall", "SPAN");
+    overall.textContent = "加载中…";
+    var repair = env.el("harness-deps-repair", "BUTTON");
+    repair.hidden = true;
+    env.el("harness-deps-repair-error", "P").hidden = true;
+    env.el("harness-deps-repair-status", "P").hidden = true;
+    var liveError = env.el("harness-live-error", "DIV");
+    liveError.hidden = true;
+    env.el("harness-live-error-text", "SPAN");
+    var retry = env.el("harness-live-retry", "BUTTON");
+    var detectedAt = env.el("harness-detected-at", "TIME");
+    var card = env.el("harness-card-dsh", "ARTICLE");
+    card.setAttribute("data-version-pending", "true");
+    var current = env.el("harness-current-dsh", "STRONG");
+    current.textContent = "加载中…";
+    env.el("harness-detail-current-dsh", "DD").textContent = "加载中…";
+    env.el("harness-detail-initial-dsh", "DD").textContent = "加载中…";
+
+    var depItems = [];
+    function depItem(name) {
+      var item = env.el("harness-dep-" + name, "DIV");
+      var status = env.el("harness-dep-status-" + name, "SPAN");
+      var path = env.el("harness-dep-path-" + name, "CODE");
+      var detail = env.el("harness-dep-detail-" + name, "P");
+      var hint = env.el("harness-dep-hint-" + name, "P");
+      item.statusEl = status;
+      item.querySelector = function (sel) {
+        if (sel === "[data-harness-dep-status]") return status;
+        if (sel === "[data-harness-dep-path]") return path;
+        if (sel === "[data-harness-dep-detail]") return detail;
+        if (sel === "[data-harness-dep-hint]") return hint;
+        return null;
+      };
+      depItems.push(item);
+      return item;
+    }
+    depItem("node");
+    depItem("npm");
+    depItem("pnpm");
+    depItem("corepack");
+    var baseQuery = page.querySelectorAll;
+    page.querySelectorAll = function (sel) {
+      if (sel === "[data-harness-dep]") return depItems;
+      if (sel === "[data-harness-detail-dep]") return [];
+      if (sel === "[data-harness-detail-daemon]") return [];
+      return baseQuery(sel);
+    };
+
+    var failLive = true;
+    env.respond = function (req) {
+      if (req.path === "/api/harness" && req.method === "GET") {
+        if (failLive) return { status: 500, data: { error: "synthetic failure" } };
+        return {
+          status: 200,
+          data: {
+            generated_at: "2026-12-31T08:00:00Z",
+            dependencies: [
+              { name: "node", required: true, state: "ok", available: true, version: "24.0.0", display: "/opt/node/bin/node" },
+              { name: "npm", required: true, state: "ok", available: true, version: "11.8.0" },
+              { name: "pnpm", required: true, state: "ok", available: true, version: "10.34.10" },
+              { name: "corepack", required: false, state: "missing", available: false }
+            ],
+            tools: [{
+              id: "dsh", name: "DSH", install_source: "镜像预装",
+              initial_version: "2.0.0", current_version: "2.1.0", latest_version: "2.2.0",
+              previous_version: "2.0.0", latest_known: true, version_pending: false,
+              daemon_runtime: { pending: false, daemon_running: false, checked: false, needs_restart: false }
+            }]
+          }
+        };
+      }
+      return { status: 404, data: { error: "unexpected " + req.method + " " + req.path } };
+    };
+
+    env.load();
+    await env.flush(80);
+    assert(page.getAttribute("data-harness-live-state") === "failed", "failed live load state = " + page.getAttribute("data-harness-live-state"));
+    assert(liveError.hidden === false, "live failure banner stayed hidden");
+    assertContains(env.el("harness-live-error-text").textContent, "加载失败", "live failure banner missing failure text");
+    assert(retry.disabled === false, "live retry stayed disabled after failure");
+    assertContains(overall.textContent, "加载失败", "dependency overall did not show failure");
+    assertContains(current.textContent, "加载失败", "version placeholder did not show failure");
+    assertContains(depItems[0].statusEl.textContent, "加载失败", "dependency item did not show failure");
+
+    failLive = false;
+    retry.click();
+    await env.flush(80);
+    assert(page.getAttribute("data-harness-live-state") === "ready", "ready live load state = " + page.getAttribute("data-harness-live-state"));
+    assert(liveError.hidden === true, "live failure banner did not hide after retry");
+    assert(retry.disabled === false, "live retry stuck disabled after success");
+    assertContains(overall.textContent, "依赖就绪", "dependency overall not filled after retry");
+    assert(depsCard.getAttribute("data-deps-pending") === "false", "deps pending flag not cleared");
+    assert(depsCard.getAttribute("data-deps-needs-repair") === "false", "deps repair flag wrong after fill");
+    assertContains(depItems[0].statusEl.textContent, "可用 · 24.0.0", "node dependency status not filled");
+    assertContains(depItems[3].statusEl.textContent, "未检测到", "corepack dependency status not filled");
+    assert(current.textContent === "2.1.0", "current version not filled: " + current.textContent);
+    assert(env.el("harness-detail-current-dsh").textContent === "2.1.0", "detail current version not filled");
+    assert(env.el("harness-detail-initial-dsh").textContent === "2.0.0", "detail initial version not filled");
+    assert(detectedAt.textContent.length > 0, "detected timestamp not filled");
+    assert(detectedAt.getAttribute("datetime") === "2026-12-31T08:00:00Z", "detected timestamp datetime not filled");
+    assert(repair.hidden === true, "repair button stayed visible when dependencies are healthy");
+  });
+
+  scenario("harness live data fills the detail drawer and resets/fails its placeholders", async function () {
+    var env = harnessPageEnv("dsh", "DSH");
+    var page = env.el("harness-page", "MAIN");
+    var detailDrawer = env.detailDrawer;
+    env.el("harness-live-error", "DIV").hidden = true;
+    env.el("harness-live-error-text", "SPAN");
+    var retry = env.el("harness-live-retry", "BUTTON");
+
+    var drawerDepStatus = env.el("drawer-dep-status", "SPAN");
+    var drawerDepPath = env.el("drawer-dep-path", "CODE");
+    drawerDepPath.hidden = true;
+    var drawerDepDetail = env.el("drawer-dep-detail", "SPAN");
+    drawerDepDetail.hidden = true;
+    var drawerDep = env.el("drawer-detail-dep-node", "DIV");
+    drawerDep.setAttribute("data-harness-detail-dep", "node");
+    drawerDep.querySelector = function (sel) {
+      if (sel === "[data-harness-detail-dep-status]") return drawerDepStatus;
+      if (sel === "[data-harness-detail-dep-path]") return drawerDepPath;
+      if (sel === "[data-harness-detail-dep-detail]") return drawerDepDetail;
+      return null;
+    };
+
+    var drawerDaemonStatus = env.el("drawer-daemon-status", "SPAN");
+    var drawerDaemonPath = env.el("drawer-daemon-path", "CODE");
+    var drawerDaemonVersion = env.el("drawer-daemon-version", "SPAN");
+    var drawerDaemonPending = env.el("drawer-daemon-pending", "SPAN");
+    var drawerDaemonEmpty = env.el("drawer-daemon-empty", "SPAN");
+    var drawerDaemonMessage = env.el("drawer-daemon-message", "DD");
+    var drawerDaemonMessageRow = env.el("drawer-daemon-message-row", "DIV");
+    var drawerDaemonHint = env.el("drawer-daemon-hint", "DD");
+    var drawerDaemonHintRow = env.el("drawer-daemon-hint-row", "DIV");
+    var drawerDaemonWarning = env.el("drawer-daemon-warning", "DIV");
+    drawerDaemonWarning.hidden = true;
+    var drawerRestart = env.el("drawer-daemon-restart", "BUTTON");
+    var drawerDaemon = env.el("drawer-daemon-section", "SECTION");
+    drawerDaemon.setAttribute("data-harness-detail-daemon", "dsh");
+    drawerDaemon.setAttribute("data-harness-daemon-pending", "true");
+    drawerDaemon.querySelector = function (sel) {
+      if (sel === "[data-harness-daemon-status]") return drawerDaemonStatus;
+      if (sel === "[data-harness-daemon-path]") return drawerDaemonPath;
+      if (sel === "[data-harness-daemon-version]") return drawerDaemonVersion;
+      if (sel === "[data-harness-daemon-pending]") return drawerDaemonPending;
+      if (sel === "[data-harness-daemon-empty]") return drawerDaemonEmpty;
+      if (sel === "[data-harness-daemon-message]") return drawerDaemonMessage;
+      if (sel === "[data-harness-daemon-message-row]") return drawerDaemonMessageRow;
+      if (sel === "[data-harness-daemon-hint]") return drawerDaemonHint;
+      if (sel === "[data-harness-daemon-hint-row]") return drawerDaemonHintRow;
+      if (sel === "[data-harness-daemon-warning]") return drawerDaemonWarning;
+      if (sel === "[data-harness-daemon-restart]") return drawerRestart;
+      return null;
+    };
+    detailDrawer.querySelectorAll = function (sel) {
+      if (sel === "[data-harness-detail-dep]") return [drawerDep];
+      if (sel === "[data-harness-detail-daemon]") return [drawerDaemon];
+      if (sel === "[data-harness-daemon-restart]") return [drawerRestart];
+      return [];
+    };
+
+    var failLive = true;
+    env.respond = function (req) {
+      if (req.path === "/api/harness" && req.method === "GET") {
+        if (failLive) return { status: 500, data: { error: "synthetic failure" } };
+        return {
+          status: 200,
+          data: {
+            generated_at: "2026-12-31T08:00:00Z",
+            dependencies: [
+              { name: "node", required: true, state: "ok", available: true, version: "24.0.0", display: "/opt/node/bin/node", detail: "Node.js 运行时" },
+              { name: "npm", required: true, state: "ok", available: true, version: "11.8.0" }
+            ],
+            tools: [{
+              id: "dsh", name: "DSH", install_source: "镜像预装",
+              initial_version: "2.0.0", current_version: "2.1.0", latest_version: "2.2.0",
+              previous_version: "2.0.0", latest_known: true, version_pending: false,
+              daemon_runtime: {
+                pending: false, daemon_running: true, checked: true, registered: false,
+                needs_restart: true, path_display: "/opt/dsh/bin/dsh", version: "1.0.0",
+                message: "daemon 尚未注册 DSH 运行时。", hint: "重启 daemon 后生效。"
+              }
+            }]
+          }
+        };
+      }
+      return { status: 404, data: { error: "unexpected " + req.method + " " + req.path } };
+    };
+
+    env.load();
+    await env.flush(80);
+    assertContains(drawerDepStatus.textContent, "加载失败", "drawer dependency did not show failure");
+    assertContains(drawerDaemonStatus.textContent, "加载失败", "drawer daemon status did not show failure");
+    assertContains(drawerDaemonPending.textContent, "加载失败", "drawer daemon pending did not show failure");
+    assertContains(drawerDaemonMessage.textContent, "加载失败", "drawer daemon message did not show failure");
+    assert(drawerDepPath.hidden === true && drawerDepPath.textContent === "", "drawer dependency path was not cleared on failure");
+    assert(drawerDaemonPath.hidden === true && drawerDaemonPath.textContent === "", "drawer daemon path was not cleared on failure");
+    assert(drawerDaemonWarning.hidden === true, "drawer daemon warning stayed visible on failure");
+    assert((drawerRestart.listeners.click || []).length > 0, "drawer daemon restart button was not bound during init");
+
+    failLive = false;
+    retry.click();
+    assertContains(drawerDepStatus.textContent, "加载中…", "drawer dependency did not reset before retry fetch");
+    assertContains(drawerDaemonStatus.textContent, "加载中…", "drawer daemon status did not reset before retry fetch");
+    assertContains(drawerDaemonPending.textContent, "加载中…", "drawer daemon pending did not reset before retry fetch");
+    assert(drawerDaemonPending.hidden === false, "drawer daemon pending stayed hidden after reset");
+    assert(drawerDaemonWarning.hidden === true, "drawer daemon warning stayed visible after reset");
+    await env.flush(80);
+
+    assertContains(drawerDepStatus.textContent, "可用 · 24.0.0", "drawer dependency status was not filled");
+    assert(drawerDepPath.textContent === "/opt/node/bin/node" && drawerDepPath.hidden === false, "drawer dependency path was not filled");
+    assert(drawerDepDetail.textContent === "Node.js 运行时" && drawerDepDetail.hidden === false, "drawer dependency detail was not filled");
+    assertContains(drawerDaemonStatus.textContent, "未注册为运行时", "drawer daemon status was not filled");
+    assert(drawerDaemonPath.textContent === "/opt/dsh/bin/dsh" && drawerDaemonPath.hidden === false, "drawer daemon path was not filled");
+    assert(drawerDaemonVersion.textContent === " · 1.0.0" && drawerDaemonVersion.hidden === false, "drawer daemon version was not filled");
+    assert(drawerDaemonPending.hidden === true, "drawer daemon pending stayed visible after fill");
+    assert(drawerDaemonEmpty.hidden === true, "drawer daemon empty marker stayed visible after fill");
+    assert(drawerDaemonMessage.textContent === "daemon 尚未注册 DSH 运行时。" && drawerDaemonMessageRow.hidden === false, "drawer daemon message was not filled");
+    assert(drawerDaemonHint.textContent === "重启 daemon 后生效。" && drawerDaemonHintRow.hidden === false, "drawer daemon hint was not filled");
+    assert(drawerDaemonWarning.hidden === false, "drawer daemon warning did not appear");
+    assert(drawerRestart.disabled === false, "drawer daemon restart button should be enabled");
+    assert(drawerDaemon.getAttribute("data-harness-daemon-pending") === "false", "drawer daemon pending attribute not cleared");
+  });
+
   scenario("sidebar version shows v prefix and manual update check reports states", async function () {
     var env = createEnv({ webVersion: true });
     var checks = 0;
