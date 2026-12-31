@@ -1468,7 +1468,7 @@ func (r *Renderer) renderDSH() (bool, error) {
 		}
 
 		missing := make([]string, 0)
-		for _, server := range MCPServers {
+		for _, server := range r.activeMCPServers() {
 			if !found[server.Name] {
 				missing = append(missing, server.Name)
 			}
@@ -1492,6 +1492,9 @@ func (r *Renderer) renderDSH() (bool, error) {
 			prepared[0].changed = true
 			prepared[0].exists = true
 			prepared[0].location = pickDSHWriteLocation(prepared[0].location, missingLocation)
+			for _, name := range missing {
+				r.recordOwned("dsh", globalPatch, name, r.mcpItem(name))
+			}
 		}
 		if r.hasDSHRefusal() {
 			return false, nil
@@ -1608,19 +1611,14 @@ func dshMCPAddressChanged(existing *Map, targetURL string) bool {
 }
 
 func mcpPath(server string) string {
-	for _, entry := range MCPServers {
-		if entry.Name == server {
-			return entry.Path
-		}
-	}
-	return ""
+	return mcpPathLegacy(server)
 }
 
 func (r *Renderer) mcpItem(server string) *Map {
 	config := NewMap()
 	config.Set("serverName", server)
 	config.Set("transport", "streamable-http")
-	config.Set("url", r.cfg.BaseURL+mcpPath(server))
+	config.Set("url", r.cfg.BaseURL+r.mcpServerPath(server))
 	if r.cfg.APIKey != "" {
 		headers := NewMap()
 		headers.Set("Authorization", JsExpr("`Bearer ${process.env.MAGPIE_API_KEY}`"))
@@ -1661,7 +1659,7 @@ func (r *Renderer) mergeMCPItem(existing *Map, server string) *Map {
 	}
 	config.Set("serverName", server)
 	config.Set("transport", "streamable-http")
-	config.Set("url", r.cfg.BaseURL+mcpPath(server))
+	config.Set("url", r.cfg.BaseURL+r.mcpServerPath(server))
 
 	var headers *Map
 	if value, ok := config.Get("headers"); ok {
@@ -1779,7 +1777,14 @@ func managedMCPServerName(item *Map) string {
 			return server.Name
 		}
 	}
-	return ""
+	if item == nil {
+		return ""
+	}
+	id, _ := item.GetString("id")
+	configValue, _ := item.Get("config")
+	config, _ := configValue.(*Map)
+	serverName, _ := config.GetString("serverName")
+	return dynamicDSHMCPServerPair(id, serverName)
 }
 
 func buildExpectedDSHMCPList(originalData []any, expected map[string]*Map) []any {
@@ -1806,7 +1811,10 @@ func buildExpectedDSHMCPList(originalData []any, expected map[string]*Map) []any
 			item, ok := rawItem.(*Map)
 			if ok {
 				if serverName := managedMCPServerName(item); serverName != "" {
-					if desired, exists := expected[serverName]; exists && desired != nil {
+					if desired, exists := expected[serverName]; exists {
+						if desired == nil {
+							continue
+						}
 						newItems = append(newItems, deepCopyValue(desired))
 						continue
 					}
@@ -1852,6 +1860,11 @@ func managedMCPServerForSpan(span yamlMCPItemSpan) string {
 	for _, server := range MCPServers {
 		if (span.hasID && span.id == "mcp-"+server.Name) || (span.hasServer && span.serverName == server.Name) {
 			return server.Name
+		}
+	}
+	if span.hasID && span.hasServer {
+		if server := dynamicDSHMCPServerPair(span.id, span.serverName); server != "" {
+			return server
 		}
 	}
 	return ""
@@ -2078,10 +2091,32 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool, scope dshFil
 		return fail()
 	}
 	spans := yamlMCPItemSpans(lines, root)
+	selectedNames := make(map[string]bool)
+	for _, server := range r.activeMCPServers() {
+		selectedNames[server.Name] = true
+	}
+	cleanupInfo := make(map[string]MCPServer)
+	for _, server := range r.mcpCleanupServices() {
+		cleanupInfo[server.Name] = server
+	}
 	seen := make(map[string]bool)
 	plans := make([]dshMCPItemPlan, 0, len(spans))
 	for _, span := range spans {
-		serverName := managedMCPServerForSpan(span)
+		serverName := ""
+		for name := range selectedNames {
+			if (span.hasID && span.id == "mcp-"+name) || (span.hasServer && span.serverName == name) {
+				serverName = name
+				break
+			}
+		}
+		if serverName == "" {
+			for name := range cleanupInfo {
+				if (span.hasID && span.id == "mcp-"+name) || (span.hasServer && span.serverName == name) {
+					serverName = name
+					break
+				}
+			}
+		}
 		if serverName == "" {
 			continue
 		}
@@ -2109,18 +2144,42 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool, scope dshFil
 		plan := plans[planIndex]
 		span := plan.span
 		serverName := plan.serverName
-		found[serverName] = true
 		existing := plan.existing
+		if !selectedNames[serverName] {
+			// A previously managed service that is no longer selected. It is
+			// only offered as a single-item cleanup candidate.
+			server := cleanupInfo[serverName]
+			legacyProof := r.dshLegacyMCPProof(existing, serverName)
+			candidate := r.addCleanupCandidate("dsh", path, serverName, server.Title, legacyProof, canonicalFingerprint(existing))
+			if candidate.Selected {
+				file.location = pickDSHWriteLocation(file.location, dshMCPItemWriteLocation(&plan, serverName))
+				doc.Replace(span.start, plan.exactEnd, nil)
+				changed = true
+				expected[serverName] = nil
+			} else if candidate.Deletable {
+				r.recordOwned("dsh", path, serverName, existing)
+			}
+			continue
+		}
+		found[serverName] = true
+		owned, reason := r.selectedOwnership("dsh", path, serverName, canonicalFingerprint(existing), r.dshLegacyMCPProof(existing, serverName))
+		if !owned {
+			r.warnRefusal(RefusalUnsafeEdit, path, "refusing to overwrite DSH MCP item %s in %s: %s", serverName, path, reason)
+			expected[serverName] = deepCopyValue(existing).(*Map)
+			continue
+		}
 		merged := plan.merged
-		if dshMCPAddressChanged(existing, r.cfg.BaseURL+mcpPath(serverName)) {
+		if dshMCPAddressChanged(existing, r.cfg.BaseURL+r.mcpServerPath(serverName)) {
 			if keys := dshMCPRetainedCredentialKeys(merged, r.cfg.APIKey != ""); len(keys) > 0 {
 				r.warnCredentialConflictAt(path, "DSH MCP item "+serverName+" in "+path, "url", keys)
 				expected[serverName] = deepCopyValue(existing).(*Map)
+				r.recordOwned("dsh", path, serverName, existing)
 				continue
 			}
 		}
 		if yamlValuesEqualSemantic(existing, merged) {
 			expected[serverName] = deepCopyValue(existing).(*Map)
+			r.recordOwned("dsh", path, serverName, existing)
 			continue
 		}
 		currentLines := doc.Lines()
@@ -2131,8 +2190,10 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool, scope dshFil
 				doc.Replace(span.start, plan.exactEnd, patched)
 				changed = true
 				expected[serverName] = deepCopyValue(merged).(*Map)
+				r.recordOwned("dsh", path, serverName, merged)
 			} else {
 				expected[serverName] = deepCopyValue(existing).(*Map)
+				r.recordOwned("dsh", path, serverName, existing)
 			}
 			continue
 		}
@@ -2154,6 +2215,7 @@ func (r *Renderer) prepareMCPInText(path, text string, exists bool, scope dshFil
 		doc.Replace(span.start, plan.exactEnd, rendered)
 		changed = true
 		expected[serverName] = deepCopyValue(merged).(*Map)
+		r.recordOwned("dsh", path, serverName, merged)
 	}
 	if !changed {
 		file.text = text

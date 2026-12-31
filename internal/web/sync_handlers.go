@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -110,6 +111,23 @@ func (c *RuntimeController) syncPreparePlan(snapshot State, selection syncSelect
 		DefaultModel:       selection.DefaultModel,
 		ChangeDefault:      selection.ChangeDefault,
 	}
+	if syncSelectionMCPWork(snapshot, selection) {
+		selected := syncMCPServicesToRender(selection.MCPServices)
+		if selected == nil {
+			selected = []render.MCPServer{}
+		}
+		input.MCPServers = selected
+		prevServices, _, _, _ := syncMCPStatePrevious(snapshot)
+		if len(prevServices) == 0 && len(snapshot.Sync.MCPServices) > 0 {
+			prevServices = snapshot.Sync.MCPServices
+		}
+		input.MCPPreviousServers = syncMCPServicesToRender(prevServices)
+		input.MCPManifest = append([]render.MCPOwnedEntry(nil), snapshot.Sync.MCPManifest...)
+		input.MCPCleanup = append([]string(nil), selection.MCPCleanup...)
+		if !syncSelectionHas(selection.Contents, "mcp") {
+			input.Contents = append(append([]string(nil), selection.Contents...), "mcp")
+		}
+	}
 	plan, err := render.Plan(cfg, input)
 	if err != nil {
 		info := magpieFailure("地址不可用", sanitizeSyncText(err.Error(), resolved.Key), "请检查 Magpie 服务根地址后重试。")
@@ -160,16 +178,23 @@ func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Targets            []string `json:"targets"`
-		Contents           []string `json:"contents"`
-		DefaultModel       string   `json:"default_model"`
-		OverwriteUnmanaged bool     `json:"overwrite_unmanaged"`
-		ConfirmToken       string   `json:"confirm_token"`
+		Targets            []string        `json:"targets"`
+		Contents           []string        `json:"contents"`
+		DefaultModel       string          `json:"default_model"`
+		OverwriteUnmanaged bool            `json:"overwrite_unmanaged"`
+		ConfirmToken       string          `json:"confirm_token"`
+		MCPMode            string          `json:"mcp_mode"`
+		MCPServices        json.RawMessage `json:"mcp_services"`
+		MCPCleanup         []string        `json:"mcp_cleanup"`
 	}
 	if !decodeRequestJSON(w, r, &req) {
 		return
 	}
+	mcpReq := syncMCPSelectionRequest{MCPMode: req.MCPMode, MCPServices: req.MCPServices, MCPCleanup: req.MCPCleanup}
 	selection, err := parseSyncSelection(req.Targets, req.Contents, req.DefaultModel, req.OverwriteUnmanaged)
+	if err != nil && len(req.Contents) == 0 && mcpReq.hasNewRequest() && strings.Contains(err.Error(), "请至少选择一项同步内容") {
+		selection, err = parseSyncSelectionAllowEmptyContents(req.Targets, req.Contents, req.DefaultModel, req.OverwriteUnmanaged)
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -199,6 +224,35 @@ func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
 		writeSyncFailure(w, http.StatusConflict, &info)
 		return
 	}
+	if len(selection.Contents) == 0 && !syncStateHasConfirmedMCP(snapshot.Sync) && len(req.MCPCleanup) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "请至少选择一项同步内容。")
+		return
+	}
+	if mcpReq.hasNewRequest() {
+		resolved, resolveFailure := s.runtime.magpieResolveBinding(snapshot)
+		if resolveFailure == nil {
+			if syncSelectionHas(selection.Contents, "mcp") {
+				s.runtime.ensureSyncMCPCatalog(resolved)
+			}
+			if err := s.runtime.syncResolvePreviewMCP(snapshot, resolved, &selection, mcpReq); err != nil {
+				var mcpErr *syncMCPResolveError
+				if errors.As(err, &mcpErr) {
+					writeSyncFailure(w, http.StatusConflict, &mcpErr.failure)
+					return
+				}
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		} else if err := s.runtime.syncResolvePreviewMCP(snapshot, resolved, &selection, mcpReq); err != nil {
+			var mcpErr *syncMCPResolveError
+			if errors.As(err, &mcpErr) {
+				writeSyncFailure(w, http.StatusConflict, &mcpErr.failure)
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	prepared := s.runtime.syncPreparePlan(snapshot, selection, blocked)
 	if prepared.BadRequest != "" {
 		writeJSONError(w, http.StatusBadRequest, prepared.BadRequest)
@@ -208,9 +262,16 @@ func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
 		writeSyncFailure(w, http.StatusConflict, prepared.Failure)
 		return
 	}
+	if invalid := syncValidateSelectedCleanup(prepared.Plan, selection.MCPCleanup); invalid != "" {
+		writeJSONError(w, http.StatusBadRequest, invalid)
+		return
+	}
 	preview := syncPreviewView(selection, prepared.Plan, prepared.Source)
+	preview.ScopeChanged = syncSelectionScopeChanged(snapshot, selection)
+	preview.Confirmable = preview.HasChanges || preview.RecheckRequired || preview.ScopeChanged
+	preview.ScopeOnly = !preview.HasChanges && preview.ScopeChanged && !preview.Blocked
 	response := SyncPreviewResponse{Preview: preview}
-	confirmable := preview.HasChanges || preview.RecheckRequired
+	confirmable := preview.Confirmable
 
 	var oldPayload *syncTokenPayload
 	if req.ConfirmToken != "" {
@@ -340,11 +401,19 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 		writeJSONErrorCode(w, http.StatusForbidden, syncCodeConfirmInvalid, "确认已失效，请重新预览。")
 		return
 	}
-	selection, selectionErr := parseSyncSelection(payload.Targets, payload.Contents, payload.DefaultModel, payload.OverwriteUnmanaged)
-	if selectionErr != nil {
-		writeJSONErrorCode(w, http.StatusConflict, syncCodeSyncChanged, "来源或文件有变化，请重新预览。")
-		return
+	payloadMCP := syncSelectionHasNewMCPFields(syncSelectionFromPayload(payload))
+	if _, selectionErr := parseSyncSelection(payload.Targets, payload.Contents, payload.DefaultModel, payload.OverwriteUnmanaged); selectionErr != nil {
+		allowEmpty := len(payload.Contents) == 0 && payloadMCP
+		if !allowEmpty {
+			writeJSONErrorCode(w, http.StatusConflict, syncCodeSyncChanged, "来源或文件有变化，请重新预览。")
+			return
+		}
+		if _, emptyErr := parseSyncSelectionAllowEmptyContents(payload.Targets, payload.Contents, payload.DefaultModel, payload.OverwriteUnmanaged); emptyErr != nil {
+			writeJSONErrorCode(w, http.StatusConflict, syncCodeSyncChanged, "来源或文件有变化，请重新预览。")
+			return
+		}
 	}
+	selection := syncSelectionFromPayload(payload)
 	snapshot, snapshotErr := s.runtime.store.Snapshot()
 	if snapshotErr != nil {
 		writeJSONError(w, http.StatusConflict, "状态存储只读，无法同步工具配置。")
@@ -365,6 +434,15 @@ func (s *Server) handleSyncApply(w http.ResponseWriter, r *http.Request) {
 			state.Sync.DefaultModel = selection.DefaultModel
 		} else {
 			state.Sync.DefaultModel = ""
+		}
+		if syncSelectionHas(selection.Contents, "mcp") && !selection.MCPLegacy {
+			state.Sync.MCPMode = selection.MCPMode
+			state.Sync.MCPServices = copySyncMCPServices(selection.MCPServices)
+		} else if !selection.MCPLegacy && syncSelectionHasNewMCPFields(selection) {
+			// Stopping MCP sync/restore is an explicit scope change. Clear the
+			// old dynamic selection so a later enable starts from defaults.
+			state.Sync.MCPMode = ""
+			state.Sync.MCPServices = nil
 		}
 		connection := prepared.Connection
 		state.Sync.Connection = &connection
@@ -484,10 +562,12 @@ func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render
 		},
 	})
 	items := syncItemsFromApplyResult(applyResult, cfg.APIKey)
+	syncAttachCleanupResults(&items, plan)
 	nowTime := s.cfg.Now()
 	now := nowTime.UTC().Format(time.RFC3339Nano)
 	formatted := formatSyncTime(now, nowTime)
-	bindings := s.runtime.syncToolBindingsFromItems(cfg, binding, items, nowTime)
+	verifyServers := syncSelectionVerifyMCPServers(selection)
+	bindings := s.runtime.syncToolBindingsFromItems(cfg, binding, items, verifyServers, nowTime)
 	summary := syncFinalSummary(items, now, selection, binding)
 	home := cfg.Home
 	if strings.TrimSpace(home) == "" {
@@ -499,6 +579,7 @@ func (s *Server) runSyncOperation(opID string, plan *render.SyncPlan, cfg render
 		copied := copyResultSummary(*summary)
 		state.LastSync = &copied
 		applyToolBindings(state, bindings)
+		state.Sync.MCPManifest = mergeSyncMCPManifest(state.Sync.MCPManifest, plan, items, selection)
 		if markClaudeMCP && validateClaudeMCPBaseURL(claudeMCPBaseURL) == nil {
 			state.Sync.ClaudeMCPSynced = true
 			state.Sync.ClaudeMCPBaseURL = claudeMCPBaseURL
@@ -568,4 +649,24 @@ func (s *Server) handleSyncConfirmCancel(w http.ResponseWriter, r *http.Request)
 	}
 	result := s.confirm.Cancel(session.id, req.ConfirmToken)
 	writeJSON(w, http.StatusOK, map[string]any{"cancelled": result == ConfirmCancelOK})
+}
+
+func (s *Server) handleSyncMCPRefresh(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSessionAPI(w, r)
+	if !ok {
+		return
+	}
+	if !requireSessionCSRF(w, r, session) {
+		return
+	}
+	var req struct{}
+	if !decodeRequestJSON(w, r, &req) {
+		return
+	}
+	scope, failure := s.runtime.refreshSyncMCPCatalog()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        failure == nil,
+		"failure":   failure,
+		"mcp_scope": scope,
+	})
 }

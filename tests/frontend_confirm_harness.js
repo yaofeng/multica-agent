@@ -8001,6 +8001,185 @@
     assert(!checkBtn.disabled, "check button stayed disabled after network failure");
   });
 
+
+  function harnessSyncMCPEnv() {
+    var env = harnessSyncEnv();
+    var root = env.el("harness-sync-root", "DIV");
+    root.setAttribute("data-mcp-scope", JSON.stringify({
+      status: "unqueried", mode: "all", groups: [], selected_count: 0, total_count: 0, hub_reported: false
+    }));
+    env.el("harness-sync-scope-mcp-meta", "SPAN");
+    env.el("harness-sync-mcp-panel", "DIV");
+    env.el("harness-sync-mcp-mode-all", "BUTTON");
+    env.el("harness-sync-mcp-mode-custom", "BUTTON");
+    env.el("harness-sync-mcp-clear", "BUTTON");
+    env.el("harness-sync-mcp-mode-hint", "P");
+    env.el("harness-sync-mcp-status", "P").hidden = true;
+    env.el("harness-sync-mcp-failure", "DIV").hidden = true;
+    env.el("harness-sync-mcp-failure-title", "STRONG");
+    env.el("harness-sync-mcp-failure-text", "SPAN");
+    env.el("harness-sync-mcp-retry", "BUTTON");
+    env.el("harness-sync-mcp-groups", "DIV");
+    env.el("harness-sync-mcp-empty", "P").hidden = true;
+    env.el("harness-sync-mcp-stale-note", "P").hidden = true;
+    env.el("harness-sync-mcp-extra-note", "P").hidden = true;
+    env.el("harness-sync-mcp-stopped", "DIV").hidden = true;
+    env.el("harness-sync-mcp-restore", "BUTTON");
+    env.el("harness-sync-cleanup-card", "SECTION").hidden = true;
+    env.el("harness-sync-cleanup-delete-count", "SPAN");
+    env.el("harness-sync-cleanup-retain-count", "SPAN");
+    env.el("harness-sync-cleanup-warning", "P").hidden = true;
+    env.el("harness-sync-cleanup-body", "TBODY");
+    env.el("harness-sync-cleanup-note", "P");
+    env.el("harness-sync-confirm-scope-row", "DIV").hidden = true;
+    env.el("harness-sync-confirm-scope-names", "SPAN");
+    env.el("harness-sync-confirm-cleanup", "SECTION").hidden = true;
+    env.el("harness-sync-confirm-cleanup-title", "H4");
+    env.el("harness-sync-confirm-cleanup-body", "TBODY");
+    env.el("harness-sync-confirm-retain", "SECTION").hidden = true;
+    env.el("harness-sync-confirm-retain-title", "H4");
+    env.el("harness-sync-confirm-retain-text", "P");
+    env.el("harness-sync-confirm-bar-text", "SPAN");
+    return env;
+  }
+
+  function harnessSyncMCPResponder(env, state) {
+    var base = harnessSyncResponder(env, state);
+    return function (req) {
+      if (req.path === "/api/sync" && req.method === "GET") {
+        return {
+          status: 200,
+          data: {
+            confirmed_scope: {
+              targets: ["dsh"], contents: ["models", "mcp"], mcp_mode: "all",
+              mcp_services: [{ name: "magpie-web-search" }, { name: "example-docs" }]
+            },
+            mcp_scope: state.pageScope || null
+          }
+        };
+      }
+      if (req.path === "/api/sync/mcp/refresh" && req.method === "POST") {
+        state.refreshCalls = (state.refreshCalls || 0) + 1;
+        return { status: 200, data: { ok: true, mcp_scope: state.refreshScope } };
+      }
+      return base(req);
+    };
+  }
+
+  function findHarnessNode(node, attr, value) {
+    if (!node) return null;
+    if (node.getAttribute && node.getAttribute(attr) === value) return node;
+    var children = node.children || [];
+    for (var i = 0; i < children.length; i++) {
+      var found = findHarnessNode(children[i], attr, value);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function harnessMCPScopeFixture() {
+    return {
+      status: "ready", mode: "all", selected_count: 2, total_count: 2, hub_reported: true,
+      groups: [
+        { key: "builtin", label: "内置服务", options: [
+          { key: "magpie-web-search", name: "magpie-web-search", title: "网页搜索", path: "/mcp/magpie/web-search", group: "builtin", checked: true },
+          { key: "magpie-image-gen", name: "magpie-image-gen", title: "图片生成", path: "/mcp/magpie/image", group: "builtin", checked: true, disabled: true, reason: "服务路径不可用" }
+        ] },
+        { key: "external", label: "已登录的外部服务", options: [
+          { key: "example-docs", name: "example-docs", title: "Example Docs", path: "/mcp/proxy/example-docs", group: "external", checked: true }
+        ] }
+      ]
+    };
+  }
+
+  scenario("harness sync MCP drawer refreshes, renders groups, and sends custom selection", async function () {
+    var env = harnessSyncMCPEnv();
+    var state = {
+      keyMode: "ok", modelsMode: "ok", previewCalls: 0, previewPath: "/home/ubuntu/.dsh/cordis.patch.yml",
+      refreshScope: harnessMCPScopeFixture(),
+      preview: {
+        selection: {
+          targets: ["dsh"], contents: ["models", "mcp"], mcp_mode: "all",
+          mcp_services: [{ name: "magpie-web-search" }, { name: "example-docs" }]
+        },
+        targets: [{ tool: "dsh", changed_files: 0, files: [] }],
+        warnings: [], has_changes: false, changes: 0, total_files: 0, blocked: false,
+        scope_changed: true, confirmable: true
+      }
+    };
+    env.respond = harnessSyncMCPResponder(env, state);
+    env.load();
+    await env.flush(150);
+    env.el("harness-sync-scope-open").click();
+    await env.flush(150);
+    assert(state.refreshCalls === 1, "opening the drawer did not refresh MCP scope");
+    var groups = env.el("harness-sync-mcp-groups");
+    assert(groups.children.length === 2, "MCP groups not rendered: " + groups.children.length);
+    assertContains(groups.textContent, "内置服务", "builtin group label missing");
+    assertContains(groups.textContent, "网页搜索", "builtin option missing");
+    assertContains(groups.textContent, "服务路径不可用", "disabled reason missing");
+    assert(env.el("harness-sync-scope-mcp-meta").textContent === "已选 2 / 2", "MCP row count mismatch: " + env.el("harness-sync-scope-mcp-meta").textContent);
+    var disabledBox = findHarnessNode(groups, "data-harness-mcp-checkbox", "magpie-image-gen");
+    assert(disabledBox && disabledBox.disabled && !disabledBox.checked, "disabled MCP option should be unchecked and disabled");
+    env.el("harness-sync-mcp-mode-custom").click();
+    var webBox = findHarnessNode(env.el("harness-sync-mcp-groups"), "data-harness-mcp-checkbox", "magpie-web-search");
+    assert(webBox && webBox.checked, "custom mode lost checked option");
+    webBox.checked = false;
+    webBox.dispatchEvent({ type: "change" });
+    await env.flush(20);
+    assert(env.el("harness-sync-scope-mcp-meta").textContent === "已选 1 / 2", "MCP meta after uncheck = " + env.el("harness-sync-scope-mcp-meta").textContent);
+    env.el("harness-sync-scope-apply").click();
+    await env.flush(120);
+    var previewReqs = env.requestsTo("/api/sync/preview");
+    assert(previewReqs.length >= 2, "apply did not issue a preview request");
+    var body = previewReqs[previewReqs.length - 1].body;
+    assert(body.mcp_mode === "custom", "preview body mcp_mode = " + body.mcp_mode);
+    assert(body.mcp_services.join(",") === "example-docs", "preview body mcp_services = " + JSON.stringify(body.mcp_services));
+    assert(body.mcp_cleanup && body.mcp_cleanup.length === 0, "preview body mcp_cleanup = " + JSON.stringify(body.mcp_cleanup));
+  });
+
+  scenario("harness sync cleanup preview renders single-item checkboxes and re-previews selection", async function () {
+    var env = harnessSyncMCPEnv();
+    var state = {
+      keyMode: "ok", modelsMode: "ok", previewCalls: 0, previewPath: "/home/ubuntu/.dsh/cordis.patch.yml",
+      refreshScope: harnessMCPScopeFixture(),
+      preview: {
+        selection: {
+          targets: ["dsh"], contents: ["models", "mcp"], mcp_mode: "custom",
+          mcp_services: [{ name: "magpie-web-search" }], mcp_cleanup: []
+        },
+        targets: [{ tool: "dsh", changed_files: 0, files: [] }],
+        warnings: [], has_changes: false, changes: 0, total_files: 0, blocked: false,
+        scope_changed: true, confirmable: true,
+        cleanup: [
+          { id: "dsh|/home/ubuntu/.dsh/cordis.patch.yml|magpie-vision", tool: "dsh", file: "/home/ubuntu/.dsh/cordis.patch.yml", service: "magpie-vision", title: "视觉理解", deletable: true, selected: false },
+          { id: "dsh|/home/ubuntu/.dsh/cordis.patch.yml|magpie-hub", tool: "dsh", file: "/home/ubuntu/.dsh/cordis.patch.yml", service: "magpie-hub", title: "Magpie Hub", deletable: false, selected: false, reason: "上次同步后已被修改，保留本地配置" }
+        ]
+      }
+    };
+    env.respond = harnessSyncMCPResponder(env, state);
+    env.load();
+    await env.flush(200);
+    assert(!env.el("harness-sync-cleanup-card").hidden, "cleanup card stayed hidden");
+    assert(env.el("harness-sync-cleanup-delete-count").textContent === "0", "cleanup delete count should start at 0");
+    assert(env.el("harness-sync-cleanup-retain-count").textContent === "2", "cleanup retain count mismatch");
+    var body = env.el("harness-sync-cleanup-body");
+    assert(body.children.length === 2, "cleanup rows = " + body.children.length);
+    assertContains(body.textContent, "已取消 · 受管且未修改", "deletable row status missing");
+    assertContains(body.textContent, "已失效 · 用户已修改", "modified row status missing");
+    assertContains(body.textContent, "仅保留", "non-deletable row badge missing");
+    var checkbox = findHarnessNode(body, "data-harness-cleanup-checkbox", "dsh|/home/ubuntu/.dsh/cordis.patch.yml|magpie-vision");
+    assert(checkbox && !checkbox.checked && !checkbox.disabled, "cleanup checkbox missing or not unchecked");
+    checkbox.checked = true;
+    checkbox.dispatchEvent({ type: "change" });
+    await env.flush(200);
+    var previewReqs = env.requestsTo("/api/sync/preview");
+    assert(previewReqs.length >= 2, "cleanup selection did not re-preview");
+    var last = previewReqs[previewReqs.length - 1].body;
+    assert(last.mcp_cleanup && last.mcp_cleanup.length === 1 && last.mcp_cleanup[0] === "dsh|/home/ubuntu/.dsh/cordis.patch.yml|magpie-vision",
+      "cleanup re-preview body = " + JSON.stringify(last));
+  });
+
   async function main() {
     var failures = 0;
     for (var i = 0; i < scenarios.length; i++) {

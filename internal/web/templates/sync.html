@@ -51,7 +51,7 @@
 </header>
 <main class="main" id="sync-page" data-harness-flow="true" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-step="{{if .OpenResult}}result{{else}}scope{{end}}" data-entry-kind="{{.View.Entry.Kind}}" data-operation-id="{{if .View.Operation}}{{.View.Operation.ID}}{{end}}" data-operation-running="{{if .View.Pending}}true{{else}}false{{end}}" data-scope-confirmed="{{.View.ScopeConfirmed}}" data-pending-sync="{{.View.PendingSync}}" data-auto-refresh="{{if eq .View.Entry.Kind "form"}}true{{else}}false{{end}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}" data-reconcile-status="{{with .View.Source.Reconcile}}{{.Status}}{{end}}" data-reconcile-action="{{with .View.Source.Reconcile}}{{.Action}}{{end}}" data-reconcile-running="{{with .View.Source.Reconcile}}{{if .Running}}true{{else}}false{{end}}{{end}}" data-claude-mcp-lost="{{with .View.Source.ClaudeMCP}}{{if .Lost}}true{{else}}false{{end}}{{end}}">
 <section class="page harness-sync-page">
-<div id="harness-sync-root" data-entry-kind="{{.View.Entry.Kind}}" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}" data-scope-confirmed="{{.View.ScopeConfirmed}}">
+<div id="harness-sync-root" data-mcp-scope="{{.View.MCPScopeJSON}}" data-entry-kind="{{.View.Entry.Kind}}" data-native-mode="{{if .View.NativeMode}}1{{else}}0{{end}}" data-query-ready="{{.View.Source.QueryReady}}" data-models-ready="{{.View.Source.ModelsReady}}" data-key-configured="{{.View.Source.KeyConfigured}}" data-key-read-only="{{.View.Source.KeyReadOnly}}" data-target="{{.View.Source.Target}}" data-mode="{{.View.Source.Mode}}" data-dsh-profiles-available="{{.View.DSHProfilesAvailable}}" data-scope-confirmed="{{.View.ScopeConfirmed}}">
 <header class="phead harness-sync-head">
 <div class="harness-sync-title">
 <p class="crumb"><a href="/harness">← Harness</a><span>/</span><span>同步配置</span></p>
@@ -135,6 +135,23 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 <ul class="harness-unchanged-list" id="harness-sync-unchanged-list"></ul>
 </details>
 </article>
+<article class="card harness-sync-card harness-cleanup-card" id="harness-sync-cleanup-card" hidden>
+<header class="harness-sync-card-head">
+<div class="harness-sync-card-title">
+<h2>不再同步的本地条目</h2>
+<span class="harness-diff-meta">默认全部保留。勾选「删除」只会移除对应文件中的这一项。</span>
+</div>
+<span class="harness-cleanup-counts" id="harness-sync-cleanup-counts"><span class="del">待删除 <b id="harness-sync-cleanup-delete-count">0</b> 项</span><span class="sep">·</span><span>保留 <b id="harness-sync-cleanup-retain-count">0</b> 项</span></span>
+</header>
+<div class="note warn" id="harness-sync-cleanup-warning" role="status" hidden></div>
+<div class="table-wrap">
+<table class="tbl harness-cleanup-table">
+<thead><tr><th>工具</th><th>配置文件</th><th>服务</th><th>条目状态</th><th>本次操作</th></tr></thead>
+<tbody id="harness-sync-cleanup-body"></tbody>
+</table>
+</div>
+<p class="harness-cleanup-note" id="harness-sync-cleanup-note">保留的条目仍可能被客户端加载。删除仅影响本地配置，不会移除网关上的服务。</p>
+</article>
 <div class="harness-preview-hint"><svg class="ico"><use href="#i-info"/></svg><span id="harness-sync-preview-hint-text">模型与网关、MCP 均已纳入比对。保留当前默认模型，Codex 和 Claude Code 保留来源未知的模型。</span></div>
 <div class="actionbar harness-sticky-bar" id="harness-sync-preview-actions">
 <span class="harness-bar-hint"><svg class="ico"><use href="#i-lock"/></svg><span id="harness-sync-preview-bar-text">当前仅预览，尚未写入文件。</span></span>
@@ -153,6 +170,25 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 <tbody id="harness-sync-confirm-files"></tbody>
 </table>
 </div>
+<div class="harness-confirm-scope" id="harness-sync-confirm-scope-row" hidden>
+<span class="harness-confirm-scope-label">同步范围</span>
+<span class="harness-confirm-scope-names" id="harness-sync-confirm-scope-names"></span>
+</div>
+</article>
+<article class="card harness-delete-card" id="harness-sync-confirm-cleanup" hidden>
+<header class="harness-delete-head">
+<div><h2 id="harness-sync-confirm-cleanup-title">将删除 0 项本地 MCP 配置</h2><p class="muted">仅删除下列条目，保留配置文件和其余内容。</p></div>
+</header>
+<div class="table-wrap">
+<table class="tbl harness-delete-table">
+<thead><tr><th>工具</th><th>文件</th><th>操作</th><th>服务</th></tr></thead>
+<tbody id="harness-sync-confirm-cleanup-body"></tbody>
+</table>
+</div>
+</article>
+<article class="card harness-retain-card" id="harness-sync-confirm-retain" hidden>
+<h2 id="harness-sync-confirm-retain-title">保留 0 项本地配置</h2>
+<p id="harness-sync-confirm-retain-text"></p>
 </article>
 <div class="harness-claude-warning" id="harness-sync-claude-warning" role="alert" hidden>
 <div class="harness-warning-head"><svg class="ico"><use href="#i-alert"/></svg><strong>Claude Code 会将密钥以明文写入以下文件</strong></div>
@@ -162,7 +198,7 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 <p class="error" id="harness-sync-confirm-error" role="alert" hidden></p>
 <div class="harness-confirm-progress" id="harness-sync-confirm-progress" hidden><strong>正在写入工具配置…</strong><p class="muted" id="harness-sync-confirm-progress-text"></p></div>
 <div class="actionbar harness-sticky-bar">
-<span class="harness-bar-hint"><svg class="ico"><use href="#i-lock"/></svg>仅写入清单中的文件。来源或文件有变化时，需重新预览。</span>
+<span class="harness-bar-hint"><svg class="ico"><use href="#i-lock"/></svg><span id="harness-sync-confirm-bar-text">仅写入清单中的文件。来源或文件有变化时，需重新预览。</span></span>
 <button type="button" class="btn" id="harness-sync-back-preview">返回预览</button>
 <button type="button" class="btn primary" id="harness-sync-confirm-submit">确认写入</button>
 </div>
@@ -406,7 +442,7 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 <dialog id="harness-sync-scope-drawer" class="modal harness-drawer harness-side-drawer" aria-labelledby="harness-sync-scope-title">
 <div class="harness-drawer-form">
 <header class="harness-drawer-head harness-side-head">
-<div><h3 id="harness-sync-scope-title">调整范围</h3><p class="muted" id="harness-sync-scope-subtitle">取消勾选不会删除已写入的配置。下次重建时将自动恢复 DSH 和 Codex；Claude Code 需手动同步。</p></div>
+<div><h3 id="harness-sync-scope-title">调整范围</h3><p class="muted" id="harness-sync-scope-subtitle">取消勾选会停止后续同步和恢复，已写入的条目默认保留。下次重建时将自动恢复 DSH 和 Codex；Claude Code 需手动同步。</p></div>
 <button type="button" class="btn harness-icon-btn" id="harness-sync-scope-close" aria-label="关闭"><svg class="ico"><use href="#i-x"/></svg></button>
 </header>
 <form method="dialog" id="harness-sync-scope-form" class="harness-scope-form">
@@ -420,9 +456,47 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 <fieldset class="harness-scope-group">
 <legend>同步内容</legend>
 <label class="harness-scope-row"><input type="checkbox" value="models" data-harness-scope-content="models"{{if .View.ScopeContentChecked "models"}} checked{{end}}><span class="harness-scope-name">模型和网关</span><span class="harness-scope-meta">保留来源未知的模型</span></label>
-<label class="harness-scope-row"><input type="checkbox" value="mcp" data-harness-scope-content="mcp"{{if .View.ScopeContentChecked "mcp"}} checked{{end}}><span class="harness-scope-name">MCP</span><span class="harness-scope-meta">4 项服务</span></label>
+<label class="harness-scope-row"><input type="checkbox" value="mcp" data-harness-scope-content="mcp"{{if .View.ScopeContentChecked "mcp"}} checked{{end}}><span class="harness-scope-name">MCP</span><span class="harness-scope-meta" id="harness-sync-scope-mcp-meta">已选 {{with .View.MCPScope}}{{.SelectedCount}} / {{.TotalCount}}{{else}}0 / 0{{end}}</span></label>
 <label class="harness-scope-row"><input type="checkbox" value="provider" data-harness-scope-content="provider"{{if .View.ScopeContentChecked "provider"}} checked{{end}}><span class="harness-scope-name">Codex provider</span><span class="harness-scope-meta">不改变默认模型</span></label>
 </fieldset>
+<div class="harness-mcp-scope" id="harness-sync-mcp-panel">
+<div class="harness-mcp-toolbar">
+<div class="harness-mcp-modes" role="tablist" aria-label="MCP 选择方式">
+<button type="button" class="harness-mcp-mode" id="harness-sync-mcp-mode-all" role="tab" data-harness-mcp-mode="all">全选</button>
+<button type="button" class="harness-mcp-mode" id="harness-sync-mcp-mode-custom" role="tab" data-harness-mcp-mode="custom">自选</button>
+</div>
+<button type="button" class="btn harness-link-btn harness-mcp-clear" id="harness-sync-mcp-clear">全部取消</button>
+</div>
+<p class="harness-mcp-hint" id="harness-sync-mcp-mode-hint">下次新增服务将默认勾选，确认后才会写入。</p>
+<p class="harness-mcp-status" id="harness-sync-mcp-status" role="status" aria-live="polite" hidden></p>
+<div class="harness-mcp-failure" id="harness-sync-mcp-failure" role="alert" hidden>
+<div class="harness-mcp-failure-copy"><strong id="harness-sync-mcp-failure-title">目录查询超时</strong><p id="harness-sync-mcp-failure-text">已保留原选择。本次不能据此移除服务。</p></div>
+<button type="button" class="btn" id="harness-sync-mcp-retry">重试</button>
+</div>
+<div class="harness-mcp-groups" id="harness-sync-mcp-groups">
+{{with .View.MCPScope}}{{range .Groups}}
+<div class="harness-mcp-group" data-harness-mcp-group="{{.Key}}">
+<h4>{{.Label}}</h4>
+{{range .Options}}
+<label class="harness-mcp-option{{if .Disabled}} is-disabled{{end}}" data-harness-mcp-option="{{.Key}}">
+<input type="checkbox" data-harness-mcp-checkbox="{{.Key}}" value="{{.Key}}"{{if .Checked}} checked{{end}}{{if .Disabled}} disabled{{end}}>
+<span class="harness-mcp-option-copy"><span class="harness-mcp-option-title">{{.Title}}{{if .IsNew}}<span class="badge info">新增</span>{{end}}</span><span class="harness-mcp-option-name">{{.Name}}</span>{{if .Reason}}<span class="harness-mcp-option-reason">{{.Reason}}</span>{{end}}</span>
+<span class="harness-mcp-option-path">{{.Path}}</span>
+</label>
+{{end}}
+{{if eq .Key "hub"}}<p class="harness-mcp-hub-note">即使取消独立服务，Hub 仍可能提供相同工具。</p>{{end}}
+</div>
+{{end}}{{end}}
+</div>
+<div class="harness-mcp-empty" id="harness-sync-mcp-empty" hidden>暂无可选服务。仅在完整比对后，才标记已失效的条目。</div>
+<div class="harness-mcp-retained-note" id="harness-sync-mcp-stale-note" hidden>旧条目已失效，不计入可选数。可在预览中查看本地条目。</div>
+<p class="harness-mcp-extra-note" id="harness-sync-mcp-extra-note" hidden>外部服务未提供，保留上次选择。受影响的条目暂不变更。</p>
+</div>
+<div class="harness-mcp-stopped" id="harness-sync-mcp-stopped" hidden>
+<div class="harness-mcp-stopped-title">确认后将停止同步和恢复 MCP 服务</div>
+<p>本地条目默认保留。可在预览中单独选择要删除的条目。</p>
+<button type="button" class="btn harness-link-btn" id="harness-sync-mcp-restore">带回上次范围</button>
+</div>
 <div class="harness-scope-default">
 <div><strong>默认模型</strong><p class="muted">本次同步后使用的默认模型</p></div>
 <div class="harness-scope-default-control">

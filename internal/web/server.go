@@ -304,6 +304,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/magpie/mcp/directory", s.handleMagpieMCPDirectory)
 	mux.HandleFunc("POST /api/magpie/mcp/hub", s.handleMagpieMCPHub)
 	mux.HandleFunc("GET /api/sync", s.handleSyncAPI)
+	mux.HandleFunc("POST /api/sync/mcp/refresh", s.handleSyncMCPRefresh)
 	mux.HandleFunc("POST /api/sync/preview", s.handleSyncPreview)
 	mux.HandleFunc("POST /api/sync/apply", s.handleSyncApply)
 	mux.HandleFunc("POST /api/sync/reconcile-retry", s.handleSyncReconcileRetry)

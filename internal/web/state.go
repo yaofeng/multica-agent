@@ -311,6 +311,9 @@ type SyncState struct {
 	Contents         []string               `json:"contents,omitempty"`
 	ChangeDefault    bool                   `json:"change_default_model,omitempty"`
 	DefaultModel     string                 `json:"default_model,omitempty"`
+	MCPMode          string                 `json:"mcp_mode,omitempty"`
+	MCPServices      []SyncMCPService       `json:"mcp_services,omitempty"`
+	MCPManifest      []render.MCPOwnedEntry `json:"mcp_manifest,omitempty"`
 	ManagedFields    []string               `json:"managed_fields,omitempty"`
 	Connection       *SyncConnectionBinding `json:"connection,omitempty"`
 	ConfirmedAt      string                 `json:"confirmed_at,omitempty"`
@@ -337,17 +340,18 @@ type SyncReconcileRecord struct {
 // SyncItemResult is the persisted per-tool outcome of one sync write. It never
 // contains file contents or credentials.
 type SyncItemResult struct {
-	Tool               string   `json:"tool"`
-	Result             string   `json:"result"`
-	Class              string   `json:"class,omitempty"`
-	Reason             string   `json:"reason,omitempty"`
-	Files              []string `json:"files,omitempty"`
-	Restored           bool     `json:"restored,omitempty"`
-	RestoreFailedFiles []string `json:"restore_failed_files,omitempty"`
-	KeyStatus          string   `json:"key_status,omitempty"`
-	KeyDetail          string   `json:"key_detail,omitempty"`
-	Description        string   `json:"description,omitempty"`
-	NextStep           string   `json:"next_step,omitempty"`
+	Tool               string                    `json:"tool"`
+	Result             string                    `json:"result"`
+	Class              string                    `json:"class,omitempty"`
+	Reason             string                    `json:"reason,omitempty"`
+	Files              []string                  `json:"files,omitempty"`
+	Restored           bool                      `json:"restored,omitempty"`
+	RestoreFailedFiles []string                  `json:"restore_failed_files,omitempty"`
+	KeyStatus          string                    `json:"key_status,omitempty"`
+	KeyDetail          string                    `json:"key_detail,omitempty"`
+	Description        string                    `json:"description,omitempty"`
+	NextStep           string                    `json:"next_step,omitempty"`
+	Cleanup            []render.CleanupCandidate `json:"cleanup,omitempty"`
 }
 
 type ResultSummary struct {
@@ -854,6 +858,9 @@ func copySyncState(sync SyncState) SyncState {
 		Contents:         append([]string(nil), sync.Contents...),
 		ChangeDefault:    sync.ChangeDefault,
 		DefaultModel:     sync.DefaultModel,
+		MCPMode:          sync.MCPMode,
+		MCPServices:      copySyncMCPServices(sync.MCPServices),
+		MCPManifest:      append([]render.MCPOwnedEntry(nil), sync.MCPManifest...),
 		ManagedFields:    append([]string(nil), sync.ManagedFields...),
 		ConfirmedAt:      sync.ConfirmedAt,
 		ModelsSnapshot:   copyRenderModels(sync.ModelsSnapshot),
@@ -915,6 +922,7 @@ func copySyncItemResult(item SyncItemResult) SyncItemResult {
 	copied := item
 	copied.Files = append([]string(nil), item.Files...)
 	copied.RestoreFailedFiles = append([]string(nil), item.RestoreFailedFiles...)
+	copied.Cleanup = append([]render.CleanupCandidate(nil), item.Cleanup...)
 	return copied
 }
 
@@ -1142,6 +1150,31 @@ func validateSyncState(sync SyncState) error {
 	}
 	if sync.ClaudeMCPSynced && sync.ClaudeMCPBaseURL == "" {
 		return errors.New("claude mcp sync marker missing base url")
+	}
+	if sync.MCPMode != "" {
+		switch sync.MCPMode {
+		case "all", "custom":
+		default:
+			return errors.New("sync mcp mode is invalid")
+		}
+		seenMCP := make(map[string]bool, len(sync.MCPServices))
+		for _, service := range sync.MCPServices {
+			if err := validateSyncMCPService(service); err != nil {
+				return err
+			}
+			if seenMCP[service.Name] {
+				return errors.New("sync mcp service is duplicated")
+			}
+			seenMCP[service.Name] = true
+		}
+	}
+	for _, entry := range sync.MCPManifest {
+		if entry.Tool != "dsh" && entry.Tool != "codex" && entry.Tool != "claude" {
+			return errors.New("sync mcp manifest tool is invalid")
+		}
+		if strings.TrimSpace(entry.File) == "" || strings.TrimSpace(entry.Service) == "" || strings.TrimSpace(entry.Fingerprint) == "" {
+			return errors.New("sync mcp manifest entry is invalid")
+		}
 	}
 	if sync.LastReconcile != nil {
 		rec := sync.LastReconcile

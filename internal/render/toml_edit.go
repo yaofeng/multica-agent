@@ -323,6 +323,63 @@ func (p *tomlPatcher) addMissingTableKey(tablePath []string, key, value string) 
 	p.expectValue(targetPath, value)
 }
 
+// deleteTable removes a keyed TOML table (all keys and any child tables) from
+// the document. It is used only for deleting an owned MCP server entry during
+// selected cleanup; the rest of the file is left byte-for-byte unchanged.
+func (p *tomlPatcher) deleteTable(tablePath []string) {
+	if len(tablePath) == 0 {
+		return
+	}
+	covered := make([][2]int, 0)
+	for _, table := range p.doc.tables {
+		if !tomlPathHasPrefix(table.Path, tablePath) {
+			continue
+		}
+		start, end := table.HeaderStart, table.SectionEnd
+		if start < 0 || end < start || end > len(p.doc.text) {
+			continue
+		}
+		p.edits = append(p.edits, tomlEdit{start: start, end: end, replacement: ""})
+		covered = append(covered, [2]int{start, end})
+	}
+	inCovered := func(start int) bool {
+		for _, r := range covered {
+			if start >= r[0] && start < r[1] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, entry := range p.doc.entries {
+		if !tomlPathHasPrefix(entry.Path, tablePath) || p.removed[entry] {
+			continue
+		}
+		if inCovered(entry.StatementStart) {
+			continue
+		}
+		p.removeEntry(entry)
+	}
+	if value, ok := tomlLookupPath(p.original, tablePath); ok {
+		p.touchAbsentLeaves(tablePath, value)
+	}
+}
+
+func (p *tomlPatcher) touchAbsentLeaves(prefix []string, value any) {
+	if child, ok := value.(map[string]any); ok {
+		if len(child) == 0 {
+			p.recordTouched(prefix)
+			p.expectAbsent(prefix)
+			return
+		}
+		for key, item := range child {
+			p.touchAbsentLeaves(append(copyStringSlice(prefix), key), item)
+		}
+		return
+	}
+	p.recordTouched(prefix)
+	p.expectAbsent(prefix)
+}
+
 func (p *tomlPatcher) removeEmptyHeaderTable(tablePath []string) {
 	table := p.doc.byPath[tomlPathKey(tablePath)]
 	if table == nil || table.Array {

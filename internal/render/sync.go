@@ -106,6 +106,12 @@ type PlanInput struct {
 	OverwriteUnmanaged bool     `json:"overwrite_unmanaged,omitempty"`
 	DefaultModel       string   `json:"default_model,omitempty"`
 	ChangeDefault      bool     `json:"change_default_model,omitempty"`
+	// MCPServers nil preserves the historical fixed four-server scope. A
+	// non-nil slice (possibly empty) is an explicit dynamic MCP selection.
+	MCPServers         []MCPServer     `json:"-"`
+	MCPPreviousServers []MCPServer     `json:"-"`
+	MCPManifest        []MCPOwnedEntry `json:"-"`
+	MCPCleanup         []string        `json:"-"`
 }
 
 type toolPlanData struct {
@@ -125,11 +131,13 @@ type toolPlanData struct {
 // contents stay unexported and are never returned as JSON.
 type SyncPlan struct {
 	Input     PlanInput
-	Targets   []TargetPlan `json:"targets"`
-	Warnings  []string     `json:"warnings,omitempty"`
-	KeyStatus string       `json:"key_status,omitempty"`
+	Targets   []TargetPlan       `json:"targets"`
+	Warnings  []string           `json:"warnings,omitempty"`
+	KeyStatus string             `json:"key_status,omitempty"`
+	Cleanup   []CleanupCandidate `json:"cleanup_candidates,omitempty"`
 
 	data            map[string]*toolPlanData
+	ownedMCP        []MCPOwnedEntry
 	fileFingerprint string
 	cfg             Config
 	snapshotModels  []Model
@@ -147,6 +155,25 @@ func (p *SyncPlan) FileFingerprint() string {
 // SnapshotModels returns the managed model snapshot to persist after apply.
 // IDs whose fetched entry collided with a preserved unmanaged entry are
 // excluded so a later sync does not mistake that unmanaged entry for owned.
+// CleanupCandidates returns every previously managed MCP entry found on disk
+// that is no longer selected. The list is complete and is not capped by the
+// diff row limit; callers decide which deletable candidates to include.
+func (p *SyncPlan) CleanupCandidates() []CleanupCandidate {
+	if p == nil {
+		return nil
+	}
+	return append([]CleanupCandidate(nil), p.Cleanup...)
+}
+
+// OwnedMCPEntries returns the manifest entries observed or written by this
+// plan. Callers persist them per successful tool only.
+func (p *SyncPlan) OwnedMCPEntries() []MCPOwnedEntry {
+	if p == nil {
+		return nil
+	}
+	return append([]MCPOwnedEntry(nil), p.ownedMCP...)
+}
+
 func (p *SyncPlan) SnapshotModels() []Model {
 	if p == nil || p.snapshotModels == nil {
 		return nil
@@ -294,6 +321,22 @@ func Plan(cfg Config, input PlanInput) (*SyncPlan, error) {
 	renderer.previousModels = append([]Model(nil), input.PreviousModels...)
 	renderer.overwriteUnmanaged = input.OverwriteUnmanaged
 	renderer.unmanagedConflicts = make(map[string]bool)
+	renderer.mcpServers = append([]MCPServer(nil), input.MCPServers...)
+	renderer.mcpDynamic = input.MCPServers != nil
+	renderer.mcpPreviousServers = append([]MCPServer(nil), input.MCPPreviousServers...)
+	renderer.mcpManifest = make(map[string]MCPOwnedEntry)
+	for _, entry := range input.MCPManifest {
+		if entry.Tool == "" || entry.Service == "" || entry.File == "" {
+			continue
+		}
+		renderer.mcpManifest[manifestKey(entry.Tool, entry.File, entry.Service)] = entry
+	}
+	renderer.mcpCleanup = make(map[string]bool)
+	for _, id := range input.MCPCleanup {
+		renderer.mcpCleanup[strings.TrimSpace(id)] = true
+	}
+	renderer.mcpCandidates = nil
+	renderer.mcpOwnedOut = make(map[string]MCPOwnedEntry)
 	renderer.warnDefaultModelMissing()
 	collector := &planCollector{plan: plan}
 	renderer.plan = collector
@@ -326,6 +369,8 @@ func Plan(cfg Config, input PlanInput) (*SyncPlan, error) {
 	}
 	plan.Warnings = append([]string(nil), renderer.warnings...)
 	plan.snapshotModels = snapshotModelsFromInput(input, renderer.unmanagedConflicts)
+	plan.Cleanup = append([]CleanupCandidate(nil), renderer.mcpCandidates...)
+	plan.ownedMCP = renderer.ownedOutput()
 	plan.finish(targets)
 	plan.computeFingerprint()
 	return plan, nil

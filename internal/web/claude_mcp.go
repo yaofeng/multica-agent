@@ -48,6 +48,10 @@ type claudeMCPConfigFile struct {
 // Magpie MCP entries with the expected URLs. It inspects only entry names and
 // URLs; env/header credential values are decoded away and never compared.
 func claudeMCPConfigIntact(home, baseURL string) bool {
+	return claudeMCPConfigIntactWithServers(home, baseURL, nil)
+}
+
+func claudeMCPConfigIntactWithServers(home, baseURL string, servers []render.MCPServer) bool {
 	raw, err := os.ReadFile(claudeMCPConfigPath(home))
 	if err != nil {
 		return false
@@ -60,7 +64,10 @@ func claudeMCPConfigIntact(home, baseURL string) bool {
 	if baseURL == "" {
 		return false
 	}
-	for _, server := range render.MCPServers {
+	if servers == nil {
+		servers = render.MCPServers
+	}
+	for _, server := range servers {
 		entry, ok := parsed.MCPServers[server.Name]
 		if !ok || entry.URL != baseURL+server.Path {
 			return false
@@ -78,7 +85,8 @@ func (c *RuntimeController) syncClaudeMCPView(snapshot State) *SyncClaudeMCPView
 		return view
 	}
 	baseURL := normalizeClaudeMCPBaseURL(snapshot.Sync.ClaudeMCPBaseURL)
-	if baseURL == "" || validateClaudeMCPBaseURL(baseURL) != nil || !claudeMCPConfigIntact(syncRuntimeHome(c.cfg), baseURL) {
+	servers := syncSelectionVerifyMCPServersFromState(snapshot)
+	if baseURL == "" || validateClaudeMCPBaseURL(baseURL) != nil || !claudeMCPConfigIntactWithServers(syncRuntimeHome(c.cfg), baseURL, servers) {
 		view.Lost = true
 		view.Message = claudeMCPLostMessage
 		if c.cfg.NativeMode {

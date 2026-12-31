@@ -560,6 +560,10 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 		DefaultModel:  snapshot.Sync.DefaultModel,
 		ChangeDefault: snapshot.Sync.ChangeDefault,
 	}
+	reconcileMCP, reconcilePrevMCP, reconcileManifest, reconcileMCPLegacy, _ := syncReconcileMCPInput(snapshot)
+	selection.MCPLegacy = reconcileMCPLegacy
+	selection.MCPMode = snapshot.Sync.MCPMode
+	selection.MCPServices = copySyncMCPServices(snapshot.Sync.MCPServices)
 	if !syncScopeConfirmedState(snapshot.Sync) {
 		c.recordReconcileSkip(trigger, "尚未确认配置同步范围，请到配置同步页预览同步。", "请在配置同步页选择工具和内容并预览确认。", SyncReconcileActionPreview, nil)
 		return
@@ -669,12 +673,15 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 			break
 		}
 		input := render.PlanInput{
-			Targets:        []string{tool},
-			Contents:       append([]string(nil), selection.Contents...),
-			Models:         copyRenderModels(models),
-			PreviousModels: copyRenderModels(models),
-			DefaultModel:   selection.DefaultModel,
-			ChangeDefault:  selection.ChangeDefault,
+			Targets:            []string{tool},
+			Contents:           append([]string(nil), selection.Contents...),
+			Models:             copyRenderModels(models),
+			PreviousModels:     copyRenderModels(models),
+			DefaultModel:       selection.DefaultModel,
+			ChangeDefault:      selection.ChangeDefault,
+			MCPServers:         reconcileMCP,
+			MCPPreviousServers: reconcilePrevMCP,
+			MCPManifest:        reconcileManifest,
 		}
 		plan, planErr := render.Plan(cfg, input)
 		if planErr != nil {
@@ -735,10 +742,13 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 			toolItems = []SyncItemResult{item}
 		}
 		if isTaskTool(tool) {
-			toolBindings := c.syncToolBindingsFromItems(cfg, effective, toolItems, nowTime)
+			toolBindings := c.syncToolBindingsFromItems(cfg, effective, toolItems, syncSelectionVerifyMCPServersFromState(snapshot), nowTime)
 			for key, value := range toolBindings {
 				bindings[key] = value
 			}
+		}
+		if selection.MCPMode != "" && syncSelectionHas(selection.Contents, "mcp") {
+			reconcileManifest = mergeSyncMCPManifestForTool(reconcileManifest, plan, toolItems, selection, tool)
 		}
 		items = append(items, toolItems...)
 		for _, item := range toolItems {
@@ -747,9 +757,12 @@ func (c *RuntimeController) reconcileEvaluate(ctx context.Context, trigger strin
 			}
 		}
 	}
-	if len(bindings) > 0 {
+	if len(bindings) > 0 || snapshot.Sync.MCPMode != "" {
 		if err := c.store.Update(func(state *State) error {
 			applyToolBindings(state, bindings)
+			if snapshot.Sync.MCPMode != "" && syncSelectionHas(snapshot.Sync.Contents, "mcp") {
+				state.Sync.MCPManifest = reconcileManifest
+			}
 			return nil
 		}); err != nil {
 			appendReconcileWarning(&warnings, "自动核对结果未能写入任务密钥绑定。", resolved.Key)

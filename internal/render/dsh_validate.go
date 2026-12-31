@@ -23,6 +23,13 @@ func followYAMLNodeAlias(node *yaml.Node) *yaml.Node {
 	return node
 }
 
+func dynamicDSHMCPServerPair(id, serverName string) string {
+	if serverName == "" || !validMCPServerName(serverName) || id != "mcp-"+serverName {
+		return ""
+	}
+	return serverName
+}
+
 func managedServerFromID(id string) string {
 	for _, server := range MCPServers {
 		if id == "mcp-"+server.Name {
@@ -198,6 +205,11 @@ func quickDSHMCPOwner(raw *yaml.Node) string {
 	if serverName, ok := yamlFieldLooseText(config, "serverName"); ok {
 		if server := managedServerFromServerName(serverName); server != "" {
 			return server
+		}
+		if idText, idOK := yamlFieldLooseText(mapping, "id"); idOK {
+			if server := dynamicDSHMCPServerPair(idText, serverName); server != "" {
+				return server
+			}
 		}
 	}
 	return ""
@@ -544,6 +556,12 @@ func analyzeDSHMCPItem(rawItem *yaml.Node, entryIndex, itemIndex int, scopes *ds
 	nameServer := ""
 	if serverField.present && !serverField.invalid {
 		nameServer = managedServerFromServerName(serverField.text)
+	}
+	if idServer == "" && nameServer == "" && idField.present && !idField.invalid && serverField.present && !serverField.invalid {
+		if server := dynamicDSHMCPServerPair(idField.text, serverField.text); server != "" {
+			idServer = server
+			nameServer = server
+		}
 	}
 	owner := idServer
 	if owner == "" {

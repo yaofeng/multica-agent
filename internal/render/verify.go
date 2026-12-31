@@ -46,21 +46,27 @@ func normalizedGatewayBase(raw string) string {
 // returns nil only when every managed model/MCP address matches and the
 // generated env-key references are still present.
 func VerifyToolAddresses(cfg Config, tool string) error {
+	return VerifyToolAddressesWithMCP(cfg, tool, nil)
+}
+
+// VerifyToolAddressesWithMCP verifies model addresses plus only the selected
+// MCP servers (nil preserves the legacy fixed four-server verification).
+func VerifyToolAddressesWithMCP(cfg Config, tool string, servers []MCPServer) error {
 	base := normalizedGatewayBase(cfg.BaseURL)
 	if base == "" {
 		return fmt.Errorf("网关地址未配置")
 	}
 	switch tool {
 	case "codex":
-		return verifyCodexAddresses(cfg, base)
+		return verifyCodexAddresses(cfg, base, servers)
 	case "dsh":
-		return verifyDSHAddresses(cfg, base)
+		return verifyDSHAddresses(cfg, base, servers)
 	default:
 		return fmt.Errorf("不支持的工具")
 	}
 }
 
-func verifyCodexAddresses(cfg Config, base string) error {
+func verifyCodexAddresses(cfg Config, base string, selected []MCPServer) error {
 	_, _, codexHome := toolConfigHome(cfg)
 	if strings.TrimSpace(codexHome) == "" {
 		return fmt.Errorf("Codex 配置不可用")
@@ -88,13 +94,24 @@ func verifyCodexAddresses(cfg Config, base string) error {
 	if token, ok := getPath(config, "model_providers."+Provider+".experimental_bearer_token"); ok && hasNonEmptyStringValue(token) {
 		return fmt.Errorf("Codex 模型配置包含明文凭据")
 	}
-	for _, server := range MCPServers {
+	servers := MCPServers
+	dynamic := selected != nil
+	if dynamic {
+		servers = selected
+	}
+	for _, server := range servers {
 		serverPrefix := "mcp_servers." + server.Name
-		servers, serversOK := config["mcp_servers"].(map[string]any)
+		mcpServers, serversOK := config["mcp_servers"].(map[string]any)
 		if !serversOK {
+			if dynamic {
+				return fmt.Errorf("Codex MCP 配置缺失")
+			}
 			continue
 		}
-		if _, present := servers[server.Name]; !present {
+		if _, present := mcpServers[server.Name]; !present {
+			if dynamic {
+				return fmt.Errorf("Codex MCP 配置缺失")
+			}
 			continue
 		}
 		urlValue, ok := getPath(config, serverPrefix+".url")
@@ -148,7 +165,7 @@ func dshProfilePatchNames(dshHome string) ([]string, error) {
 	return names, nil
 }
 
-func verifyDSHAddresses(cfg Config, base string) error {
+func verifyDSHAddresses(cfg Config, base string, selected []MCPServer) error {
 	_, dshHome, _ := toolConfigHome(cfg)
 	if strings.TrimSpace(dshHome) == "" {
 		return fmt.Errorf("DSH 配置不可用")
@@ -198,7 +215,7 @@ func verifyDSHAddresses(cfg Config, base string) error {
 			if filepath.Clean(path) == filepath.Clean(multicaPath) && dshProviderPresent(item) {
 				multicaProviderFound = true
 			}
-			if err := verifyDSHMCPItem(item, base, mcpFound); err != nil {
+			if err := verifyDSHMCPItem(item, base, selected, mcpFound); err != nil {
 				return err
 			}
 		}
@@ -206,7 +223,13 @@ func verifyDSHAddresses(cfg Config, base string) error {
 	if !multicaProviderFound {
 		return fmt.Errorf("DSH 模型配置缺失")
 	}
-	_ = mcpFound
+	if selected != nil {
+		for _, server := range selected {
+			if !mcpFound[server.Name] {
+				return fmt.Errorf("DSH MCP 配置缺失")
+			}
+		}
+	}
 	return nil
 }
 
@@ -257,7 +280,7 @@ func verifyDSHProviderItem(item *Map, base string) error {
 	return nil
 }
 
-func verifyDSHMCPItem(item *Map, base string, found map[string]bool) error {
+func verifyDSHMCPItem(item *Map, base string, selected []MCPServer, found map[string]bool) error {
 	if item == nil {
 		return nil
 	}
@@ -281,9 +304,13 @@ func verifyDSHMCPItem(item *Map, base string, found map[string]bool) error {
 		if configMap != nil {
 			serverName, _ = configMap.GetString("serverName")
 		}
+		candidates := MCPServers
+		if selected != nil {
+			candidates = selected
+		}
 		var matched *MCPServer
-		for index := range MCPServers {
-			server := &MCPServers[index]
+		for index := range candidates {
+			server := &candidates[index]
 			if id == "mcp-"+server.Name || serverName == server.Name {
 				matched = server
 				break
