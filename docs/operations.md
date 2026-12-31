@@ -273,10 +273,13 @@ MAGPIE_DEFAULT_MODEL=magpie-home/group/deepseek-v4.1-flash
 `MAGPIE_DEFAULT_MODEL` 必须与网关 `/v1/models` 返回的 `id` 完全一致（包含 provider
 前缀，例如 `magpie-home/`；不要只写短模型名，也不要追加 `[1m]`）。它是渲染器希望
 三个工具默认选中的模型：会写进 DSH 的 `agent-default-model`（仅当该项缺失或原本
-指向 `magpie`；其他 provider 的默认项保留原值）、Codex 的
-`model`/`model_provider`，以及 Claude Code 的 `ANTHROPIC_*` 别名；Web 配置同步页
-的默认模型下拉也只接受当前模型清单里的 ID。未设置 `MAGPIE_DEFAULT_MODEL` 时不会
-改写 Claude Code 已有的 `ANTHROPIC_*` 别名。若 `MAGPIE_DEFAULT_MODEL` 不在网关
+指向 `magpie`；其他 provider 的默认项保留原值）、Codex 的 `model`，以及 Claude Code
+的 `ANTHROPIC_*` 别名；Web 配置同步页的默认模型下拉也只接受当前模型清单里的 ID。
+Codex 只要写入或更新了 `[model_providers.magpie]`（同步模型/MCP 中的模型内容，或
+单独选择 Codex provider）就会自动补顶层 `model_provider = "magpie"`，不需要勾选
+「切换默认模型」；`model` 仍只在用户明确选择默认模型或设置 `MAGPIE_DEFAULT_MODEL`
+时写入。未设置 `MAGPIE_DEFAULT_MODEL` 时不会改写 Claude Code 已有的
+`ANTHROPIC_*` 别名。若 `MAGPIE_DEFAULT_MODEL` 不在网关
 返回的模型列表中，渲染器不再把它注入任何模型目录（DSH `models`、Codex
 `models.json`、Claude `modelPicker.options`），只打印非致命告警（默认选择/别名仍按
 上述规则写入，但不保证网关实际提供该模型）；Web 启动自动配置也不会仅因此把结果
@@ -293,7 +296,7 @@ MAGPIE_DEFAULT_MODEL=magpie-home/group/deepseek-v4.1-flash
 | 工具 | 模型 | MCP |
 | --- | --- | --- |
 | DSH | `~/.dsh/profiles/<profile>/cordis.patch.yml` 里 `llm-pi-ai` 的 `magpie` provider；以及 `agent-default-model` | 已有匹配条目在 profile / 全局 `cordis.patch.yml` 原位更新；缺失的四个条目追加到 `~/.dsh/cordis.patch.yml` 的 `insert` |
-| Codex | `~/.codex/config.toml` 的 `[model_providers.magpie]` + `model_catalog_json` 指向的 `models.json` | `[mcp_servers.magpie-web-search]`、`[mcp_servers.magpie-image-gen]`、`[mcp_servers.magpie-vision]`、`[mcp_servers.magpie-hub]` |
+| Codex | `~/.codex/config.toml` 的 `[model_providers.magpie]`、顶层 `model_provider = "magpie"` + `model_catalog_json` 指向的 `models.json`（单独选择 provider 时只写 provider 与 `model_provider`） | `[mcp_servers.magpie-web-search]`、`[mcp_servers.magpie-image-gen]`、`[mcp_servers.magpie-vision]`、`[mcp_servers.magpie-hub]` |
 | Claude Code | `~/.claude/settings.json` 的 `modelPicker`（替换/清理 Magpie 受管选项并保留非 Magpie 自定义选项，`replaceBuiltInOptions: true`）与 `env.ANTHROPIC_*` 别名 | `~/.claude.json` 的 `mcpServers` |
 
 - **只增改 Magpie 自己的条目**：同名 provider / MCP 条目会被更新；用户自己的

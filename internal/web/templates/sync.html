@@ -306,6 +306,8 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 <b>模型和网关配置</b><span class="sub">DSH 严格对齐网关，Codex/Claude 保留未识别归属项</span></label>
 <label class="choice wrap"><input type="checkbox" id="sync-content-mcp" name="sync-content" value="mcp" data-sync-content="mcp"{{if .View.ScopeContentChecked "mcp"}} checked{{end}}>
 <b>MCP</b><span class="sub">固定 4 项，只更新地址和鉴权</span><span class="sub">magpie-web-search · magpie-image-gen · magpie-vision · magpie-hub</span></label>
+<label class="choice wrap"><input type="checkbox" id="sync-content-provider" name="sync-content" value="provider" data-sync-content="provider"{{if .View.ScopeContentChecked "provider"}} checked{{end}}>
+<b>Codex provider</b><span class="sub">单独将 Codex 切换到 Magpie provider，不改变默认模型</span></label>
 <div class="choice wrap" id="sync-default-row"{{if not .View.ShowDefaultRow}} hidden{{end}}>
 <input type="checkbox" id="sync-change-default" name="sync-change-default"{{if .View.ScopeChangeDefaultChecked}} checked{{end}}>
 <label for="sync-change-default"><b>切换默认模型至</b></label>
@@ -414,6 +416,7 @@ Magpie{{if .View.Source.Target}} · <code>{{.View.Source.Target}}</code>{{end}}{
 <legend>同步内容</legend>
 <label class="harness-scope-row"><input type="checkbox" value="models" data-harness-scope-content="models"{{if .View.ScopeContentChecked "models"}} checked{{end}}><span class="harness-scope-name">模型和网关</span><span class="harness-scope-meta">保留来源未知的模型</span></label>
 <label class="harness-scope-row"><input type="checkbox" value="mcp" data-harness-scope-content="mcp"{{if .View.ScopeContentChecked "mcp"}} checked{{end}}><span class="harness-scope-name">MCP</span><span class="harness-scope-meta">4 项服务</span></label>
+<label class="harness-scope-row"><input type="checkbox" value="provider" data-harness-scope-content="provider"{{if .View.ScopeContentChecked "provider"}} checked{{end}}><span class="harness-scope-name">Codex provider</span><span class="harness-scope-meta">不改变默认模型</span></label>
 </fieldset>
 <div class="harness-scope-default">
 <div><strong>默认模型</strong><p class="muted">本次同步后使用的默认模型</p></div>

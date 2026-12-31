@@ -153,8 +153,9 @@ func (c Config) homePath(parts ...string) string {
 }
 
 type selectionFlags struct {
-	Models bool
-	MCP    bool
+	Models   bool
+	MCP      bool
+	Provider bool
 }
 
 type Renderer struct {

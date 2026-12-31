@@ -241,6 +241,8 @@ func contentSelection(contents []string) selectionFlags {
 			flags.Models = true
 		case "mcp":
 			flags.MCP = true
+		case "provider":
+			flags.Provider = true
 		}
 	}
 	return flags
@@ -303,15 +305,19 @@ func Plan(cfg Config, input PlanInput) (*SyncPlan, error) {
 		plan.data[tool] = data
 		renderer.dshRefusedFiles = nil
 		renderer.stepApplied = false
-		if selection.Models || selection.MCP {
+		if selection.Models || selection.MCP || selection.Provider {
 			var err error
 			switch tool {
 			case "dsh":
-				_, err = runRendererSafely(renderer.renderDSH)
+				if selection.Models || selection.MCP {
+					_, err = runRendererSafely(renderer.renderDSH)
+				}
 			case "codex":
 				_, err = runRendererSafely(renderer.renderCodex)
 			case "claude":
-				_, err = runRendererSafely(renderer.renderClaude)
+				if selection.Models || selection.MCP {
+					_, err = runRendererSafely(renderer.renderClaude)
+				}
 			}
 			if err != nil {
 				renderer.warnf("%s rendering failed: %v", toolWarningName(tool), err)

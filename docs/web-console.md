@@ -218,9 +218,13 @@ Magpie 两页一致）；只有写操作都已结束而 `mode.pending` 仍在时
 不请求网关），继承模式另显示继承说明；同步页
 的模型数量与默认模型下拉来自与启动/CLI 渲染器共用的 `render.ParseModelsResponse` 解析
 结果（仅在内存中保存，不写入状态文件），刷新时的模型清单显示仍由页面展示解析器处理；范围
-选择包含 DSH、Codex、Claude Code，模型/MCP 两类同步内容与默认模型行（仅 MCP 时默认
-模型行隐藏；首次进入不预选；确认范围后再次进入预选上次范围并显示「取消选择只影响之后的
-同步，不会删除已经写入的配置。」）。MCP 内容的页面名称使用
+选择包含 DSH、Codex、Claude Code，模型/MCP/Codex provider 三类同步内容与默认模型行
+（未选择模型内容时默认模型行隐藏；首次进入不预选；确认范围后再次进入预选上次范围并显示
+「取消选择只影响之后的同步，不会删除已经写入的配置。」）。选择模型内容会更新 Codex
+模型目录与 provider，并自动写入顶层 `model_provider = "magpie"`；只选择 Codex provider
+时仅更新 `[model_providers.magpie]` 与顶层 `model_provider`，不改默认模型与模型目录。
+预览发现 Codex 已定义 `[model_providers.magpie]` 但顶层 `model_provider` 未设为
+`magpie` 时给出黄色提示，说明本次同步会自动切换或提示单独选择 Codex provider。MCP 内容的页面名称使用
 `magpie-web-search · magpie-image-gen · magpie-vision · magpie-hub`。模型内容说明为
 「DSH 严格对齐网关，Codex/Claude 保留未识别归属项」。预览按文件列出新增/更新/
 删除/保留条数与差异摘要（删除项使用「删除」标签和 `kind:"del"` 差异行），网关地址显示旧值 → 新值，密钥只显示「凭据将更新（明文）」或
