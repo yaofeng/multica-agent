@@ -4786,6 +4786,8 @@
     var previewHint = byId("harness-sync-preview-hint-text");
     var clean = byId("harness-sync-clean");
     var cleanTitle = byId("harness-sync-clean-title");
+    var cleanIcon = byId("harness-sync-clean-icon");
+    var cleanIconUse = byId("harness-sync-clean-icon-use");
     var unchangedWrap = byId("harness-sync-unchanged-wrap");
     var unchangedLabel = byId("harness-sync-unchanged-label");
     var unchangedCount = byId("harness-sync-unchanged-count");
@@ -5130,6 +5132,8 @@
       if (diffTableWrap) diffTableWrap.hidden = changed === 0;
       if (clean) clean.hidden = !showClean;
       if (cleanTitle) cleanTitle.textContent = scopeEmpty ? "请选择比对范围" : "当前范围内的配置已是最新，无需同步";
+      if (cleanIcon) cleanIcon.className = "harness-clean-icon" + (scopeEmpty ? " is-warn" : "");
+      if (cleanIconUse) cleanIconUse.setAttribute("href", scopeEmpty ? "#i-alert" : "#i-check");
       if (scopeOpenClean) scopeOpenClean.className = scopeEmpty ? "btn primary" : "btn";
       if (diffCard) diffCard.className = "card harness-sync-card harness-diff-card" + (showClean ? " is-clean" : "") + (unchangedFiles.length ? " has-unchanged" : "");
       if (unchangedWrap) {

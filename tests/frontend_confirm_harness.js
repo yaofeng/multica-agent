@@ -5986,6 +5986,8 @@
     env.el("harness-sync-preview-hint-text", "SPAN");
     env.el("harness-sync-clean", "DIV").hidden = true;
     env.el("harness-sync-clean-title", "H2");
+    env.el("harness-sync-clean-icon", "SPAN");
+    env.el("harness-sync-clean-icon-use", "USE").setAttribute("href", "#i-check");
     env.el("harness-sync-unchanged-wrap", "DETAILS").hidden = true;
     env.el("harness-sync-unchanged-label", "SPAN");
     env.el("harness-sync-unchanged-count", "SPAN");
@@ -6776,6 +6778,39 @@
     assertContains(env.el("harness-sync-scope-open-clean").className, "primary", "adjust-scope entry not highlighted for empty scope");
     assert(env.el("harness-sync-unchanged-wrap").hidden, "unchanged entry shown for empty scope");
     assert(env.el("harness-sync-to-confirm").hidden, "confirm entry shown for empty scope");
+  });
+
+  scenario("harness sync empty scope shows warning icon instead of success check", async function () {
+    var env = harnessSyncEnv();
+    var state = { keyMode: "ok", modelsMode: "ok", previewCalls: 0, preview: harnessSyncNoDiffFixture() };
+    env.respond = harnessSyncResponder(env, state);
+    env.load();
+    await env.flush(120);
+    assert(env.el("harness-sync-clean-icon-use").getAttribute("href") === "#i-check",
+      "no-diff state should keep success check icon: " + env.el("harness-sync-clean-icon-use").getAttribute("href"));
+    assertNotContains(env.el("harness-sync-clean-icon").className, "is-warn", "no-diff state marked as warning");
+
+    state.preview = harnessSyncNoDiffFixture(function (preview) {
+      preview.selection = { targets: [], contents: ["models", "mcp"], default_model: "", change_default_model: false };
+      preview.targets = [];
+      return preview;
+    });
+    env.el("harness-sync-repreview").click();
+    await env.flush(120);
+    assert(env.el("harness-sync-clean-title").textContent === "请选择比对范围",
+      "empty scope result title mismatch: " + env.el("harness-sync-clean-title").textContent);
+    var iconUse = env.el("harness-sync-clean-icon-use").getAttribute("href");
+    assert(iconUse !== "#i-check", "empty scope kept success check icon");
+    assert(iconUse === "#i-alert", "empty scope icon should be warning alert: " + iconUse);
+    assertContains(env.el("harness-sync-clean-icon").className, "is-warn", "empty scope icon not styled as warning");
+    assertContains(env.el("harness-sync-scope-open-clean").className, "primary", "adjust-scope entry not highlighted for empty scope");
+
+    state.preview = harnessSyncNoDiffFixture();
+    env.el("harness-sync-repreview").click();
+    await env.flush(120);
+    assert(env.el("harness-sync-clean-icon-use").getAttribute("href") === "#i-check",
+      "success check icon not restored after returning to no-diff");
+    assertNotContains(env.el("harness-sync-clean-icon").className, "is-warn", "warning style stayed after returning to no-diff");
   });
 
   function harnessPageEnv(tool, displayName) {
