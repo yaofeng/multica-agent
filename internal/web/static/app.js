@@ -5129,11 +5129,11 @@
     function mcpUpdateModeButtons() {
       var mode = state.mcpDraft.mode === "all" ? "all" : "custom";
       if (mcpModeAllBtn) {
-        mcpModeAllBtn.className = "harness-mcp-mode" + (mode === "all" ? " on" : "");
+        mcpModeAllBtn.className = "btn harness-mcp-mode" + (mode === "all" ? " on" : "");
         mcpModeAllBtn.setAttribute("aria-selected", mode === "all" ? "true" : "false");
       }
       if (mcpModeCustomBtn) {
-        mcpModeCustomBtn.className = "harness-mcp-mode" + (mode === "custom" ? " on" : "");
+        mcpModeCustomBtn.className = "btn harness-mcp-mode" + (mode === "custom" ? " on" : "");
         mcpModeCustomBtn.setAttribute("aria-selected", mode === "custom" ? "true" : "false");
       }
       if (mcpModeHint) {

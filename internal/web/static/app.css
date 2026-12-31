@@ -1155,8 +1155,10 @@ dialog.harness-side-drawer::backdrop { background: rgba(17,24,39,.28); }
 .harness-mcp-scope[hidden], .harness-mcp-stopped[hidden] { display: none !important; }
 .harness-mcp-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .harness-mcp-modes { display: inline-flex; padding: 3px; border-radius: 10px; background: #F3F4F6; gap: 2px; }
-.harness-mcp-mode { min-height: 30px; padding: 0 14px; border: 0; border-radius: 8px; background: transparent; color: var(--tx2); font-size: 13px; font-weight: 600; cursor: pointer; }
+.harness-mcp-mode { min-height: 30px; padding: 0 14px; border: 0; border-radius: 8px; background: transparent; color: var(--tx2); font-size: 13px; font-weight: 600; cursor: pointer; box-shadow: none; }
+.harness-mcp-mode:hover { background: transparent; border-color: transparent; }
 .harness-mcp-mode.on { background: #fff; color: var(--ac); box-shadow: 0 1px 3px rgba(16,24,40,.12); }
+.harness-mcp-mode.on:hover { background: #fff; }
 .harness-mcp-hint { margin: 0; font-size: 12.5px; color: var(--tx3); }
 .harness-mcp-status { margin: 0; padding: 10px 12px; border-radius: 9px; background: var(--in-bg); color: var(--in-t); font-size: 12.5px; line-height: 1.5; }
 .harness-mcp-failure { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid #F3D9A4; border-radius: 11px; background: #FFFBF2; }
