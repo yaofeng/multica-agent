@@ -1255,7 +1255,7 @@ func TestWithoutDefaultModelLeavesModelSelectionAlone(t *testing.T) {
 		}
 		cfg := loadTOMLFile(t, filepath.Join(home, ".codex", "config.toml"))
 		requireString(t, cfg, "model", "user/current", "model untouched")
-		requireString(t, cfg, "model_provider", "user", "provider untouched")
+		requireString(t, cfg, "model_provider", "magpie", "provider auto-selected when magpie provider is written")
 		settings = loadJSONFile(t, settingsPath)
 		for alias, value := range expectedAliases {
 			requireString(t, settings, "env."+alias, value, "existing claude alias untouched")

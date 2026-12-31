@@ -562,6 +562,20 @@ func formatInlineHeaders(pairs []headerPair) string {
 	return "{ " + strings.Join(parts, ", ") + " }"
 }
 
+func codexProviderDefined(config map[string]any) bool {
+	value, ok := getPath(config, "model_providers."+Provider)
+	if !ok {
+		return false
+	}
+	_, isMap := value.(map[string]any)
+	return isMap
+}
+
+func codexProviderSelected(config map[string]any) bool {
+	value, ok := getPath(config, "model_provider")
+	return ok && configString(value) == Provider
+}
+
 func (r *Renderer) renderCodex() (bool, error) {
 	path := filepath.Join(r.cfg.CodexHome, "config.toml")
 	configExists, pathErr := checkSafePath(r.cfg.CodexHome, path, controlledPathFile)
@@ -609,10 +623,11 @@ func (r *Renderer) renderCodex() (bool, error) {
 		patcher.setTopLevelValue("model_catalog_json", tomlString(catalogPlan.path))
 	}
 
+	providerSync := r.selection.Models || r.selection.Provider
 	providerBasePath := "model_providers." + Provider + ".base_url"
 	providerTargetBase := r.cfg.BaseURL + "/v1"
 	providerConflicted := false
-	if r.selection.Models {
+	if providerSync {
 		existingBase, hasBase := getPath(config, providerBasePath)
 		baseChanged := !hasBase || !sameServiceBase(configString(existingBase), providerTargetBase)
 		if baseChanged {
@@ -622,7 +637,8 @@ func (r *Renderer) renderCodex() (bool, error) {
 			}
 		}
 	}
-	if r.selection.Models && !providerConflicted {
+	providerWritten := providerSync && !providerConflicted
+	if providerWritten {
 		providerManaged := []tomlKV{
 			{"name", tomlString("magpie")},
 			{"base_url", tomlString(providerTargetBase)},
@@ -639,6 +655,16 @@ func (r *Renderer) renderCodex() (bool, error) {
 			providerRemove["env_key"] = true
 		}
 		patcher.upsertTable([]string{"model_providers", Provider}, providerManaged, providerRemove)
+		if !(r.selection.Models && r.cfg.DefaultModel != "") {
+			patcher.setTopLevelValue("model_provider", tomlString(Provider))
+		}
+	}
+	if r.plan != nil && codexProviderDefined(config) && !codexProviderSelected(config) {
+		if (r.selection.Models && r.cfg.DefaultModel != "") || providerWritten {
+			r.warnf("Codex 已定义 model_providers.%s 但未选用（顶层 model_provider 未设为 %s），本次同步将自动切换为 %s。", Provider, Provider, Provider)
+		} else {
+			r.warnf("Codex 已定义 model_providers.%s 但未选用（顶层 model_provider 未设为 %s），Codex 会回落到默认 provider；请同步模型和网关配置或单独选择 Codex provider。", Provider, Provider)
+		}
 	}
 
 	for _, server := range MCPServers {
@@ -699,7 +725,7 @@ func (r *Renderer) renderCodex() (bool, error) {
 		}
 		writes = append(writes, fileTransactionEntry{path: catalogPlan.path, text: catalogPlan.rendered, newMode: 0o600})
 	}
-	if !r.selection.Models && !r.selection.MCP {
+	if !r.selection.Models && !r.selection.MCP && !r.selection.Provider {
 		return false, nil
 	}
 	if catalogPlan.deferred {

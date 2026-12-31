@@ -805,7 +805,7 @@ func (v SyncPageView) ShowDefaultRow() bool {
 	if v.ConfirmedScope == nil {
 		return true
 	}
-	return !(v.ScopeContentChecked("mcp") && !v.ScopeContentChecked("models"))
+	return v.ScopeContentChecked("models")
 }
 
 func (v SyncPageView) ScopePreviewDisabled() bool {
@@ -1593,7 +1593,7 @@ func parseSyncSelection(rawTargets, rawContents []string, defaultModel string, o
 	seenContents := make(map[string]bool)
 	for _, content := range rawContents {
 		switch content {
-		case "models", "mcp":
+		case "models", "mcp", "provider":
 			if seenContents[content] {
 				return syncSelection{}, errors.New("同步内容选择重复。")
 			}
@@ -1608,7 +1608,7 @@ func parseSyncSelection(rawTargets, rawContents []string, defaultModel string, o
 			selection.Targets = append(selection.Targets, tool)
 		}
 	}
-	for _, content := range []string{"models", "mcp"} {
+	for _, content := range []string{"models", "mcp", "provider"} {
 		if seenContents[content] {
 			selection.Contents = append(selection.Contents, content)
 		}

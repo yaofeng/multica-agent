@@ -4628,11 +4628,20 @@
     var list = contents || [];
     var hasModels = list.indexOf("models") >= 0;
     var hasMCP = list.indexOf("mcp") >= 0;
+    var hasProvider = list.indexOf("provider") >= 0;
     var included = "当前没有可比对的同步内容。";
-    if (hasModels && hasMCP) included = "模型与网关、MCP 均已纳入比对。";
-    else if (hasModels) included = "模型与网关已纳入比对。";
-    else if (hasMCP) included = "MCP 已纳入比对。";
-    return included + "保留当前默认模型，Codex 和 Claude Code 保留来源未知的模型。";
+    if (hasModels && hasMCP && !hasProvider) included = "模型与网关、MCP 均已纳入比对。";
+    else if (hasModels && !hasMCP && !hasProvider) included = "模型与网关已纳入比对。";
+    else if (!hasModels && hasMCP && !hasProvider) included = "MCP 已纳入比对。";
+    else if (!hasModels && !hasMCP && hasProvider) included = "Codex provider 已纳入比对。";
+    else {
+      var parts = [];
+      if (hasModels) parts.push("模型与网关");
+      if (hasMCP) parts.push("MCP");
+      if (hasProvider) parts.push("Codex provider");
+      included = parts.join("、") + "已纳入比对。";
+    }
+    return included + "保留当前默认模型，同步模型和网关时自动将 Codex provider 切换为 Magpie。";
   }
   var HARNESS_AUTO_RESTORE_TOOLS = ["dsh", "codex"];
   function harnessAutoRestoreTools(targets) {
@@ -5079,7 +5088,10 @@
       if (upToDate) upToDate.hidden = hasChanges || !!blockedReason;
       if (previewEmpty) previewEmpty.hidden = hasChanges || !!blockedReason;
       if (previewWarning) {
-        var warnText = blockedReason || warnings.join(" ");
+        var warnParts = [];
+        if (blockedReason) warnParts.push(blockedReason);
+        if (warnings.length) warnParts.push(warnings.join(" "));
+        var warnText = warnParts.join(" ");
         previewWarning.hidden = !warnText;
         previewWarning.textContent = warnText;
       }
@@ -6974,8 +6986,8 @@
     var csrfMeta = document.querySelector('meta[name="csrf-token"]');
     var csrf = csrfMeta ? csrfMeta.getAttribute("content") : "";
     var targetToolOrder = ["dsh", "codex", "claude"];
-    var contentOrder = ["models", "mcp"];
-    var contentLabels = { models: "模型和网关配置", mcp: "MCP" };
+    var contentOrder = ["models", "mcp", "provider"];
+    var contentLabels = { models: "模型和网关配置", mcp: "MCP", provider: "Codex provider" };
     var scopePanel = document.getElementById("sync-step-scope");
     var previewPanel = document.getElementById("sync-step-preview");
     var resultPanel = document.getElementById("sync-step-result");
@@ -8031,10 +8043,10 @@
       var contents = selectedContents();
       var modelsChecked = contents.indexOf("models") !== -1;
       var mcpChecked = contents.indexOf("mcp") !== -1;
-      var mcpOnly = mcpChecked && !modelsChecked;
-      setHidden(defaultRow, mcpOnly);
+      var providerChecked = contents.indexOf("provider") !== -1;
+      setHidden(defaultRow, (mcpChecked || providerChecked) && !modelsChecked);
       if (defaultModelSelect) {
-        var canChooseDefault = modelsChecked && !mcpOnly && changeDefaultBox && changeDefaultBox.checked;
+        var canChooseDefault = modelsChecked && changeDefaultBox && changeDefaultBox.checked;
         defaultModelSelect.disabled = !canChooseDefault;
       }
       var reason = scopePreviewReason();
@@ -8077,6 +8089,7 @@
         return;
       }
       var targets = preview.targets || [];
+      var previewWarnings = (preview && preview.warnings) || [];
       var blockedParts = [];
       var blockedNames = [];
       var otherNames = [];
@@ -8096,6 +8109,11 @@
         }
       }
       if (!blockedParts.length) {
+        if (previewWarnings.length) {
+          previewNotice.textContent = previewWarnings.join(" ");
+          previewNotice.hidden = false;
+          return;
+        }
         previewNotice.textContent = "";
         previewNotice.hidden = true;
         return;
@@ -8105,6 +8123,9 @@
         text += "可以取消选择 " + blockedNames.join("、") + "，或修复后重新预览；" + otherNames.join("、") + " 不受影响。";
       } else {
         text += "可以取消选择 " + blockedNames.join("、") + "，或修复后重新预览。";
+      }
+      if (previewWarnings.length) {
+        text += " " + previewWarnings.join(" ");
       }
       previewNotice.textContent = text;
       previewNotice.hidden = false;
