@@ -251,77 +251,140 @@ func (r *Renderer) renderClaude() (bool, error) {
 	}
 
 	var userConfig *Map
+	userConfigWrite := false
 	if r.selection.MCP {
-		if _, err := checkSafePath(r.cfg.Home, userConfigPath, controlledPathFile); err != nil {
-			r.warnRefusal(classifySafePathError(err), userConfigPath, "skipping Claude Code configuration %s: %v", userConfigPath, err)
-			return false, nil
-		}
-		var ok bool
-		userConfig, ok = r.loadJSON(userConfigPath)
-		if !ok {
-			return false, nil
-		}
-		var servers *Map
-		if value, exists := userConfig.Get("mcpServers"); exists && value != nil {
-			serversMap, ok := value.(*Map)
-			if !ok {
-				r.warnRefusal(RefusalUnsafeEdit, userConfigPath, "%s: mcpServers is not an object; leaving it untouched", userConfigPath)
+		selectedMCP := r.activeMCPServers()
+		cleanupServers := r.mcpCleanupServices()
+		// A dynamic scope with no selected services and no previously managed
+		// entries has nothing to inspect or write. In particular, Claude Code
+		// must not get an empty ~/.claude.json created for it.
+		if len(selectedMCP) > 0 || len(cleanupServers) > 0 {
+			if _, err := checkSafePath(r.cfg.Home, userConfigPath, controlledPathFile); err != nil {
+				r.warnRefusal(classifySafePathError(err), userConfigPath, "skipping Claude Code configuration %s: %v", userConfigPath, err)
 				return false, nil
 			}
-			servers = serversMap
-		} else {
-			servers = NewMap()
-			userConfig.Set("mcpServers", servers)
-		}
-		for _, server := range MCPServers {
-			entry := NewMap()
-			if value, exists := servers.Get(server.Name); exists {
-				if existing, ok := value.(*Map); ok {
-					entry = existing.Clone()
+			var ok bool
+			userConfig, ok = r.loadJSON(userConfigPath)
+			if !ok {
+				return false, nil
+			}
+			var servers *Map
+			serversPresent := false
+			if value, exists := userConfig.Get("mcpServers"); exists && value != nil {
+				serversMap, ok := value.(*Map)
+				if !ok {
+					r.warnRefusal(RefusalUnsafeEdit, userConfigPath, "%s: mcpServers is not an object; leaving it untouched", userConfigPath)
+					return false, nil
+				}
+				servers = serversMap
+				serversPresent = true
+			} else {
+				servers = NewMap()
+			}
+			skippedMCP := make(map[string]bool)
+			retainedOwned := make(map[string]bool)
+			mcpTouched := false
+			for _, server := range cleanupServers {
+				value, exists := servers.Get(server.Name)
+				if !exists {
+					continue
+				}
+				entryMap, mapOK := value.(*Map)
+				fpValue := value
+				if mapOK {
+					fpValue = entryMap
+				}
+				legacyProof := mapOK && r.claudeLegacyMCPProof(entryMap, server.Name)
+				candidate := r.addCleanupCandidate("claude", userConfigPath, server.Name, server.Title, legacyProof, canonicalFingerprint(fpValue))
+				if candidate.Selected {
+					servers.Delete(server.Name)
+					mcpTouched = true
+					continue
+				}
+				if candidate.Deletable {
+					retainedOwned[server.Name] = true
 				}
 			}
-			targetURL := r.cfg.BaseURL + server.Path
-			addressChanged := true
-			if existing, exists := servers.Get(server.Name); exists {
-				if existingEntry, ok := existing.(*Map); ok {
+			for _, server := range selectedMCP {
+				existingValue, existed := servers.Get(server.Name)
+				existingEntry, existingOK := existingValue.(*Map)
+				if existed {
+					legacyProof := existingOK && r.claudeLegacyMCPProof(existingEntry, server.Name)
+					owned, reason := r.selectedOwnership("claude", userConfigPath, server.Name, canonicalFingerprint(existingValue), legacyProof)
+					if !owned {
+						r.warnRefusal(RefusalUnsafeEdit, userConfigPath, "refusing to overwrite Claude MCP server %s in %s: %s", server.Name, userConfigPath, reason)
+						skippedMCP[server.Name] = true
+						continue
+					}
+				}
+				entry := NewMap()
+				if existingOK {
+					entry = existingEntry.Clone()
+				}
+				targetURL := r.cfg.BaseURL + server.Path
+				addressChanged := true
+				if existingOK {
 					if currentURL, ok := existingEntry.GetString("url"); ok && currentURL == targetURL {
 						addressChanged = false
 					}
 				}
-			}
-			entry.Set("type", "http")
-			entry.Set("url", targetURL)
-			var headers *Map
-			if value, exists := entry.Get("headers"); exists {
-				if headersMap, ok := value.(*Map); ok {
-					headers = headersMap.Clone()
+				entry.Set("type", "http")
+				entry.Set("url", targetURL)
+				var headers *Map
+				if value, exists := entry.Get("headers"); exists {
+					if headersMap, ok := value.(*Map); ok {
+						headers = headersMap.Clone()
+					}
 				}
-			}
-			if r.cfg.APIKey != "" {
-				if headers == nil {
-					headers = NewMap()
+				if r.cfg.APIKey != "" {
+					if headers == nil {
+						headers = NewMap()
+					}
+					setAuthorizationHeader(headers, "Bearer "+r.cfg.APIKey)
+				} else if headers != nil {
+					headers.DeleteFold("Authorization")
 				}
-				setAuthorizationHeader(headers, "Bearer "+r.cfg.APIKey)
-			} else if headers != nil {
-				headers.DeleteFold("Authorization")
-			}
-			if headers != nil {
-				if headers.Len() == 0 {
-					entry.Delete("headers")
-				} else {
-					entry.Set("headers", headers)
+				if headers != nil {
+					if headers.Len() == 0 {
+						entry.Delete("headers")
+					} else {
+						entry.Set("headers", headers)
+					}
 				}
+				if addressChanged {
+					if keys := credentialHeaderKeysMap(headers, r.cfg.APIKey != "", false); len(keys) > 0 {
+						if existed {
+							r.warnCredentialConflictAt(userConfigPath, "Claude MCP server "+server.Name, "url", prefixCredentialKeys("headers", keys))
+							skippedMCP[server.Name] = true
+							continue
+						}
+					}
+				}
+				if !serversPresent {
+					servers = NewMap()
+					userConfig.Set("mcpServers", servers)
+					serversPresent = true
+				}
+				servers.Set(server.Name, entry)
 			}
-			if addressChanged {
-				if keys := credentialHeaderKeysMap(headers, r.cfg.APIKey != "", false); len(keys) > 0 {
-					_, existed := servers.Get(server.Name)
-					if existed {
-						r.warnCredentialConflictAt(userConfigPath, "Claude MCP server "+server.Name, "url", prefixCredentialKeys("headers", keys))
-						continue
+			for _, server := range selectedMCP {
+				if skippedMCP[server.Name] {
+					continue
+				}
+				if value, exists := servers.Get(server.Name); exists {
+					if entry, ok := value.(*Map); ok {
+						r.recordOwned("claude", userConfigPath, server.Name, entry)
 					}
 				}
 			}
-			servers.Set(server.Name, entry)
+			for name := range retainedOwned {
+				if value, exists := servers.Get(name); exists {
+					if entry, ok := value.(*Map); ok {
+						r.recordOwned("claude", userConfigPath, name, entry)
+					}
+				}
+			}
+			userConfigWrite = mcpTouched || (serversPresent && len(selectedMCP) > 0)
 		}
 	}
 
@@ -340,7 +403,7 @@ func (r *Renderer) renderClaude() (bool, error) {
 		}
 		writes = append(writes, fileTransactionEntry{path: settingsPath, text: settingsText, newMode: 0o600})
 	}
-	if r.selection.MCP {
+	if userConfigWrite && userConfig != nil {
 		if _, err := checkSafePath(r.cfg.Home, userConfigPath, controlledPathFile); err != nil {
 			r.warnRefusal(classifySafePathError(err), userConfigPath, "refusing to write %s: %v", userConfigPath, err)
 			return false, nil

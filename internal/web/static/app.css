@@ -1000,6 +1000,7 @@ dialog.harness-side-drawer::backdrop { background: rgba(17,24,39,.28); }
 .harness-scope-warning p { font-size: 12.5px; margin: 6px 0 0 !important; color: #92400E; line-height: 1.6; }
 .harness-link-btn { min-height: 0; border: 0; background: transparent; padding: 6px 0 0; color: var(--ac); font-weight: 600; font-size: 13px; box-shadow: none; }
 .harness-scope-actions { justify-content: space-between; }
+.harness-side-head .harness-scope-error { margin: 8px 0 0 !important; padding: 8px 10px !important; font-size: 13px; color: var(--er-t); }
 .harness-scope-selected { font-size: 13px; color: var(--tx3); white-space: nowrap; }
 .harness-scope-actions .harness-drawer-actions-right .btn { min-height: 38px; }
 #harness-sync-scope-warning[hidden] { display: none !important; }
@@ -1170,4 +1171,78 @@ dialog.harness-side-drawer::backdrop { background: rgba(17,24,39,.28); }
   .mcp-query-time{flex-basis:100%;white-space:normal}
   .mcp-hub-entry{flex-direction:column;align-items:flex-start;gap:1px}
   .mcp-failure{align-items:flex-start}
+}
+
+/* Sync flow v3: dynamic MCP scope and single-item cleanup */
+.harness-mcp-scope { display: flex; flex-direction: column; gap: 10px; padding: 2px 0 4px; }
+.harness-mcp-scope[hidden], .harness-mcp-stopped[hidden] { display: none !important; }
+.harness-mcp-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.harness-mcp-modes { display: inline-flex; padding: 3px; border-radius: 10px; background: #F3F4F6; gap: 2px; }
+.harness-mcp-mode { min-height: 30px; padding: 0 14px; border: 0; border-radius: 8px; background: transparent; color: var(--tx2); font-size: 13px; font-weight: 600; cursor: pointer; box-shadow: none; }
+.harness-mcp-mode:hover { background: transparent; border-color: transparent; }
+.harness-mcp-mode.on { background: #fff; color: var(--ac); box-shadow: 0 1px 3px rgba(16,24,40,.12); }
+.harness-mcp-mode.on:hover { background: #fff; }
+.harness-mcp-hint { margin: 0; font-size: 12.5px; color: var(--tx3); }
+.harness-mcp-status { margin: 0; padding: 10px 12px; border-radius: 9px; background: var(--in-bg); color: var(--in-t); font-size: 12.5px; line-height: 1.5; }
+.harness-mcp-failure { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid #F3D9A4; border-radius: 11px; background: #FFFBF2; }
+.harness-mcp-failure[hidden] { display: none !important; }
+.harness-mcp-failure-copy { min-width: 0; }
+.harness-mcp-failure-copy strong { display: block; font-size: 13.5px; color: #92400E; }
+.harness-mcp-failure-copy p { margin: 3px 0 0; font-size: 12.5px; color: #A16207; line-height: 1.5; }
+.harness-mcp-failure .btn { flex: none; min-height: 34px; padding: 0 14px; border-radius: 8px; background: #fff; }
+.harness-mcp-groups { display: flex; flex-direction: column; gap: 12px; }
+.harness-mcp-group { display: flex; flex-direction: column; gap: 2px; }
+.harness-mcp-group h4 { margin: 0 0 4px; font-size: 12.5px; font-weight: 650; color: var(--tx3); }
+.harness-mcp-option { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 10px; min-height: 40px; padding: 7px 8px; border-radius: 9px; cursor: pointer; }
+.harness-mcp-option:hover { background: #F8F9FC; }
+.harness-mcp-option.is-disabled { cursor: default; opacity: .62; }
+.harness-mcp-option input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: var(--ac); }
+.harness-mcp-option-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.harness-mcp-option-title { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; color: var(--tx); }
+.harness-mcp-option-name { font-size: 11.5px; color: var(--tx3); }
+.harness-mcp-option-reason { font-size: 12px; color: #92400E; line-height: 1.45; }
+.harness-mcp-option-path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--tx3); overflow-wrap: anywhere; text-align: right; }
+.harness-mcp-hub-note { margin: 2px 0 0 28px; font-size: 12px; color: var(--tx3); line-height: 1.5; }
+.harness-mcp-empty, .harness-mcp-retained-note { padding: 11px 13px; border-radius: 10px; background: #FFFBF2; border: 1px solid #F3D9A4; color: #92400E; font-size: 12.5px; line-height: 1.5; }
+.harness-mcp-retained-note[hidden], .harness-mcp-empty[hidden], .harness-mcp-extra-note[hidden] { display: none !important; }
+.harness-mcp-extra-note { margin: 0; font-size: 12px; color: var(--tx3); line-height: 1.5; }
+.harness-mcp-stopped { display: flex; flex-direction: column; gap: 4px; padding: 14px 16px; border: 1px solid #F3D9A4; border-radius: 12px; background: #FFFBF2; }
+.harness-mcp-stopped-title { font-size: 13.5px; font-weight: 650; color: #92400E; }
+.harness-mcp-stopped p { margin: 0; font-size: 12.5px; color: #92400E; line-height: 1.55; }
+.harness-mcp-stopped .harness-link-btn { align-self: flex-start; padding-top: 4px; color: var(--ac); }
+.harness-cleanup-card[hidden] { display: none !important; }
+.harness-cleanup-counts { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--tx2); white-space: nowrap; }
+.harness-cleanup-counts .del { color: #B91C1C; font-weight: 600; }
+.harness-cleanup-counts .sep { color: #CBD5E1; }
+.harness-cleanup-table th, .harness-delete-table th { padding: 11px 16px; background: #FAFBFD; border-top: 1px solid #EEF0F5; border-bottom: 1px solid #EEF0F5; font-size: 12.5px; color: var(--tx3); white-space: nowrap; }
+.harness-cleanup-table td, .harness-delete-table td { padding: 14px 16px; vertical-align: middle; font-size: 13px; border-bottom: 1px solid #F1F2F6; }
+.harness-cleanup-table th:first-child, .harness-cleanup-table td:first-child,
+.harness-delete-table th:first-child, .harness-delete-table td:first-child { padding-left: 24px; }
+.harness-cleanup-table th:last-child, .harness-cleanup-table td:last-child,
+.harness-delete-table th:last-child, .harness-delete-table td:last-child { padding-right: 24px; }
+.harness-cleanup-table tbody tr:last-child td, .harness-delete-table tbody tr:last-child td { border-bottom: 0; }
+.harness-cleanup-table td code, .harness-delete-table td code { font-size: 12.5px; overflow-wrap: anywhere; }
+.harness-cleanup-service { display: inline-flex; flex-direction: column; gap: 2px; }
+.harness-cleanup-status { font-size: 12.5px; color: var(--tx2); }
+.harness-cleanup-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; cursor: pointer; }
+.harness-cleanup-check input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--ac); }
+.harness-cleanup-card .note, .harness-cleanup-card .harness-cleanup-note { margin: 0 24px 14px; }
+.harness-cleanup-note { margin-top: 12px !important; padding-top: 10px; border-top: 1px solid #F1F2F6; font-size: 12px; color: var(--tx3); line-height: 1.55; }
+.harness-confirm-scope { display: flex; align-items: baseline; gap: 14px; padding: 12px 24px 14px; border-top: 1px solid #F1F2F6; font-size: 13px; }
+.harness-confirm-scope[hidden] { display: none !important; }
+.harness-confirm-scope-label { color: var(--tx3); font-size: 12.5px; white-space: nowrap; }
+.harness-confirm-scope-names { font-weight: 600; color: var(--tx); line-height: 1.55; }
+.harness-delete-card { padding: 0; border-radius: 16px; border: 1px solid #FECACA; background: linear-gradient(180deg, #FFF8F8, #fff 70%); overflow: hidden; box-shadow: 0 8px 28px -24px rgba(185,28,28,.25); }
+.harness-delete-card[hidden], .harness-retain-card[hidden] { display: none !important; }
+.harness-delete-head { padding: 18px 24px 12px; }
+.harness-delete-head h2 { margin: 0; font-size: 17px; font-weight: 700; color: #B91C1C; }
+.harness-delete-head p { margin: 4px 0 0; font-size: 12.5px; }
+.harness-delete-table td strong { margin-right: 8px; font-weight: 650; }
+.harness-retain-card { padding: 18px 24px; border-radius: 16px; border: 1px solid #E8EAF0; background: #fff; box-shadow: 0 8px 28px -24px rgba(16,24,40,.22); }
+.harness-retain-card h2 { margin: 0; font-size: 15px; font-weight: 700; }
+.harness-retain-card p { margin: 8px 0 0; font-size: 12.5px; color: var(--tx2); line-height: 1.65; }
+@media (max-width: 760px) {
+  .harness-mcp-option { grid-template-columns: 18px minmax(0, 1fr); }
+  .harness-mcp-option-path { grid-column: 2; text-align: left; }
+  .harness-cleanup-counts { white-space: normal; }
 }

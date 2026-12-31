@@ -667,30 +667,66 @@ func (r *Renderer) renderCodex() (bool, error) {
 		}
 	}
 
-	for _, server := range MCPServers {
-		if !r.selection.MCP {
-			break
-		}
-		targetURL := r.cfg.BaseURL + server.Path
-		serverPath := "mcp_servers." + server.Name
-		if keys := codexMCPRetainedCredentialKeys(config, server.Name, r.cfg.APIKey != ""); len(keys) > 0 {
-			existingURL, hasURL := getPath(config, serverPath+".url")
-			if !hasURL || configString(existingURL) != targetURL {
-				r.warnCredentialConflictAt(path, "Codex MCP server "+server.Name, "url", keys)
+	selectedMCP := r.activeMCPServers()
+	skippedMCP := make(map[string]bool)
+	retainedOwned := make(map[string]bool)
+	if r.selection.MCP {
+		// Scan previously synced services that are not selected for single-item
+		// cleanup. Only unchanged owned entries are deletable; the delete only
+		// happens when the candidate id was explicitly selected.
+		for _, server := range r.mcpCleanupServices() {
+			rawEntry, present := getPath(config, "mcp_servers."+server.Name)
+			if !present {
 				continue
 			}
+			currentMap, mapOK := rawEntry.(map[string]any)
+			fpValue := rawEntry
+			if mapOK {
+				fpValue = currentMap
+			}
+			legacyProof := mapOK && r.codexLegacyMCPProof(currentMap, server.Name)
+			candidate := r.addCleanupCandidate("codex", path, server.Name, server.Title, legacyProof, canonicalFingerprint(fpValue))
+			if candidate.Selected {
+				patcher.deleteTable([]string{"mcp_servers", server.Name})
+				continue
+			}
+			if candidate.Deletable {
+				retainedOwned[server.Name] = true
+			}
 		}
-		managed := []tomlKV{{"url", tomlString(targetURL)}}
-		remove := map[string]bool{}
-		if r.cfg.APIKey != "" {
-			managed = append(managed, tomlKV{"bearer_token_env_var", tomlString(APIKeyEnv)})
-		} else {
-			remove["bearer_token_env_var"] = true
-		}
-		tablePath := []string{"mcp_servers", server.Name}
-		patcher.upsertTable(tablePath, managed, remove)
-		if r.cfg.APIKey != "" {
-			patcher.sanitizeCodexMCPHeaders(tablePath, config, server.Name)
+		for _, server := range selectedMCP {
+			targetURL := r.cfg.BaseURL + server.Path
+			serverPath := "mcp_servers." + server.Name
+			existingMap, exists := codexMCPServerMap(config, server.Name)
+			if exists {
+				legacyProof := existingMap != nil && r.codexLegacyMCPProof(existingMap, server.Name)
+				owned, reason := r.selectedOwnership("codex", path, server.Name, canonicalFingerprint(existingMap), legacyProof)
+				if !owned {
+					r.warnRefusal(RefusalUnsafeEdit, path, "refusing to overwrite Codex MCP server %s in %s: %s", server.Name, path, reason)
+					skippedMCP[server.Name] = true
+					continue
+				}
+			}
+			if keys := codexMCPRetainedCredentialKeys(config, server.Name, r.cfg.APIKey != ""); len(keys) > 0 {
+				existingURL, hasURL := getPath(config, serverPath+".url")
+				if !hasURL || configString(existingURL) != targetURL {
+					r.warnCredentialConflictAt(path, "Codex MCP server "+server.Name, "url", keys)
+					skippedMCP[server.Name] = true
+					continue
+				}
+			}
+			managed := []tomlKV{{"url", tomlString(targetURL)}}
+			remove := map[string]bool{}
+			if r.cfg.APIKey != "" {
+				managed = append(managed, tomlKV{"bearer_token_env_var", tomlString(APIKeyEnv)})
+			} else {
+				remove["bearer_token_env_var"] = true
+			}
+			tablePath := []string{"mcp_servers", server.Name}
+			patcher.upsertTable(tablePath, managed, remove)
+			if r.cfg.APIKey != "" {
+				patcher.sanitizeCodexMCPHeaders(tablePath, config, server.Name)
+			}
 		}
 	}
 
@@ -711,6 +747,21 @@ func (r *Renderer) renderCodex() (bool, error) {
 	if err := patcher.verifyNonManaged(renderedConfig); err != nil {
 		r.warnRefusal(RefusalUnsafeEdit, path, "refusing to write TOML to %s: %v", path, err)
 		return false, nil
+	}
+	if r.selection.MCP {
+		for _, server := range selectedMCP {
+			if skippedMCP[server.Name] {
+				continue
+			}
+			if entry, present := codexMCPServerMap(renderedConfig, server.Name); present && entry != nil {
+				r.recordOwned("codex", path, server.Name, entry)
+			}
+		}
+		for name := range retainedOwned {
+			if entry, present := codexMCPServerMap(renderedConfig, name); present && entry != nil {
+				r.recordOwned("codex", path, name, entry)
+			}
+		}
 	}
 
 	if _, err := checkSafePath(r.cfg.CodexHome, path, controlledPathFile); err != nil {

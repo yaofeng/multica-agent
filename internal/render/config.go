@@ -35,15 +35,17 @@ const (
 )
 
 type MCPServer struct {
-	Name string
-	Path string
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	Title string `json:"title,omitempty"`
+	Group string `json:"group,omitempty"`
 }
 
 var MCPServers = []MCPServer{
-	{WebSearch, WebSearchPath},
-	{ImageGen, ImageGenPath},
-	{Vision, VisionPath},
-	{Hub, HubPath},
+	{Name: WebSearch, Path: WebSearchPath},
+	{Name: ImageGen, Path: ImageGenPath},
+	{Name: Vision, Path: VisionPath},
+	{Name: Hub, Path: HubPath},
 }
 
 var ClaudeAliases = []string{
@@ -195,6 +197,15 @@ type Renderer struct {
 	unmanagedConflicts map[string]bool
 	// defaultMissingWarned deduplicates the default-model missing warning.
 	defaultMissingWarned bool
+	// Dynamic MCP scope state. mcpDynamic is true when PlanInput supplied an
+	// explicit server list (including an empty list); nil keeps fixed four behavior.
+	mcpDynamic         bool
+	mcpServers         []MCPServer
+	mcpPreviousServers []MCPServer
+	mcpManifest        map[string]MCPOwnedEntry
+	mcpCleanup         map[string]bool
+	mcpCandidates      []CleanupCandidate
+	mcpOwnedOut        map[string]MCPOwnedEntry
 }
 
 func NewRenderer(cfg Config) *Renderer {

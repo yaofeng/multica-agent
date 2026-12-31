@@ -115,6 +115,9 @@ type SyncScopeView struct {
 	Contents      []string               `json:"contents"`
 	ChangeDefault bool                   `json:"change_default_model"`
 	DefaultModel  string                 `json:"default_model,omitempty"`
+	MCPMode       string                 `json:"mcp_mode,omitempty"`
+	MCPServices   []SyncMCPService       `json:"mcp_services,omitempty"`
+	MCPLegacy     bool                   `json:"mcp_legacy,omitempty"`
 	Connection    *SyncConnectionBinding `json:"connection,omitempty"`
 	ConfirmedAt   string                 `json:"confirmed_at,omitempty"`
 }
@@ -154,27 +157,37 @@ type SyncPageView struct {
 	DSHProfilesAvailable bool               `json:"dsh_profiles_available"`
 	Reconcile            *SyncReconcileView `json:"reconcile,omitempty"`
 	ClaudeMCP            *SyncClaudeMCPView `json:"claude_mcp,omitempty"`
+	MCPScope             *SyncMCPScopeView  `json:"mcp_scope,omitempty"`
+	MCPScopeJSON         string             `json:"-"`
 }
 
 type SyncSelectionView struct {
-	Targets            []string `json:"targets"`
-	Contents           []string `json:"contents"`
-	DefaultModel       string   `json:"default_model,omitempty"`
-	ChangeDefault      bool     `json:"change_default_model,omitempty"`
-	OverwriteUnmanaged bool     `json:"overwrite_unmanaged,omitempty"`
+	Targets            []string         `json:"targets"`
+	Contents           []string         `json:"contents"`
+	DefaultModel       string           `json:"default_model,omitempty"`
+	ChangeDefault      bool             `json:"change_default_model,omitempty"`
+	OverwriteUnmanaged bool             `json:"overwrite_unmanaged,omitempty"`
+	MCPMode            string           `json:"mcp_mode,omitempty"`
+	MCPServices        []SyncMCPService `json:"mcp_services,omitempty"`
+	MCPCleanup         []string         `json:"mcp_cleanup,omitempty"`
+	MCPLegacy          bool             `json:"mcp_legacy,omitempty"`
 }
 
 type SyncPreviewView struct {
-	Selection       SyncSelectionView   `json:"selection"`
-	Targets         []render.TargetPlan `json:"targets"`
-	Warnings        []string            `json:"warnings,omitempty"`
-	KeyStatus       string              `json:"key_status,omitempty"`
-	Source          SyncSourceView      `json:"source"`
-	Changes         int                 `json:"changes"`
-	TotalFiles      int                 `json:"total_files"`
-	HasChanges      bool                `json:"has_changes"`
-	RecheckRequired bool                `json:"recheck_required,omitempty"`
-	Blocked         bool                `json:"blocked"`
+	Selection       SyncSelectionView         `json:"selection"`
+	Targets         []render.TargetPlan       `json:"targets"`
+	Warnings        []string                  `json:"warnings,omitempty"`
+	KeyStatus       string                    `json:"key_status,omitempty"`
+	Source          SyncSourceView            `json:"source"`
+	Changes         int                       `json:"changes"`
+	TotalFiles      int                       `json:"total_files"`
+	HasChanges      bool                      `json:"has_changes"`
+	RecheckRequired bool                      `json:"recheck_required,omitempty"`
+	Blocked         bool                      `json:"blocked"`
+	Cleanup         []render.CleanupCandidate `json:"cleanup,omitempty"`
+	ScopeChanged    bool                      `json:"scope_changed,omitempty"`
+	ScopeOnly       bool                      `json:"scope_only,omitempty"`
+	Confirmable     bool                      `json:"confirmable"`
 }
 
 type SyncPreviewResponse struct {
@@ -200,6 +213,10 @@ type syncSelection struct {
 	DefaultModel       string
 	ChangeDefault      bool
 	OverwriteUnmanaged bool
+	MCPLegacy          bool
+	MCPMode            string
+	MCPServices        []SyncMCPService
+	MCPCleanup         []string
 }
 
 type syncTokenPayload struct {
@@ -208,6 +225,10 @@ type syncTokenPayload struct {
 	DefaultModel       string                `json:"default_model,omitempty"`
 	ChangeDefault      bool                  `json:"change_default_model,omitempty"`
 	OverwriteUnmanaged bool                  `json:"overwrite_unmanaged,omitempty"`
+	MCPMode            string                `json:"mcp_mode,omitempty"`
+	MCPServices        []SyncMCPService      `json:"mcp_services,omitempty"`
+	MCPCleanup         []string              `json:"mcp_cleanup,omitempty"`
+	MCPLegacy          bool                  `json:"mcp_legacy,omitempty"`
 	Connection         SyncConnectionBinding `json:"connection"`
 	ModelSnapshot      string                `json:"model_snapshot,omitempty"`
 	FileFingerprint    string                `json:"file_fingerprint"`
@@ -374,7 +395,7 @@ func syncFinalSummary(items []SyncItemResult, at string, selection syncSelection
 }
 
 func syncScopeConfirmedState(sync SyncState) bool {
-	return sync.Connection != nil && sync.ConfirmedAt != "" && len(sync.Targets) > 0 && len(sync.Contents) > 0
+	return sync.Connection != nil && sync.ConfirmedAt != ""
 }
 
 func syncScopeConfirmed(snapshot State) bool {
@@ -386,11 +407,21 @@ func syncScopeFromState(sync SyncState) *SyncScopeView {
 		return nil
 	}
 	view := &SyncScopeView{
-		Targets:       append([]string(nil), sync.Targets...),
-		Contents:      append([]string(nil), sync.Contents...),
+		Targets:       append([]string{}, sync.Targets...),
+		Contents:      append([]string{}, sync.Contents...),
 		ChangeDefault: sync.ChangeDefault,
 		DefaultModel:  sync.DefaultModel,
 		ConfirmedAt:   sync.ConfirmedAt,
+	}
+	if syncSelectionHas(sync.Contents, "mcp") {
+		if sync.MCPMode == "" {
+			view.MCPMode = syncMCPModeCustom
+			view.MCPServices = legacySyncMCPServices()
+			view.MCPLegacy = true
+		} else {
+			view.MCPMode = sync.MCPMode
+			view.MCPServices = copySyncMCPServices(sync.MCPServices)
+		}
 	}
 	if sync.Connection != nil {
 		connection := *sync.Connection
@@ -1544,6 +1575,13 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 	}
 	view.ConfirmedScope = syncScopeFromState(snapshot.Sync)
 	view.ScopeConfirmed = syncScopeConfirmed(snapshot)
+	if resolved, resolveFailure := c.magpieResolveBinding(snapshot); resolveFailure == nil {
+		scope := c.syncBuildMCPScopeView(snapshot, resolved)
+		view.MCPScope = &scope
+		if raw, err := json.Marshal(scope); err == nil {
+			view.MCPScopeJSON = string(raw)
+		}
+	}
 	view.LastSync = syncLastSyncView(snapshot.LastSync)
 	if view.LastSync != nil {
 		formatted := formatSyncTime(view.LastSync.At, c.cfg.Now())
@@ -1572,7 +1610,15 @@ func (c *RuntimeController) syncPageView(sessionID string) SyncPageView {
 }
 
 func parseSyncSelection(rawTargets, rawContents []string, defaultModel string, overwriteUnmanaged bool) (syncSelection, error) {
-	if len(rawTargets) == 0 {
+	return parseSyncSelectionWithOptions(rawTargets, rawContents, defaultModel, overwriteUnmanaged, false, false)
+}
+
+func parseSyncSelectionAllowEmptyContents(rawTargets, rawContents []string, defaultModel string, overwriteUnmanaged bool) (syncSelection, error) {
+	return parseSyncSelectionWithOptions(rawTargets, rawContents, defaultModel, overwriteUnmanaged, false, true)
+}
+
+func parseSyncSelectionWithOptions(rawTargets, rawContents []string, defaultModel string, overwriteUnmanaged, allowEmptyTargets, allowEmptyContents bool) (syncSelection, error) {
+	if len(rawTargets) == 0 && !allowEmptyTargets {
 		return syncSelection{}, errors.New("请至少选择一个工具。")
 	}
 	seenTargets := make(map[string]bool)
@@ -1587,7 +1633,7 @@ func parseSyncSelection(rawTargets, rawContents []string, defaultModel string, o
 			return syncSelection{}, errors.New("工具选择无效。")
 		}
 	}
-	if len(rawContents) == 0 {
+	if len(rawContents) == 0 && !allowEmptyContents {
 		return syncSelection{}, errors.New("请至少选择一项同步内容。")
 	}
 	seenContents := make(map[string]bool)
@@ -1619,26 +1665,44 @@ func parseSyncSelection(rawTargets, rawContents []string, defaultModel string, o
 			return syncSelection{}, errors.New("仅同步 MCP 时不能切换默认模型。")
 		}
 	}
+	if seenContents["mcp"] {
+		selection.MCPLegacy = true
+	}
 	return selection, nil
 }
 
 func syncSelectionFromPayload(payload syncTokenPayload) syncSelection {
-	return syncSelection{
+	selection := syncSelection{
 		Targets:            append([]string(nil), payload.Targets...),
 		Contents:           append([]string(nil), payload.Contents...),
 		DefaultModel:       payload.DefaultModel,
 		ChangeDefault:      payload.ChangeDefault,
 		OverwriteUnmanaged: payload.OverwriteUnmanaged,
+		MCPMode:            payload.MCPMode,
+		MCPServices:        copySyncMCPServices(payload.MCPServices),
+		MCPCleanup:         append([]string(nil), payload.MCPCleanup...),
+		MCPLegacy:          payload.MCPLegacy,
 	}
+	if selection.Contents == nil {
+		selection.Contents = []string{}
+	}
+	if syncSelectionHas(selection.Contents, "mcp") && selection.MCPMode == "" {
+		selection.MCPLegacy = true
+	}
+	return selection
 }
 
 func syncSelectionView(selection syncSelection) SyncSelectionView {
 	return SyncSelectionView{
-		Targets:            append([]string(nil), selection.Targets...),
-		Contents:           append([]string(nil), selection.Contents...),
+		Targets:            append([]string{}, selection.Targets...),
+		Contents:           append([]string{}, selection.Contents...),
 		DefaultModel:       selection.DefaultModel,
 		ChangeDefault:      selection.ChangeDefault,
 		OverwriteUnmanaged: selection.OverwriteUnmanaged,
+		MCPMode:            selection.MCPMode,
+		MCPServices:        copySyncMCPServices(selection.MCPServices),
+		MCPCleanup:         append([]string(nil), selection.MCPCleanup...),
+		MCPLegacy:          selection.MCPLegacy,
 	}
 }
 
@@ -1692,6 +1756,10 @@ func syncTokenPayloadFor(selection syncSelection, connection SyncConnectionBindi
 		DefaultModel:       selection.DefaultModel,
 		ChangeDefault:      selection.ChangeDefault,
 		OverwriteUnmanaged: selection.OverwriteUnmanaged,
+		MCPMode:            selection.MCPMode,
+		MCPServices:        copySyncMCPServices(selection.MCPServices),
+		MCPCleanup:         append([]string(nil), selection.MCPCleanup...),
+		MCPLegacy:          selection.MCPLegacy,
 		Connection:         connection,
 		ModelSnapshot:      modelHash,
 		FileFingerprint:    fileFingerprint,
@@ -1719,11 +1787,60 @@ func syncTokenPayloadsEqual(left, right syncTokenPayload) bool {
 		strings.Join(left.Contents, ",") != strings.Join(right.Contents, ",") ||
 		left.DefaultModel != right.DefaultModel || left.ChangeDefault != right.ChangeDefault ||
 		left.OverwriteUnmanaged != right.OverwriteUnmanaged ||
+		left.MCPMode != right.MCPMode || left.MCPLegacy != right.MCPLegacy ||
+		!syncMCPServicesEqual(left.MCPServices, right.MCPServices) ||
+		strings.Join(left.MCPCleanup, ",") != strings.Join(right.MCPCleanup, ",") ||
 		left.ModelSnapshot != right.ModelSnapshot || left.FileFingerprint != right.FileFingerprint ||
 		!syncConnectionBindingsEqual(left.Connection, right.Connection) {
 		return false
 	}
 	return true
+}
+
+func syncMCPServicesEqual(left, right []SyncMCPService) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
+// syncSelectionScopeChanged reports whether a new-style selection changes the
+// confirmed scope even if no configuration file content changes. Legacy
+// requests keep their historical no-op behavior.
+func syncSelectionScopeChanged(snapshot State, selection syncSelection) bool {
+	if selection.MCPLegacy {
+		return false
+	}
+	if !syncScopeConfirmedState(snapshot.Sync) {
+		return true
+	}
+	if strings.Join(snapshot.Sync.Targets, ",") != strings.Join(selection.Targets, ",") ||
+		strings.Join(snapshot.Sync.Contents, ",") != strings.Join(selection.Contents, ",") ||
+		snapshot.Sync.ChangeDefault != selection.ChangeDefault ||
+		snapshot.Sync.DefaultModel != selection.DefaultModel {
+		return true
+	}
+	if !syncSelectionHas(selection.Contents, "mcp") {
+		return false
+	}
+	var oldMode string
+	var oldServices []SyncMCPService
+	if snapshot.Sync.MCPMode == "" {
+		oldMode = syncMCPModeCustom
+		oldServices = legacySyncMCPServices()
+	} else {
+		oldMode = snapshot.Sync.MCPMode
+		oldServices = snapshot.Sync.MCPServices
+	}
+	if oldMode != selection.MCPMode {
+		return true
+	}
+	return !syncMCPServicesEqual(oldServices, selection.MCPServices)
 }
 
 func syncConfirmBinding(sessionID, payload string) ConfirmBinding {
@@ -1773,6 +1890,7 @@ func syncPreviewView(selection syncSelection, plan *render.SyncPlan, source Sync
 		Warnings:  append([]string(nil), plan.Warnings...),
 		KeyStatus: plan.KeyStatus,
 		Source:    source,
+		Cleanup:   plan.CleanupCandidates(),
 	}
 	if planHasSymlinkRefusal(plan) {
 		found := false
@@ -1795,6 +1913,8 @@ func syncPreviewView(selection syncSelection, plan *render.SyncPlan, source Sync
 	}
 	preview.HasChanges = preview.Changes > 0
 	preview.RecheckRequired = syncPreviewRecheckRequired(plan)
+	preview.Confirmable = preview.HasChanges || preview.RecheckRequired || preview.ScopeChanged
+	preview.ScopeOnly = !preview.HasChanges && preview.ScopeChanged && !preview.Blocked
 	return preview
 }
 
@@ -1815,4 +1935,25 @@ func syncPreviewRecheckRequired(plan *render.SyncPlan) bool {
 		}
 	}
 	return false
+}
+
+func syncSelectionHasNewMCPFields(selection syncSelection) bool {
+	if selection.MCPLegacy {
+		return false
+	}
+	return selection.MCPMode != "" || len(selection.MCPCleanup) > 0 || selection.MCPServices != nil
+}
+
+func syncSelectionMCPWork(snapshot State, selection syncSelection) bool {
+	if selection.MCPLegacy {
+		return false
+	}
+	if syncSelectionHas(selection.Contents, "mcp") {
+		return true
+	}
+	if !syncSelectionHasNewMCPFields(selection) {
+		return false
+	}
+	_, _, _, confirmed := syncMCPStatePrevious(snapshot)
+	return confirmed
 }

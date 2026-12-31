@@ -4805,11 +4805,22 @@
     var source = preview && preview.source;
     return (source && (source.target || source.Target)) || "";
   }
+  function harnessMCPSelectedCount(preview) {
+    var sel = preview && preview.selection;
+    if (!sel) return -1;
+    var dynamic = Object.prototype.hasOwnProperty.call(sel, "mcp_mode") ||
+      Object.prototype.hasOwnProperty.call(sel, "mcp_services") ||
+      Object.prototype.hasOwnProperty.call(sel, "mcp_cleanup");
+    if (!dynamic) return -1;
+    return (sel.mcp_services || []).length;
+  }
   function harnessAfterHeadline(file, preview) {
     var kind = harnessFileKind(file && file.path);
     if (kind === "mcp") {
-      if (!file.existed) return "无配置 → 4 项 MCP";
-      return "4 项 MCP";
+      var mcpCount = harnessMCPSelectedCount(preview);
+      var mcpLabel = (mcpCount >= 0 ? mcpCount : 4) + " 项 MCP";
+      if (!file.existed) return "无配置 → " + mcpLabel;
+      return mcpLabel;
     }
     if (!harnessFileCarriesModels(kind)) {
       return file.existed ? "更新配置内容" : "无配置 → 新建配置";
@@ -4925,6 +4936,40 @@
     var scopeApply = byId("harness-sync-scope-apply");
     var changeDefaultBox = byId("harness-sync-scope-change-default");
     var defaultModelSelect = byId("harness-sync-scope-default-model");
+    var mcpPanel = byId("harness-sync-mcp-panel");
+    var mcpRowMeta = byId("harness-sync-scope-mcp-meta");
+    var mcpModeAllBtn = byId("harness-sync-mcp-mode-all");
+    var mcpModeCustomBtn = byId("harness-sync-mcp-mode-custom");
+    var mcpClearBtn = byId("harness-sync-mcp-clear");
+    var mcpModeHint = byId("harness-sync-mcp-mode-hint");
+    var mcpStatus = byId("harness-sync-mcp-status");
+    var mcpFailureBox = byId("harness-sync-mcp-failure");
+    var mcpFailureTitle = byId("harness-sync-mcp-failure-title");
+    var mcpFailureText = byId("harness-sync-mcp-failure-text");
+    var mcpRetryBtn = byId("harness-sync-mcp-retry");
+    var mcpGroups = byId("harness-sync-mcp-groups");
+    var mcpEmpty = byId("harness-sync-mcp-empty");
+    var mcpStaleNote = byId("harness-sync-mcp-stale-note");
+    var mcpExtraNote = byId("harness-sync-mcp-extra-note");
+    var mcpStopped = byId("harness-sync-mcp-stopped");
+    var mcpRestoreBtn = byId("harness-sync-mcp-restore");
+    var cleanupCard = byId("harness-sync-cleanup-card");
+    var cleanupDeleteCount = byId("harness-sync-cleanup-delete-count");
+    var cleanupRetainCount = byId("harness-sync-cleanup-retain-count");
+    var cleanupWarning = byId("harness-sync-cleanup-warning");
+    var cleanupBody = byId("harness-sync-cleanup-body");
+    var cleanupNote = byId("harness-sync-cleanup-note");
+    var confirmScopeRow = byId("harness-sync-confirm-scope-row");
+    var confirmScopeNames = byId("harness-sync-confirm-scope-names");
+    var confirmCleanupCard = byId("harness-sync-confirm-cleanup");
+    var confirmCleanupTitle = byId("harness-sync-confirm-cleanup-title");
+    var confirmCleanupBody = byId("harness-sync-confirm-cleanup-body");
+    var confirmRetainCard = byId("harness-sync-confirm-retain");
+    var confirmRetainTitle = byId("harness-sync-confirm-retain-title");
+    var confirmRetainText = byId("harness-sync-confirm-retain-text");
+    var confirmBarText = byId("harness-sync-confirm-bar-text");
+    var hasMCPUI = !!(mcpPanel || mcpGroups || mcpRowMeta || cleanupCard || confirmCleanupCard);
+    var hasCleanupUI = !!(cleanupCard || cleanupBody);
     function toolLabel(tool) { return harnessToolLabel(tool); }
     function clear(el) { clearElement(el); }
     function setHidden(el, hidden) { setElementHidden(el, hidden); }
@@ -4981,8 +5026,24 @@
       unchangedFiles: [],
       busy: false,
       pollTimer: null,
-      pollGeneration: 0
+      pollGeneration: 0,
+      mcpScope: null,
+      mcpDraft: { mode: "all", selected: [], order: [], touched: false, cleanup: [], restored: [] },
+      mcpRefreshPending: false,
+      mcpRefreshSeq: 0,
+      mcpLoading: false,
+      cleanupBusy: false,
+      confirmedMCPMode: "",
+      confirmedMCPServices: [],
+      previewRequested: 0
     };
+    if (root.getAttribute) {
+      var scopeAttr = root.getAttribute("data-mcp-scope") || "";
+      if (scopeAttr) {
+        try { state.mcpScope = JSON.parse(scopeAttr); } catch (e) { state.mcpScope = null; }
+      }
+    }
+    if (hasMCPUI && state.mcpScope) state.mcpDraft = mcpDraftFromScope(state.mcpScope);
     var modelOpts = defaultModelSelect ? defaultModelSelect.options || [] : [];
     for (var mi = 0; mi < modelOpts.length; mi++) {
       var mv = modelOpts[mi].value;
@@ -4997,19 +5058,141 @@
     }
     var targetBoxes = scopeBoxes("data-harness-scope-target");
     var contentBoxes = scopeBoxes("data-harness-scope-content");
+    function mcpContentBox() {
+      for (var i = 0; i < contentBoxes.length; i++) if (contentBoxes[i].value === "mcp") return contentBoxes[i];
+      return null;
+    }
+    function mcpScopeGroups() { return (state.mcpScope && state.mcpScope.groups) || []; }
+    function mcpScopeOptions() {
+      var out = [];
+      var groups = mcpScopeGroups();
+      for (var i = 0; i < groups.length; i++) {
+        var options = (groups[i] && groups[i].options) || [];
+        for (var j = 0; j < options.length; j++) {
+          var option = options[j] || {};
+          option._groupKey = groups[i].key || option.group || "";
+          out.push(option);
+        }
+      }
+      return out;
+    }
+    function mcpOptionKey(option) { return (option && (option.key || option.name)) || ""; }
+    function mcpOptionName(option) { return (option && (option.name || option.key)) || ""; }
+    function mcpEnabledOptionKeys() {
+      var out = [];
+      var options = mcpScopeOptions();
+      for (var i = 0; i < options.length; i++) {
+        if (options[i].disabled) continue;
+        var key = mcpOptionKey(options[i]);
+        if (key && out.indexOf(key) === -1) out.push(key);
+      }
+      return out;
+    }
+    function mcpDraftFromScope(scope) {
+      var selected = [];
+      var groups = (scope && scope.groups) || [];
+      for (var i = 0; i < groups.length; i++) {
+        var options = (groups[i] && groups[i].options) || [];
+        for (var j = 0; j < options.length; j++) {
+          var option = options[j] || {};
+          if (!option.disabled && option.checked) {
+            var key = mcpOptionKey(option);
+            if (key && selected.indexOf(key) === -1) selected.push(key);
+          }
+        }
+      }
+      return {
+        mode: (scope && scope.mode === "custom") ? "custom" : "all",
+        selected: selected,
+        restored: selected.slice(),
+        touched: false,
+        cleanup: []
+      };
+    }
+    function mcpDraftFromSelection(sel) {
+      if (!sel) return mcpDraftFromScope(state.mcpScope);
+      var hasFields = Object.prototype.hasOwnProperty.call(sel, "mcp_mode") ||
+        Object.prototype.hasOwnProperty.call(sel, "mcp_services") ||
+        Object.prototype.hasOwnProperty.call(sel, "mcp_cleanup");
+      if (!hasFields) return mcpDraftFromScope(state.mcpScope);
+      var services = sel.mcp_services || [];
+      var selected = [];
+      for (var i = 0; i < services.length; i++) {
+        var service = services[i];
+        var name = typeof service === "string" ? service : (service && (service.name || service.key) || "");
+        if (name && selected.indexOf(name) === -1) selected.push(name);
+      }
+      var cleanup = [];
+      var list = sel.mcp_cleanup || [];
+      for (var j = 0; j < list.length; j++) if (list[j] && cleanup.indexOf(list[j]) === -1) cleanup.push(list[j]);
+      var mode = sel.mcp_mode === "all" ? "all" : "custom";
+      if (!sel.mcp_mode && !cleanup.length && !services.length && state.mcpScope && state.mcpScope.mode === "all") mode = "all";
+      return {
+        mode: mode,
+        selected: selected,
+        restored: selected.slice(),
+        touched: false,
+        cleanup: cleanup
+      };
+    }
+    function mcpSelectionSummary(sel) {
+      if (!sel || !hasMCPUI) return "";
+      var hasFields = sel.mcp_mode || sel.mcp_services || sel.mcp_cleanup;
+      if (!hasFields) return "";
+      var services = sel.mcp_services || [];
+      var names = [];
+      for (var i = 0; i < services.length; i++) {
+        var service = services[i];
+        if (typeof service === "string") names.push(service);
+        else if (service) names.push(service.title || service.name || service.key || "");
+      }
+      var mode = sel.mcp_mode === "all" ? "全选" : "自选";
+      var total = 0;
+      if (state.mcpScope && state.mcpScope.total_count) total = state.mcpScope.total_count;
+      else if (state.mcpScope) total = mcpEnabledOptionKeys().length;
+      if (!total) total = services.length;
+      var head = "MCP " + mode + " " + services.length + " / " + total;
+      if (!services.length) return head;
+      return head + " · " + names.join("、");
+    }
+    function mcpSelectionIsDynamic(sel) {
+      if (!sel) return false;
+      return Object.prototype.hasOwnProperty.call(sel, "mcp_mode") ||
+        Object.prototype.hasOwnProperty.call(sel, "mcp_services") ||
+        Object.prototype.hasOwnProperty.call(sel, "mcp_cleanup");
+    }
+    function mcpApplyFields(sel) {
+      if (!hasMCPUI || !sel) return sel;
+      var contents = sel.contents || [];
+      var hasMCPContent = contents.indexOf("mcp") >= 0;
+      var confirmedHadMCP = (state.confirmedContents || []).indexOf("mcp") >= 0 ||
+        (state.confirmedMCPServices && state.confirmedMCPServices.length > 0) ||
+        state.confirmedMCPMode !== "";
+      if (!hasMCPContent && !confirmedHadMCP && !state.mcpDraft.touched) return sel;
+      if (hasMCPContent) {
+        sel.mcp_mode = state.mcpDraft.mode === "all" ? "all" : "custom";
+        sel.mcp_services = sel.mcp_mode === "all" ? [] : state.mcpDraft.selected.slice();
+      } else {
+        sel.mcp_mode = "custom";
+        sel.mcp_services = [];
+      }
+      sel.mcp_cleanup = (state.mcpDraft.cleanup || []).slice();
+      return sel;
+    }
     function readScope() {
       var targets = [];
       for (var i = 0; i < targetBoxes.length; i++) if (targetBoxes[i].checked) targets.push(targetBoxes[i].value);
       var contents = [];
       for (var j = 0; j < contentBoxes.length; j++) if (contentBoxes[j].checked) contents.push(contentBoxes[j].value);
       var changeDefault = !!(changeDefaultBox && changeDefaultBox.checked);
-      return {
+      var sel = {
         targets: targets,
         contents: contents,
         default_model: changeDefault && defaultModelSelect ? defaultModelSelect.value : "",
         change_default_model: changeDefault,
         overwrite_unmanaged: false
       };
+      return mcpApplyFields(sel);
     }
     function writeScope(sel) {
       var targets = (sel && sel.targets) || [];
@@ -5022,7 +5205,217 @@
         defaultModelSelect.disabled = !changeDefault;
         if (sel && sel.default_model) defaultModelSelect.value = sel.default_model;
       }
+      if (hasMCPUI && sel && (mcpSelectionIsDynamic(sel) || (state.mcpScope && state.mcpScope.groups))) {
+        if (mcpSelectionIsDynamic(sel)) {
+          var draft = mcpDraftFromSelection(sel);
+          if (state.mcpDraft) draft.cleanup = (state.mcpDraft.cleanup || []).slice();
+          state.mcpDraft = draft;
+        }
+        renderMCPScope();
+      }
       updateScopeWarning();
+    }
+    function mcpUpdateModeButtons() {
+      var mode = state.mcpDraft.mode === "all" ? "all" : "custom";
+      if (mcpModeAllBtn) {
+        mcpModeAllBtn.className = "btn harness-mcp-mode" + (mode === "all" ? " on" : "");
+        mcpModeAllBtn.setAttribute("aria-selected", mode === "all" ? "true" : "false");
+      }
+      if (mcpModeCustomBtn) {
+        mcpModeCustomBtn.className = "btn harness-mcp-mode" + (mode === "custom" ? " on" : "");
+        mcpModeCustomBtn.setAttribute("aria-selected", mode === "custom" ? "true" : "false");
+      }
+      if (mcpModeHint) {
+        mcpModeHint.textContent = mode === "all"
+          ? "下次新增服务将默认勾选，确认后才会写入。"
+          : "下次保留本次选择，新增服务需手动勾选。";
+      }
+    }
+    function renderMCPScope() {
+      if (!hasMCPUI) return;
+      var scope = state.mcpScope;
+      var draft = state.mcpDraft;
+      mcpUpdateModeButtons();
+      if (mcpGroups) clear(mcpGroups);
+      var options = mcpScopeOptions();
+      var total = 0;
+      for (var i = 0; i < options.length; i++) if (!options[i].disabled) total++;
+      var selectedCount = 0;
+      for (var j = 0; j < (draft.selected || []).length; j++) {
+        if (draft.mode === "all") break;
+        var key = draft.selected[j];
+        var match = false;
+        for (var k = 0; k < options.length; k++) {
+          if (!options[k].disabled && mcpOptionKey(options[k]) === key) { match = true; break; }
+        }
+        if (match) selectedCount++;
+      }
+      if (draft.mode === "all") {
+        for (var a = 0; a < options.length; a++) if (!options[a].disabled) selectedCount++;
+      }
+      var mcpChecked = !mcpContentBox() || mcpContentBox().checked;
+      if (mcpRowMeta) mcpRowMeta.textContent = "已选 " + (mcpChecked ? selectedCount : 0) + " / " + total;
+      var groups = mcpScopeGroups();
+      if (mcpGroups) {
+        for (var gi = 0; gi < groups.length; gi++) {
+          var group = groups[gi] || {};
+          var groupEl = make("div", "harness-mcp-group");
+          groupEl.setAttribute("data-harness-mcp-group", group.key || "");
+          groupEl.appendChild(make("h4", "", group.label || ""));
+          var groupOptions = group.options || [];
+          for (var oi = 0; oi < groupOptions.length; oi++) {
+            var option = groupOptions[oi] || {};
+            var optionKey = mcpOptionKey(option);
+            var label = make("label", "harness-mcp-option" + (option.disabled ? " is-disabled" : ""));
+            label.setAttribute("data-harness-mcp-option", optionKey);
+            var input = document.createElement("input");
+            input.type = "checkbox";
+            input.setAttribute("data-harness-mcp-checkbox", optionKey);
+            input.value = optionKey;
+            var isChecked = false;
+            if (!option.disabled) {
+              isChecked = draft.mode === "all" ? true : draft.selected.indexOf(optionKey) >= 0;
+            }
+            input.checked = isChecked;
+            input.disabled = !!option.disabled;
+            var mcpCheckbox = input;
+            (function (keyValue, checkbox) {
+              checkbox.addEventListener("change", function () {
+                state.mcpDraft.touched = true;
+                if (state.mcpDraft.mode === "all") {
+                  state.mcpDraft.mode = "custom";
+                  state.mcpDraft.selected = mcpEnabledOptionKeys();
+                }
+                var idx = state.mcpDraft.selected.indexOf(keyValue);
+                if (checkbox.checked && idx < 0) state.mcpDraft.selected.push(keyValue);
+                if (!checkbox.checked && idx >= 0) state.mcpDraft.selected.splice(idx, 1);
+                state.mcpDraft.cleanup = [];
+                renderMCPScope();
+                updateScopeWarning();
+              });
+            })(optionKey, mcpCheckbox);
+            label.appendChild(input);
+            var copy = make("span", "harness-mcp-option-copy");
+            var title = make("span", "harness-mcp-option-title", option.title || option.name || optionKey);
+            if (option.is_new) title.appendChild(make("span", "badge info", "新增"));
+            copy.appendChild(title);
+            copy.appendChild(make("span", "harness-mcp-option-name", option.name || optionKey));
+            if (option.reason) copy.appendChild(make("span", "harness-mcp-option-reason", option.reason));
+            label.appendChild(copy);
+            label.appendChild(make("span", "harness-mcp-option-path", option.path || ""));
+            groupEl.appendChild(label);
+          }
+          if (group.key === "hub") groupEl.appendChild(make("p", "harness-mcp-hub-note", "即使取消独立服务，Hub 仍可能提供相同工具。"));
+          mcpGroups.appendChild(groupEl);
+        }
+      }
+      // Hub not reported: explain that it is not offered while existing entries remain.
+      var extraText = "";
+      if (scope && scope.status === "ready") {
+        for (var s = 0; s < options.length; s++) {
+          if (options[s].stale && String(options[s].reason || "").indexOf("未提供") >= 0) {
+            extraText = "外部服务未提供，保留上次选择。受影响的条目暂不变更。";
+            break;
+          }
+        }
+        if (!extraText && scope.hub_reported === false && !scope.hub_failure) extraText = "Hub 未报告：暂不加入可选范围，保留已有条目。";
+      }
+      setText(mcpExtraNote, extraText);
+      setHidden(mcpExtraNote, !extraText);
+      if (mcpEmpty) {
+        var empty = !!(scope && scope.status === "ready" && options.length === 0);
+        mcpEmpty.textContent = "暂无可选服务。仅在完整比对后，才标记已失效的条目。";
+        setHidden(mcpEmpty, !empty);
+      }
+      if (mcpStaleNote) {
+        var stale = false;
+        for (var st = 0; st < options.length; st++) if (options[st].stale) { stale = true; break; }
+        if (stale) mcpStaleNote.textContent = "旧条目已失效，不计入可选数。可在预览中查看本地条目。";
+        setHidden(mcpStaleNote, !stale);
+      }
+      if (mcpStatus) {
+        if (state.mcpLoading) {
+          mcpStatus.textContent = "正在获取 MCP 服务... 暂停相关操作，模型仍可单独预览。";
+          setHidden(mcpStatus, false);
+        } else if (scope && (scope.status === "unqueried" || scope.status === "stale")) {
+          mcpStatus.textContent = scope.message || (scope.status === "stale" ? "尚未刷新服务目录，保留上次选择。" : "尚未查询 MCP 服务目录。");
+          setHidden(mcpStatus, false);
+        } else {
+          mcpStatus.textContent = "";
+          setHidden(mcpStatus, true);
+        }
+      }
+      if (mcpFailureBox) {
+        var failed = !!(scope && scope.status === "failed" && !state.mcpLoading);
+        setHidden(mcpFailureBox, !failed);
+        if (failed) {
+          var failure = scope.failure || {};
+          var reason = failure.reason || scope.message || "MCP 服务目录查询超时，请重试。";
+          var title = failure.class || "目录查询超时";
+          var text = "已保留原选择。本次不能据此移除服务。";
+          if (String(reason).indexOf("无权") >= 0 || String(title).indexOf("权限") >= 0) {
+            title = "无权限";
+            text = "当前密钥无权查看目录。请检查密钥授权。";
+          } else if (!options.length) {
+            text = reason;
+          }
+          setText(mcpFailureTitle, title);
+          setText(mcpFailureText, text);
+          if (mcpRetryBtn) mcpRetryBtn.disabled = !!state.mcpRefreshPending || !!state.mcpLoading;
+        }
+      }
+      var mcpCheckedNow = !mcpContentBox() || mcpContentBox().checked;
+      if (mcpPanel) mcpPanel.hidden = !mcpCheckedNow;
+      if (mcpStopped) {
+        var confirmedOrDraft = !!(state.confirmedMCPMode !== "" || (state.confirmedMCPServices && state.confirmedMCPServices.length) ||
+          (draft.restored && draft.restored.length) || (draft.selected && draft.selected.length) || (state.mcpScope && state.mcpScope.selected_count));
+        setHidden(mcpStopped, mcpCheckedNow || !confirmedOrDraft);
+      }
+      updateScopeSelected();
+    }
+    function mcpRefresh() {
+      if (!hasMCPUI || state.mcpRefreshPending) return;
+      var seq = ++state.mcpRefreshSeq;
+      state.mcpRefreshPending = true;
+      state.mcpLoading = true;
+      renderMCPScope();
+      harnessRequest("POST", "/api/sync/mcp/refresh", {}, 20000).then(function (res) {
+        if (seq !== state.mcpRefreshSeq) return;
+        state.mcpRefreshPending = false;
+        state.mcpLoading = false;
+        if (res && res.ok && res.data && res.data.mcp_scope) {
+          state.mcpScope = res.data.mcp_scope;
+        }
+        if (state.mcpScope) {
+          var fresh = mcpDraftFromScope(state.mcpScope);
+          var refreshFailed = state.mcpScope.status === "failed";
+          var opts = mcpScopeOptions();
+          if (refreshFailed && opts.length === 0) {
+            // A failed directory refresh must not wipe the user's selection.
+          } else if (!state.mcpDraft.touched || state.mcpDraft.mode === "all") {
+            state.mcpDraft = fresh;
+          } else {
+            // Keep the user's custom picks that still exist; new items stay unchecked.
+            var valid = {};
+            for (var i = 0; i < opts.length; i++) if (!opts[i].disabled) valid[mcpOptionKey(opts[i])] = true;
+            var kept = [];
+            for (var j = 0; j < state.mcpDraft.selected.length; j++) if (valid[state.mcpDraft.selected[j]]) kept.push(state.mcpDraft.selected[j]);
+            if (refreshFailed && kept.length === 0) {
+              // Keep the selection visible until a retry succeeds or the user edits.
+            } else {
+              state.mcpDraft.selected = kept;
+              state.mcpDraft.mode = "custom";
+            }
+          }
+        }
+        renderMCPScope();
+        updateScopeCounts();
+      }, function () {
+        if (seq !== state.mcpRefreshSeq) return;
+        state.mcpRefreshPending = false;
+        state.mcpLoading = false;
+        renderMCPScope();
+      });
     }
     function clearScopeError() {
       if (scopeError) { scopeError.textContent = ""; scopeError.hidden = true; }
@@ -5039,10 +5432,75 @@
         else scopeWarning.textContent = msg || "";
       }
     }
+    function mcpDraftChangedFromConfirmed(sel) {
+      if (!hasMCPUI) return false;
+      var confirmedMCP = (state.confirmedContents || []).indexOf("mcp") >= 0 || state.confirmedMCPMode !== "" || (state.confirmedMCPServices && state.confirmedMCPServices.length > 0);
+      if (!confirmedMCP) return state.mcpDraft.touched;
+      var hasMCPNow = (sel.contents || []).indexOf("mcp") >= 0;
+      if (!hasMCPNow) return true;
+      var mode = sel.mcp_mode === "all" ? "all" : "custom";
+      if (state.confirmedMCPMode && state.confirmedMCPMode !== mode) return true;
+      var oldNames = [];
+      var confirmed = state.confirmedMCPServices || [];
+      for (var i = 0; i < confirmed.length; i++) {
+        var item = confirmed[i];
+        var name = typeof item === "string" ? item : (item && (item.name || item.key) || "");
+        if (name) oldNames.push(name);
+      }
+      var newNames = [];
+      var services = sel.mcp_mode === "all" ? [] : (sel.mcp_services || []);
+      if (sel.mcp_mode === "all") {
+        var opts = mcpEnabledOptionKeys();
+        newNames = opts;
+      } else {
+        for (var j = 0; j < services.length; j++) {
+          var svc = services[j];
+          var nm = typeof svc === "string" ? svc : (svc && (svc.name || svc.key) || "");
+          if (nm) newNames.push(nm);
+        }
+      }
+      if (oldNames.length !== newNames.length) return true;
+      for (var k = 0; k < newNames.length; k++) if (oldNames.indexOf(newNames[k]) < 0) return true;
+      return false;
+    }
+    function scopePendingMCPChange(sel) {
+      if (!hasMCPUI) return false;
+      if (mcpDraftChangedFromConfirmed(sel)) return true;
+      if (state.mcpDraft && state.mcpDraft.cleanup && state.mcpDraft.cleanup.length) return true;
+      var cleanup = state.preview && state.preview.cleanup;
+      for (var i = 0; i < (cleanup || []).length; i++) {
+        var candidate = cleanup[i];
+        if (candidate && candidate.deletable && candidate.selected) return true;
+      }
+      return false;
+    }
+    function scopeCanApply(sel) {
+      if (!sel) return false;
+      var pendingMCP = scopePendingMCPChange(sel);
+      if (!sel.targets || !sel.targets.length) return pendingMCP;
+      if (sel.contents && sel.contents.length) return true;
+      if (pendingMCP) return true;
+      if (state.preview && (state.preview.cleanup || []).length) return true;
+      return false;
+    }
     function updateScopeSelected() {
-      if (!scopeSelected) return;
       var sel = readScope();
-      scopeSelected.textContent = "已选 " + sel.targets.length + " 款工具";
+      if (scopeSelected) scopeSelected.textContent = "已选 " + sel.targets.length + " 款工具";
+      if (scopeApply) {
+        var can = scopeCanApply(sel);
+        scopeApply.disabled = !can;
+        scopeApply.setAttribute("aria-disabled", can ? "false" : "true");
+        var missingText = !sel.targets.length ? "请选择比对范围" : "请选择同步内容。";
+        if (!can) {
+          if (scopeError) {
+            scopeError.textContent = missingText;
+            scopeError.hidden = false;
+          }
+        } else if (scopeError && (scopeError.textContent === "请选择比对范围" || scopeError.textContent === "请选择同步内容。")) {
+          scopeError.textContent = "";
+          scopeError.hidden = true;
+        }
+      }
     }
     function updateScopeWarning() {
       var sel = readScope();
@@ -5052,7 +5510,8 @@
       var nextAuto = harnessAutoRestoreTools(sel.targets);
       var autoChanged = hasConfirmed && !sameHarnessToolSet(prevAuto, nextAuto);
       var selectionChanged = hasConfirmed && (!sameHarnessToolSet(prev, sel.targets) || !sameHarnessToolSet(state.confirmedContents || [], sel.contents));
-      if (scopeSubtitle) scopeSubtitle.textContent = "取消勾选不会删除已写入的配置。" + harnessRecoverySentence(sel.targets);
+      if (hasMCPUI) selectionChanged = selectionChanged || mcpDraftChangedFromConfirmed(sel);
+      if (scopeSubtitle) scopeSubtitle.textContent = "取消勾选会停止后续同步和恢复，已写入的条目默认保留。" + harnessRecoverySentence(sel.targets);
       if (scopeWarning) scopeWarning.hidden = !autoChanged;
       if (scopeWarningTitle && autoChanged) {
         var dropped = [], added = [];
@@ -5070,8 +5529,19 @@
           scopeWarningText.textContent = "确认后，" + harnessRecoverySentence(sel.targets) + "当前已写入的文件不会被删除。";
         }
       }
-      if (scopeRestore) scopeRestore.hidden = !(autoChanged || selectionChanged);
+      if (scopeRestore) scopeRestore.hidden = !(autoChanged || selectionChanged) && !(hasMCPUI && mcpDraftChangedFromConfirmed(sel));
       updateScopeSelected();
+      if (hasMCPUI) {
+        var box = mcpContentBox();
+        if (box) {
+          if (mcpPanel) mcpPanel.hidden = !box.checked;
+          if (mcpStopped) {
+            var confirmedOrDraft = !!(state.confirmedMCPMode !== "" || (state.confirmedMCPServices && state.confirmedMCPServices.length) ||
+              (state.mcpDraft.restored && state.mcpDraft.restored.length) || (state.mcpDraft.selected && state.mcpDraft.selected.length));
+            setHidden(mcpStopped, box.checked || !confirmedOrDraft);
+          }
+        }
+      }
     }
     function updateScopeCounts() {
       var preview = state.preview;
@@ -5086,6 +5556,7 @@
         var holder = scopeDialog && scopeDialog.querySelector ? scopeDialog.querySelector('[data-harness-scope-count="' + tool + '"]') : null;
         if (holder) setText(holder, count > 0 ? count + " 个文件变化" : "无变化");
       }
+      if (hasMCPUI) renderMCPScope();
     }
     function opLabel(file) {
       if (!file.existed && ((file.added || 0) > 0 || (file.updated || 0) > 0 || file.changed)) return "新建";
@@ -5137,6 +5608,129 @@
         unchangedCount.hidden = open || count === "0";
       }
     }
+    function previewCleanupCandidates(preview) { return (preview && preview.cleanup) || []; }
+    function cleanupSelectedIdsFromCandidates(list) {
+      var out = [];
+      for (var i = 0; i < (list || []).length; i++) {
+        var c = list[i] || {};
+        if (c.deletable && c.selected) out.push(c.id);
+      }
+      return out;
+    }
+    function cleanupRetainedCandidates(list) {
+      var out = [];
+      for (var i = 0; i < (list || []).length; i++) {
+        var c = list[i] || {};
+        if (!(c.deletable && c.selected)) out.push(c);
+      }
+      return out;
+    }
+    function cleanupStatusText(c) {
+      if (!c) return "";
+      var reason = String(c.reason || "");
+      if (c.deletable) return c.selected ? "已勾选 · 受管且未修改" : "已取消 · 受管且未修改";
+      if (reason.indexOf("修改") >= 0) return "已失效 · 用户已修改（" + reason + "）";
+      if (reason.indexOf("无法确认") >= 0) return "已失效 · 归属不明（" + reason + "）";
+      return reason || "已失效 · 归属不明";
+    }
+    function renderPreviewCleanup(preview) {
+      if (!hasCleanupUI) return;
+      var list = previewCleanupCandidates(preview);
+      var card = cleanupCard || confirmCleanupCard;
+      if (card) setHidden(card, list.length === 0);
+      var deleted = cleanupSelectedIdsFromCandidates(list);
+      var retained = cleanupRetainedCandidates(list);
+      if (cleanupDeleteCount) cleanupDeleteCount.textContent = String(deleted.length);
+      if (cleanupRetainCount) cleanupRetainCount.textContent = String(retained.length);
+      if (cleanupBody) clear(cleanupBody);
+      if (cleanupBody) {
+        for (var i = 0; i < list.length; i++) {
+          var c = list[i] || {};
+          var tr = document.createElement("tr");
+          tr.setAttribute("data-harness-cleanup-row", c.id || "");
+          tr.setAttribute("data-harness-cleanup-tool", c.tool || "");
+          var tdTool = make("td", "");
+          tdTool.appendChild(harnessToolCell(c.tool));
+          tr.appendChild(tdTool);
+          var tdFile = make("td", "");
+          var code = make("code", "", shortPath(c.file));
+          code.title = c.file || "";
+          tdFile.appendChild(code);
+          tr.appendChild(tdFile);
+          var tdService = make("td", "");
+          var serviceWrap = make("span", "harness-cleanup-service");
+          serviceWrap.appendChild(make("code", "", c.service || ""));
+          if (c.title && c.title !== c.service) serviceWrap.appendChild(make("span", "muted", c.title));
+          tdService.appendChild(serviceWrap);
+          tr.appendChild(tdService);
+          var tdStatus = make("td", "");
+          var status = make("span", "harness-cleanup-status" + (c.deletable ? "" : " muted"), cleanupStatusText(c));
+          tdStatus.appendChild(status);
+          tr.appendChild(tdStatus);
+          var tdAction = make("td", "");
+          if (c.deletable) {
+            var label = make("label", "harness-cleanup-check");
+            var input = document.createElement("input");
+            input.type = "checkbox";
+            input.checked = !!c.selected;
+            input.setAttribute("data-harness-cleanup-checkbox", c.id || "");
+            input.disabled = !!state.cleanupBusy;
+            var cleanupCheckbox = input;
+            (function (candidateId, checkbox) {
+              checkbox.addEventListener("change", function () {
+                if (state.cleanupBusy) return;
+                var current = previewCleanupCandidates(state.preview);
+                var ids = [];
+                for (var k = 0; k < current.length; k++) {
+                  var item = current[k] || {};
+                  if (!item.deletable) continue;
+                  if (item.id === candidateId) {
+                    if (checkbox.checked) ids.push(item.id);
+                  } else if (item.selected) {
+                    ids.push(item.id);
+                  }
+                }
+                state.mcpDraft.cleanup = ids.slice();
+                state.cleanupBusy = true;
+                if (checkbox) checkbox.disabled = true;
+                if (toConfirm) toConfirm.disabled = true;
+                if (previewBar) previewBar.textContent = "正在重新核对删除项…";
+                var base = (state.preview && state.preview.selection) || state.selection || {};
+                var next = {};
+                for (var key in base) if (Object.prototype.hasOwnProperty.call(base, key)) next[key] = base[key];
+                next.targets = (base.targets || []).slice();
+                next.contents = (base.contents || []).slice();
+                next.mcp_cleanup = ids.slice();
+                if (hasMCPUI && next.mcp_mode === undefined) {
+                  next.mcp_mode = state.mcpDraft.mode === "all" ? "all" : "custom";
+                  next.mcp_services = state.mcpDraft.selected.slice();
+                }
+                runPreview(next, state.token || "");
+              });
+            })(c.id, cleanupCheckbox);
+            label.appendChild(input);
+            label.appendChild(make("span", "", "删除"));
+            tdAction.appendChild(label);
+          } else {
+            tdAction.appendChild(make("span", "badge m", "仅保留"));
+            if (c.reason) tdStatus.title = c.reason;
+          }
+          tr.appendChild(tdAction);
+          cleanupBody.appendChild(tr);
+        }
+      }
+      if (cleanupWarning) {
+        var warn = "";
+        if (list.length && retained.length && !deleted.length) warn = "";
+        cleanupWarning.hidden = !warn;
+        cleanupWarning.textContent = warn;
+      }
+      if (hasCleanupUI && state.mcpDraft) state.mcpDraft.cleanup = deleted.slice();
+      if (mcpStaleNote && list.length) {
+        mcpStaleNote.textContent = "旧条目已失效，不计入可选数。可在预览中查看本地条目。";
+        setHidden(mcpStaleNote, false);
+      }
+    }
     function renderPreview(preview, token, unchanged) {
       state.preview = preview;
       state.token = token || "";
@@ -5157,8 +5751,16 @@
       var selection = (preview && preview.selection) || state.selection || {};
       var previewContents = selection.contents || (state.selection && state.selection.contents) || [];
       var selectedTargets = selection.targets || [];
-      var scopeEmpty = !selectedTargets.length || !previewContents.length;
+      var previewDynamicMCP = !!(hasMCPUI && preview && preview.selection && mcpSelectionIsDynamic(preview.selection));
+      var previewScopeOnly = !!(preview && preview.scope_only);
+      var previewScopeChanged = !!(preview && preview.scope_changed && preview.confirmable !== false);
+      var scopeEmpty = (!selectedTargets.length || !previewContents.length) && !previewScopeOnly && !previewScopeChanged;
       if (previewHint) previewHint.textContent = harnessPreviewScopeHint(previewContents);
+      var previewCleanup = previewCleanupCandidates(preview);
+      if (hasCleanupUI) {
+        state.cleanupBusy = false;
+        renderPreviewCleanup(preview);
+      }
       if (diffBody) clear(diffBody);
       var unchangedFiles = [];
       var warnings = (preview && preview.warnings) || [];
@@ -5209,9 +5811,19 @@
       var recheck = !!(preview && preview.recheck_required);
       var cleanState = !scopeEmpty && !hasChanges && !blockedReason && !recheck;
       var showClean = cleanState || scopeEmpty;
+      var mcpSummary = previewDynamicMCP ? mcpSelectionSummary(preview.selection) : "";
+      var cleanupSelectedCount = cleanupSelectedIdsFromCandidates(previewCleanup).length;
+      var onlyCleanupCandidates = !hasChanges && !previewScopeOnly && previewCleanup.length > 0;
+      var scopeOnlyAllowed = previewScopeOnly || (preview && preview.scope_changed && preview.confirmable !== false && !hasChanges);
       if (previewSummary) {
-        if (hasChanges) previewSummary.textContent = "涉及 " + changedTools + " 款工具 · 新建 " + addedFiles + " 个，更新 " + updatedFiles + " 个";
-        else if (recheck) previewSummary.textContent = "文件状态已变化，需要重新预览核对。";
+        if (hasChanges) {
+          var sum = "涉及 " + changedTools + " 款工具 · 新建 " + addedFiles + " 个，更新 " + updatedFiles + " 个";
+          if (mcpSummary) sum += " · " + mcpSummary;
+          previewSummary.textContent = sum;
+        } else if (recheck) previewSummary.textContent = "文件状态已变化，需要重新预览核对。";
+        else if (previewScopeOnly) previewSummary.textContent = "仅改变恢复范围" + (mcpSummary ? " · " + mcpSummary : "");
+        else if (onlyCleanupCandidates) previewSummary.textContent = "暂无变更" + (mcpSummary ? " · " + mcpSummary : "");
+        else if (previewDynamicMCP && !scopeEmpty) previewSummary.textContent = blockedReason ? "存在无法安全写入的文件" : ("所有工具配置均已是最新" + (mcpSummary ? " · " + mcpSummary : ""));
         else previewSummary.textContent = blockedReason ? "存在无法安全写入的文件" : (scopeEmpty ? "请选择比对范围" : "");
       }
       if (previewWarning) {
@@ -5225,7 +5837,13 @@
       if (diffHead) diffHead.hidden = showClean;
       if (diffTableWrap) diffTableWrap.hidden = changed === 0;
       if (clean) clean.hidden = !showClean;
-      if (cleanTitle) cleanTitle.textContent = scopeEmpty ? "请选择比对范围" : "当前范围内的配置已是最新，无需同步";
+      if (cleanTitle) {
+        if (scopeEmpty) cleanTitle.textContent = "请选择比对范围";
+        else if (previewScopeOnly) cleanTitle.textContent = "仅改变恢复范围，配置文件保持不变";
+        else if (onlyCleanupCandidates) cleanTitle.textContent = "暂无变更";
+        else if (previewDynamicMCP && !hasChanges) cleanTitle.textContent = "暂无变更";
+        else cleanTitle.textContent = "当前范围内的配置已是最新，无需同步";
+      }
       if (cleanIcon) cleanIcon.className = "harness-clean-icon" + (scopeEmpty ? " is-warn" : "");
       if (cleanIconUse) cleanIconUse.setAttribute("href", scopeEmpty ? "#i-alert" : "#i-check");
       if (scopeOpenClean) scopeOpenClean.className = scopeEmpty ? "btn primary" : "btn";
@@ -5264,10 +5882,25 @@
       updateUnchangedToggle();
       state.previewAdded = addedFiles;
       state.previewUpdated = updatedFiles;
-      setSkipSteps(cleanState);
-      if (previewBar) previewBar.textContent = hasChanges ? "当前仅预览，尚未写入文件。" : "当前无需写入文件。";
-      if (previewActions) previewActions.hidden = showClean;
-      if (toConfirm) toConfirm.hidden = !hasChanges || !!blockedReason || scopeEmpty;
+      var confirmablePreview = !!(preview && (preview.confirmable || (hasChanges && !previewDynamicMCP) || previewScopeOnly || (hasChanges && !preview.confirmable === false)));
+      if (preview && Object.prototype.hasOwnProperty.call(preview, "confirmable")) confirmablePreview = !!preview.confirmable;
+      var allowConfirm = !blockedReason && confirmablePreview && (hasChanges || scopeOnlyAllowed || cleanupSelectedCount > 0);
+      if (previewDynamicMCP && !hasChanges && !scopeOnlyAllowed && !cleanupSelectedCount) allowConfirm = false;
+      if (preview && preview.confirmable === false) allowConfirm = false;
+      setSkipSteps(cleanState && !allowConfirm);
+      if (previewBar) {
+        if (previewScopeOnly) previewBar.textContent = "仅改变恢复范围，配置文件保持不变。";
+        else if (onlyCleanupCandidates && !cleanupSelectedCount) previewBar.textContent = "选择后才能确认。";
+        else if (!hasChanges && previewDynamicMCP && !previewCleanup.length && !blockedReason && !scopeOnlyAllowed) previewBar.textContent = "请选择同步内容。";
+        else if (!hasChanges && previewDynamicMCP && !scopeOnlyAllowed) previewBar.textContent = "当前仅预览，尚未保存范围或写入文件。";
+        else if (previewDynamicMCP || hasCleanupUI) previewBar.textContent = hasChanges ? "当前仅预览，尚未保存范围或写入文件。" : "当前无需写入文件。";
+        else previewBar.textContent = hasChanges ? "当前仅预览，尚未写入文件。" : "当前无需写入文件。";
+      }
+      if (previewActions) previewActions.hidden = showClean && !allowConfirm && !onlyCleanupCandidates;
+      if (toConfirm) {
+        toConfirm.hidden = !allowConfirm;
+        toConfirm.disabled = !allowConfirm || !!state.cleanupBusy;
+      }
       updateScopeCounts();
       renderConfirm(preview, hasChanges);
     }
@@ -5275,7 +5908,14 @@
     function confirmDetail(file, preview) {
       var kind = harnessFileKind(file && file.path);
       var models = harnessModelCount(preview);
-      if (kind === "mcp") return { type: "MCP", detail: "4 项服务的地址与认证头" };
+      if (kind === "mcp") {
+        if (hasMCPUI && preview && preview.selection && mcpSelectionIsDynamic(preview.selection)) {
+          var services = preview.selection.mcp_services || [];
+          if (services.length) return { type: "MCP", detail: services.length + " 项服务的地址与认证头" };
+          return { type: "MCP", detail: "清理本地 MCP 配置" };
+        }
+        return { type: "MCP", detail: "4 项服务的地址与认证头" };
+      }
       if (kind === "claude-settings") {
         return { type: "模型和网关", detail: (models || 0) + " 个模型、网关地址与密钥" };
       }
@@ -5286,12 +5926,34 @@
       var type = (kind === "models" || kind === "dsh-patch") ? "模型目录" : "配置文件";
       return { type: type, detail: parts.length ? parts.join("，") + "，保留当前默认模型" : "更新配置内容，保留当前默认模型" };
     }
+    function confirmMCPSelectedNames(preview) {
+      var sel = preview && preview.selection;
+      if (!sel) return [];
+      var services = sel.mcp_services || [];
+      var names = [];
+      for (var i = 0; i < services.length; i++) {
+        var svc = services[i];
+        if (typeof svc === "string") names.push(svc);
+        else if (svc) names.push(svc.title || svc.name || svc.key || "");
+      }
+      if (!names.length && sel.mcp_mode === "all" && state.mcpScope) {
+        var opts = mcpScopeOptions();
+        for (var j = 0; j < opts.length; j++) if (!opts[j].disabled) names.push(opts[j].title || opts[j].name || "");
+      }
+      return names;
+    }
     function renderConfirm(preview, hasChanges) {
       if (confirmFiles) clear(confirmFiles);
       var count = 0;
       var tools = {};
       var toolCount = 0;
       var selected = (preview && preview.selection && preview.selection.targets) || state.selection.targets || [];
+      var previewDynamicMCP = !!(hasMCPUI && preview && preview.selection && mcpSelectionIsDynamic(preview.selection));
+      var previewScopeOnly = !!(preview && preview.scope_only) || (!hasChanges && preview && preview.scope_changed && preview.confirmable !== false);
+      var cleanupList = previewCleanupCandidates(preview);
+      var deleteList = [];
+      var retainList = cleanupRetainedCandidates(cleanupList);
+      for (var d = 0; d < cleanupList.length; d++) if (cleanupList[d].deletable && cleanupList[d].selected) deleteList.push(cleanupList[d]);
       for (var i = 0; i < (preview && preview.targets ? preview.targets.length : 0); i++) {
         var target = preview.targets[i];
         for (var j = 0; j < (target.files || []).length; j++) {
@@ -5325,13 +5987,110 @@
         }
       }
       var gateway = harnessGateway(preview);
+      var mcpSummary = previewDynamicMCP ? mcpSelectionSummary(preview.selection) : "";
       if (confirmSummary) {
         clear(confirmSummary);
-        if (count > 0) {
-          confirmSummary.appendChild(make("strong", "", "将写入 " + count + " 个文件"));
-          confirmSummary.appendChild(make("span", "harness-confirm-sub", toolCount + " 款工具 · Magpie" + (gateway ? " · " + gateway : "")));
+        if (previewScopeOnly && deleteList.length === 0 && count === 0) {
+          confirmSummary.appendChild(make("strong", "", "配置文件保持不变"));
+          var scopeSub = make("span", "harness-confirm-sub", "仅改变恢复范围");
+          confirmSummary.appendChild(scopeSub);
+        } else if (deleteList.length > 0 && previewScopeOnly && count === 0 && (preview.selection.mcp_services || []).length === 0) {
+          confirmSummary.appendChild(make("strong", "", "删除最后 " + deleteList.length + " 项本地 MCP 配置"));
+          var lastSub = make("span", "harness-confirm-sub", "不新增服务");
+          confirmSummary.appendChild(lastSub);
+        } else if (count > 0) {
+          if (previewDynamicMCP) {
+            confirmSummary.appendChild(make("strong", "", "将更新 " + count + " 个配置文件"));
+            var sub = toolCount + " 款工具" + (mcpSummary ? " · " + mcpSummary : "") + (gateway ? " · Magpie " + gateway : "");
+            confirmSummary.appendChild(make("span", "harness-confirm-sub", sub));
+          } else {
+            confirmSummary.appendChild(make("strong", "", "将写入 " + count + " 个文件"));
+            confirmSummary.appendChild(make("span", "harness-confirm-sub", toolCount + " 款工具 · Magpie" + (gateway ? " · " + gateway : "")));
+          }
+        } else if (deleteList.length > 0) {
+          confirmSummary.appendChild(make("strong", "", "将删除 " + deleteList.length + " 项本地 MCP 配置"));
+          confirmSummary.appendChild(make("span", "harness-confirm-sub", "不新增服务"));
         } else {
           confirmSummary.textContent = "将写入配置文件";
+        }
+      }
+      if (confirmScopeRow) {
+        var names = previewDynamicMCP ? confirmMCPSelectedNames(preview) : [];
+        setHidden(confirmScopeRow, !previewDynamicMCP);
+        if (previewDynamicMCP) {
+          clear(confirmScopeNames);
+          confirmScopeNames.textContent = names.length ? names.join("、") : "不写入 MCP 服务";
+        }
+      }
+      if (hasCleanupUI) {
+        if (confirmCleanupBody) clear(confirmCleanupBody);
+        if (confirmCleanupCard) setHidden(confirmCleanupCard, deleteList.length === 0);
+        if (confirmCleanupTitle) confirmCleanupTitle.textContent = "将删除 " + deleteList.length + " 项本地 MCP 配置";
+        if (confirmCleanupBody) {
+          for (var cd = 0; cd < deleteList.length; cd++) {
+            var item = deleteList[cd];
+            var dtr = document.createElement("tr");
+            dtr.setAttribute("data-harness-confirm-cleanup-row", item.id || "");
+            var dtdTool = make("td", "");
+            dtdTool.appendChild(harnessToolCell(item.tool));
+            dtr.appendChild(dtdTool);
+            var dtdFile = make("td", "");
+            var dcode = make("code", "", shortPath(item.file));
+            dcode.title = item.file || "";
+            dtdFile.appendChild(dcode);
+            dtr.appendChild(dtdFile);
+            var dtdOp = make("td", "");
+            dtdOp.appendChild(make("span", "badge err", "删除"));
+            dtr.appendChild(dtdOp);
+            var dtdSvc = make("td", "");
+            dtdSvc.appendChild(make("strong", "", item.title || item.service || ""));
+            dtdSvc.appendChild(make("code", "muted", item.service || ""));
+            dtr.appendChild(dtdSvc);
+            confirmCleanupBody.appendChild(dtr);
+          }
+        }
+        if (confirmRetainCard) setHidden(confirmRetainCard, retainList.length === 0);
+        if (confirmRetainTitle) confirmRetainTitle.textContent = "保留 " + retainList.length + " 项本地配置";
+        if (confirmRetainText) {
+          if (!retainList.length) {
+            confirmRetainText.textContent = "";
+          } else {
+            var byTool = {};
+            for (var r = 0; r < retainList.length; r++) {
+              var rTool = toolLabel(retainList[r].tool);
+              if (!byTool[rTool]) byTool[rTool] = [];
+              byTool[rTool].push(retainList[r].title || retainList[r].service || "");
+            }
+            var toolParts = [];
+            for (var t in byTool) if (Object.prototype.hasOwnProperty.call(byTool, t)) toolParts.push(t + " 的 " + byTool[t].join("、"));
+            var firstLine = toolParts.join("，") + "仍留在本地，客户端可能继续加载。";
+            var restoreTargets = (preview && preview.selection && preview.selection.targets) || selected || [];
+            var auto = harnessAutoRestoreTools(restoreTargets);
+            var autoLabel = auto.length ? harnessToolNameList(auto) : "所选工具";
+            var selectedCount = 0;
+            var svcs = (preview && preview.selection && preview.selection.mcp_services) || [];
+            if (svcs.length) selectedCount = svcs.length;
+            else if (preview && preview.selection && preview.selection.mcp_mode === "all") selectedCount = mcpEnabledOptionKeys().length;
+            var secondLine = "下次重建时，" + autoLabel + "只恢复本次确认且仍有效的 " + selectedCount + " 项服务。";
+            if (!auto.length) secondLine = "下次重建时不会自动重新写入 MCP 服务。";
+            confirmRetainText.textContent = firstLine + " " + secondLine;
+          }
+        }
+      }
+      if (confirmBarText) {
+        if (previewScopeOnly) confirmBarText.textContent = "确认后保存恢复范围，配置文件保持不变。";
+        else if (deleteList.length > 0) confirmBarText.textContent = "确认后保存自选范围并更新文件，删除 " + deleteList.length + " 项本地配置。";
+        else confirmBarText.textContent = "仅写入清单中的文件。来源或文件有变化时，需重新预览。";
+      }
+      if (confirmSubmit) {
+        if (!state.applying) {
+          if (deleteList.length > 0) {
+            confirmSubmit.textContent = (previewScopeOnly || count === 0 ? "确认变更范围并删除 " : "确认写入并删除 ") + deleteList.length + " 项";
+          } else if (previewScopeOnly) {
+            confirmSubmit.textContent = "确认范围变更";
+          } else {
+            confirmSubmit.textContent = "确认写入";
+          }
         }
       }
       var warningFiles = harnessClaudeWarningFiles(preview);
@@ -5347,7 +6106,7 @@
           claudeWarnFiles.appendChild(wli);
         }
       }
-      if (claudeWarn) claudeWarn.hidden = !(warningFiles.length && hasChanges);
+      if (claudeWarn) claudeWarn.hidden = !(warningFiles.length && (hasChanges || count > 0 || deleteList.length > 0));
       if (rebuildNoteText) rebuildNoteText.textContent = harnessRecoverySentence(selected);
       confirmErrorHidden();
     }
@@ -5501,6 +6260,7 @@
       });
     }
     function runPreview(selection, token, tokenRetried) {
+      if (hasMCPUI) selection = mcpApplyFields(selection);
       state.selection = selection;
       showRootError("");
       setHidden(uncompared, true);
@@ -5513,8 +6273,14 @@
         default_model: selection.change_default_model ? selection.default_model : "",
         overwrite_unmanaged: !!selection.overwrite_unmanaged
       };
+      if (hasMCPUI && (selection.mcp_mode !== undefined || selection.mcp_services !== undefined || selection.mcp_cleanup !== undefined)) {
+        body.mcp_mode = selection.mcp_mode || "custom";
+        body.mcp_services = selection.mcp_services !== undefined ? selection.mcp_services : [];
+        body.mcp_cleanup = selection.mcp_cleanup || [];
+      }
       if (token) body.confirm_token = token;
       return harnessRequest("POST", "/api/sync/preview", body, 45000).then(function (res) {
+        state.cleanupBusy = false;
         if (!res.ok) {
           var data = res.data || {};
           var msg = data.error || data.message || (data.failure && (data.failure.reason || data.failure.class)) || "预览失败，请稍后重试。";
@@ -5548,34 +6314,62 @@
         }
         return res.data;
       }, function (err) {
+        state.cleanupBusy = false;
         setHidden(loading, true);
         setBusy(false);
         showRootError((err && err.message) || "预览请求失败，请稍后重试。");
         return null;
       });
     }
+    function scopeConfirmedOnPage() {
+      return !!(root && root.getAttribute && root.getAttribute("data-scope-confirmed") === "true");
+    }
+    function scopeSelectionEmpty(selection) {
+      return !selection || !(selection.targets || []).length || !(selection.contents || []).length;
+    }
     function initialSelection() {
+      var scopeConfirmed = scopeConfirmedOnPage();
       var targets = [];
-      for (var i = 0; i < targetBoxes.length; i++) targets.push(targetBoxes[i].value);
-      if (!targets.length) targets = ["dsh", "codex", "claude"];
+      for (var i = 0; i < targetBoxes.length; i++) {
+        if (!scopeConfirmed || targetBoxes[i].checked) targets.push(targetBoxes[i].value);
+      }
+      if (!targetBoxes.length) targets = ["dsh", "codex", "claude"];
       var contents = [];
-      for (var j = 0; j < contentBoxes.length; j++) contents.push(contentBoxes[j].value);
-      if (!contents.length) contents = ["models", "mcp"];
+      for (var j = 0; j < contentBoxes.length; j++) {
+        if (!scopeConfirmed || contentBoxes[j].checked) contents.push(contentBoxes[j].value);
+      }
+      if (!contentBoxes.length) contents = ["models", "mcp"];
       var changeDefault = !!(changeDefaultBox && changeDefaultBox.checked);
-      return {
+      var initial = {
         targets: targets,
         contents: contents,
         default_model: changeDefault && defaultModelSelect ? defaultModelSelect.value : "",
         change_default_model: changeDefault,
         overwrite_unmanaged: false
       };
+      return mcpApplyFields(initial);
     }
     function loadConfirmedScope() {
       return harnessRequest("GET", "/api/sync", null, 15000).then(function (res) {
-        if (res.ok && res.data && res.data.confirmed_scope && res.data.confirmed_scope.targets) {
-          state.confirmedTargets = res.data.confirmed_scope.targets.slice();
-          state.confirmedContents = (res.data.confirmed_scope.contents || []).slice();
+        if (res.ok && res.data && res.data.confirmed_scope) {
+          var cs = res.data.confirmed_scope;
+          state.confirmedTargets = (cs.targets || []).slice();
+          state.confirmedContents = (cs.contents || []).slice();
+          if (hasMCPUI) {
+            state.confirmedMCPMode = cs.mcp_mode || "";
+            state.confirmedMCPServices = (cs.mcp_services || []).slice();
+            if (!state.confirmedMCPMode && (cs.contents || []).indexOf("mcp") >= 0) {
+              state.confirmedMCPMode = "custom";
+            }
+          }
           updateScopeWarning();
+        }
+        if (hasMCPUI && res.ok && res.data && res.data.mcp_scope) {
+          if (!state.mcpScope || state.mcpScope.status === "unqueried" || state.mcpScope.status === "stale") {
+            state.mcpScope = res.data.mcp_scope;
+            if (!state.mcpDraft.touched) state.mcpDraft = mcpDraftFromScope(state.mcpScope);
+            renderMCPScope();
+          }
         }
         if (res.ok && res.data && res.data.models) {
           var opts = [];
@@ -5599,7 +6393,8 @@
       return sel;
     }
     function showConfirm() {
-      if (!state.preview || !state.preview.has_changes) return;
+      if (!state.preview) return;
+      if (!state.preview.has_changes && !state.preview.scope_only && !(state.token && state.preview.confirmable !== false && (state.preview.scope_changed || (state.preview.cleanup || []).some(function (c) { return c && c.deletable && c.selected; })))) return;
       setStep("confirm");
       confirmErrorHidden();
     }
@@ -5626,6 +6421,10 @@
       }
       return files;
     }
+    function itHasRetainedCleanup(list) {
+      for (var i = 0; i < (list || []).length; i++) if (list[i] && !list[i].deleted) return true;
+      return false;
+    }
     function resultConfigSummary(item) {
       var modelCount = harnessModelCount(state.preview);
       if (!modelCount && state.resultSource && state.resultSource.models_count) modelCount = Number(state.resultSource.models_count) || 0;
@@ -5648,17 +6447,50 @@
       }
       var parts = [];
       if (hasModels && modelCount > 0) parts.push(modelCount + " 个模型");
-      if (hasMCP) parts.push("4 项 MCP");
+      if (hasMCP) {
+        var mcpCount = -1;
+        var resSel = (state.preview && state.preview.selection) || state.selection || {};
+        if (hasMCPUI && mcpSelectionIsDynamic(resSel)) {
+          mcpCount = (resSel.mcp_services || []).length;
+        } else if (resSel.mcp_services && resSel.mcp_services.length) {
+          mcpCount = resSel.mcp_services.length;
+        }
+        if (mcpCount >= 0) {
+          if (mcpCount > 0) parts.push(mcpCount + " 项 MCP");
+        } else {
+          parts.push("4 项 MCP");
+        }
+      }
       var headline = parts.length ? parts.join(" · ") : "配置已同步";
       var detail = "";
       if (item.result === "failed" || item.result === "blocked" || item.result === "restore_failed") detail = item.reason || item.description || "写入失败，请重试";
       else if (item.result === "pending") detail = "正在写入并核对…";
       else if (item.tool === "claude") {
-        return { headline: headline, detail: item.result === "unchanged" ? "内容已是最新，文件没有改动" : "明文密钥已写入，实际生效情况未验证" };
+        if (!(item.cleanup && item.cleanup.length)) {
+          return { headline: headline, detail: item.result === "unchanged" ? "内容已是最新，文件没有改动" : "明文密钥已写入，实际生效情况未验证" };
+        }
+        detail = item.result === "unchanged" ? "内容已是最新，文件没有改动" : "明文密钥已写入，实际生效情况未验证";
       }
       else if (item.result === "unchanged") detail = "内容已是最新，文件没有改动";
       else detail = (item.key_status === "available" ? "任务密钥可用" : (item.key_status === "missing" ? "任务密钥不可用" : "任务密钥可用")) + " · 默认模型未变";
-      if (item.description) detail = item.description;
+      if (item.description && item.tool !== "claude") detail = item.description;
+      if (item.cleanup && item.cleanup.length) {
+        var deletedNames = [], retainedNames = [];
+        for (var ci = 0; ci < item.cleanup.length; ci++) {
+          var cl = item.cleanup[ci] || {};
+          var cname = cl.title || cl.service || "";
+          if (cl.deleted) deletedNames.push(cname); else retainedNames.push(cname);
+        }
+        if (item.result === "failed" || item.result === "blocked" || item.result === "unwritten" || item.result === "restore_failed") {
+          if (retainedNames.length) detail = (item.reason || "写入失败") + "，" + retainedNames.join("、") + "仍保留。新范围未生效。";
+          else detail = item.reason || "写入失败，新范围未生效。";
+        } else if (item.result === "recovered") {
+          detail = "写入失败，已恢复原文件。" + (retainedNames.length ? retainedNames.join("、") + "仍保留。新范围未生效。" : "新范围未生效。");
+        } else {
+          if (deletedNames.length) detail += (detail ? " " : "") + "已删除 " + deletedNames.join("、") + "。";
+          else if (itHasRetainedCleanup(item.cleanup)) detail += (detail ? " " : "") + "未删除本地条目。";
+        }
+      }
       return { headline: headline, detail: detail };
     }
     function renderResultUnchanged() {
@@ -5696,7 +6528,9 @@
         var verify = { label: "回读通过", cls: "ok" };
         if (item.result === "unchanged") verify = { label: "无需变更", cls: "muted" };
         else if (item.result === "pending" || pending) verify = { label: "写入中", cls: "warn" };
-        else if (item.result === "failed" || item.result === "blocked" || item.result === "restore_failed") verify = { label: "未通过", cls: "err" };
+        else if (item.result === "restore_failed") verify = { label: "恢复失败", cls: "err" };
+        else if (item.result === "failed" || item.result === "blocked") verify = { label: "未通过", cls: "err" };
+        else if (item.result === "recovered") verify = { label: "已恢复原文件", cls: "warn" };
         else if (item.result === "written" || item.result === "recovered") verify = { label: "回读通过", cls: "ok" };
         tdVerify.appendChild(make("span", "harness-result-verify " + verify.cls, (verify.cls === "ok" ? "✓ " : "") + verify.label));
         tr.appendChild(tdVerify);
@@ -5721,17 +6555,23 @@
         resultBody.appendChild(tr);
       }
       var allOk = !anyFailure && !!items && items.length > 0;
+      var resultScopeOnly = !!(state.preview && state.preview.scope_only);
       if (resultBadge) {
-        resultBadge.textContent = pending ? "写入中" : (allOk ? "完成" : (items && items.length ? "部分完成" : "无结果"));
-        resultBadge.className = "badge " + (pending ? "warn" : (allOk ? "ok" : "err"));
+        resultBadge.textContent = pending ? "写入中" : (allOk ? (anyFailure ? "部分完成" : "完成") : (items && items.length ? (items.length > 1 && failedTools.length < items.length ? "部分完成" : "未写入") : "无结果"));
+        resultBadge.className = "badge " + (pending ? "warn" : (allOk && !anyFailure ? "ok" : (items && items.length && !allOk ? "warn" : "err")));
       }
       var title;
       if (pending) title = "正在写入工具配置";
-      else if (allOk) {
+      else if (anyFailure && items && items.length) {
+        var okCount = items.length - failedTools.length;
+        if (okCount > 0) title = okCount + " 款成功，" + failedTools.length + " 款写入失败";
+        else title = "部分完成，" + failedTools.length + " 款工具写入失败";
+      } else if (allOk && resultScopeOnly) {
+        title = "恢复范围已更新，配置文件保持不变";
+      } else if (allOk) {
         var writtenTotal = fileTotal || ((state.previewAdded || 0) + (state.previewUpdated || 0));
         title = writtenTotal > 0 ? ("同步完成，" + writtenTotal + " 个文件均已写入并回读通过") : "同步完成";
-      } else if (items && items.length) title = "部分完成，" + failedTools.length + " 款工具写入失败";
-      else title = detail || "同步结果";
+      } else title = detail || "同步结果";
       if (resultSummary) resultSummary.textContent = title;
       if (resultStats) {
         var statsParts = [];
@@ -5752,7 +6592,13 @@
       if (resultTime) resultTime.textContent = pending ? "" : resultClockText();
       if (resultPartial) {
         resultPartial.hidden = !(anyFailure && !pending);
-        resultPartial.textContent = anyFailure && !pending ? "部分工具写入失败，其余工具不受影响。可点击「仅重新预览失败项」重试。" : "";
+        var partialExtra = "";
+        if (anyFailure && !pending) {
+          var anyCleanup = false;
+          for (var pc = 0; pc < (items || []).length; pc++) if (items[pc] && items[pc].cleanup && items[pc].cleanup.length) { anyCleanup = true; break; }
+          partialExtra = anyCleanup ? "重新预览后需再次勾选删除。重启不会继续上一次清理。" : "可点击「仅重新预览失败项」重试。";
+        }
+        resultPartial.textContent = anyFailure && !pending ? "部分工具写入失败，其余工具不受影响。" + partialExtra : "";
       }
       var resultTargets = state.resultTargets || (state.preview && state.preview.selection && state.preview.selection.targets) || state.selection.targets || [];
       var nextText = pending ? "写入完成后会核对任务入口。" : harnessRecoverySentence(resultTargets);
@@ -5842,7 +6688,14 @@
       if (!scopeDialog) return;
       var sel = state.preview && state.preview.selection ? state.preview.selection : state.selection;
       clearScopeError();
-      writeScope(sel);
+      if (hasMCPUI) {
+        state.mcpDraft = mcpSelectionIsDynamic(sel) ? mcpDraftFromSelection(sel) : mcpDraftFromScope(state.mcpScope);
+        state.mcpDraft.cleanup = [];
+        writeScope(sel);
+        renderMCPScope();
+      } else {
+        writeScope(sel);
+      }
       updateScopeCounts();
       updateScopeSelected();
       if (typeof scopeDialog.showModal === "function") {
@@ -5850,9 +6703,16 @@
       } else {
         scopeDialog.setAttribute("open", "");
       }
+      if (hasMCPUI && (!state.mcpScope || state.mcpScope.status === "unqueried" || state.mcpScope.status === "stale")) {
+        mcpRefresh();
+      }
     }
     function closeScope() {
       if (!scopeDialog) return;
+      if (hasMCPUI) {
+        state.mcpDraft.touched = false;
+        state.mcpDraft.cleanup = [];
+      }
       if (typeof scopeDialog.close === "function") {
         if (scopeDialog.open) scopeDialog.close();
       } else {
@@ -5870,7 +6730,84 @@
       targetBoxes[tb].addEventListener("change", function () { clearScopeError(); updateScopeWarning(); });
     }
     for (var cb = 0; cb < contentBoxes.length; cb++) {
-      contentBoxes[cb].addEventListener("change", function () { clearScopeError(); });
+      (function (box) {
+        box.addEventListener("change", function () {
+          clearScopeError();
+          if (!hasMCPUI || box.value !== "mcp") {
+            updateScopeWarning();
+            return;
+          }
+          state.mcpDraft.touched = true;
+          if (box.checked) {
+            if (!state.mcpDraft.selected.length && state.mcpDraft.restored && state.mcpDraft.restored.length) {
+              state.mcpDraft.selected = state.mcpDraft.restored.slice();
+            }
+          } else if (state.mcpDraft.selected && state.mcpDraft.selected.length) {
+            state.mcpDraft.restored = state.mcpDraft.selected.slice();
+            state.mcpDraft.cleanup = [];
+          }
+          renderMCPScope();
+          updateScopeWarning();
+        });
+      })(contentBoxes[cb]);
+    }
+    if (mcpModeAllBtn) {
+      mcpModeAllBtn.addEventListener("click", function () {
+        state.mcpDraft.touched = true;
+        state.mcpDraft.mode = "all";
+        state.mcpDraft.selected = mcpEnabledOptionKeys();
+        state.mcpDraft.cleanup = [];
+        renderMCPScope();
+        updateScopeWarning();
+      });
+    }
+    if (mcpModeCustomBtn) {
+      mcpModeCustomBtn.addEventListener("click", function () {
+        state.mcpDraft.touched = true;
+        state.mcpDraft.mode = "custom";
+        if (!state.mcpDraft.selected.length) {
+          state.mcpDraft.selected = mcpEnabledOptionKeys();
+        }
+        renderMCPScope();
+        updateScopeWarning();
+      });
+    }
+    if (mcpClearBtn) {
+      mcpClearBtn.addEventListener("click", function () {
+        state.mcpDraft.touched = true;
+        if (state.mcpDraft.selected && state.mcpDraft.selected.length) {
+          state.mcpDraft.restored = state.mcpDraft.selected.slice();
+        }
+        state.mcpDraft.mode = "custom";
+        state.mcpDraft.selected = [];
+        state.mcpDraft.cleanup = [];
+        var box = mcpContentBox();
+        if (box) box.checked = false;
+        renderMCPScope();
+        updateScopeWarning();
+      });
+    }
+    if (mcpRetryBtn) mcpRetryBtn.addEventListener("click", function () { if (!state.mcpRefreshPending) mcpRefresh(); });
+    if (mcpRestoreBtn) {
+      mcpRestoreBtn.addEventListener("click", function () {
+        var box = mcpContentBox();
+        if (box) box.checked = true;
+        var selected = [];
+        var services = state.confirmedMCPServices || [];
+        for (var i = 0; i < services.length; i++) {
+          var svc = services[i];
+          var name = typeof svc === "string" ? svc : (svc && (svc.name || svc.key) || "");
+          if (name) selected.push(name);
+        }
+        if (!selected.length && state.mcpDraft.restored) selected = state.mcpDraft.restored.slice();
+        if (!selected.length && state.mcpScope) selected = mcpDraftFromScope(state.mcpScope).selected;
+        state.mcpDraft.mode = state.confirmedMCPMode === "all" ? "all" : (state.confirmedMCPMode || "custom");
+        state.mcpDraft.selected = selected;
+        state.mcpDraft.cleanup = [];
+        state.mcpDraft.touched = true;
+        renderMCPScope();
+        updateScopeWarning();
+      });
     }
     if (repreviewBtn) {
       repreviewBtn.addEventListener("click", function () {
@@ -5902,6 +6839,22 @@
         var sel = readScope();
         sel.targets = state.confirmedTargets.slice();
         if (state.confirmedContents && state.confirmedContents.length) sel.contents = state.confirmedContents.slice();
+        if (hasMCPUI && (state.confirmedMCPMode !== "" || (state.confirmedMCPServices && state.confirmedMCPServices.length))) {
+          var selected = [];
+          var services = state.confirmedMCPServices || [];
+          for (var i = 0; i < services.length; i++) {
+            var svc = services[i];
+            var name = typeof svc === "string" ? svc : (svc && (svc.name || svc.key) || "");
+            if (name) selected.push(name);
+          }
+          state.mcpDraft.mode = state.confirmedMCPMode === "all" ? "all" : (state.confirmedMCPMode || "custom");
+          state.mcpDraft.selected = selected;
+          state.mcpDraft.cleanup = [];
+          state.mcpDraft.touched = false;
+          sel.mcp_mode = state.mcpDraft.mode;
+          sel.mcp_services = state.mcpDraft.mode === "all" ? [] : selected.slice();
+          sel.mcp_cleanup = [];
+        }
         writeScope(sel);
         updateScopeCounts();
       });
@@ -5910,13 +6863,17 @@
       scopeApply.addEventListener("click", function (e) {
         if (e && e.preventDefault) e.preventDefault();
         var sel = readScope();
-        if (!sel.targets.length || !sel.contents.length) {
-          showScopeError("请选择比对范围");
+        if (!scopeCanApply(sel)) {
+          showScopeError(!sel.targets.length ? "请选择比对范围" : "请选择同步内容。");
           return;
         }
         if (sel.change_default_model && !sel.default_model) {
           showScopeError("请选择默认模型。");
           return;
+        }
+        if (hasMCPUI) {
+          state.mcpDraft.cleanup = [];
+          sel.mcp_cleanup = [];
         }
         clearScopeError();
         closeScope();
@@ -5962,8 +6919,8 @@
           state.resultTargets = (ls.targets || (res.data.confirmed_scope && res.data.confirmed_scope.targets) || []).slice();
           state.resultContents = (ls.contents || (res.data.confirmed_scope && res.data.confirmed_scope.contents) || []).slice();
           state.resultSource = res.data.source || null;
-          if (res.data.confirmed_scope && res.data.confirmed_scope.targets) {
-            state.confirmedTargets = res.data.confirmed_scope.targets.slice();
+          if (res.data.confirmed_scope) {
+            state.confirmedTargets = (res.data.confirmed_scope.targets || []).slice();
             state.confirmedContents = (res.data.confirmed_scope.contents || []).slice();
           }
           renderResult(ls.items || [], ls.status, ls.detail || ls.label || "", false);
@@ -5981,9 +6938,37 @@
       return;
     }
 
+    function renderConfirmedEmptyScope(selection) {
+      var sel = selection || state.selection || { targets: [], contents: [] };
+      var preview = {
+        selection: {
+          targets: (sel.targets || []).slice(),
+          contents: (sel.contents || []).slice(),
+          default_model: sel.default_model || "",
+          change_default_model: !!sel.change_default_model,
+          overwrite_unmanaged: !!sel.overwrite_unmanaged
+        },
+        targets: [],
+        warnings: [],
+        has_changes: false,
+        changes: 0,
+        total_files: 0,
+        blocked: false,
+        scope_changed: false,
+        scope_only: false,
+        confirmable: false
+      };
+      renderPreview(preview, "", true);
+      if (repreviewBtn) repreviewBtn.disabled = true;
+    }
+
     state.selection = initialSelection();
     writeScope(state.selection);
     loadConfirmedScope();
+    if (scopeConfirmedOnPage() && scopeSelectionEmpty(state.selection)) {
+      renderConfirmedEmptyScope(state.selection);
+      return;
+    }
     refreshAndPreview(state.selection, "", false);
   }
 

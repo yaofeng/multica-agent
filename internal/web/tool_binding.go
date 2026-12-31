@@ -92,8 +92,12 @@ func (c *RuntimeController) toolVerifyConfig(resolved magpieResolvedBinding, tar
 }
 
 func (c *RuntimeController) liveVerifyToolAddress(tool string, target CredentialTarget) error {
+	return c.liveVerifyToolAddressWithMCP(tool, target, nil)
+}
+
+func (c *RuntimeController) liveVerifyToolAddressWithMCP(tool string, target CredentialTarget, servers []render.MCPServer) error {
 	resolved := magpieResolvedBinding{Target: target}
-	return render.VerifyToolAddresses(c.toolVerifyConfig(resolved, target), tool)
+	return render.VerifyToolAddressesWithMCP(c.toolVerifyConfig(resolved, target), tool, servers)
 }
 
 func toolBindingAdoptable(snapshot State, resolved magpieResolvedBinding) bool {
@@ -117,7 +121,7 @@ func (c *RuntimeController) evaluateToolKey(snapshot State, resolved magpieResol
 	if resolved.Target.Validate() != nil {
 		return blockedToolKeyEvaluation("当前 Magpie 地址不可用。")
 	}
-	liveErr := c.liveVerifyToolAddress(tool, resolved.Target)
+	liveErr := c.liveVerifyToolAddressWithMCP(tool, resolved.Target, syncSelectionVerifyMCPServersFromState(snapshot))
 	switch resolved.Mode {
 	case ConnectionModeTakeover:
 		binding, exists := snapshot.Sync.ToolBindings[tool]
@@ -229,7 +233,7 @@ func (c *RuntimeController) authorizeToolKey(tool string, adopt bool) (string, s
 		return "", "", false, "密钥或地址不可用"
 	}
 	baseURL = DisplayMagpieTarget(resolved.Target)
-	liveErr := c.liveVerifyToolAddress(tool, resolved.Target)
+	liveErr := c.liveVerifyToolAddressWithMCP(tool, resolved.Target, syncSelectionVerifyMCPServersFromState(snapshot))
 	switch resolved.Mode {
 	case ConnectionModeTakeover:
 		binding, exists := snapshot.Sync.ToolBindings[tool]
@@ -292,7 +296,7 @@ func (c *RuntimeController) adoptToolBinding(tool string, resolved magpieResolve
 	})
 }
 
-func (c *RuntimeController) syncToolBindingsFromItems(cfg render.Config, binding SyncConnectionBinding, items []SyncItemResult, now time.Time) map[string]ToolBinding {
+func (c *RuntimeController) syncToolBindingsFromItems(cfg render.Config, binding SyncConnectionBinding, items []SyncItemResult, mcpServers []render.MCPServer, now time.Time) map[string]ToolBinding {
 	out := make(map[string]ToolBinding)
 	verifyCfg := cfg
 	verifyCfg.BaseURL = DisplayMagpieTarget(binding.Target)
@@ -311,7 +315,7 @@ func (c *RuntimeController) syncToolBindingsFromItems(cfg render.Config, binding
 		}
 		switch item.Result {
 		case SyncResultWritten, SyncResultUnchanged:
-			if err := render.VerifyToolAddresses(verifyCfg, item.Tool); err != nil {
+			if err := render.VerifyToolAddressesWithMCP(verifyCfg, item.Tool, mcpServers); err != nil {
 				b.Verified = false
 				b.Reason = err.Error()
 			} else {
