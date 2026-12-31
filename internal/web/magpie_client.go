@@ -207,23 +207,32 @@ func newMagpieStrictHTTPClient(cfg Config, target CredentialTarget, addrs []stri
 // only accepts an HTTP 200 non-HTML response. Raw status bodies and gateway
 // messages never leave this function.
 func fetchMagpieRaw(cfg Config, mode string, target CredentialTarget, key string, endpoint string) ([]byte, *FailureInfo) {
+	body, _, failure := fetchMagpieRawStatus(cfg, mode, target, key, endpoint)
+	return body, failure
+}
+
+// fetchMagpieRawStatus is fetchMagpieRaw with the gateway HTTP status code
+// returned on non-200 responses so endpoint-specific callers can distinguish
+// unsupported routes (404/405/501) from other failures. The body of a non-200
+// response is still discarded.
+func fetchMagpieRawStatus(cfg Config, mode string, target CredentialTarget, key string, endpoint string) ([]byte, int, *FailureInfo) {
 	cfg = cfg.withDefaults()
 	if mode != ConnectionModeInherited && mode != ConnectionModeTakeover {
 		f := magpieFailure("已停用", "Magpie 未处于可读取模式。", "请恢复继承配置或保存连接后重试。")
-		return nil, &f
+		return nil, 0, &f
 	}
 	rawAddrs, class, resolveErr := resolveMulticaTargetForMode(cfg, mode, target)
 	if resolveErr != nil {
 		if class == FailureTargetNotApproved {
 			if target.Scheme == SchemeHTTP && mode != ConnectionModeInherited && !targetAllowlisted(target, cfg.AllowedTargets) {
 				f := magpieFailure(FailureTargetNotApproved, httpTargetAllowlistRequiredMessage, "请部署者在 MULTICA_WEB_ALLOWED_TARGETS 中逐字列出该 HTTP 根地址后重试。")
-				return nil, &f
+				return nil, 0, &f
 			}
 			f := failureForClass(FailureTargetNotApproved)
-			return nil, &f
+			return nil, 0, &f
 		}
 		f := magpieFailure(FailureNetwork, "无法解析 Magpie 网关地址。", "请检查服务根地址、DNS 和网络后重试。")
-		return nil, &f
+		return nil, 0, &f
 	}
 	seen := make(map[string]bool, len(rawAddrs))
 	addrs := make([]string, 0, len(rawAddrs))
@@ -240,18 +249,18 @@ func fetchMagpieRaw(cfg Config, mode string, target CredentialTarget, key string
 	}
 	if len(addrs) == 0 {
 		f := magpieFailure(FailureNetwork, "无法解析 Magpie 网关地址。", "请检查服务根地址、DNS 和网络后重试。")
-		return nil, &f
+		return nil, 0, &f
 	}
 	if strings.TrimSpace(key) == "" {
 		f := magpieFailure("未配置密钥", "尚未配置 Magpie 密钥。", "请填写并保存 Magpie 密钥后重试。")
-		return nil, &f
+		return nil, 0, &f
 	}
 	var rootCAs *x509.CertPool
 	if target.Scheme != SchemeHTTP {
 		var caFailure *FailureInfo
 		rootCAs, caFailure = magpieRootCAs(cfg)
 		if caFailure != nil {
-			return nil, caFailure
+			return nil, 0, caFailure
 		}
 	}
 	timeout := cfg.MagpieTimeout
@@ -264,36 +273,36 @@ func fetchMagpieRaw(cfg Config, mode string, target CredentialTarget, key string
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, MagpieEndpointURL(target, endpoint), nil)
 	if err != nil {
 		f := magpieMalformedFailure()
-		return nil, &f
+		return nil, 0, &f
 	}
 	request.Header.Set("Authorization", "Bearer "+key)
 	request.Header.Set("Accept", "application/json")
 	response, err := client.Do(request)
 	if err != nil {
 		f := magpieFailureFromError(err, ctx.Err())
-		return nil, &f
+		return nil, 0, &f
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		f := magpieStatusFailure(response.StatusCode)
-		return nil, &f
+		return nil, response.StatusCode, &f
 	}
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, magpieMaxResponseSize+1))
 	if readErr != nil {
 		f := magpieFailureFromError(readErr, ctx.Err())
-		return nil, &f
+		return nil, 0, &f
 	}
 	if len(body) > magpieMaxResponseSize {
 		f := magpieTooLargeFailure()
-		return nil, &f
+		return nil, 0, &f
 	}
 	contentType := strings.ToLower(response.Header.Get("Content-Type"))
 	trimmed := bytes.TrimSpace(body)
 	if strings.Contains(contentType, "text/html") || bytes.HasPrefix(trimmed, []byte("<")) {
 		f := magpieHTMLFailure()
-		return nil, &f
+		return nil, 0, &f
 	}
-	return body, nil
+	return body, http.StatusOK, nil
 }
 
 func decodeMagpieJSONObject(body []byte) (map[string]any, *FailureInfo) {

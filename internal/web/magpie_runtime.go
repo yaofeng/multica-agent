@@ -59,32 +59,36 @@ type MagpieEffectiveView struct {
 }
 
 type MagpiePageView struct {
-	NativeMode           bool                `json:"-"`
-	Status               MagpieStatusView    `json:"status"`
-	Mode                 string              `json:"mode"`
-	Target               string              `json:"target,omitempty"`
-	TargetInput          string              `json:"target_input,omitempty"`
-	KeyConfigured        bool                `json:"key_configured"`
-	KeySource            string              `json:"key_source"`
-	Saved                MagpieSavedView     `json:"saved"`
-	Effective            MagpieEffectiveView `json:"effective"`
-	AllowedTargets       []string            `json:"allowed_targets"`
-	AllowedTargetsSet    bool                `json:"allowed_targets_set"`
-	StateError           string              `json:"state_error,omitempty"`
-	NoSyncScopeText      string              `json:"no_sync_scope_text,omitempty"`
-	GoSync               bool                `json:"go_sync,omitempty"`
-	ClaudeStartupSkipped bool                `json:"claude_startup_skipped"`
-	ClaudeStartupText    string              `json:"claude_startup_text,omitempty"`
-	ClaudeStartupPrefix  string              `json:"-"`
-	ClaudeStartupSuffix  string              `json:"-"`
-	ClaudeStartupLink    bool                `json:"-"`
-	ReadOnlyTag          string              `json:"read_only_tag,omitempty"`
-	ReadOnlyNote         string              `json:"read_only_note,omitempty"`
-	AutoRefresh          bool                `json:"auto_refresh,omitempty"`
-	Query                *MagpieQueryView    `json:"query,omitempty"`
-	QueryFailure         *FailureInfo        `json:"query_failure,omitempty"`
-	Models               *MagpieModelsView   `json:"models,omitempty"`
-	ModelsFailure        *FailureInfo        `json:"models_failure,omitempty"`
+	NativeMode           bool                    `json:"-"`
+	Status               MagpieStatusView        `json:"status"`
+	Mode                 string                  `json:"mode"`
+	Target               string                  `json:"target,omitempty"`
+	TargetInput          string                  `json:"target_input,omitempty"`
+	KeyConfigured        bool                    `json:"key_configured"`
+	KeySource            string                  `json:"key_source"`
+	Saved                MagpieSavedView         `json:"saved"`
+	Effective            MagpieEffectiveView     `json:"effective"`
+	AllowedTargets       []string                `json:"allowed_targets"`
+	AllowedTargetsSet    bool                    `json:"allowed_targets_set"`
+	StateError           string                  `json:"state_error,omitempty"`
+	NoSyncScopeText      string                  `json:"no_sync_scope_text,omitempty"`
+	GoSync               bool                    `json:"go_sync,omitempty"`
+	ClaudeStartupSkipped bool                    `json:"claude_startup_skipped"`
+	ClaudeStartupText    string                  `json:"claude_startup_text,omitempty"`
+	ClaudeStartupPrefix  string                  `json:"-"`
+	ClaudeStartupSuffix  string                  `json:"-"`
+	ClaudeStartupLink    bool                    `json:"-"`
+	ReadOnlyTag          string                  `json:"read_only_tag,omitempty"`
+	ReadOnlyNote         string                  `json:"read_only_note,omitempty"`
+	AutoRefresh          bool                    `json:"auto_refresh,omitempty"`
+	Query                *MagpieQueryView        `json:"query,omitempty"`
+	QueryFailure         *FailureInfo            `json:"query_failure,omitempty"`
+	Models               *MagpieModelsView       `json:"models,omitempty"`
+	ModelsFailure        *FailureInfo            `json:"models_failure,omitempty"`
+	MCPDirectory         *MagpieMCPDirectoryView `json:"mcp_directory,omitempty"`
+	MCPDirectoryFailure  *FailureInfo            `json:"mcp_directory_failure,omitempty"`
+	MCPHub               *MagpieMCPHubView       `json:"mcp_hub,omitempty"`
+	MCPHubFailure        *FailureInfo            `json:"mcp_hub_failure,omitempty"`
 	// StartupRender is filled by the Web startup rendering path (C-2).
 	StartupRender *MagpieStartupRenderView `json:"startup_render,omitempty"`
 }
@@ -302,6 +306,18 @@ type magpieModelsSnapshot struct {
 	Failure      *FailureInfo
 }
 
+type magpieMCPDirectoryCache struct {
+	Binding magpieCacheBinding
+	View    *MagpieMCPDirectoryView
+	Failure *FailureInfo
+}
+
+type magpieMCPHubCache struct {
+	Binding magpieCacheBinding
+	View    *MagpieMCPHubView
+	Failure *FailureInfo
+}
+
 type MagpieSavePreview struct {
 	NormalizedBefore string `json:"normalized_before"`
 	NormalizedAfter  string `json:"normalized_after"`
@@ -341,6 +357,8 @@ func (c *RuntimeController) magpieClearResults() {
 	defer c.magpieMu.Unlock()
 	c.magpieQueryCache = nil
 	c.magpieModelsCache = nil
+	c.magpieMCPDirectoryCache = nil
+	c.magpieMCPHubCache = nil
 }
 
 func (c *RuntimeController) magpieCachedQuery(binding magpieCacheBinding) (*MagpieQueryView, *FailureInfo) {
@@ -381,6 +399,36 @@ func (c *RuntimeController) magpieModelsSnapshot(binding magpieCacheBinding) mag
 		RenderModels: copyRenderModelsPreserveEmpty(c.magpieModelsCache.RenderModels),
 		Failure:      c.magpieModelsCache.Failure,
 	}
+}
+
+func (c *RuntimeController) magpieCachedMCPDirectory(binding magpieCacheBinding) (*MagpieMCPDirectoryView, *FailureInfo) {
+	c.magpieMu.Lock()
+	defer c.magpieMu.Unlock()
+	if c.magpieMCPDirectoryCache == nil || c.magpieMCPDirectoryCache.Binding != binding {
+		return nil, nil
+	}
+	return c.magpieMCPDirectoryCache.View, c.magpieMCPDirectoryCache.Failure
+}
+
+func (c *RuntimeController) magpieCachedMCPHub(binding magpieCacheBinding) (*MagpieMCPHubView, *FailureInfo) {
+	c.magpieMu.Lock()
+	defer c.magpieMu.Unlock()
+	if c.magpieMCPHubCache == nil || c.magpieMCPHubCache.Binding != binding {
+		return nil, nil
+	}
+	return c.magpieMCPHubCache.View, c.magpieMCPHubCache.Failure
+}
+
+func (c *RuntimeController) magpieSetMCPDirectoryResult(binding magpieCacheBinding, view *MagpieMCPDirectoryView, failure *FailureInfo) {
+	c.magpieMu.Lock()
+	defer c.magpieMu.Unlock()
+	c.magpieMCPDirectoryCache = &magpieMCPDirectoryCache{Binding: binding, View: view, Failure: failure}
+}
+
+func (c *RuntimeController) magpieSetMCPHubResult(binding magpieCacheBinding, view *MagpieMCPHubView, failure *FailureInfo) {
+	c.magpieMu.Lock()
+	defer c.magpieMu.Unlock()
+	c.magpieMCPHubCache = &magpieMCPHubCache{Binding: binding, View: view, Failure: failure}
 }
 
 func (c *RuntimeController) magpieSetQueryResult(binding magpieCacheBinding, view *MagpieQueryView, failure *FailureInfo) {
@@ -828,6 +876,98 @@ func (c *RuntimeController) magpieRefreshModels() (*MagpieModelsView, *FailureIn
 	return view, nil
 }
 
+func magpieMCPRequest(cfg Config, mode string, target CredentialTarget, key, endpoint, scope string) (map[string]any, *FailureInfo) {
+	body, status, failure := fetchMagpieRawStatus(cfg, mode, target, key, endpoint)
+	if failure != nil {
+		if status != 0 {
+			mapped := magpieMCPStatusFailure(status, scope)
+			return nil, &mapped
+		}
+		mapped := magpieMCPMappedFailure(failure)
+		return nil, &mapped
+	}
+	raw, decodeFailure := decodeMagpieJSONObject(body)
+	if decodeFailure != nil {
+		invalid := magpieMCPInvalidFailure()
+		return nil, &invalid
+	}
+	return raw, nil
+}
+
+func (c *RuntimeController) magpieMCPDirectory() (*MagpieMCPDirectoryView, *FailureInfo) {
+	cfg := c.cfg.withDefaults()
+	if blocked := c.magpieOperationBlocked(); blocked != nil {
+		return nil, blocked
+	}
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		f := magpieFailure("状态存储只读", "无法读取 Magpie 状态。", "请从备份恢复状态后重启服务。")
+		return nil, &f
+	}
+	resolved, failure := c.magpieResolveBinding(snapshot)
+	if failure != nil {
+		return nil, failure
+	}
+	raw, requestFailure := magpieMCPRequest(cfg, resolved.Mode, resolved.Target, resolved.Key, magpieMCPEndpoint, magpieMCPDirectoryScope)
+	var view *MagpieMCPDirectoryView
+	if requestFailure == nil {
+		view, requestFailure = parseMagpieMCPDirectoryResponse(raw, cfg.Now())
+	}
+	current, currentErr := c.store.Snapshot()
+	if currentErr != nil {
+		f := magpieFailure("状态存储只读", "无法核对 Magpie 连接状态。", "请从备份恢复状态后重启服务。")
+		return nil, &f
+	}
+	currentResolved, _ := c.magpieResolveBinding(current)
+	if currentResolved.Binding != resolved.Binding {
+		f := magpieFailure("连接已变化", "连接或密钥在查询期间发生变化，本次结果未采用。", "请基于当前连接重新查询。")
+		return nil, &f
+	}
+	if requestFailure != nil {
+		c.magpieSetMCPDirectoryResult(resolved.Binding, nil, requestFailure)
+		return nil, requestFailure
+	}
+	c.magpieSetMCPDirectoryResult(resolved.Binding, view, nil)
+	return view, nil
+}
+
+func (c *RuntimeController) magpieMCPHub() (*MagpieMCPHubView, *FailureInfo) {
+	cfg := c.cfg.withDefaults()
+	if blocked := c.magpieOperationBlocked(); blocked != nil {
+		return nil, blocked
+	}
+	snapshot, err := c.store.Snapshot()
+	if err != nil {
+		f := magpieFailure("状态存储只读", "无法读取 Magpie 状态。", "请从备份恢复状态后重启服务。")
+		return nil, &f
+	}
+	resolved, failure := c.magpieResolveBinding(snapshot)
+	if failure != nil {
+		return nil, failure
+	}
+	raw, requestFailure := magpieMCPRequest(cfg, resolved.Mode, resolved.Target, resolved.Key, magpieV1Endpoint, magpieMCPHubScope)
+	var view *MagpieMCPHubView
+	if requestFailure == nil {
+		view, requestFailure = parseMagpieMCPHubResponse(raw)
+	}
+	current, currentErr := c.store.Snapshot()
+	if currentErr != nil {
+		f := magpieFailure("状态存储只读", "无法核对 Magpie 连接状态。", "请从备份恢复状态后重启服务。")
+		return nil, &f
+	}
+	currentResolved, _ := c.magpieResolveBinding(current)
+	if currentResolved.Binding != resolved.Binding {
+		f := magpieFailure("连接已变化", "连接或密钥在查询期间发生变化，本次结果未采用。", "请基于当前连接重新查询。")
+		return nil, &f
+	}
+	if requestFailure != nil {
+		c.magpieSetMCPHubResult(resolved.Binding, nil, requestFailure)
+		return nil, requestFailure
+	}
+	c.magpieSetMCPHubResult(resolved.Binding, view, nil)
+	return view, nil
+}
+
 func magpieModelsResponseHasMissingID(raw map[string]any) bool {
 	data, ok := raw["data"]
 	if !ok {
@@ -1071,6 +1211,14 @@ func (c *RuntimeController) magpiePageView() MagpiePageView {
 			if models, fail := c.magpieCachedModels(resolved.Binding); models != nil || fail != nil {
 				view.Models = models
 				view.ModelsFailure = fail
+			}
+			if directory, fail := c.magpieCachedMCPDirectory(resolved.Binding); directory != nil || fail != nil {
+				view.MCPDirectory = directory
+				view.MCPDirectoryFailure = fail
+			}
+			if hub, fail := c.magpieCachedMCPHub(resolved.Binding); hub != nil || fail != nil {
+				view.MCPHub = hub
+				view.MCPHubFailure = fail
 			}
 		}
 	}

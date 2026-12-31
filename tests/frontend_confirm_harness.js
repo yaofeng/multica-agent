@@ -497,6 +497,11 @@
       env.el("magpie-models-result");
       env.el("magpie-model-search", "INPUT");
       env.el("magpie-model-search-empty").hidden = true;
+      env.el("magpie-mcp-body").setAttribute("data-mcp-configured", "true");
+      env.el("magpie-mcp-directory").innerHTML = "<p>尚未查询 MCP 服务。</p>";
+      env.el("magpie-mcp-hub");
+      env.el("magpie-mcp-query-time", "SPAN").hidden = true;
+      env.el("magpie-mcp-footnote").hidden = true;
       env.el("magpie-title-line", "P").innerHTML = '<i class="led ok"></i>已接管';
       env.el("magpie-status-title-src", "DIV").hidden = true;
       env.el("magpie-status-title-src").innerHTML = '<i class="led ok"></i>已接管';
@@ -3169,6 +3174,155 @@
     await env.flush();
     assertContains(env.el("magpie-models-result").innerHTML, "上下文 1024K", "K-unit context missing from models fragment");
     assertContains(env.el("magpie-models-result").innerHTML, "最大输出 384K", "K-unit max output missing from models fragment");
+  });
+
+  scenario("magpie MCP directory and hub load independently with scoped retry and focus", async function () {
+    var env = createEnv({ magpie: true });
+    var pending = {};
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/mcp/directory" && req.method === "POST") {
+        pending.directory = req;
+        return { defer: true };
+      }
+      if (req.path === "/api/magpie/mcp/hub" && req.method === "POST") {
+        pending.hub = req;
+        return { defer: true };
+      }
+      return { status: 404, data: {} };
+    };
+    var page = env.el("magpie-page");
+    page.setAttribute("data-auto-refresh", "true");
+    page.setAttribute("data-query-status", "success");
+    page.setAttribute("data-models-status", "success");
+    page.setAttribute("data-mcp-directory-status", "none");
+    page.setAttribute("data-mcp-hub-status", "none");
+    page.setAttribute("data-magpie-state", "takeover");
+    env.el("magpie-mcp-directory-title", "H3");
+    env.load();
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/mcp/directory").length === 1, "initial directory request missing");
+    assert(env.requestsTo("/api/magpie/mcp/hub").length === 1, "initial hub request missing");
+    assertContains(env.el("magpie-mcp-directory").innerHTML, "正在查询服务目录...", "directory loading text missing");
+    assertContains(env.el("magpie-mcp-hub").innerHTML, "正在查询 Hub...", "hub loading text missing");
+
+    pending.directory.resolve(200, {
+      ok: true,
+      failure: null,
+      view: { status: { state: "takeover" }, mcp_directory: { at: "2026-12-31 10:00" } },
+      directory_html: "<p>NEW_DIR</p>",
+      hub_html: "<p>WRONG_HUB</p>",
+      query_time: "2026-12-31 10:00"
+    });
+    await env.flush();
+    assertContains(env.el("magpie-mcp-directory").innerHTML, "NEW_DIR", "directory fragment not applied");
+    assertContains(env.el("magpie-mcp-query-time").textContent, "2026-12-31 10:00", "query time not applied");
+    assert(env.el("magpie-mcp-query-time").hidden === false, "query time remained hidden");
+    assertContains(env.el("magpie-mcp-hub").innerHTML, "正在查询 Hub...", "directory response replaced hub loading");
+    assertNotContains(env.el("magpie-mcp-hub").innerHTML, "WRONG_HUB", "directory response applied hub fragment");
+    assert(env.el("magpie-mcp-footnote").hidden === false, "footnote not shown after MCP result");
+
+    pending.hub.resolve(200, {
+      ok: true,
+      failure: null,
+      view: { status: { state: "takeover" }, mcp_hub: { reported: true } },
+      directory_html: "<p>WRONG_DIR</p>",
+      hub_html: "<p>NEW_HUB</p>",
+      query_time: ""
+    });
+    await env.flush();
+    assertContains(env.el("magpie-mcp-hub").innerHTML, "NEW_HUB", "hub fragment not applied");
+    assertContains(env.el("magpie-mcp-directory").innerHTML, "NEW_DIR", "hub response clobbered directory result");
+    assertNotContains(env.el("magpie-mcp-directory").innerHTML, "WRONG_DIR", "hub response applied directory fragment");
+    assertContains(env.el("magpie-mcp-query-time").textContent, "2026-12-31 10:00", "hub response changed query time");
+
+    var retry = env.el("mcp-directory-retry", "BUTTON");
+    retry.setAttribute("data-magpie-retry", "mcp-directory");
+    retry.setAttribute("aria-label", "重试服务目录查询");
+    retry.parentNode = page;
+    retry.focus();
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/mcp/directory" && req.method === "POST") {
+        pending.retry = req;
+        return { defer: true };
+      }
+      return { status: 404, data: {} };
+    };
+    page.dispatchEvent({ type: "click", target: retry });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/mcp/directory").length === 2, "scoped retry did not request directory");
+    assert(env.requestsTo("/api/magpie/mcp/hub").length === 1, "directory retry requested hub");
+    assert(retry.disabled === true, "retry button not disabled while pending");
+    assert(retry.textContent === "重试中…", "retry button label not changed while pending");
+    assertContains(env.el("magpie-mcp-directory").innerHTML, "NEW_DIR", "retry cleared old result before response");
+    pending.retry.resolve(200, {
+      ok: true,
+      failure: null,
+      view: { status: { state: "takeover" } },
+      directory_html: "<p>RETRIED_DIR</p>",
+      hub_html: "<p>WRONG_HUB</p>",
+      query_time: "2026-12-31 10:05"
+    });
+    await env.flush();
+    assertContains(env.el("magpie-mcp-directory").innerHTML, "RETRIED_DIR", "retried directory fragment not applied");
+    assert(env.focusedId === "magpie-mcp-directory-title", "focus did not return to directory heading: " + env.focusedId);
+  });
+
+  scenario("magpie MCP results and time clear on connection action and ignore late response", async function () {
+    var env = createEnv({ magpie: true });
+    var pendingMCP = null;
+    var pendingClear = null;
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/mcp/directory" && req.method === "POST") {
+        pendingMCP = req;
+        return { defer: true };
+      }
+      if (req.path === "/api/magpie/connection/clear/confirm" && req.method === "POST") {
+        return { status: 200, data: { confirm_token: "mcp-clear-token", message: "清除连接确认" } };
+      }
+      if (req.path === "/api/magpie/connection/clear" && req.method === "POST") {
+        pendingClear = req;
+        return { defer: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("magpie-mcp-directory").innerHTML = "<p>OLD_DIR</p>";
+    env.el("magpie-mcp-query-time").textContent = "目录查询时间 2026-12-31 09:00";
+    env.el("magpie-mcp-query-time").hidden = false;
+    env.el("magpie-mcp-footnote").hidden = false;
+    var page = env.el("magpie-page");
+    var retry = env.el("mcp-directory-retry", "BUTTON");
+    retry.setAttribute("data-magpie-retry", "mcp-directory");
+    retry.parentNode = page;
+    page.dispatchEvent({ type: "click", target: retry });
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/mcp/directory").length === 1, "MCP request not started");
+    env.el("magpie-clear").click();
+    await env.flush();
+    assert(env.magpieDialog.open, "clear confirm dialog not open");
+    env.el("magpie-confirm-ok").click();
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/connection/clear").length === 1, "clear request not sent");
+    assertNotContains(env.el("magpie-mcp-directory").innerHTML, "OLD_DIR", "old directory remained after clear started");
+    assertContains(env.el("magpie-mcp-hub").innerHTML, "", "hub content not cleared");
+    assert(env.el("magpie-mcp-query-time").hidden === true, "query time remained visible after clear started");
+    assert(env.el("magpie-mcp-footnote").hidden === true, "footnote remained visible after clear started");
+    pendingMCP.resolve(200, {
+      ok: true,
+      failure: null,
+      view: { status: { state: "takeover" }, mcp_directory: { at: "2026-12-31 09:00" } },
+      directory_html: "<p>LATE_DIR</p>",
+      hub_html: "<p>LATE_HUB</p>",
+      query_time: "2026-12-31 09:00"
+    });
+    await env.flush();
+    assertNotContains(env.el("magpie-mcp-directory").innerHTML, "LATE_DIR", "late response repopulated directory after clear");
+    assertNotContains(env.el("magpie-mcp-hub").innerHTML, "LATE_HUB", "late response repopulated hub after clear");
+    assert(env.el("magpie-mcp-query-time").hidden === true, "late response restored query time after clear");
+    assert(env.el("magpie-mcp-footnote").hidden === true, "late response showed footnote after clear");
+    pendingClear.resolve(200, { status: 200, data: { status: { state: "disabled" } } });
+    await env.flush();
+    assert(env.reloads === 1, "clear success did not reload");
   });
 
   // ---- Keyboard, drawer confirm, focus trap, and retry follow-up scenarios ----

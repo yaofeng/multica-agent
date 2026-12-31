@@ -46,7 +46,7 @@
 </form>
 </div>
 </header>
-<main class="main" id="magpie-page" data-magpie-state="{{.View.Status.State}}" data-target="{{.View.Target}}" data-auto-refresh="{{if and .View.AutoRefresh (not .View.Status.LockHeld)}}true{{else}}false{{end}}" data-query-status="{{if .View.Query}}success{{else if .View.QueryFailure}}failure{{else}}none{{end}}" data-models-status="{{if .View.Models}}success{{else if .View.ModelsFailure}}failure{{else}}none{{end}}">
+<main class="main" id="magpie-page" data-magpie-state="{{.View.Status.State}}" data-target="{{.View.Target}}" data-auto-refresh="{{if and .View.AutoRefresh (not .View.Status.LockHeld)}}true{{else}}false{{end}}" data-query-status="{{if .View.Query}}success{{else if .View.QueryFailure}}failure{{else}}none{{end}}" data-models-status="{{if .View.Models}}success{{else if .View.ModelsFailure}}failure{{else}}none{{end}}" data-mcp-directory-status="{{if .View.MCPDirectory}}success{{else if .View.MCPDirectoryFailure}}failure{{else}}none{{end}}" data-mcp-hub-status="{{if .View.MCPHub}}success{{else if .View.MCPHubFailure}}failure{{else}}none{{end}}">
 <section class="page">
 <header class="phead">
 <div><h1>Magpie</h1><p class="sub" id="magpie-title-line">{{template "magpie-title-row" .View}}</p></div>
@@ -95,6 +95,15 @@
 <label class="search"><svg class="ico"><use href="#i-search"/></svg><input id="magpie-model-search" type="search" placeholder="搜索模型" aria-label="搜索模型" autocomplete="off"></label></header>
 <div id="magpie-models-result" class="models-left">{{template "magpie-models-result" .View}}</div>
 <p class="muted" id="magpie-model-search-empty" hidden>没有匹配的模型。</p>
+</article>
+
+<article class="card mcp-card" id="magpie-mcp-card" aria-labelledby="magpie-mcp-title">
+<header class="chead"><h2 id="magpie-mcp-title" tabindex="-1">MCP 服务</h2><span class="spacer"></span><span class="cmute mcp-query-time" id="magpie-mcp-query-time"{{if not .View.MCPDirectory}} hidden{{end}}>目录查询时间 {{if .View.MCPDirectory}}{{.View.MCPDirectory.At}}{{end}}</span></header>
+<div id="magpie-mcp-body" data-mcp-configured="{{if .View.MCPConfigured}}true{{else}}false{{end}}">
+<div id="magpie-mcp-directory">{{template "magpie-mcp-directory" .View}}</div>
+<div id="magpie-mcp-hub">{{template "magpie-mcp-hub" .View}}</div>
+</div>
+<p class="mcp-footnote muted" id="magpie-mcp-footnote"{{if not .View.MCPHasResult}} hidden{{end}}><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg><span>目录仅显示当前密钥可见的服务，未验证工具调用或客户端同步状态。</span></p>
 </article>
 </section>
 </main>
@@ -315,3 +324,48 @@
 <p class="muted">配置密钥后才能显示模型目录。</p>
 {{end}}
 {{end}}
+
+{{define "magpie-mcp-directory"}}{{if not .MCPConfigured}}<p class="muted mcp-empty-state">配置 Magpie 连接后才能查看 MCP 服务。</p>{{else if .MCPDirectoryFailure}}{{$class := .MCPDirectoryFailure.Class}}
+<section class="mcp-section" aria-labelledby="magpie-mcp-directory-title">
+<h3 id="magpie-mcp-directory-title" tabindex="-1">服务目录</h3>
+<div class="{{magpieMCPTone $class}} mcp-failure" role="alert">
+<p class="mcp-failure-line"><b>{{$class}}</b> <span>{{.MCPDirectoryFailure.Reason}}</span></p>
+{{if magpieMCPRetryable $class}}<button type="button" class="btn sm" data-magpie-retry="mcp-directory" aria-label="重试服务目录查询" title="重试服务目录查询">重试</button>{{end}}
+</div>
+</section>{{else if .MCPDirectory}}
+<section class="mcp-section" aria-labelledby="magpie-mcp-builtin-title">
+<div class="mcp-group">
+<div class="mcp-group-head"><h3 id="magpie-mcp-builtin-title" tabindex="-1">内置服务</h3><span class="badge mcp-count" aria-label="{{len .MCPDirectory.Servers}} 个内置服务">{{len .MCPDirectory.Servers}}</span></div>
+{{if .MCPDirectory.Servers}}<div class="table-wrap mcp-table-wrap"><table class="tbl mcp-table">
+<caption class="sr-only">内置服务</caption>
+<colgroup><col class="mcp-col-name"><col class="mcp-col-id"><col class="mcp-col-path"></colgroup>
+<thead><tr><th scope="col">名称</th><th scope="col">标识</th><th scope="col">相对路径</th></tr></thead>
+<tbody>
+{{range .MCPDirectory.Servers}}<tr class="mcp-row"><td class="mcp-name">{{if .Title}}{{.Title}}{{else}}未提供{{end}}</td><td class="mcp-id" data-label="标识">{{if .Name}}<code>{{.Name}}</code>{{else}}未提供{{end}}</td><td class="mcp-path" data-label="相对路径">{{if .Path}}<code>{{.Path}}</code>{{else}}未提供{{end}}</td></tr>
+{{end}}</tbody>
+</table></div>{{else}}<p class="muted mcp-empty">暂无可见服务</p>{{end}}
+</div>
+<div class="mcp-group">
+<div class="mcp-group-head"><h3 id="magpie-mcp-signedin-title" tabindex="-1">已登录的外部服务</h3>{{if .MCPDirectory.SignedInPresent}}<span class="badge mcp-count" aria-label="{{len .MCPDirectory.SignedIn}} 个已登录的外部服务">{{len .MCPDirectory.SignedIn}}</span>{{end}}</div>
+{{if .MCPDirectory.SignedInPresent}}{{if .MCPDirectory.SignedIn}}<div class="table-wrap mcp-table-wrap"><table class="tbl mcp-table mcp-table-external">
+<caption class="sr-only">已登录的外部服务</caption>
+<colgroup><col class="mcp-col-name"><col class="mcp-col-id"><col class="mcp-col-path"></colgroup>
+<thead><tr><th scope="col">名称</th><th scope="col" aria-hidden="true"></th><th scope="col">代理路径</th></tr></thead>
+<tbody>
+{{range .MCPDirectory.SignedIn}}<tr class="mcp-row"><td class="mcp-name">{{if .Name}}{{.Name}}{{else}}未提供{{end}}</td><td class="mcp-id" aria-hidden="true"></td><td class="mcp-path" data-label="代理路径">{{if .Path}}<code>{{.Path}}</code>{{else}}未提供{{end}}</td></tr>
+{{end}}</tbody>
+</table></div>{{else}}<p class="muted mcp-empty">暂无可见服务</p>{{end}}{{else}}<p class="muted mcp-unavailable">未提供</p>{{end}}
+</div>
+</section>{{else}}<p class="muted mcp-empty-state">尚未查询 MCP 服务。</p>{{end}}{{end}}
+
+{{define "magpie-mcp-hub"}}{{if .MCPConfigured}}{{if .MCPHubFailure}}{{$class := .MCPHubFailure.Class}}
+<section class="mcp-hub" aria-labelledby="magpie-mcp-hub-title">
+<div class="mcp-hub-head"><h3 id="magpie-mcp-hub-title" tabindex="-1">Hub</h3></div>
+<div class="{{magpieMCPTone $class}} mcp-failure" role="alert">
+<p class="mcp-failure-line"><b>{{$class}}</b> <span>{{.MCPHubFailure.Reason}}</span></p>
+{{if magpieMCPRetryable $class}}<button type="button" class="btn sm" data-magpie-retry="mcp-hub" aria-label="重试 Hub 查询" title="重试 Hub 查询">重试</button>{{end}}
+</div>
+</section>{{else if .MCPHub}}
+<section class="mcp-hub" aria-labelledby="magpie-mcp-hub-title">
+<div class="mcp-hub-head"><h3 id="magpie-mcp-hub-title" tabindex="-1">Hub</h3><span class="badge">{{if .MCPHub.Reported}}已报告{{else}}未报告{{end}}</span>{{if .MCPHub.Reported}}<span class="mcp-hub-entry"><span class="mcp-hub-entry-label">入口</span> <code>{{.MCPHub.Entry}}</code></span>{{end}}</div>
+</section>{{end}}{{end}}{{end}}
