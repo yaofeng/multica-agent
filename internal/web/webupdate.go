@@ -116,6 +116,7 @@ type webUpdateManager struct {
 	cfg Config
 
 	mu         sync.Mutex
+	checkMu    sync.Mutex
 	latest     string
 	checkedAt  time.Time
 	hasChecked bool
@@ -179,10 +180,24 @@ func (m *webUpdateManager) Run(ctx context.Context) {
 	}
 }
 
+// errUpdateCheckInProgress is returned when a manual check runs while the
+// scheduler or another manual check is already querying GitHub.
+var errUpdateCheckInProgress = errors.New("正在检查更新，请稍候。")
+
+func (m *webUpdateManager) recordChecked(info releaseInfo) {
+	m.mu.Lock()
+	m.latest = info.Version
+	m.checkedAt = m.cfg.Now()
+	m.hasChecked = true
+	m.mu.Unlock()
+}
+
 // runCheck performs one detection round: one initial attempt plus up to
 // UpdateMaxRetries retries separated by UpdateRetryDelay. On complete failure
 // the last successful result stays untouched until the next hourly round.
 func (m *webUpdateManager) runCheck(ctx context.Context) bool {
+	m.checkMu.Lock()
+	defer m.checkMu.Unlock()
 	attempts := m.cfg.UpdateMaxRetries + 1
 	if attempts < 1 {
 		attempts = 1
@@ -200,14 +215,29 @@ func (m *webUpdateManager) runCheck(ctx context.Context) bool {
 		if err != nil {
 			continue
 		}
-		m.mu.Lock()
-		m.latest = info.Version
-		m.checkedAt = m.cfg.Now()
-		m.hasChecked = true
-		m.mu.Unlock()
+		m.recordChecked(info)
 		return true
 	}
 	return false
+}
+
+// checkNow performs a single user-triggered check. It never queues behind an
+// in-flight check so repeated clicks cannot pile up GitHub requests, and it
+// does not retry: the HTTP response carries the outcome back to the sidebar.
+func (m *webUpdateManager) checkNow(ctx context.Context) error {
+	if !m.checkMu.TryLock() {
+		return errUpdateCheckInProgress
+	}
+	defer m.checkMu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	info, err := m.fetchRelease(ctx)
+	if err != nil {
+		return err
+	}
+	m.recordChecked(info)
+	return nil
 }
 
 func (m *webUpdateManager) fetchLatestRelease(ctx context.Context) (releaseInfo, error) {
@@ -334,7 +364,7 @@ func (m *webUpdateManager) applyShell(shell *ShellView) {
 		return
 	}
 	view := m.snapshot()
-	shell.WebVersion = "Web " + view.VersionLabel
+	shell.WebVersion = view.VersionLabel
 	shell.LatestVersion = view.LatestVersion
 	shell.UpdateAvailable = view.UpdateAvailable
 	shell.UpgradeRunning = view.UpgradeRunning

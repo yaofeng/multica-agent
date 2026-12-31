@@ -614,9 +614,17 @@ run_frontend_harness() {
     docker exec -i -u ubuntu "$NAME" sh -c 'cat > /tmp/e2e/frontend_app.js' \
         < "$ROOT/internal/web/static/app.js" \
         || fail "copy frontend app.js into $NAME"
+    docker exec -u ubuntu "$NAME" mkdir -p /tmp/e2e/internal/web/templates \
+        || fail "create frontend templates directory in $NAME"
+    local template name
+    for template in "$ROOT"/internal/web/templates/*.html; do
+        name="$(basename "$template")"
+        docker exec -i -u ubuntu "$NAME" sh -c 'cat > "$1"' sh "/tmp/e2e/internal/web/templates/$name" \
+            < "$template" || fail "copy frontend template $name into $NAME"
+    done
     docker exec -u ubuntu "$NAME" sh -c '
         command -v node >/dev/null 2>&1 || { echo "node is required for frontend harness" >&2; exit 127; }
-        node /tmp/e2e/frontend_confirm_harness.js /tmp/e2e/frontend_app.js
+        cd /tmp/e2e && node /tmp/e2e/frontend_confirm_harness.js /tmp/e2e/frontend_app.js
     ' || fail "frontend confirmation harness failed"
     pass "frontend confirmation harness scenarios"
 }
@@ -859,11 +867,25 @@ PY
 start_web
 wait_inherited_startup
 
+MAGPIE_TOTAL_RESET_PREFIX="$(python3 - "$ROOT/tests/fixtures/magpie-me-exhausted.json" <<'PY'
+import json
+import sys
+
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+total = next(item for item in data.get("limits", []) if item.get("isTotal") or item.get("period") == "total")
+reset = total.get("resetAt") or ""
+date_part, sep, rest = reset.partition("T")
+if not sep or len(rest) < 8:
+    raise SystemExit("fixture total resetAt missing ISO time: %r" % reset)
+print("重置时间 %s %s" % (date_part, rest[:8]))
+PY
+)" || fail "read total reset timestamp from Magpie fixture"
 if ! docker exec -i -u ubuntu "$NAME" env \
     WEB_PORT="$WEB_PORT" \
     MAGPIE_TARGET="$MAGPIE_TARGET" \
     FAKE_MAGPIE_KEY="$FAKE_MAGPIE_KEY" \
     FAKE_MAGPIE_KEY2="$FAKE_MAGPIE_KEY2" \
+    MAGPIE_TOTAL_RESET_PREFIX="$MAGPIE_TOTAL_RESET_PREFIX" \
     python3 - "magpie-c1" <<'PY'
 import json
 import os
@@ -1023,7 +1045,10 @@ for needle in [
     assert needle in result["query_html"], (needle, result["query_html"])
 for period in ("today", "7d", "30d"):
     assert result["query_html"].count('data-magpie-period="%s"' % period) == 2, (period, result["query_html"])
-assert '<article class="card magpie-top-models" id="magpie-top-models">' in result["query_html"], result["query_html"]
+assert '<article class="card magpie-more" id="magpie-more">' in result["query_html"], result["query_html"]
+assert '<section class="magpie-more-block magpie-top-models" id="magpie-top-models">' in result["query_html"], result["query_html"]
+assert '<section class="magpie-more-block magpie-limits" id="magpie-limits">' in result["query_html"], result["query_html"]
+assert '<div class="grid g2">' in result["query_html"], result["query_html"]
 assert '<div id="magpie-top-models-content">' in result["query_html"], result["query_html"]
 assert '<ul class="bars top">' in result["query_html"], result["query_html"]
 assert "近 30 天常用" in result["query_html"], result["query_html"]
@@ -1031,7 +1056,7 @@ assert "unpriced" not in result["query_html"], result["query_html"]
 assert open(state_path, "rb").read() == before_state, "query changed state.json"
 assert gateway_lines() == ["GET /v1/magpie/me"], gateway_lines()
 html_after_query = page_html(client)
-assert '<article class="card magpie-top-models" id="magpie-top-models">' in html_after_query
+assert '<article class="card magpie-more" id="magpie-more">' in html_after_query
 assert '<b id="magpie-gateway-version">v1.0-e2e</b>' in html_after_query
 
 code, result, text = client.api("POST", "/api/magpie/models/refresh", {})
@@ -1045,7 +1070,7 @@ second = [item for item in models if item["id"] == "group/glm-5.3-flash"][0]
 assert second["label"] == "GLM 5.3 Flash" and second["modalities"] == "文本、图像", second
 third = [item for item in models if item["id"] == "nanogpt/z-ai/glm-5.3-uncensored"][0]
 assert third["context"] == "1024K" and third["modalities"] == "文本", third
-for needle in ["刷新成功", "上下文 1024K", "最大输出 384K", "文本、图像", "GLM 5.3 Flash"]:
+for needle in ["刷新成功", "<th>模型ID</th><th>模型名称</th>", "上下文 1024K", "最大输出 384K", "文本、图像", "GLM 5.3 Flash"]:
     assert needle in result["models_html"], (needle, result["models_html"])
 assert open(state_path, "rb").read() == before_state, "refresh changed state.json"
 assert gateway_lines() == ["GET /v1/magpie/me", "GET /v1/models"], gateway_lines()
@@ -1054,7 +1079,8 @@ assert page["query"]["status"] == "查询成功" and page["models"]["status"] ==
 html = page_html(client)
 assert "查询成功" in html and "刷新成功" in html and "上下文 1024K" in html
 assert "近 30 天常用" in html
-assert '<article class="card magpie-top-models" id="magpie-top-models">' in html
+assert '<article class="card magpie-more" id="magpie-more">' in html
+assert "密钥模型与档位" not in html
 assert key not in html and key2 not in html
 
 readonly = target + "/readonly"
@@ -1094,7 +1120,9 @@ for needle in [
     "<b>总额</b> · 未耗尽",
 ]:
     assert needle in result["query_html"], (needle, result["query_html"])
-assert "2026-12-31" not in result["query_html"], result["query_html"]
+total_reset_prefix = os.environ["MAGPIE_TOTAL_RESET_PREFIX"]
+assert total_reset_prefix not in result["query_html"], result["query_html"]
+assert result["query_html"].count("重置时间") == 1, result["query_html"]
 assert "总额 · 未知" not in result["query_html"], result["query_html"]
 
 empty = target + "/empty"
@@ -1107,9 +1135,8 @@ for item in q["usage"]:
     assert item["total"] == "未知", item
 for needle in ["未设额度限制", "近 30 天暂无模型使用记录。"]:
     assert needle in result["query_html"], (needle, result["query_html"])
-for needle in ["这组密钥没有可用模型。", "网关未返回 Claude 档位配置。", "0 个模型"]:
-    assert needle in result["key_models_html"], (needle, result["key_models_html"])
-assert "密钥模型 0 个" not in result["key_models_html"], result["key_models_html"]
+assert "key_models_html" not in result, result
+assert "密钥模型与档位" not in result["query_html"], result["query_html"]
 code, result, text = client.api("POST", "/api/magpie/models/refresh", {})
 assert code == 200 and result.get("ok") is True, result
 assert not result["models"].get("models"), result["models"]

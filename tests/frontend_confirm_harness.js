@@ -357,6 +357,8 @@
     env.window.Date = { now: function () { return env.now; } };
     env.window.setTimeout = env.setTimeout;
     env.window.clearTimeout = env.clearTimeout;
+    env.window.setInterval = function (fn, ms) { return env.setTimeout(fn, ms); };
+    env.window.clearInterval = function (id) { env.clearTimeout(id); };
     env.window.addEventListener = function (type, fn) {
       if (!env.windowListeners[type]) {
         env.windowListeners[type] = [];
@@ -391,6 +393,8 @@
       body: bodyEl,
       documentElement: new FakeElement(env, "html", "HTML"),
       activeElement: bodyEl,
+      addEventListener: function () {},
+      removeEventListener: function () {},
       getElementById: function (id) { return env.elements[id] || null; },
       querySelector: function (selector) {
         if (selector === 'meta[name="csrf-token"]') {
@@ -491,7 +495,6 @@
       env.el("magpie-query-button", "BUTTON");
       env.el("magpie-query-result");
       env.el("magpie-models-result");
-      env.el("magpie-key-models-wrap");
       env.el("magpie-model-search", "INPUT");
       env.el("magpie-model-search-empty").hidden = true;
       env.el("magpie-title-line", "P").innerHTML = '<i class="led ok"></i>已接管';
@@ -509,6 +512,14 @@
       env.el("magpie-confirm-ok", "BUTTON");
       env.magpieDialog = new FakeDialog(env, "magpie-confirm-dialog");
       env.elements["magpie-confirm-dialog"] = env.magpieDialog;
+    }
+    if (options.webVersion) {
+      env.el("web-version-line", "SPAN").textContent = "v1.0.8";
+      var webUpgradeBtn = env.el("web-upgrade-btn", "BUTTON");
+      webUpgradeBtn.hidden = true;
+      webUpgradeBtn.setAttribute("data-native-mode", "1");
+      env.el("web-check-btn", "BUTTON");
+      env.el("web-check-status", "SPAN").hidden = true;
     }
     if (options.sync) {
       var syncOptions = options.sync === true ? {} : options.sync;
@@ -1659,7 +1670,7 @@
 
   // ---- Magpie page scenarios ----
 
-  function magpieFragmentResponse(queryHtml, modelsHtml, statusHtml, keyModelsHtml) {
+  function magpieFragmentResponse(queryHtml, modelsHtml, statusHtml) {
     return {
       status: 200,
       data: {
@@ -1670,8 +1681,7 @@
         view: { status: { state: "takeover", label: "已接管", mode: "takeover" }, target: "https://magpie.example" },
         status_html: statusHtml || "<p>status</p>",
         query_html: queryHtml || "<p>query</p>",
-        models_html: modelsHtml || "<p>models</p>",
-        key_models_html: keyModelsHtml || ""
+        models_html: modelsHtml || "<p>models</p>"
       }
     };
   }
@@ -3161,33 +3171,6 @@
     assertContains(env.el("magpie-models-result").innerHTML, "最大输出 384K", "K-unit max output missing from models fragment");
   });
 
-  scenario("magpie query success updates merged key models fragment and clears stale copy on failure", async function () {
-    var env = createEnv({ magpie: true });
-    var calls = 0;
-    env.respond = function (req) {
-      if (req.path === "/api/magpie/key/query") {
-        calls++;
-        if (calls === 1) {
-          return magpieFragmentResponse("<p>QUERY_OK</p>", "<p>M</p>", "<p>S</p>", "<section id=\"magpie-key-models\">KEY_NEW</section>");
-        }
-        return magpieFragmentResponse("<p>QUERY_FAILED</p>", "<p>M</p>", "<p>S</p>", "<section id=\"magpie-key-models\">KEY_FAIL</section>");
-      }
-      return { status: 404, data: {} };
-    };
-    env.load();
-    var wrap = env.el("magpie-key-models-wrap");
-    wrap.innerHTML = "KEY_OLD";
-    env.el("magpie-query-button").click();
-    await env.flush();
-    assertContains(wrap.innerHTML, "KEY_NEW", "key models wrap not synced from successful query: " + wrap.innerHTML);
-    assertNotContains(wrap.innerHTML, "KEY_OLD", "stale key models remained after query success");
-    env.el("magpie-query-button").click();
-    await env.flush();
-    assertContains(wrap.innerHTML, "KEY_FAIL", "key models wrap not synced from query failure fragment: " + wrap.innerHTML);
-    assertContains(env.el("magpie-query-result").innerHTML, "QUERY_FAILED", "query failure fragment not applied");
-  });
-
-
   // ---- Keyboard, drawer confirm, focus trap, and retry follow-up scenarios ----
 
   function windowKeydown(env, key, options) {
@@ -3638,7 +3621,7 @@
     assert(polls === 1, "magpie 409 busy polling did not stop after server success");
   });
 
-  scenario("magpie query result updates title gateway version and merged key models", async function () {
+  scenario("magpie query result updates title and gateway version", async function () {
     var env = createEnv({ magpie: true });
     var calls = 0;
     env.respond = function (req) {
@@ -3655,8 +3638,7 @@
               view: { status: { state: "takeover", label: "已接管", mode: "takeover" }, target: "https://magpie.example" },
               status_html: "<p>STATUS</p>",
               query_html: "<div class=\"magpie-title-src\">QUERY_TITLE</div><div class=\"magpie-gateway-version-src\">v2.0</div><p>QUERY_OK</p>",
-              models_html: "<p>M</p>",
-              key_models_html: "<section id=\"magpie-key-models\">KEY_NEW</section>"
+              models_html: "<p>M</p>"
             }
           };
         }
@@ -3668,7 +3650,6 @@
     var queryResult = env.el("magpie-query-result");
     var titleLine = env.el("magpie-title-line");
     var version = env.el("magpie-gateway-version");
-    var keyModelsWrap = env.el("magpie-key-models-wrap");
     queryResult.querySelector = function (selector) {
       if (this.innerHTML.indexOf("QUERY_OK") === -1) {
         return null;
@@ -3686,13 +3667,10 @@
     assertContains(titleLine.innerHTML, "密钥「新密钥」", "query success did not update title line");
     assertNotContains(titleLine.innerHTML, "只读", "query title repeated readonly marker in title row");
     assert(version.textContent === "v2.0", "query success did not update gateway version: " + version.textContent);
-    assertContains(keyModelsWrap.innerHTML, "KEY_NEW", "query success did not sync merged key models: " + keyModelsWrap.innerHTML);
     env.el("magpie-query-button").click();
     await env.flush();
     assert(titleLine.innerHTML === env.el("magpie-status-title-src").innerHTML, "query failure did not restore title line from status");
     assert(version.textContent === "查询失败", "query failure did not set gateway version to failure: " + version.textContent);
-    assertContains(keyModelsWrap.innerHTML, "密钥查询失败", "query failure did not replace merged key models with failure hint");
-    assertNotContains(keyModelsWrap.innerHTML, "KEY_NEW", "query failure kept stale key models");
   });
 
   scenario("magpie query server failure sets gateway version to 查询失败", async function () {
@@ -3707,16 +3685,12 @@
     var queryResult = env.el("magpie-query-result");
     var titleLine = env.el("magpie-title-line");
     var version = env.el("magpie-gateway-version");
-    var keyModelsWrap = env.el("magpie-key-models-wrap");
     assert(version.textContent === "尚未查询", "initial gateway version was not 尚未查询: " + version.textContent);
     titleLine.innerHTML = "STALE_TITLE";
-    keyModelsWrap.innerHTML = "STALE_KEY";
     env.el("magpie-query-button").click();
     await env.flush();
     assert(version.textContent === "查询失败", "server failure did not set gateway version to 查询失败: " + version.textContent);
     assert(titleLine.innerHTML === env.el("magpie-status-title-src").innerHTML, "server failure did not restore title line from status");
-    assertContains(keyModelsWrap.innerHTML, "密钥查询失败", "server failure did not reset key models content");
-    assertNotContains(keyModelsWrap.innerHTML, "STALE_KEY", "server failure kept stale key models content");
     var errorBox = queryResult.children[0];
     assert(errorBox && errorBox.className === "error", "server failure did not render local error box");
     assertContains(queryResult.textContent, "服务端错误：合成查询失败", "server failure message missing");
@@ -3748,8 +3722,7 @@
             view: { status: { state: "takeover", label: "已接管", mode: "takeover" }, target: "https://magpie.example" },
             status_html: statusHtml,
             query_html: queryHtml,
-            models_html: "",
-            key_models_html: "<section id=\"magpie-key-models\">KEY_FAIL_FRAGMENT</section>"
+            models_html: ""
           }
         };
       }
@@ -3761,9 +3734,7 @@
     var titleLine = env.el("magpie-title-line");
     var statusTitle = env.el("magpie-status-title-src");
     var version = env.el("magpie-gateway-version");
-    var keyModelsWrap = env.el("magpie-key-models-wrap");
     titleLine.innerHTML = "STALE_TITLE";
-    keyModelsWrap.innerHTML = "STALE_KEY";
     queryResult.querySelector = function (selector) {
       if (this.innerHTML !== queryHtml) {
         return null;
@@ -3780,7 +3751,6 @@
     await env.flush();
     assert(version.textContent === "查询失败", "server failure fragment did not set gateway version to 查询失败: " + version.textContent);
     assert(titleLine.innerHTML === statusTitle.innerHTML, "server failure fragment did not restore the status title line");
-    assertContains(keyModelsWrap.innerHTML, "KEY_FAIL_FRAGMENT", "server failure fragment did not apply merged key models fragment");
     assert(queryResult.innerHTML === queryHtml, "query result did not keep the server query_html fragment: " + queryResult.innerHTML);
     assertContains(queryResult.innerHTML, 'class="error card"', "server failure fragment missing the server error card");
     assertContains(queryResult.innerHTML, 'data-magpie-retry="query"', "server failure fragment missing retry button");
@@ -3803,16 +3773,12 @@
     var queryResult = env.el("magpie-query-result");
     var titleLine = env.el("magpie-title-line");
     var version = env.el("magpie-gateway-version");
-    var keyModelsWrap = env.el("magpie-key-models-wrap");
     assert(version.textContent === "尚未查询", "initial gateway version was not 尚未查询: " + version.textContent);
     titleLine.innerHTML = "STALE_TITLE";
-    keyModelsWrap.innerHTML = "STALE_KEY";
     env.el("magpie-query-button").click();
     await env.flush();
     assert(version.textContent === "查询失败", "network failure did not set gateway version to 查询失败: " + version.textContent);
     assert(titleLine.innerHTML === env.el("magpie-status-title-src").innerHTML, "network failure did not restore title line from status");
-    assertContains(keyModelsWrap.innerHTML, "密钥查询失败", "network failure did not reset key models content");
-    assertNotContains(keyModelsWrap.innerHTML, "STALE_KEY", "network failure kept stale key models content");
     var errorBox = queryResult.children[0];
     assert(errorBox && errorBox.className === "error", "network failure did not render local error box");
     assertContains(queryResult.textContent, "无法连接管理服务，请重试。", "network failure message missing");
@@ -7585,6 +7551,76 @@
     assert(drawerDaemonWarning.hidden === false, "drawer daemon warning did not appear");
     assert(drawerRestart.disabled === false, "drawer daemon restart button should be enabled");
     assert(drawerDaemon.getAttribute("data-harness-daemon-pending") === "false", "drawer daemon pending attribute not cleared");
+  });
+
+  scenario("sidebar version shows v prefix and manual update check reports states", async function () {
+    var env = createEnv({ webVersion: true });
+    var checks = 0;
+    var pendingCheck = null;
+    env.respond = function (req) {
+      if (req.path === "/api/web/version" && req.method === "GET") {
+        return { status: 200, data: { version_label: "v1.0.8", version_known: true, latest_version: "1.0.8", update_available: false, native_mode: true } };
+      }
+      if (req.path === "/api/web/upgrade-result/consume" && req.method === "POST") {
+        return { status: 200, data: { ok: true, result: null } };
+      }
+      if (req.path === "/api/web/version/check" && req.method === "POST") {
+        checks++;
+        if (checks === 1) {
+          return { defer: true };
+        }
+        if (checks === 2) {
+          return { status: 200, data: { ok: true, view: { version_label: "v1.0.8", latest_version: "1.0.8", update_available: false, native_mode: true } } };
+        }
+        if (checks === 3) {
+          return { status: 200, data: { ok: false, error: "检查更新超时", view: { version_label: "v1.0.8", latest_version: "1.0.8", update_available: false, native_mode: true } } };
+        }
+        return { reject: new Error("synthetic network down") };
+      }
+      return { status: 404, data: {} };
+    };
+    var originalFetch = env.fetch;
+    env.fetch = function (path, init) {
+      var promise = originalFetch(path, init);
+      if (path === "/api/web/version/check" && checks === 1) {
+        pendingCheck = env.requests[env.requests.length - 1];
+      }
+      return promise;
+    };
+    env.load();
+    await env.flush();
+    var line = env.el("web-version-line");
+    var checkBtn = env.el("web-check-btn");
+    var status = env.el("web-check-status");
+    var upgradeBtn = env.el("web-upgrade-btn");
+    assert(line.textContent === "v1.0.8", "sidebar version should omit Web prefix: " + line.textContent);
+    assert(upgradeBtn.hidden, "upgrade button should start hidden without an update");
+    checkBtn.click();
+    await env.flush();
+    assert(checks === 1, "first check click did not issue a request");
+    assert(checkBtn.disabled, "check button not disabled while checking");
+    assertContains(status.textContent, "正在检查更新", "checking status missing");
+    checkBtn.click();
+    await env.flush();
+    assert(checks === 1, "click while checking triggered a duplicate request");
+    pendingCheck.resolve(200, { ok: true, view: { version_label: "v1.0.8", latest_version: "1.0.9", update_available: true, native_mode: true } });
+    await env.flush();
+    assert(!checkBtn.disabled, "check button stayed disabled after result");
+    assertContains(status.textContent, "发现新版本 v1.0.9", "update available feedback missing: " + status.textContent);
+    assertContains(upgradeBtn.textContent, "升级至 v1.0.9", "upgrade button not linked to discovered version: " + upgradeBtn.textContent);
+    assert(!upgradeBtn.hidden, "upgrade button stayed hidden after update discovered");
+    checkBtn.click();
+    await env.flush();
+    assertContains(status.textContent, "已是最新版本", "up-to-date feedback missing: " + status.textContent);
+    assert(upgradeBtn.hidden, "upgrade button stayed visible when already up to date");
+    checkBtn.click();
+    await env.flush();
+    assertContains(status.textContent, "检查更新失败", "check failure feedback missing: " + status.textContent);
+    assertContains(status.textContent, "检查更新超时", "check failure reason missing: " + status.textContent);
+    checkBtn.click();
+    await env.flush();
+    assertContains(status.textContent, "检查更新失败，请稍后重试", "network failure feedback missing: " + status.textContent);
+    assert(!checkBtn.disabled, "check button stayed disabled after network failure");
   });
 
   async function main() {
