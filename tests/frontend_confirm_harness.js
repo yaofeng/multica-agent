@@ -492,7 +492,10 @@
       env.el("magpie-save", "BUTTON");
       env.el("magpie-clear", "BUTTON");
       env.el("magpie-restore", "BUTTON");
-      env.el("magpie-query-button", "BUTTON");
+      env.el("magpie-query-button", "BUTTON").textContent = "刷新";
+      env.el("magpie-key-state", "B").textContent = "未配置";
+      env.el("magpie-key-source", "SPAN").hidden = true;
+      env.el("magpie-key-source-badge", "SPAN").textContent = "未配置";
       env.el("magpie-query-result");
       env.el("magpie-models-result");
       env.el("magpie-model-search", "INPUT");
@@ -1745,6 +1748,158 @@
     assert(env.el("magpie-normalized-target").textContent === "https://magpie.example", "normalized target not updated from view");
   });
 
+  scenario("magpie refresh button reloads usage, models, MCP, and key state with failure fallback", async function () {
+    var env = createEnv({ magpie: true });
+    var pending = {};
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/key/query" && req.method === "POST") {
+        pending.query = req;
+        return { defer: true };
+      }
+      if (req.path === "/api/magpie/models/refresh" && req.method === "POST") {
+        pending.models = req;
+        return { defer: true };
+      }
+      if (req.path === "/api/magpie/mcp/directory" && req.method === "POST") {
+        pending.directory = req;
+        return { defer: true };
+      }
+      if (req.path === "/api/magpie/mcp/hub" && req.method === "POST") {
+        pending.hub = req;
+        return { defer: true };
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("magpie-query-result").innerHTML = "<p>OLD_QUERY</p>";
+    env.el("magpie-models-result").innerHTML = "<p>OLD_MODELS</p>";
+    env.el("magpie-mcp-directory").innerHTML = "<p>OLD_DIR</p>";
+    env.el("magpie-mcp-hub").innerHTML = "<p>OLD_HUB</p>";
+    env.el("magpie-query-button").click();
+    env.el("magpie-query-button").click();
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/key/query").length === 1, "double click started more than one key query");
+    assert(env.requestsTo("/api/magpie/models/refresh").length === 1, "refresh did not request models");
+    assert(env.requestsTo("/api/magpie/mcp/directory").length === 1, "refresh did not request MCP directory");
+    assert(env.requestsTo("/api/magpie/mcp/hub").length === 1, "refresh did not request MCP hub");
+    assert(env.el("magpie-query-button").disabled === true, "refresh button not disabled while pending");
+    assert(env.el("magpie-query-button").textContent === "刷新中…", "refresh button label not pending: " + env.el("magpie-query-button").textContent);
+    assertContains(env.el("magpie-query-result").textContent, "正在查询密钥", "query progress text missing");
+    assertContains(env.el("magpie-models-result").textContent, "正在刷新模型目录", "models progress text missing");
+    assertContains(env.el("magpie-mcp-directory").innerHTML, "正在查询服务目录...", "directory loading text missing");
+    assertContains(env.el("magpie-mcp-hub").innerHTML, "正在查询 Hub...", "hub loading text missing");
+
+    pending.query.resolve(200, {
+      ok: true,
+      failure: null,
+      view: {
+        status: { state: "takeover", label: "已接管", mode: "takeover" },
+        target: "https://magpie.example",
+        key_configured: true,
+        key_source: "Web 管理"
+      },
+      status_html: "<p>NEW_STATUS</p>",
+      query_html: "<p>NEW_QUERY</p>",
+      models_html: ""
+    });
+    await env.flush();
+    assertContains(env.el("magpie-query-result").innerHTML, "NEW_QUERY", "refresh did not apply query result");
+    assertContains(env.el("magpie-status-body").innerHTML, "NEW_STATUS", "refresh did not apply status");
+    assert(env.el("magpie-key-state").textContent === "已配置", "refresh did not update key state: " + env.el("magpie-key-state").textContent);
+    assert(env.el("magpie-key-source").textContent === "（Web 管理）", "refresh did not update key source: " + env.el("magpie-key-source").textContent);
+    assert(env.el("magpie-key-source").hidden === false, "refresh left key source hidden");
+    assert(env.el("magpie-key-source-badge").textContent === "Web 管理", "refresh did not update key source badge: " + env.el("magpie-key-source-badge").textContent);
+    assert(env.el("magpie-key-source-badge").className === "badge ok", "refresh did not update key source badge tone: " + env.el("magpie-key-source-badge").className);
+    assert(env.el("magpie-page").getAttribute("data-magpie-state") === "takeover", "refresh did not update page state");
+
+    pending.models.resolve(200, {
+      ok: true,
+      failure: null,
+      view: { status: { state: "takeover", label: "已接管" }, key_configured: true, key_source: "Web 管理" },
+      status_html: "<p>NEW_STATUS_2</p>",
+      query_html: "<p>WRONG_QUERY</p>",
+      models_html: "<p>NEW_MODELS</p>"
+    });
+    await env.flush();
+    assertContains(env.el("magpie-models-result").innerHTML, "NEW_MODELS", "refresh did not apply models");
+    assertContains(env.el("magpie-query-result").innerHTML, "NEW_QUERY", "models response clobbered query result");
+    assertNotContains(env.el("magpie-query-result").innerHTML, "WRONG_QUERY", "models response applied query fragment");
+
+    pending.directory.resolve(200, {
+      ok: true,
+      failure: null,
+      view: { status: { state: "takeover", label: "已接管" }, mcp_directory: { at: "2026-12-31 10:00" } },
+      directory_html: "<p>NEW_DIR</p>",
+      hub_html: "<p>WRONG_HUB</p>",
+      query_time: "2026-12-31 10:00"
+    });
+    pending.hub.resolve(200, {
+      ok: true,
+      failure: null,
+      view: { status: { state: "takeover", label: "已接管" }, mcp_hub: { reported: true } },
+      directory_html: "<p>WRONG_DIR</p>",
+      hub_html: "<p>NEW_HUB</p>",
+      query_time: ""
+    });
+    await env.flush();
+    assertContains(env.el("magpie-mcp-directory").innerHTML, "NEW_DIR", "refresh did not apply MCP directory");
+    assertContains(env.el("magpie-mcp-hub").innerHTML, "NEW_HUB", "refresh did not apply MCP hub");
+    assertContains(env.el("magpie-mcp-query-time").textContent, "2026-12-31 10:00", "refresh did not apply MCP query time");
+    assert(env.el("magpie-query-button").disabled === false, "refresh button remained disabled after success");
+    assert(env.el("magpie-query-button").textContent === "刷新", "refresh button label not restored: " + env.el("magpie-query-button").textContent);
+
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/key/query") {
+        return { status: 500, data: { error: "查询刷新失败" } };
+      }
+      if (req.path === "/api/magpie/models/refresh") {
+        return { status: 500, data: { error: "模型刷新失败" } };
+      }
+      if (req.path === "/api/magpie/mcp/directory") {
+        return { status: 500, data: { error: "目录刷新失败" } };
+      }
+      if (req.path === "/api/magpie/mcp/hub") {
+        return { reject: new Error("hub network down") };
+      }
+      return { status: 404, data: {} };
+    };
+    env.el("magpie-query-button").click();
+    await env.flush();
+    assertContains(env.el("magpie-query-result").textContent, "查询刷新失败", "query failure message missing after refresh");
+    var queryRetry = env.el("magpie-query-result").children[0].children[1];
+    assert(queryRetry && queryRetry.getAttribute("data-magpie-retry") === "query", "query retry missing after refresh failure");
+    assertContains(env.el("magpie-models-result").textContent, "模型刷新失败", "models failure message missing after refresh");
+    var modelsRetry = env.el("magpie-models-result").children[0].children[1];
+    assert(modelsRetry && modelsRetry.getAttribute("data-magpie-retry") === "models", "models retry missing after refresh failure");
+    assertContains(env.el("magpie-mcp-directory").textContent, "目录刷新失败", "MCP directory failure message missing after refresh");
+    assertContains(env.el("magpie-mcp-hub").textContent, "无法连接管理服务", "MCP hub network failure message missing after refresh");
+    assert(env.el("magpie-query-button").disabled === false, "refresh button remained disabled after failure");
+    assert(env.el("magpie-query-button").textContent === "刷新", "refresh button label not restored after failure");
+  });
+
+  scenario("magpie refresh skips MCP endpoints when MCP is not configured", async function () {
+    var env = createEnv({ magpie: true });
+    env.el("magpie-mcp-body").setAttribute("data-mcp-configured", "false");
+    env.respond = function (req) {
+      if (req.path === "/api/magpie/key/query") {
+        return magpieFragmentResponse("<p>Q</p>", "", "<p>S</p>");
+      }
+      if (req.path === "/api/magpie/models/refresh") {
+        return magpieFragmentResponse("", "<p>M</p>", "<p>S</p>");
+      }
+      return { status: 404, data: {} };
+    };
+    env.load();
+    env.el("magpie-query-button").click();
+    await env.flush();
+    assert(env.requestsTo("/api/magpie/key/query").length === 1, "refresh did not request key query");
+    assert(env.requestsTo("/api/magpie/models/refresh").length === 1, "refresh did not request models");
+    assert(env.requestsTo("/api/magpie/mcp/directory").length === 0, "refresh requested MCP directory while unconfigured");
+    assert(env.requestsTo("/api/magpie/mcp/hub").length === 0, "refresh requested MCP hub while unconfigured");
+    assertContains(env.el("magpie-mcp-directory").innerHTML, "尚未查询 MCP 服务。", "unconfigured MCP placeholder was replaced");
+    assert(env.el("magpie-query-button").disabled === false, "refresh button remained disabled after unconfigured refresh");
+  });
+
   scenario("magpie local query failure replaces old result and retry triggers a new query", async function () {
     var env = createEnv({ magpie: true });
     var queryCount = 0;
@@ -2863,7 +3018,7 @@
     await env.advance(6000);
     assert(env.requestsTo("/api/magpie/startup-render").length === 3, "magpie polling did not stop after three failures");
     assertContains(body.textContent, "无法连接管理服务，请重试。", "magpie failure notice missing before query");
-    env.el("magpie-query-button").click();
+    clickMagpieRetry(env, "query");
     await env.flush();
     assert(body.getAttribute("data-startup-render-status") === "running", "query response did not restore running state");
     assertContains(body.innerHTML, "RUNNING_AFTER_QUERY", "query response did not replace status panel");
@@ -3912,7 +4067,7 @@
     assertNotContains(queryResult.innerHTML, "无法连接管理服务", "server failure fragment rendered the local connection error box");
     assertNotContains(statusBody.innerHTML, "无法连接管理服务", "server failure fragment rendered the local status connection error box");
     assert(env.el("magpie-query-button").disabled === false, "query button stayed disabled after server failure fragment");
-    assert(env.el("magpie-query-button").textContent === "查询密钥", "query button label not restored after server failure fragment: " + env.el("magpie-query-button").textContent);
+    assert(env.el("magpie-query-button").textContent === "刷新", "query button label not restored after server failure fragment: " + env.el("magpie-query-button").textContent);
   });
 
   scenario("magpie query network failure sets gateway version to 查询失败", async function () {
