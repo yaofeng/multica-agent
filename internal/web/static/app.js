@@ -4727,11 +4727,22 @@
     var source = preview && preview.source;
     return (source && (source.target || source.Target)) || "";
   }
+  function harnessMCPSelectedCount(preview) {
+    var sel = preview && preview.selection;
+    if (!sel) return -1;
+    var dynamic = Object.prototype.hasOwnProperty.call(sel, "mcp_mode") ||
+      Object.prototype.hasOwnProperty.call(sel, "mcp_services") ||
+      Object.prototype.hasOwnProperty.call(sel, "mcp_cleanup");
+    if (!dynamic) return -1;
+    return (sel.mcp_services || []).length;
+  }
   function harnessAfterHeadline(file, preview) {
     var kind = harnessFileKind(file && file.path);
     if (kind === "mcp") {
-      if (!file.existed) return "无配置 → 4 项 MCP";
-      return "4 项 MCP";
+      var mcpCount = harnessMCPSelectedCount(preview);
+      var mcpLabel = (mcpCount >= 0 ? mcpCount : 4) + " 项 MCP";
+      if (!file.existed) return "无配置 → " + mcpLabel;
+      return mcpLabel;
     }
     if (!harnessFileCarriesModels(kind)) {
       return file.existed ? "更新配置内容" : "无配置 → 新建配置";
@@ -6215,12 +6226,17 @@
       });
     }
     function initialSelection() {
+      var scopeConfirmed = !!(root && root.getAttribute && root.getAttribute("data-scope-confirmed") === "true");
       var targets = [];
-      for (var i = 0; i < targetBoxes.length; i++) targets.push(targetBoxes[i].value);
-      if (!targets.length) targets = ["dsh", "codex", "claude"];
+      for (var i = 0; i < targetBoxes.length; i++) {
+        if (!scopeConfirmed || targetBoxes[i].checked) targets.push(targetBoxes[i].value);
+      }
+      if (!targetBoxes.length) targets = ["dsh", "codex", "claude"];
       var contents = [];
-      for (var j = 0; j < contentBoxes.length; j++) contents.push(contentBoxes[j].value);
-      if (!contents.length) contents = ["models", "mcp"];
+      for (var j = 0; j < contentBoxes.length; j++) {
+        if (!scopeConfirmed || contentBoxes[j].checked) contents.push(contentBoxes[j].value);
+      }
+      if (!contentBoxes.length) contents = ["models", "mcp"];
       var changeDefault = !!(changeDefaultBox && changeDefaultBox.checked);
       var initial = {
         targets: targets,

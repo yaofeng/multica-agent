@@ -219,3 +219,30 @@ func TestLegacyPlanStillWritesFixedFour(t *testing.T) {
 		}
 	}
 }
+
+func TestDynamicMCPZeroSelectedClaudeDoesNotCreateConfig(t *testing.T) {
+	home := t.TempDir()
+	cfg := syncPlanConfig(t, home)
+	claudePath := filepath.Join(home, ".claude.json")
+	plan, err := Plan(cfg, dynamicMCPInput([]string{"claude"}, []MCPServer{}))
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	res := Apply(cfg, plan, ApplyOptions{})
+	if _, err := os.Stat(claudePath); !os.IsNotExist(err) {
+		t.Fatalf("zero-service dynamic MCP created empty .claude.json: %v (result=%+v)", err, res)
+	}
+
+	existing := []byte(`{"theme":"dark"}` + "\n")
+	if err := os.WriteFile(claudePath, existing, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = Plan(cfg, dynamicMCPInput([]string{"claude"}, []MCPServer{}))
+	if err != nil {
+		t.Fatalf("Plan existing: %v", err)
+	}
+	res = Apply(cfg, plan, ApplyOptions{})
+	if got := readFile(t, claudePath); got != string(existing) {
+		t.Fatalf("zero-service dynamic MCP rewrote existing .claude.json without selected or cleanup entries: %q (result=%+v)", got, res)
+	}
+}

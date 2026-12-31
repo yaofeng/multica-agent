@@ -630,3 +630,31 @@ func TestSyncDynamicMCPReconcileRestoresOnlyConfirmedServices(t *testing.T) {
 		t.Fatalf("manifest after reconcile = %v", got)
 	}
 }
+
+func TestSyncDynamicMCPZeroSelectedClaudeDoesNotCreateConfig(t *testing.T) {
+	state := &syncMCPTestGateway{}
+	g := newSyncMCPTestGateway(t, state)
+	srv, env := startSyncTestEnv(t, g, nil)
+	session, csrf := newBAPISession(t, srv)
+	syncQueryAndRefresh(t, srv, session, csrf)
+
+	body := map[string]any{
+		"targets":      []string{"claude"},
+		"contents":     []string{"mcp"},
+		"mcp_mode":     "custom",
+		"mcp_services": []string{},
+	}
+	preview, token := syncMCPPreview(t, srv, session, csrf, body)
+	if preview.Selection.MCPLegacy || preview.Selection.MCPMode != "custom" || len(preview.Selection.MCPServices) != 0 {
+		t.Fatalf("zero-service selection = %+v", preview.Selection)
+	}
+	result := syncMCPApply(t, srv, session, csrf, token)
+	item := syncMCPResultItem(result, "claude")
+	if item == nil || item["result"] != "unchanged" {
+		t.Fatalf("claude zero-service item = %v", item)
+	}
+	configPath := filepath.Join(env.cfg.Home, ".claude.json")
+	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+		t.Fatalf("zero-service dynamic MCP created .claude.json: %v", err)
+	}
+}

@@ -8180,6 +8180,91 @@
       "cleanup re-preview body = " + JSON.stringify(last));
   });
 
+  function harnessConfirmedMCPScopeFixture() {
+    return {
+      status: "ready", mode: "custom", selected_count: 3, total_count: 6, hub_reported: true,
+      groups: [
+        { key: "builtin", label: "内置服务", options: [
+          { key: "magpie-web-search", name: "magpie-web-search", title: "网页搜索", path: "/mcp/magpie/web-search", group: "builtin", checked: true },
+          { key: "magpie-image-gen", name: "magpie-image-gen", title: "图片生成", path: "/mcp/magpie/image", group: "builtin", checked: false },
+          { key: "magpie-vision", name: "magpie-vision", title: "视觉理解", path: "/mcp/magpie/vision", group: "builtin", checked: true },
+          { key: "magpie-memory", name: "magpie-memory", title: "记忆", path: "/mcp/magpie/memory", group: "builtin", checked: false }
+        ] },
+        { key: "external", label: "已登录的外部服务", options: [
+          { key: "example-docs", name: "example-docs", title: "Example Docs", path: "/mcp/proxy/example-docs", group: "external", checked: true }
+        ] },
+        { key: "hub", label: "Hub", options: [
+          { key: "magpie-hub", name: "magpie-hub", title: "Magpie Hub", path: "/mcp/magpie/hub", group: "hub", checked: false }
+        ] }
+      ]
+    };
+  }
+
+  scenario("harness sync re-entry uses confirmed target, content, and MCP selection", async function () {
+    var env = harnessSyncMCPEnv();
+    var root = env.el("harness-sync-root", "DIV");
+    root.setAttribute("data-scope-confirmed", "true");
+    root.setAttribute("data-mcp-scope", JSON.stringify(harnessConfirmedMCPScopeFixture()));
+    env.el("harness-scope-target-claude", "INPUT").checked = false;
+    env.el("harness-scope-content-models", "INPUT").checked = false;
+    env.el("harness-scope-content-mcp", "INPUT").checked = true;
+    var state = {
+      keyMode: "ok", modelsMode: "ok", previewCalls: 0, previewPath: "/home/ubuntu/.claude.json",
+      preview: {
+        selection: {
+          targets: ["dsh", "codex"], contents: ["mcp"], mcp_mode: "custom",
+          mcp_services: [{ name: "magpie-web-search" }, { name: "magpie-vision" }, { name: "example-docs" }]
+        },
+        targets: [{ tool: "dsh", changed_files: 0, files: [] }, { tool: "codex", changed_files: 0, files: [] }],
+        warnings: [], has_changes: false, changes: 0, total_files: 0, blocked: false
+      }
+    };
+    env.respond = harnessSyncMCPResponder(env, state);
+    env.load();
+    await env.flush(200);
+    var previewReqs = env.requestsTo("/api/sync/preview");
+    assert(previewReqs.length === 1, "initial preview request count = " + previewReqs.length);
+    var body = previewReqs[0].body;
+    assert(body.targets.join(",") === "dsh,codex", "initial preview expanded targets: " + JSON.stringify(body.targets));
+    assert(body.contents.join(",") === "mcp", "initial preview expanded contents: " + JSON.stringify(body.contents));
+    assert(body.mcp_mode === "custom", "initial preview mcp_mode = " + body.mcp_mode);
+    assert(body.mcp_services.length === 3, "initial preview mcp_services = " + JSON.stringify(body.mcp_services));
+    assert(body.mcp_services.indexOf("magpie-web-search") >= 0 && body.mcp_services.indexOf("magpie-vision") >= 0 && body.mcp_services.indexOf("example-docs") >= 0,
+      "initial preview lost confirmed MCP services: " + JSON.stringify(body.mcp_services));
+    assert(env.el("harness-sync-scope-mcp-meta").textContent === "已选 3 / 6", "MCP row count after re-entry = " + env.el("harness-sync-scope-mcp-meta").textContent);
+  });
+
+  async function harnessMCPDiffHeadline(services, existed) {
+    var env = harnessSyncMCPEnv();
+    var state = {
+      keyMode: "ok", modelsMode: "ok", previewCalls: 0, previewPath: "/home/ubuntu/.claude.json",
+      preview: {
+        selection: {
+          targets: ["claude"], contents: ["mcp"], mcp_mode: "custom",
+          mcp_services: services.map(function (name) { return { name: name }; })
+        },
+        targets: [{ tool: "claude", changed_files: 1, files: [{
+          path: "/home/ubuntu/.claude.json", existed: existed, changed: true,
+          added: services.length * 3, updated: 0, removed: 0
+        }] }],
+        warnings: [], has_changes: true, changes: 1, total_files: 1, blocked: false
+      }
+    };
+    env.respond = harnessSyncMCPResponder(env, state);
+    env.load();
+    await env.flush(200);
+    return env.el("harness-sync-diff-body").textContent;
+  }
+
+  scenario("harness sync MCP diff row shows actual selected service count", async function () {
+    var three = await harnessMCPDiffHeadline(["magpie-web-search", "magpie-vision", "magpie-hub"], false);
+    assertContains(three, "无配置 → 3 项 MCP", "new MCP diff headline missing selected count: " + three);
+    assertNotContains(three, "4 项 MCP", "new MCP diff headline kept hardcoded four: " + three);
+    var zero = await harnessMCPDiffHeadline([], true);
+    assertContains(zero, "0 项 MCP", "existing MCP diff headline missing zero count: " + zero);
+    assertNotContains(zero, "4 项 MCP", "existing MCP diff headline kept hardcoded four: " + zero);
+  });
+
   async function main() {
     var failures = 0;
     for (var i = 0; i < scenarios.length; i++) {
